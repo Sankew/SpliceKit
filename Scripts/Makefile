@@ -252,6 +252,7 @@ $(LUA_LICENSE): $(LUA_DIR)/lua.h
 		     END { if (!notice) exit 1 }' "$<" > "$$tmp"; \
 		mv "$$tmp" "$@"
 
+$(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitDebugUI.o: Sources/SpliceKitMenuResolver.h
 $(BUILD_DIR)/obj/SpliceKitLua.o: $(LUA_DIR)/lua.h
 $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitWindowCapture.o: Sources/SpliceKitWindowCapture.h
 

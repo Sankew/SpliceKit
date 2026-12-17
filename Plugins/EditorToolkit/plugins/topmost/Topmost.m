@@ -8,6 +8,7 @@
 // layers included) it goes to the next free layer. Paste Below Lock then keeps it under lock layers
 // unless it was copied from above one.
 // With nothing to target, or with the toggle off, everything is passed straight to Final Cut.
+#import "../../../../Sources/SpliceKitMenuResolver.h"
 #import <AppKit/AppKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <objc/runtime.h>
@@ -258,19 +259,26 @@ static SKTopmostToggle *gToggle;
 
 static void InstallMenu(void) {
     NSMenu *view = nil;
+    NSInteger anchor = -1;
     for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
-        for (NSMenuItem *it in top.submenu.itemArray) if (it.action == NSSelectorFromString(@"toggleTimelineScrolling:")) { view = top.submenu; break; }
+        for (NSMenuItem *item in top.submenu.itemArray) {
+            if (item.action == NSSelectorFromString(@"toggleTimelineScrolling:") ||
+                item.action == NSSelectorFromString(@"toggleScrollingTimelineDuringPlayback:")) {
+                view = top.submenu;
+                anchor = [view indexOfItem:item];
+                break;
+            }
+        }
         if (view) break;
     }
-    if (!view) { for (NSMenuItem *top in NSApp.mainMenu.itemArray) if ([top.title isEqualToString:@"View"]) view = top.submenu; }
-    if (!view || [view itemWithTitle:kMenuTitle]) return;
+    if (!view) {
+        view = SKMenuItem(NSApp.mainMenu, @"View", NULL).submenu;
+        anchor = SKMenuIndex(view, @"Timeline Scrolling");
+    }
+    if (!view || SKMenuItem(view, kMenuTitle, NULL)) return;
     NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:kMenuTitle action:@selector(toggleTopmost:) keyEquivalent:@""];
     mi.target = gToggle;
-    NSInteger idx = view.numberOfItems;
-    for (NSInteger i = 0; i < view.numberOfItems; i++) {
-        NSMenuItem *it = [view itemAtIndex:i];
-        if (it.action == NSSelectorFromString(@"toggleTimelineScrolling:") || [it.title isEqualToString:@"Timeline Scrolling"]) idx = i + 1;
-    }
+    NSInteger idx = anchor < 0 ? view.numberOfItems : anchor + 1;
     [view insertItem:mi atIndex:idx];
 }
 @interface NSObject (SKLK)

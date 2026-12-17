@@ -9,6 +9,7 @@
 //
 
 #import "SpliceKit.h"
+#import "SpliceKitMenuResolver.h"
 #import "SpliceKitLua.h"
 #import "SpliceKitPlugins.h"
 #import "SpliceKitCommandPalette.h"
@@ -2638,11 +2639,9 @@ static void SpliceKit_installMenu(void) {
     NSMenuItem *bridgeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Splices" action:nil keyEquivalent:@""];
     bridgeMenuItem.submenu = bridgeMenu;
 
-    NSInteger helpIndex = [mainMenu indexOfItemWithTitle:@"Help"];
-    if (helpIndex >= 0) {
-        [mainMenu insertItem:bridgeMenuItem atIndex:helpIndex];
-    } else {
-        [mainMenu addItem:bridgeMenuItem];
+    if (!SKMenuItem(mainMenu, @"Splices", NULL)) {
+        NSInteger helpIndex = SKMenuIndex(mainMenu, @"Help");
+        [mainMenu insertItem:bridgeMenuItem atIndex:helpIndex < 0 ? mainMenu.numberOfItems : helpIndex];
     }
 
     // --- Add OTIO Import/Export items to FCP's File menu ---
@@ -2651,13 +2650,7 @@ static void SpliceKit_installMenu(void) {
     //   File > Export XML...
     // We add "OpenTimelineIO..." into the Import submenu (after XML...)
     // and "Export to OpenTimelineIO..." after "Export XML..."
-    NSMenu *fileMenu = nil;
-    for (NSMenuItem *item in mainMenu.itemArray) {
-        if ([item.title isEqualToString:@"File"] && item.submenu) {
-            fileMenu = item.submenu;
-            break;
-        }
-    }
+    NSMenu *fileMenu = SKMenuItem(mainMenu, @"File", NULL).submenu;
     if (fileMenu) {
         NSMenuItem *importOTIOItem = [[NSMenuItem alloc]
             initWithTitle:@"OpenTimelineIO..."
@@ -2671,38 +2664,15 @@ static void SpliceKit_installMenu(void) {
             keyEquivalent:@""];
         exportOTIOItem.target = [SpliceKitMenuController shared];
 
-        // Find the "Import" submenu and add our item after "XML..."
-        for (NSInteger i = 0; i < fileMenu.numberOfItems; i++) {
-            NSMenuItem *item = [fileMenu itemAtIndex:i];
-            if ([item.title isEqualToString:@"Import"] && item.submenu) {
-                NSMenu *importSubmenu = item.submenu;
-                // Find "XML..." to insert after it
-                NSInteger xmlIndex = -1;
-                for (NSInteger j = 0; j < importSubmenu.numberOfItems; j++) {
-                    if ([[importSubmenu itemAtIndex:j].title containsString:@"XML"]) {
-                        xmlIndex = j;
-                        break;
-                    }
-                }
-                if (xmlIndex >= 0) {
-                    [importSubmenu insertItem:importOTIOItem atIndex:xmlIndex + 1];
-                } else {
-                    [importSubmenu addItem:importOTIOItem];
-                }
-                break;
-            }
+        NSMenu *imports = SKMenuItem(fileMenu, @"Import", NULL).submenu;
+        if (imports && !SKMenuItem(imports, importOTIOItem.title, NULL)) {
+            NSInteger xml = SKMenuIndex(imports, @"XML");
+            [imports insertItem:importOTIOItem atIndex:xml < 0 ? imports.numberOfItems : xml + 1];
         }
-
-        // Find "Export XML..." and add our export after it
-        for (NSInteger i = 0; i < fileMenu.numberOfItems; i++) {
-            NSString *title = [fileMenu itemAtIndex:i].title;
-            if ([title containsString:@"Export XML"]) {
-                [fileMenu insertItem:exportOTIOItem atIndex:i + 1];
-                break;
-            }
+        NSInteger exportXML = SKMenuIndex(fileMenu, @"Export XML");
+        if (exportXML >= 0 && !SKMenuItem(fileMenu, exportOTIOItem.title, NULL)) {
+            [fileMenu insertItem:exportOTIOItem atIndex:exportXML + 1];
         }
-
-        SpliceKit_log(@"OTIO import/export added to File menu");
     }
 
     SpliceKit_log(@"SpliceKit menu installed (Ctrl+Option+T Transcript, Ctrl+Option+C Captions, Cmd+Shift+P Palette, Ctrl+Option+L Lua REPL)");

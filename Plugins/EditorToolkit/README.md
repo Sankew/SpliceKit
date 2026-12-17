@@ -62,11 +62,13 @@ The plugins rely on private Final Cut classes, so a Final Cut update can break a
 Plugins/EditorToolkit/
 ├── install.sh                 build / install / uninstall
 └── plugins/<name>/
-    ├── <Source>.m             the whole plugin, one file
+    ├── <Source>.m             plugin implementation
     ├── plugin.json            SpliceKit manifest
     ├── build.env              source, product and frameworks for install.sh
     └── README.md
 ```
+
+Build Audio Sync, Playback Frame Rate and Topmost from a checkout that includes [the shared menu resolver](../../Sources/SpliceKitMenuResolver.h). Each plugin compiles the header into its own dylib.
 
 ## Changes in this repository
 

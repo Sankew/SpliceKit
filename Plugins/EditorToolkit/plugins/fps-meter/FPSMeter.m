@@ -5,6 +5,7 @@
 // A new frame time = one more frame delivered; a jump of n frame-durations = n-1 frames skipped (Final Cut skips
 // frames instead of slowing down when it can't keep up). Target = the frame rate of whatever the viewer is playing
 // (project or clip) x play speed. Nothing is estimated from the clock or the playhead.
+#import "../../../../Sources/SpliceKitMenuResolver.h"
 #import <AppKit/AppKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreText/CoreText.h>
@@ -301,11 +302,11 @@ static void ToggleEnabled(id sender) {
     Refresh();
 }
 static void InstallMenu(void) {
-    NSMenuItem *viewItem = nil;
-    for (NSMenuItem *it in NSApp.mainMenu.itemArray) if ([it.title isEqualToString:@"View"]) viewItem = it;
-    NSMenu *m = viewItem.submenu; if (!m || [m itemWithTitle:@"Playback Frame Rate"]) return;
-    NSInteger idx = m.numberOfItems;
-    for (NSInteger i = 0; i < m.numberOfItems; i++) if ([[m itemAtIndex:i].title hasPrefix:@"Show Video Scopes"] || [[m itemAtIndex:i].title hasPrefix:@"Show Video Animation"]) { idx = i; break; }
+    NSMenu *m = SKMenuItem(NSApp.mainMenu, @"View", NULL).submenu;
+    if (!m || SKMenuItem(m, @"Playback Frame Rate", NULL)) return;
+    NSInteger idx = SKMenuIndex(m, @"Show Video Scopes");
+    if (idx < 0) idx = SKMenuIndex(m, @"Show Video Animation");
+    if (idx < 0) idx = m.numberOfItems;
     NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:@"Playback Frame Rate" action:NSSelectorFromString(@"spliceKitToggleFPSIndicator:") keyEquivalent:@""];
     it.state = gEnabled ? NSControlStateValueOn : NSControlStateValueOff;
     [m insertItem:it atIndex:idx];
