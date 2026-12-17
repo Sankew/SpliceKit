@@ -71,8 +71,19 @@ static void testResources(NSString *path, NSString *locale) {
     NSBundle *english = resources(framework, @"en");
     CHECK(app && flexo && english);
     NSDictionary *catalog = SKMenuCatalog(app, flexo, english);
-    NSString *file = [app localizedStringForKey:@"81.title" value:@"File" table:@"MainMenu"];
-    NSString *share = [app localizedStringForKey:@"2601343.title" value:@"Share" table:@"MainMenu"];
+    // English titles live in Base.lproj/MainMenu.nib. Every other locale must
+    // supply its own strings, even when a translation matches the English title.
+    NSString *(^menuTitle)(NSString *, NSString *) = ^NSString *(NSString *key, NSString *baseTitle) {
+        if ([locale isEqualToString:@"en"]) return baseTitle;
+        NSString *title = [app localizedStringForKey:key value:nil table:@"MainMenu"];
+        if (!title.length || [title isEqualToString:key]) {
+            fprintf(stderr, "Missing %s MainMenu title for %s\n", locale.UTF8String, key.UTF8String);
+            exit(1);
+        }
+        return title;
+    };
+    NSString *file = menuTitle(@"81.title", @"File");
+    NSString *share = menuTitle(@"2601343.title", @"Share");
     NSString *export = [flexo localizedStringForKey:@"FFShareExportMediaDestinationName"
                                              value:nil table:@"FFLocalizable"];
     NSString *suffix = [flexo localizedStringForKey:@"FFShareDefaultDestinationSuffix"
@@ -93,32 +104,25 @@ static void testResources(NSString *path, NSString *locale) {
     CHECK(SKResolveMenuItem(s, export, root, catalog, NULL) == destination);
     CHECK(SKResolveMenuItem(s, destination.title, root, catalog, NULL) == destination);
     CHECK(SKResolveMenuItem(f, @"Export XML...", root, catalog, NULL) == nil);
-    NSMenuItem *xml = add(f, [app localizedStringForKey:@"2601242.title" value:@"Export XML…" table:@"MainMenu"]);
+    NSMenuItem *xml = add(f, menuTitle(@"2601242.title", @"Export XML…"));
     CHECK(SKResolveMenuItem(f, @"Export XML...", root, catalog, NULL) == xml);
 
-    NSMenu *window = child(root, [app localizedStringForKey:@"19.title" value:@"Window" table:@"MainMenu"]);
-    NSMenu *workspaces = child(window, [app localizedStringForKey:@"8500396.title"
-                                                         value:@"Workspaces" table:@"MainMenu"]);
-    NSMenuItem *workspace = add(workspaces, [app localizedStringForKey:@"plu-dU-j7L.title"
-                                                                value:@"Default" table:@"MainMenu"]);
+    NSMenu *window = child(root, menuTitle(@"19.title", @"Window"));
+    NSMenu *workspaces = child(window, menuTitle(@"8500396.title", @"Workspaces"));
+    NSMenuItem *workspace = add(workspaces, menuTitle(@"plu-dU-j7L.title", @"Default"));
     CHECK(SKResolveMenuItem(workspaces, @"Default", root, catalog, NULL) == workspace);
-    NSMenu *view = child(root, [app localizedStringForKey:@"279.title" value:@"View" table:@"MainMenu"]);
-    NSMenu *viewer = child(view, [app localizedStringForKey:@"2601388.title"
-                                                     value:@"Show in Viewer" table:@"MainMenu"]);
-    NSMenuItem *scopes = add(viewer, [app localizedStringForKey:@"2601394.title"
-                                                         value:@"Video Scopes" table:@"MainMenu"]);
+    NSMenu *view = child(root, menuTitle(@"279.title", @"View"));
+    NSMenu *viewer = child(view, menuTitle(@"2601388.title", @"Show in Viewer"));
+    NSMenuItem *scopes = add(viewer, menuTitle(@"2601394.title", @"Video Scopes"));
     CHECK(SKResolveMenuItem(view, @"Show in Viewer", root, catalog, NULL).submenu == viewer);
     CHECK(SKResolveMenuItem(viewer, @"Video Scopes", root, catalog, NULL) == scopes);
     CHECK(SKResolveMenuItem(view, @"Video Scopes", root, catalog, NULL) == nil);
-    NSMenu *playback = child(view, [app localizedStringForKey:@"2600991.title"
-                                                       value:@"Playback" table:@"MainMenu"]);
-    NSMenuItem *loop = add(playback, [app localizedStringForKey:@"700726.title"
-                                                         value:@"Loop Playback" table:@"MainMenu"]);
+    NSMenu *playback = child(view, menuTitle(@"2600991.title", @"Playback"));
+    NSMenuItem *loop = add(playback, menuTitle(@"700726.title", @"Loop Playback"));
     CHECK(SKResolveMenuItem(playback, @"Loop", root, catalog, NULL) == loop);
     CHECK(SKResolveMenuItem(playback, @"Loop Playback", root, catalog, NULL) == loop);
-    NSMenu *modify = child(root, [app localizedStringForKey:@"2600890.title" value:@"Modify" table:@"MainMenu"]);
-    NSMenu *roles = child(modify, [app localizedStringForKey:@"2601254.title"
-                                                      value:@"Assign Audio Roles" table:@"MainMenu"]);
+    NSMenu *modify = child(root, menuTitle(@"2600890.title", @"Modify"));
+    NSMenu *roles = child(modify, menuTitle(@"2601254.title", @"Assign Audio Roles"));
     NSMenuItem *music = add(roles, [flexo localizedStringForKey:@"a.music" value:nil table:@"FFLocalizable"]);
     CHECK(SKResolveMenuItem(roles, @"Music", root, catalog, NULL) == music);
 }
