@@ -2,14 +2,16 @@
 
 Small native SpliceKit plugins for Final Cut Pro. Each one fixes a specific friction from day-to-day finishing work on fashion films, luxury commercials and branded spots, shot on a Blackmagic Cinema Camera 6K in Blackmagic RAW.
 
-Install all of them, a themed preset, or any single plugin. Each plugin installs and runs on its own, but a few are meant to be used together: Grade Lock Skim pairs with Grade Lock, and RAW Multi, RAW Gyro and Shortcuts' Edit RAW Properties work best with RAW Tab installed (`install.sh` says so when you leave the partner out).
+Install all of them, a themed preset, or any single plugin. Each plugin runs independently. Building Audio Sync, Playback Frame Rate or Topmost also requires the [shared menu resolver header](../../Sources/SpliceKitMenuResolver.h).
+
+A few plugins are meant to be used together: Grade Lock Skim pairs with Grade Lock, and RAW Multi, RAW Gyro and Shortcuts' Edit RAW Properties work best with RAW Tab installed (`install.sh` says so when you leave the partner out).
 
 ## The thinking behind it
 
 - **Final Cut stays Final Cut.** Every plugin runs through Final Cut's own actions (its Paste, Blade, Copy, inspector checkbox, Command Editor, FCPXML importer). Undo, multi-clip edits and shortcuts keep working the way an editor expects. Nothing adds a parallel UI where a native one already exists.
 - **Borrow what Resolve gets right.** Many of these exist because a Resolve habit had no Final Cut equivalent: RAW settings in a panel, editing RAW across a multi-selection, gyro stabilisation as one control, flip buttons, a playback FPS readout, targeting the clip you can see.
 - **Finishing timelines are layered.** Grade, film emulation, grain and letterbox adjustment layers sit on top of everything. One naming rule (put `lock` in the clip name) drives several plugins: those layers can't be selected by accident, the inspector looks through them, pastes land under them, and Blade/Copy skip them.
-- **Small, single-purpose, removable.** One feature per plugin and one source file per plugin. Each logs to `~/Library/Logs/SpliceKit/` and falls back to doing nothing if the Final Cut internals it needs aren't there.
+- **Small, single-purpose, removable.** Each plugin implements one feature in a single .m file. Each logs to `~/Library/Logs/SpliceKit/` and falls back to doing nothing if the Final Cut internals it needs aren't there.
 
 ## Plugins
 
@@ -68,7 +70,7 @@ Plugins/EditorToolkit/
     └── README.md
 ```
 
-Build Audio Sync, Playback Frame Rate and Topmost from a checkout that includes [the shared menu resolver](../../Sources/SpliceKitMenuResolver.h). Each plugin compiles the header into its own dylib.
+Keep the repository layout when building Audio Sync, Playback Frame Rate or Topmost. Each compiles the shared header into its own dylib.
 
 ## Changes in this repository
 

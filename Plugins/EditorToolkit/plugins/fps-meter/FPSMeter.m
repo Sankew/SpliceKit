@@ -304,8 +304,8 @@ static void ToggleEnabled(id sender) {
 static void InstallMenu(void) {
     NSMenu *m = SKMenuItem(NSApp.mainMenu, @"View", NULL).submenu;
     if (!m || SKMenuItem(m, @"Playback Frame Rate", NULL)) return;
-    NSInteger idx = SKMenuIndex(m, @"Show Video Scopes");
-    if (idx < 0) idx = SKMenuIndex(m, @"Show Video Animation");
+    // Video Scopes lives inside this submenu. Keep the meter directly under View.
+    NSInteger idx = SKMenuIndex(m, @"Show in Viewer");
     if (idx < 0) idx = m.numberOfItems;
     NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:@"Playback Frame Rate" action:NSSelectorFromString(@"spliceKitToggleFPSIndicator:") keyEquivalent:@""];
     it.state = gEnabled ? NSControlStateValueOn : NSControlStateValueOff;

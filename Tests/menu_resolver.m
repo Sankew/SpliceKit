@@ -103,6 +103,13 @@ static void testResources(NSString *path, NSString *locale) {
                                                                 value:@"Default" table:@"MainMenu"]);
     CHECK(SKResolveMenuItem(workspaces, @"Default", root, catalog, NULL) == workspace);
     NSMenu *view = child(root, [app localizedStringForKey:@"279.title" value:@"View" table:@"MainMenu"]);
+    NSMenu *viewer = child(view, [app localizedStringForKey:@"2601388.title"
+                                                     value:@"Show in Viewer" table:@"MainMenu"]);
+    NSMenuItem *scopes = add(viewer, [app localizedStringForKey:@"2601394.title"
+                                                         value:@"Video Scopes" table:@"MainMenu"]);
+    CHECK(SKResolveMenuItem(view, @"Show in Viewer", root, catalog, NULL).submenu == viewer);
+    CHECK(SKResolveMenuItem(viewer, @"Video Scopes", root, catalog, NULL) == scopes);
+    CHECK(SKResolveMenuItem(view, @"Video Scopes", root, catalog, NULL) == nil);
     NSMenu *playback = child(view, [app localizedStringForKey:@"2600991.title"
                                                        value:@"Playback" table:@"MainMenu"]);
     NSMenuItem *loop = add(playback, [app localizedStringForKey:@"700726.title"

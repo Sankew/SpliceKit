@@ -20503,9 +20503,13 @@ static NSDictionary *SpliceKit_handleDialogPopup(NSDictionary *params) {
             NSInteger idx = [popupIndex integerValue];
             if (idx >= 0 && idx < (NSInteger)popups.count) {
                 NSPopUpButton *popup = popups[idx];
+                if (!popup.enabled) {
+                    result = @{@"error": @"Popup control is disabled"};
+                    return;
+                }
                 NSString *error = nil;
                 NSMenuItem *item = SKMenuItem(popup.menu, selection, &error);
-                if (!item || !item.enabled || !popup.enabled) {
+                if (!item || !item.enabled) {
                     result = @{@"error": error ?: @"Popup item is disabled"};
                     return;
                 }

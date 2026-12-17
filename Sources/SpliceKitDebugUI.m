@@ -1035,25 +1035,20 @@ BOOL SpliceKit_installDebugMenuBar(void) {
     dispatch_block_t work = ^{
         NSMenu *mainMenu = [NSApp mainMenu];
         if (!mainMenu) return;
-        if (SKMenuIndex(mainMenu, @"Debug") >= 0) {
-            sDebugMenuInstalled = YES;
-            success = YES;
-            if ([[NSUserDefaults standardUserDefaults] boolForKey:@"LogUI"]) {
-                [[SpliceKitLogPanel sharedPanel] showPanel];
+        NSMenuItem *debugItem = SKMenuItem(mainMenu, @"Debug", NULL);
+        if (!debugItem) {
+            debugItem = SKDebug_buildDebugMenuItem();
+            // Insert before "Splices" (if present) or "Help".
+            NSInteger insertIdx = SKMenuIndex(mainMenu, @"Splices");
+            if (insertIdx < 0) insertIdx = SKMenuIndex(mainMenu, @"Help");
+            if (insertIdx < 0) {
+                [mainMenu addItem:debugItem];
+            } else {
+                [mainMenu insertItem:debugItem atIndex:insertIdx];
             }
-            return;
         }
-        NSMenuItem *debugItem = SKDebug_buildDebugMenuItem();
+        // Track the exact item even when adopting an existing Debug menu.
         [SpliceKitDebugController shared].debugMenuItem = debugItem;
-
-        // Insert before "Splices" (if present) or "Help".
-        NSInteger insertIdx = SKMenuIndex(mainMenu, @"Splices");
-        if (insertIdx < 0) insertIdx = SKMenuIndex(mainMenu, @"Help");
-        if (insertIdx < 0) {
-            [mainMenu addItem:debugItem];
-        } else {
-            [mainMenu insertItem:debugItem atIndex:insertIdx];
-        }
         sDebugMenuInstalled = YES;
         success = YES;
         SpliceKit_log(@"Debug menu bar installed");
