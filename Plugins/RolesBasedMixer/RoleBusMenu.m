@@ -1,0 +1,186 @@
+// ---- menu: SpliceKit's "Splices" menu > Role Bus (v264+) ----
+// Items: Show/Hide Role Mixes (ctrl-opt-B), Show/Hide Role Mixer, [x] Role Bus Enabled (NSUserDefaults RBEnabled, default ON).
+static NSString *doToggleUser(void);
+static BOOL rbfm_masterOnly(void); static int rbfm_put(NSDictionary *m);
+static void menuAction(id self, SEL _cmd, id sender) { onMain(doToggleUser); }
+static void menuClips(id self, SEL _cmd, id sender) { dispatch_async(dispatch_get_main_queue(), ^{ rbui_setHideClips(!rbui_hideClipsRaw()); }); }
+static void menuShowClipsPref(id self, SEL _cmd, id sender) { BOOL v = !rbui_showClipsOnShow(); [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBShowClipsOnShow"]; rb_log(@"menu: Show Clips with Role Mixes=%d", v); }
+static void menuMasterRight(id self, SEL _cmd, id sender) {      // v617: Master strip on the right of the role strips (remembered)
+    BOOL v = !rbx_masterRight(); [[NSUserDefaults standardUserDefaults] setBool:v forKey:kRBXMasterRightKey]; rb_log(@"menu: Master Strip on Right=%d", v);
+    RBMixerView *mv = gRBXMixView; [mv layoutAll]; mv.needsDisplay = YES; }
+// 2026-12-13: Vertical Layout menu item removed (Brian); the mixer header's View menu still switches Beside / Below the Viewer.
+// Help: opens manual/index.html next to the installed dylib (plugin folder), else the README.
+static void menuHelp(id self, SEL _cmd, id sender) {
+    Dl_info di; NSString *dir = nil;
+    if (dladdr((const void *)&menuHelp, &di) && di.dli_fname) dir = [[NSString stringWithUTF8String:di.dli_fname] stringByDeletingLastPathComponent];
+    NSString *man = [dir stringByAppendingPathComponent:@"manual/index.html"], *readme = [dir stringByAppendingPathComponent:@"README.md"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *open = [fm fileExistsAtPath:man] ? man : ([fm fileExistsAtPath:readme] ? readme : nil);
+    rb_log(@"menu: Help -> %@", open ?: @"(no manual found)");
+    if (open) [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:open]];
+    else [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/InnerParakeet/roles-based-mixer#readme"]];      // built without the manual folder (e.g. inside SpliceKit)
+}
+static void menuStyle(id self, SEL _cmd, NSMenuItem *sender) { BOOL single = sender.tag == 1; dispatch_async(dispatch_get_main_queue(), ^{ rbsw_setStyle(single); }); }      // 2026-11-30: Mixing Style (RoleBusSingle.m)
+static void menuNative(id self, SEL _cmd, id sender) { rbn_menuAction(); }
+static BOOL menuValidate(id self, SEL _cmd, NSMenuItem *item) {
+    SEL a = item.action;
+    if (a == SEL_("rbNative:")) return gEnabled && !gRBNBusy && activeSequence() != nil;
+    if (a == SEL_("rbStyle:")) { item.state = (item.tag == 1) == rbsw_on() ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
+    if (a == SEL_("rbHelp:")) return YES;
+    if (a == SEL_("rbMasterRight:")) { item.state = rbx_masterRight() ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
+    if (a == SEL_("rbShowClipsPref:") && rbsw_on()) { item.state = NSControlStateValueOn; return NO; }      // Marcus Mode never hides the clips on Show
+    if (a == SEL_("rbShowClipsPref:")) { item.state = rbui_showClipsOnShow() ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
+    if (a == SEL_("rbClips:")) { item.title = rbui_hideClips() ? @"Show Clips" : @"Hide Clips"; return gEnabled && rbui_mixesOn(); }
+    if (a == SEL_("rbEnable:")) { item.state = gEnabled ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
+    if (a == SEL_("rbxToggle:")) { item.title = [[RBMixerCtl shared] mixerOn] || [[RBMixerCtl shared] wanted] ? @"Hide Role Mixer" : @"Show Role Mixer"; return gEnabled; }
+    if (!gEnabled) { item.title = @"Show Role Mixes"; return NO; }
+    id root = msg0(activeSequence(), "primaryObject");
+    item.title = rbui_mixTitle(NO);      // 2026-11-30: "Hide Subrole Mixes" in the subrole view, like the Roles-index button
+    return root != nil;
+}
+// ---- Role Bus Enabled (v268): OFF = mixes leave the timeline (like Hide, undo registration off), playback and export dry at once; ON = they come back ----
+static NSString *const kShownWhenOff = @"RBShownWhenOff";        // NSUserDefaults array of project keys whose mixes were shown when the switch went off
+static void rb_quiet(void (^blk)(void)) {
+    id seq = activeSequence(); id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
+    BOOL dis = [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
+    BOOL was = gOwnEdit; gOwnEdit = YES; @try { blk(); } @catch (id e) { rb_log(@"quiet exception %@", e); } gOwnEdit = was; if (dis) [(NSUndoManager *)um enableUndoRegistration];
+}
+static void rb_flagShown(NSString *key, BOOL on) {
+    if (!key) return; NSMutableArray *a = [[[NSUserDefaults standardUserDefaults] arrayForKey:kShownWhenOff] mutableCopy] ?: [NSMutableArray array];
+    if (on && ![a containsObject:key]) [a addObject:key]; if (!on) [a removeObject:key];
+    [[NSUserDefaults standardUserDefaults] setObject:a forKey:kShownWhenOff];
+}
+static BOOL rb_flagged(NSString *key) { return key && [[[NSUserDefaults standardUserDefaults] arrayForKey:kShownWhenOff] containsObject:key]; }
+static void rb_hideIfShown(id root) {      // OFF: remember + hide the open project's mixes (gEnabled may already be NO)
+    if (!root || !findBusClips(root).count) return;
+    rb_flagShown(seqKeyOf(root), YES); BOOL e = gEnabled; gEnabled = YES; @try { if (rbsw_on()) rbfm_onHide(root); else if (rbfm_masterOnly()) rbfm_put(@{}); } @catch (id x) {}      // Single Window focuses Master Mix on Show
+    rb_quiet(^{ NSString *r = doHide(); rb_log(@"off: hide mixes -> %@", r); }); gEnabled = e;
+}
+static NSString *gSweepKey;
+static void rb_sweepWhileOff(void) {          // poll: a project opened while OFF gets its mixes taken out too
+    id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || [k isEqual:gSweepKey]) return; gSweepKey = k; rb_hideIfShown(root);
+}
+static void rb_restoreIfFlagged(id root) {    // ON: give the mixes back to a project that had them when the switch went off
+    NSString *k = root ? seqKeyOf(root) : nil; if (!k || !rb_flagged(k)) return;
+    if (findBusClips(root).count) { rb_flagShown(k, NO); return; }
+    if (rbsw_on()) rbfm_beforeShow(); rb_quiet(^{ NSString *r = doShow(); rb_log(@"on: show mixes -> %@", r); }); if (rbsw_on()) @try { rbfm_onShow(root); } @catch (id x) {} rb_flagShown(k, NO);
+}
+static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s while playing; stopped: nudge the playhead so the next play builds a fresh root stream
+    @try { if (rbm_root() && !rbm_rebuild()) rb_log(@"rebuild: stopped, next play builds a fresh stream"); } @catch (id e) {}
+}
+static void menuEnable(id self, SEL _cmd, id sender) {
+    if (gRBNBusy) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
+    BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
+    rb_log(@"menu: Role Bus Enabled=%d", v);
+    if (!v) { rbx_linkClose(@"Role Bus off"); rb_hideIfShown(rbm_root()); gEnabled = NO; gSweepKey = rbm_root() ? seqKeyOf(rbm_root()) : nil; }
+    else gEnabled = YES;
+    gBuildCount = 0; rbl2_enabledChanged(v); rbx_enabledChanged(v);
+    if (v) { rb_restoreIfFlagged(rbm_root()); }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rb_forceRebuild(); });
+}
+static void menuMixer(id self, SEL _cmd, id sender) { [[RBMixerCtl shared] setMixerOn:![[RBMixerCtl shared] mixerOn] && ![[RBMixerCtl shared] wanted]]; }
+static void rb_buildMenu(NSMenu *host) {
+    static id target; static Class tc;
+    if (!tc) { NSString *cn = rb_uniq(@"RBMenuTarget");
+        tc = objc_allocateClassPair([NSObject class], cn.UTF8String, 0);
+        class_addMethod(tc, SEL_("rbToggle:"), (IMP)menuAction, "v@:@"); class_addMethod(tc, SEL_("rbClips:"), (IMP)menuClips, "v@:@"); class_addMethod(tc, SEL_("rbxToggle:"), (IMP)menuMixer, "v@:@"); class_addMethod(tc, SEL_("rbEnable:"), (IMP)menuEnable, "v@:@"); class_addMethod(tc, SEL_("rbShowClipsPref:"), (IMP)menuShowClipsPref, "v@:@"); class_addMethod(tc, SEL_("rbMasterRight:"), (IMP)menuMasterRight, "v@:@"); class_addMethod(tc, SEL_("rbHelp:"), (IMP)menuHelp, "v@:@"); class_addMethod(tc, SEL_("rbStyle:"), (IMP)menuStyle, "v@:@"); class_addMethod(tc, SEL_("rbNative:"), (IMP)menuNative, "v@:@");
+        class_addMethod(tc, @selector(validateMenuItem:), (IMP)menuValidate, "B@:@"); objc_registerClassPair(tc); target = [tc new]; }
+    // remove every earlier item of ours (older builds: View items; Splices submenu)
+    NSMenu *view = [[[NSApp mainMenu] itemWithTitle:@"View"] submenu];
+    for (NSMenu *m in @[view ?: [NSNull null], host]) { if (![m isKindOfClass:[NSMenu class]]) continue; for (NSMenuItem *it in [m.itemArray copy]) if (it.tag == 0x52427573 || it.tag == 0x52425853) [m removeItem:it]; }
+    NSMenu *sub = [[NSMenu alloc] initWithTitle:@"Roles Based Mixer"]; sub.autoenablesItems = YES;
+    NSMenuItem *i1 = [[NSMenuItem alloc] initWithTitle:@"Show Role Mixes" action:SEL_("rbToggle:") keyEquivalent:@"b"]; i1.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption; i1.target = target; [sub addItem:i1];
+    NSMenuItem *i1b = [[NSMenuItem alloc] initWithTitle:@"Hide Clips" action:SEL_("rbClips:") keyEquivalent:@""]; i1b.target = target; [sub addItem:i1b];
+    NSMenuItem *i2 = [[NSMenuItem alloc] initWithTitle:@"Show Role Mixer" action:SEL_("rbxToggle:") keyEquivalent:@"8"]; i2.keyEquivalentModifierMask = NSEventModifierFlagCommand; i2.target = target; [sub addItem:i2];
+    // 2026-12-13 (Brian): "Master Strip on Right" removed from the Splices menu; the mixer header's View menu still has Master left/right.
+    static id sRBCmd8;      /* 2026-11-22 (Brian): Command-8 opens/closes the Role Mixer pane. Caught before FCP's own Command-8 (Audio Enhancements), which it replaces. */
+    if (!sRBCmd8) sRBCmd8 = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *ev) {
+        @try { NSEventModifierFlags m = ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
+            if (m == NSEventModifierFlagCommand && !ev.isARepeat && [ev.charactersIgnoringModifiers isEqualToString:@"8"]) { rb_log(@"menu: Command-8 -> Role Mixer"); dispatch_async(dispatch_get_main_queue(), ^{ menuMixer(nil, NULL, nil); }); return nil; } } @catch (id e) {}
+        return ev; }];
+    { NSMenu *sm = [[NSMenu alloc] initWithTitle:@"Mixing Style"]; sm.autoenablesItems = YES;
+        NSMenuItem *s0 = [[NSMenuItem alloc] initWithTitle:@"Parakeet Mode" action:SEL_("rbStyle:") keyEquivalent:@""]; s0.tag = 0; s0.target = target; s0.toolTip = @"Role mixes follow Focus like any clip. Option-click on Show Role Mixes switches between the role mixes and the subrole mixes."; [sm addItem:s0];
+        NSMenuItem *s1 = [[NSMenuItem alloc] initWithTitle:@"Marcus Mode" action:SEL_("rbStyle:") keyEquivalent:@""]; s1.tag = 1; s1.target = target; s1.toolTip = @"Role mixes always stay full height above their clips; Focus opens a role's clips. Subrole mixes are turned on per subrole in the Roles list, or all at once with Option-click."; [sm addItem:s1];
+        NSMenuItem *st = [[NSMenuItem alloc] initWithTitle:@"Mixing Style" action:nil keyEquivalent:@""]; st.submenu = sm; [sub addItem:[NSMenuItem separatorItem]]; [sub addItem:st]; }
+    if (rbExtrasOn()) { [sub addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *p1 = [[NSMenuItem alloc] initWithTitle:@"Show Clips with Role Mixes" action:SEL_("rbShowClipsPref:") keyEquivalent:@""]; p1.target = target; p1.toolTip = @"On: Show Role Mixes keeps the clips in the timeline. Off: it shows the mixes only."; [sub addItem:p1]; }
+    [sub addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *i3 = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer Enabled" action:SEL_("rbEnable:") keyEquivalent:@""]; i3.target = target; [sub addItem:i3];
+    { NSMenuItem *nv = [[NSMenuItem alloc] initWithTitle:@"Convert to Native Mix…" action:SEL_("rbNative:") keyEquivalent:@""]; nv.target = target; nv.toolTip = @"Makes a new project that plays this role mix in Final Cut without the plugin: the edit inside compound clips, the busses on their audio components. The open project is not changed; the edit of the copy is checked against it."; [sub addItem:[NSMenuItem separatorItem]]; [sub addItem:nv]; }
+    [sub addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *ih = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer Help" action:SEL_("rbHelp:") keyEquivalent:@""]; ih.target = target; ih.toolTip = @"Opens the Roles Based Mixer manual."; [sub addItem:ih];
+    NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer" action:nil keyEquivalent:@""]; top.submenu = sub; top.tag = 0x52427573;
+    [host addItem:[NSMenuItem separatorItem]]; [[host.itemArray lastObject] setTag:0x52427573]; [host addItem:top];
+    rb_log(@"menu installed in '%@' > Role Bus", host.title);
+}
+// 2026-11-22 (Brian): button in FCP's window toolbar, right after SpliceKit's Transcript button. Since 2026-12-12 it is the plugin's on/off switch (same as the menu's Roles Based Mixer Enabled, lit = on); the mixer pane keeps Command-8 and its menu item.
+// Same mechanism as SpliceKit: chain the toolbar delegate's itemForItemIdentifier: for our id. NSUserDefaults RBMixerToolbarButton = NO turns it off.
+static NSString * const kRBMixerToolbarID = @"RoleBusMixerItemID";
+static NSString * const kRBTBTip = @"Turn Roles Based Mixer on or off";
+static IMP gRBTBPrev; static id gRBTBTarget; static __weak NSButton *gRBTBButton;
+static void rbtb_wire(NSButton *b) {
+    if (!gRBTBTarget) { NSString *cn = rb_uniq(@"RBToolbarTarget"); Class tc = objc_allocateClassPair([NSObject class], cn.UTF8String, 0);
+        class_addMethod(tc, SEL_("rbEnable:"), (IMP)menuEnable, "v@:@"); objc_registerClassPair(tc); gRBTBTarget = [tc new]; }
+    b.target = gRBTBTarget; b.action = SEL_("rbEnable:"); b.toolTip = kRBTBTip; gRBTBButton = b;
+}
+static NSButton *rbtb_newButton(void) {
+    NSImage *icon = [NSImage imageWithSystemSymbolName:@"slider.vertical.3" accessibilityDescription:@"Roles Based Mixer"];
+    icon = [icon imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium]];
+    NSButton *b = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 32, 25)];
+    [b setButtonType:NSButtonTypePushOnPushOff]; b.bezelStyle = NSBezelStyleTexturedRounded; b.bordered = YES;
+    b.image = icon; b.alternateImage = icon; b.imagePosition = NSImageOnly;
+    rbtb_wire(b); return b;
+}
+static id rbtb_item(id self, SEL _cmd, NSToolbar *tb, NSString *ident, BOOL ins) {
+    if ([ident isEqualToString:kRBMixerToolbarID]) {
+        NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:kRBMixerToolbarID];
+        it.label = @"Roles Based Mixer"; it.paletteLabel = @"Roles Based Mixer"; it.toolTip = kRBTBTip; it.view = rbtb_newButton(); return it;
+    }
+    return gRBTBPrev ? ((id(*)(id,SEL,NSToolbar*,NSString*,BOOL))gRBTBPrev)(self, _cmd, tb, ident, ins) : nil;
+}
+static BOOL rbtb_install(void) {      // YES once the button is in (or turned off)
+    id pref = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBMixerToolbarButton"]; BOOL want = !pref || [pref boolValue];
+    @try {
+        for (NSWindow *w in [NSApp windows]) { NSToolbar *tb = w.toolbar; if (!tb || !tb.delegate) continue;
+            NSUInteger tIdx = NSNotFound, mIdx = NSNotFound;
+            for (NSInteger i = (NSInteger)tb.items.count - 1; i >= 0; i--) { NSToolbarItem *ti = tb.items[(NSUInteger)i];
+                if ([ti.itemIdentifier isEqualToString:kRBMixerToolbarID]) { if (!want || !ti.view) { [tb removeItemAtIndex:(NSUInteger)i]; continue; } mIdx = (NSUInteger)i; if ([ti.view isKindOfClass:[NSButton class]]) rbtb_wire((NSButton *)ti.view); }
+            }
+            if (!want) return YES;
+            for (NSUInteger i = 0; i < tb.items.count; i++) if ([tb.items[i].itemIdentifier isEqualToString:@"SpliceKitTranscriptItemID"]) tIdx = i;
+            if (mIdx != NSNotFound) return YES;
+            if (tIdx == NSNotFound) continue;      // wait for SpliceKit's Transcript button
+            static Class hooked; Class dc = [tb.delegate class];
+            if (hooked != dc) { Method m = class_getInstanceMethod(dc, @selector(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:)); if (!m) continue;
+                gRBTBPrev = method_getImplementation(m); method_setImplementation(m, (IMP)rbtb_item); hooked = dc; }
+            [tb insertItemWithItemIdentifier:kRBMixerToolbarID atIndex:tIdx + 1];
+            rb_log(@"toolbar: Role Mixer button inserted at %lu (after Transcript)", (unsigned long)(tIdx + 1)); return YES;
+        }
+    } @catch (id e) { rb_log(@"toolbar: %@", e); return YES; }
+    return NO;
+}
+static NSString *rbtb_shot(id s, SEL c, NSString *path) { __block NSString *r = @"no button"; void (^blk)(void) = ^{
+    NSButton *b = gRBTBButton; if (!b) return; NSView *v = b; NSView *best = nil;
+    for (; v; v = v.superview) if ([NSStringFromClass([v class]) containsString:@"Titlebar"] || [NSStringFromClass([v class]) containsString:@"Toolbar"]) best = v;
+    if (!best) best = b.superview; NSBitmapImageRep *rep = [best bitmapImageRepForCachingDisplayInRect:best.bounds]; [best cacheDisplayInRect:best.bounds toBitmapImageRep:rep];
+    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
+    r = [NSString stringWithFormat:@"%@ %@ btn state=%ld", NSStringFromClass([best class]), NSStringFromRect(best.bounds), (long)b.state]; }; if ([NSThread isMainThread]) blk(); else dispatch_sync(dispatch_get_main_queue(), blk); return r; }
+static void rbtb_start(void) {
+    class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_tb_shot:"), (IMP)rbtb_shot, "@@:@");
+    static NSTimer *t; if (t) return; static int tries;
+    t = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *tm) {
+        static BOOL done; if (!done && (++tries % 2 == 0)) done = rbtb_install() || tries > 240;
+        NSButton *b = gRBTBButton; if (b) { NSControlStateValue st = (gEnabled || gRBNBusy) ? NSControlStateValueOn : NSControlStateValueOff; if (b.state != st) b.state = st; }
+    }];
+}
+static void installMenu(void) {
+    static int tries; static NSTimer *t; if (t) return;
+    t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm) {
+        NSMenu *host = [[[NSApp mainMenu] itemWithTitle:@"Splices"] submenu]; tries++;
+        if (!host && tries > 90) host = [[[NSApp mainMenu] itemWithTitle:@"View"] submenu];     // SpliceKit menu never appeared: fall back to View
+        if (host) { [tm invalidate]; rb_buildMenu(host); rbtb_start(); } else if (tries % 30 == 0) rb_log(@"menu: waiting for the Splices menu (%d s)", tries);
+    }];
+}
+
+static NSString *gRestoreKey;
+static void rb_restoreOnOpen(void) { id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || [k isEqual:gRestoreKey]) return; gRestoreKey = k; rb_restoreIfFlagged(root); }
