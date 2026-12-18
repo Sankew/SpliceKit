@@ -138,6 +138,7 @@ static id rbm_clipFor(id root, NSString *uuid) {
 }
 static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key] (loads the file on first use)
     NSString *key = seqKeyOf(root); if (!key) return nil;
+    if (![NSThread isMainThread]) return create ? nil : loadStoreFile(key);
     if (!savedBusses(key, seqNameOf(root)) && [[NSFileManager defaultManager] fileExistsAtPath:key]) return nil;
     @synchronized (gStore) {
         id e = gStore[key];

@@ -387,11 +387,10 @@ static NSMutableDictionary *loadStoreFile(NSString *path) {
         NSMutableDictionary *me = [e mutableCopy]; me[@"stack"] = stack; m[uuid] = me;
     }];
     if (m.count != [file[@"busses"] count]) return nil; // never cache or re-save a partial decode
-    @synchronized (gStartRec) { gStartRec[path] = [file[@"startTC"] isKindOfClass:[NSNumber class]] ? file[@"startTC"] : (id)[NSNull null]; }
+    if ([NSThread isMainThread]) @synchronized (gStartRec) { gStartRec[path] = [file[@"startTC"] isKindOfClass:[NSNumber class]] ? file[@"startTC"] : (id)[NSNull null]; }
     rb_log(@"loaded %lu saved busses from %@", (unsigned long)m.count, path.lastPathComponent);
     return m;
 }
-// Saved busses for a sequence. The export copy of a project may carry another id: fall back to the project name.
 // 2026-12-05: a project made by Convert to Native Mix carries its mix in compound clips. Its store file says native=YES:
 // no saved busses, no Show, no bus engine there (with the plugin installed it would otherwise play the mix twice).
 static NSMutableDictionary *gNativeCache;
@@ -419,6 +418,7 @@ static void rbNativeForget(NSString *key) { @synchronized ([NSValue class]) { if
 static NSDictionary *savedBusses(NSString *seqID, NSString *seqName) {
     if (!seqID) return nil;
     if (rbIsNative(seqID)) return nil;
+    if (![NSThread isMainThread]) return loadStoreFile(seqID);
     @synchronized (gStore) {
         id e = gStore[seqID];
         if (!e) {
@@ -560,132 +560,122 @@ static NSDictionary *subRoleMapRaw(id root) {
 static BOOL clipOn(id clip) { @try { return bool0(clip, "isPlaybackEnabled"); } @catch (id e) { return YES; } }
 static BOOL entryOn(NSDictionary *e) { id v = [e isKindOfClass:[NSDictionary class]] ? e[@"enabled"] : nil; return ![v isKindOfClass:[NSNumber class]] || [v boolValue]; }
 static NSString *seqNameOf(id obj);
-// v494: the EXPORT renders a COPY of the project whose mix clips are not always recognised (roles/media of the copy): with mixes SHOWN the engine then used the stale SAVED stacks for the sub/master buses
-// (measured 2026-11-21: Master -6 dB and a subrole -6 dB set after Show were missing from a full-mix export; with mixes hidden the export was right). The mix clips of the LIVE project (same
-// library id) are the truth: a snapshot taken on the main thread (poll, every model change) is used whenever the root being built has no recognised mix clip.
+// Only the editor owns gStore and its mutable nested entries. Its atomic
+// on-disk plist is the publication point for hidden stacks. A shown mix
+// needs a second snapshot for exports, which can have stale clip copies.
+// Publish only immutable values, scoped to the full library/project path.
 static os_unfair_lock gLiveMixLock = OS_UNFAIR_LOCK_INIT;
-static NSArray *gLiveMix; static NSString *gLiveMixKey; static id gLiveRoot;
+static NSDictionary *gLiveMix;
+static NSString *gLiveMixKey;
+static __weak id gLiveRoot;
+static long gLiveGen;
 static void rbRefreshLiveMix(void) {
+    if (![NSThread isMainThread]) return;
     id root = msg0(activeSequence(), "primaryObject");
-    NSArray *live = nil; NSString *k = nil; id lr = nil;
-    if (gEnabled && root) {
-        NSArray *c = findBusClips(root);
-        if (c.count) { live = c; k = seqKeyOf(root); lr = root; }
+    NSString *key = gEnabled ? seqKeyOf(root) : nil;
+    long gen = gRBGen;
+    NSMutableDictionary *next = [NSMutableDictionary dictionary];
+    if (key) {
+        NSDictionary *live = rb_liveByKey(scanBusClips(root));
+        for (NSString *uid in live) {
+            id clip = live[uid]; NSData *stack = archive(msg0(clip, "localAudioEffects"));
+            NSNumber *on = rb_playback(clip); NSString *main = mainUUIDOfClip(clip);
+            NSData *owner = archive(clip);
+            if (!stack || !on || !main || !owner) { [next removeAllObjects]; break; }
+            next[[uid copy]] = @{@"stackData":[stack copy], @"clipData":[owner copy], @"enabled":on,
+                                 @"main":[main copy], @"subMix":@(isSubMixClip(clip))};
+        }
+        if (gen != gRBGen || root != msg0(activeSequence(), "primaryObject") || ![key isEqual:seqKeyOf(root)]) return;
     }
+    NSDictionary *snapshot = [next copy];
     os_unfair_lock_lock(&gLiveMixLock);
-    gLiveMix = live; gLiveMixKey = k; gLiveRoot = lr;
+    gLiveMix = snapshot; gLiveRoot = root; gLiveMixKey = key; gLiveGen = gen;
     os_unfair_lock_unlock(&gLiveMixLock);
 }
-// v502: measured 2026-11-21 (export with mixes shown, v501): the export copy DOES carry recognised mix clips, but their stacks are a snapshot that misses
-// level changes made through the plugin (faders / model write straight into the live clip's stack), so the v494 fallback ("copy has no mix clips") never ran.
-// Any root with the live project's key that is not the live root itself (= an export / share copy) now always uses the live mix clips.
-static __weak id gLastCopyLogged;
-static NSArray *rbEngineClips(id root) {
+static void rbRefreshChangedMix(id root) {
     os_unfair_lock_lock(&gLiveMixLock);
-    NSArray *live = gLiveMix; NSString *k = gLiveMixKey; id lr = gLiveRoot;
+    BOOL changed = root != gLiveRoot || gLiveGen != gRBGen || !gLiveMixKey;
     os_unfair_lock_unlock(&gLiveMixLock);
-    if (live.count && k && root && root != lr && [seqKeyOf(root) isEqual:k]) {
-        os_unfair_lock_lock(&gLiveMixLock);
-        BOOL shouldLog = (gLastCopyLogged != root);
-        if (shouldLog) gLastCopyLogged = root;
-        os_unfair_lock_unlock(&gLiveMixLock);
-        if (shouldLog) rb_log(@"engine: copy %p of the live project -> using %lu live mix clips", root, (unsigned long)live.count);
-        return live;
+    if (changed) rbRefreshLiveMix();
+}
+static NSDictionary *rbExportMix(id root, NSString *key) {
+    os_unfair_lock_lock(&gLiveMixLock);
+    NSDictionary *live = gLiveMix;
+    NSString *path = gLiveMixKey;
+    id owner = gLiveRoot;
+    os_unfair_lock_unlock(&gLiveMixLock);
+    return owner && root != owner && [key isEqual:path] ? live : nil;
+}
+static _Atomic(BOOL) gRBNoOwnerFix;
+static void rbEnsureOwner(id stack, NSDictionary *entry) {
+    static char ownerTag;
+    if (!stack || gRBNoOwnerFix || ![stack respondsToSelector:SEL_("resetAnchoredObject:persist:")]) return;
+    @synchronized (stack) {
+        if (msg0(stack, "anchoredObject") || objc_getAssociatedObject(stack, &ownerTag)) return;
+        NSData *data = entry[@"clipData"];
+        id clip = [data isKindOfClass:NSData.class] ? unarchive(data) : nil;
+        if (!clip || ![clip isKindOfClass:objc_getClass("FFAnchoredObject")]) return;
+        ((void(*)(id,SEL,id,BOOL))objc_msgSend)(stack, SEL_("resetAnchoredObject:persist:"), clip, NO);
+        objc_setAssociatedObject(stack, &ownerTag, clip, OBJC_ASSOCIATION_RETAIN);
     }
-    return findBusClips(root); // an empty live root must not resurrect removed clips
 }
-static BOOL gRBNoOwnerFix;    // test switch rb_setNoOwnerFix:
-// v627 (2026-11-28): a saved (hidden) bus stack reloaded from the store file has no owner (FFEffectStack.anchoredObject = nil).
-// With an effect window open on it, playback's external-unit setup for that effect fails and audio never starts (frozen
-// playhead; mixes shown or a freshly hidden bus, whose stack still has its removed clip as owner, play fine). So every saved
-// stack gets an owner: its own archived mix clip copy (entry clipData), unarchived once and kept in memory, attached with
-// -[FFEffectStack resetAnchoredObject:persist:NO] (nothing is written to the library).
-static NSMapTable *gStackOwners;    // stack -> owner clip (keeps the clip alive)
-static void rbEnsureOwner(id st, NSDictionary *e) {
-    if (!st || gRBNoOwnerFix || ![st respondsToSelector:SEL_("resetAnchoredObject:persist:")]) return;
-    @try {
-        if (msg0(st, "anchoredObject")) return;
-        @synchronized ([NSMapTable class]) { if (!gStackOwners) gStackOwners = [NSMapTable weakToStrongObjectsMapTable]; if ([gStackOwners objectForKey:st]) return; }
-        NSData *cd = [e[@"clipData"] isKindOfClass:[NSData class]] ? e[@"clipData"] : nil; id clip = cd ? unarchive(cd) : nil;
-        if (!clip || ![clip isKindOfClass:objc_getClass("FFAnchoredObject")]) { rb_log(@"owner: no clip copy for saved bus %@", e[@"name"]); return; }
-        ((void(*)(id,SEL,id,BOOL))objc_msgSend)(st, SEL_("resetAnchoredObject:persist:"), clip, NO);
-        @synchronized ([NSMapTable class]) { [gStackOwners setObject:clip forKey:st]; }
-        rb_log(@"owner: saved bus %@ -> clip copy %@ (anchoredObject %@)", e[@"name"], str(msg0(clip, "displayName")), msg0(st, "anchoredObject") ? @"set" : @"STILL NIL");
-    } @catch (id x) { rb_log(@"owner exception %@", x); }
-}
-static BOOL gRBNoPlayCopy = YES;   // v626: copy OFF by default (it froze HC Test, see notes); test switch rb_setNoPlayCopy:
-// v625 (2026-11-28, Brian): with the role mixes HIDDEN, an open effect window on a bus effect froze playback start in a long test project
-// (isPlaying=YES, playhead still, no audio thread). The window activates the effect's master audio unit; playback then tries to
-// plug that live unit into its graph (FFScopedExternalUnitEffect::SetupExternalUnit -> requestMasterUnit / requestSlaveUnit,
-// ThrowNULL on failure). For a clip effect (mixes shown) that works; for our unattached copy it aborts audio start.
-// So a hidden bus whose stack has an open editor window gives playback a private COPY of the stack (refreshed when the
-// archived settings change); the window keeps the original. Shown mix clips are untouched.
-static NSMapTable *gPlayCopies;     // stack -> @[ hash, copy ]
 static BOOL rbStackHasEditor(id st) {
     Class ec = objc_getClass("FFAudioEffectEditorWindowController"); if (!ec || !st) return NO;
     @try { for (id fx in [msg0(st, "effects") copy]) if (((id(*)(id,SEL,id))objc_msgSend)((id)ec, SEL_("windowControllerForEffect:"), fx)) return YES; } @catch (id e) {}
     return NO;
 }
-static id rbPlayStack(id st) {
-    if (!st || gRBNoPlayCopy || !rbStackHasEditor(st)) return st;
-    NSData *d = archive(st); if (!d) return st;
-    uint64_t h = 1469598103934665603ULL; const uint8_t *b = d.bytes; for (NSUInteger i = 0; i < d.length; i++) { h ^= b[i]; h *= 1099511628211ULL; }
-    @synchronized ([NSObject class]) {
-        if (!gPlayCopies) gPlayCopies = [NSMapTable weakToStrongObjectsMapTable];
-        NSArray *c = [gPlayCopies objectForKey:st];
-        if (c && [c[0] unsignedLongLongValue] == h) return c[1];
-        id cp = unarchive(d); if (!cp) return st;
-        [gPlayCopies setObject:@[@(h), cp] forKey:st];
-        rb_log(@"play copy: bus stack with an open effect window -> private copy for playback (%lu effects)", (unsigned long)[msg0(cp, "effects") count]);
-        return cp;
-    }
-}
-static id masterStackFor(id root) {
-    if (rbIsNative(seqKeyOf(root))) return nil;
-    for (NSDictionary *c in rbEngineClips(root)) if (isMasterClip(c[@"clip"])) { if (!clipOn(c[@"clip"])) return nil; id st = msg0(c[@"clip"], "localAudioEffects"); return stackActive(st) ? st : nil; }   // shown Master Mix clip wins
-    NSDictionary *sv = savedBusses(seqKeyOf(root), seqNameOf(root)); id st = sv[kMasterUID][@"stack"]; if (!entryOn(sv[kMasterUID])) return nil;
-    if (stackActive(st)) rbEnsureOwner(st, sv[kMasterUID]);
-    return stackActive(st) ? rbPlayStack(st) : nil;
-}
-static BOOL masterSilentFor(id root) {      // v593: Master Mix disabled = the whole mix is silent
-    if (rbIsNative(seqKeyOf(root))) return NO;
-    for (NSDictionary *c in rbEngineClips(root)) if (isMasterClip(c[@"clip"])) return !clipOn(c[@"clip"]);
-    NSDictionary *sv = savedBusses(seqKeyOf(root), seqNameOf(root)); return sv[kMasterUID] && !entryOn(sv[kMasterUID]);
-}
 static NSString *seqNameOf(id obj) { return str(msg0(msg0(obj, "sequence"), "displayName")); }
 static NSString *seqIDOf(id obj) { return str(msg0(msg0(obj, "sequence"), "mediaIdentifier")); }
-// -> @[ @{ main: uuid, stack } ]   (only busses that do something)
-static NSArray *bussesFor(id root, BOOL *fromClips) {
-    NSMutableArray *out = [NSMutableArray array];
-    if (rbIsNative(seqKeyOf(root))) { if (fromClips) *fromClips = NO; return out; }
-    NSArray *clips = rbEngineClips(root);
-    if (fromClips) *fromClips = clips.count > 0;
-    // A bus clip in the timeline wins for its role; roles without a clip keep their saved bus
-    // (so a half-undone Show or a deleted bus clip never silently drops a bus).
-    NSMutableSet *haveClip = [NSMutableSet set];
-    for (NSDictionary *c in clips) {
-        NSString *u = busKeyOfClip(c[@"clip"]); id st = msg0(c[@"clip"], "localAudioEffects");
-        if (!u || [u isEqual:kMasterUID]) continue;
-        [haveClip addObject:u];
-        if (!clipOn(c[@"clip"])) {      // v593: disabled = silent
-            if (isSubMixClip(c[@"clip"])) { NSString *mu = mainUUIDOfClip(c[@"clip"]); if (mu) [out addObject:@{ @"main": mu, @"sub": u, @"silent": @YES }]; }
-            else [out addObject:@{ @"main": u, @"silent": @YES }];
-            continue; }
-        if (isSubMixClip(c[@"clip"])) { NSString *mu = mainUUIDOfClip(c[@"clip"]); if (mu && stackActive(st)) [out addObject:@{ @"main": mu, @"sub": u, @"stack": st }]; continue; }
-        if (stackActive(st)) [out addObject:@{ @"main": u, @"stack": st }];
-    }
+// One immutable input per graph, including Master. The host still owns
+// the local shown clips and their running native AU editors. Hidden and
+// export stacks are always decoded privately for this graph.
+static NSDictionary *rbPlaybackPlan(id root) {
+    NSString *key = seqKeyOf(root);
+    NSDictionary *disk = key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
+    if ([disk[@"native"] boolValue]) return @{};
+    NSDictionary *saved = [disk[@"busses"] isKindOfClass:NSDictionary.class] ? disk[@"busses"] : @{};
+    NSDictionary *published = rbExportMix(root, key);
+    NSDictionary *local = published.count ? @{} : rb_liveByKey(scanBusClips(root));
+    if (!local) return @{};
+    NSMutableSet *uids = [NSMutableSet setWithArray:saved.allKeys];
+    if (published) [uids addObjectsFromArray:published.allKeys];
+    [uids addObjectsFromArray:local.allKeys];
+    NSMutableArray *busses = [NSMutableArray array];
     NSDictionary *subMap = subRoleMap(root);
-    NSDictionary *saved = savedBusses(seqKeyOf(root), seqNameOf(root));
-    [saved enumerateKeysAndObjectsUsingBlock:^(NSString *uuid, NSDictionary *e, BOOL *stop) {
-        if ([uuid isEqual:kMasterUID]) return;
-        NSDictionary *sub = subMap[uuid];
-        if ([haveClip containsObject:uuid]) return;      // a shown mix clip (role or subrole) wins over the saved bus
-        if (!entryOn(e)) { if (sub) [out addObject:@{ @"main": sub[@"main"], @"sub": uuid, @"silent": @YES }]; else [out addObject:@{ @"main": uuid, @"silent": @YES }]; return; }      // v593: hidden and disabled = silent
-        if (stackActive(e[@"stack"])) rbEnsureOwner(e[@"stack"], e);
-        if (sub) { if (stackActive(e[@"stack"])) [out addObject:@{ @"main": sub[@"main"], @"sub": uuid, @"stack": rbPlayStack(e[@"stack"]) }]; return; }   // subrole bus
-        if (![haveClip containsObject:uuid] && stackActive(e[@"stack"])) [out addObject:@{ @"main": uuid, @"stack": rbPlayStack(e[@"stack"]) }];
-    }];
-    return out;
+    NSMutableDictionary *plan = [@{@"shown":@(published.count || local.count)} mutableCopy];
+    for (NSString *uid in uids) {
+        id clip = local[uid];
+        NSDictionary *entry = published[uid] ?: saved[uid];
+        if (!clip && ![entry isKindOfClass:NSDictionary.class]) continue;
+        BOOL silent = clip ? !clipOn(clip) : !entryOn(entry);
+        id stack = nil;
+        if (!silent) {
+            if (clip) stack = msg0(clip, "localAudioEffects");
+            else if ([entry[@"stackData"] isKindOfClass:NSData.class]) stack = unarchive(entry[@"stackData"]);
+            if (!stackActive(stack)) continue;
+            if (!clip) rbEnsureOwner(stack, entry);
+        }
+        if ([uid isEqual:kMasterUID]) {
+            if (silent) plan[@"silent"] = @YES;
+            else plan[@"master"] = stack;
+            continue;
+        }
+        BOOL sub = clip ? isSubMixClip(clip) : ([entry[@"subMix"] boolValue] || subMap[uid]);
+        NSString *main = sub ? (clip ? mainUUIDOfClip(clip) : (published[uid][@"main"] ?: subMap[uid][@"main"])) : uid;
+        if (!main.length || (sub && [main isEqual:uid])) continue;
+        NSMutableDictionary *bus = [@{@"main":main} mutableCopy];
+        if (sub) bus[@"sub"] = uid;
+        if (silent) bus[@"silent"] = @YES;
+        else bus[@"stack"] = stack;
+        [busses addObject:[bus copy]];
+    }
+    plan[@"busses"] = [busses copy];
+    return [plan copy];
+}
+static NSArray *bussesFor(id root, BOOL *fromClips) {
+    NSDictionary *plan = rbPlaybackPlan(root);
+    if (fromClips) *fromClips = [plan[@"shown"] boolValue];
+    return plan[@"busses"] ?: @[];
 }
 
 // ---- output meter (self-check) ----
@@ -932,7 +922,7 @@ static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *rol
     return assembleMix(src, _cmd, ctx, opts, plain, cfgs, @"subMixer", NO);
 }
 static NSUInteger distinctSubs(NSSet *roles) { NSMutableSet *u = [NSMutableSet set]; for (id r in roles) if (isSubRoleObj(r)) { NSString *x = uidOfRole(r); if (x) [u addObject:x]; } return u.count; }
-static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray *busses) {
+static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray *busses, BOOL masterSilent) {
     id plain = (__bridge id)gOrigAdjust(src, SEL_("_adjustAudioStreamOptions:"), opts);
     // If the request is already limited to some roles (role stems on export), stay inside that set.
     NSSet *incoming = msg0(plain, "playRoles");
@@ -952,7 +942,7 @@ static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray 
         else mainStack[m] = b[@"stack"];
     }
     BOOL fullMix = !incoming.count || bool0(plain, "isForPlayback");
-    if (fullMix && masterSilentFor(rootObj)) { rb_log(@"buildMix '%@': Master Mix disabled -> silent", seqNameOf(rootObj)); return assembleMix(src, _cmd, ctx, opts, plain, @[], @"mixer (master silent)", YES); }
+    if (fullMix && masterSilent) { rb_log(@"buildMix '%@': Master Mix disabled -> silent", seqNameOf(rootObj)); return assembleMix(src, _cmd, ctx, opts, plain, @[], @"mixer (master silent)", YES); }
     for (NSString *m in mains) {
         NSMutableSet *r = [NSMutableSet set];
         for (id role in all) if (![used containsObject:role] && [mainUUIDOfRole(role) isEqual:m]) [r addObject:role];
@@ -1003,8 +993,9 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
         @try {
             id obj = msg0(self, "anchoredObject");
             if (bool0(obj, "isPrimaryObjectForSequence")) {
-                BOOL fromClips = NO;
-                NSArray *busses = gIgnoreStacks ? @[] : bussesFor(obj, &fromClips);
+                NSDictionary *plan = gIgnoreStacks ? @{} : rbPlaybackPlan(obj);
+                BOOL fromClips = [plan[@"shown"] boolValue];
+                NSArray *busses = plan[@"busses"] ?: @[];
                 BOOL pending = NO;
                 if (inner) @synchronized (gSubPending) { pending = gSubPending.count != 0; }
                 if (pending) {
@@ -1032,7 +1023,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                     }
                     if (mine) {
                         tNoMasterMeter++; void *r = NULL;
-                        @try { r = buildMix(self, _cmd, ctx, opts, obj, busses); } @finally { tNoMasterMeter--; }
+                        @try { r = buildMix(self, _cmd, ctx, opts, obj, busses, [plan[@"silent"] boolValue]); } @finally { tNoMasterMeter--; }
                         rb_log(@"master inner request -> role mix %p", r);
                         if (r) return r;
                     }
@@ -1041,11 +1032,11 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                     if (!gIgnoreStacks && rbMasterOn()) {
                         id plain = (__bridge id)gOrigAdjust(self, SEL_("_adjustAudioStreamOptions:"), opts);
                         mrk = rbRolesKey(msg0(plain, "playRoles"));
-                        if (![msg0(plain, "playRoles") count] || bool0(plain, "isForPlayback")) master = masterStackFor(obj);     // full mix only (live playback with a muted role has playRoles set, still full mix); role-stem exports never get the master
+                        if (![msg0(plain, "playRoles") count] || bool0(plain, "isForPlayback")) master = plan[@"master"];     // full mix only (live playback with a muted role has playRoles set, still full mix); role-stem exports never get the master
                     }
                     if (gLogAll) rb_log(@"root request seq='%@' id=%@ obj=%p playback=%d busses=%lu master=%d fromClips=%d caller=%s", seqNameOf(obj), seqIDOf(obj), obj,
                                         bool0(opts, "isForPlayback"), (unsigned long)busses.count, master != nil, fromClips, di.dli_sname ? di.dli_sname : "?");
-                    if (busses.count || gWantMeters || gMeterForce || master || masterSilentFor(obj)) {
+                    if (busses.count || gWantMeters || gMeterForce || master || [plan[@"silent"] boolValue]) {
                         // v535: the old "more than 20 builds in 2 s -> switch the whole plugin off" tripped on normal skimming with the mixer pane open (every skim request builds a metered mix; Brian 2026-11-21, Untitled Project).
                         // The danger it guarded against is a mix that requests ITSELF (nested builds on one thread). Guard exactly that: too deep nesting -> this one request passes through plain; nothing is switched off.
                         if (tBuildDepth >= 6) rb_log(@"SAFETY: nested build depth %d, request passed through plain", tBuildDepth);
@@ -1059,7 +1050,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                             if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rbm_meterKey(obj, kMasterUID)); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
                             return r;
                         } else {
-                            tBuildDepth++; void *r = NULL; @try { r = buildMix(self, _cmd, ctx, opts, obj, busses); } @finally { tBuildDepth--; }
+                            tBuildDepth++; void *r = NULL; @try { r = buildMix(self, _cmd, ctx, opts, obj, busses, [plan[@"silent"] boolValue]); } @finally { tBuildDepth--; }
                             if (r) return r;
                         }
                     }
@@ -1949,7 +1940,7 @@ static NSString *c_busSrc(id s, SEL c) {
     if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
     return o;
 }
-static void c_setNoPlayCopy(id s, SEL c, BOOL v) { gRBNoPlayCopy = v; rb_log(@"noPlayCopy=%d", v); }
+static void c_setNoPlayCopy(id s, SEL c, BOOL v) { rb_log(@"private saved playback copies are required"); }
 static void c_setNoOwnerFix(id s, SEL c, BOOL v) { gRBNoOwnerFix = v; rb_log(@"noOwnerFix=%d", v); }
 
 static void installMenu(void);     // RoleBusMenu.m
@@ -2187,7 +2178,7 @@ static void rb_startWantPoll(void) {
             BOOL want = gEnabled && ([[RBMixerCtl shared] mixerOn] || (rbRowFaderOn() && [[RBRoleCtl shared] all].count > 0) || [RBLane shownRoles].count > 0);
             if (want != gWantMeters) { gWantMeters = want; rb_log(@"wantMeters=%d", want); if (rbm_root()) rbm_rebuild(); }
             static BOOL idleWas; BOOL idle = gEnabled && rb_idleHere(); if (idle != idleWas) { idleWas = idle; rb_log(@"poll: %@", idle ? @"idle (Native Mix project or inside a compound clip)" : @"active again"); }
-            if (gEnabled && !idle) { id r0 = rbm_root(); if (r0) (void)rbs_sync(seqKeyOf(r0), activeSequence()); rbRefreshLiveMix();
+            if (gEnabled && !idle) { id r0 = rbm_root(); if (r0) (void)rbs_sync(seqKeyOf(r0), activeSequence()); rbRefreshChangedMix(r0);
 #define RBT(call) { double t0_ = CACurrentMediaTime(); call; if (gPollLog) { double d_ = (CACurrentMediaTime() - t0_) * 1000; gPollAcc[gPollIdx] += d_; if (d_ > gPollMax[gPollIdx]) gPollMax[gPollIdx] = d_; } gPollIdx++; }
                 gPollIdx = 0; RBT(rbrg_healIfNeeded()) RBT(rb_restoreOnOpen()) RBT(rbo_subLanePoll()) RBT(rbrm_reconcile()) RBT(rbsm_reconcile()) RBT(rbg_pollMixes()) RBT(rbl_poll()) RBT(rbc_paintCurves()) RBT(rbst_poll()) rbsw_poll(); gPollN++; } else if (!gEnabled) rb_sweepWhileOff(); rbmn_syncButton(); rbg_lateInstall();   // v162: notices a changed start timecode
         } @catch (id e) {}

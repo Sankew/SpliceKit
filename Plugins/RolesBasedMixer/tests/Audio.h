@@ -8,7 +8,53 @@ static void render(RBMeterSlot *slot, float *samples, UInt32 count, UInt32 chann
     rbm_meterNotify(&ref, &flags, NULL, 0, frames, &list);
 }
 static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", NO, NULL); }
+static FixtureStack *playDialogue(NSDictionary *plan) {
+    for (NSDictionary *bus in plan[@"busses"])
+        if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"]) return bus[@"stack"];
+    return nil;
+}
 static void audioTests(void) {
+    test("a proven same-library export uses a private snapshot and keeps it after a project switch", ^BOOL{
+        FixtureProject *src = project(YES);
+        rbRefreshLiveMix();
+        FixtureProject *copy = project(NO); copy.URL = src.URL;
+        NSDictionary *plan = rbPlaybackPlan(copy.primaryObject);
+        FixtureStack *stack = playDialogue(plan);
+        host = src;
+        if (stack == dialogue() || stack.gain != 0.5) return NO;
+        dialogue().gain = 0.75;
+        FixtureProject *other = project(NO); showFixture(0.9); rbRefreshLiveMix();
+        return stack.gain == 0.5 && !playDialogue(rbPlaybackPlan(copy.primaryObject)) &&
+            playDialogue(rbPlaybackPlan(other.primaryObject)).gain == 0.9;
+    });
+    test("graph builders see private whole saved revisions while the editor commits and undoes", ^BOOL{
+        project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
+        FixtureRoot *root = host.primaryObject; FixtureStack *editor = dialogue();
+        NSDictionary *first = rbPlaybackPlan(root);
+        FixtureStack *a = playDialogue(first), *b = playDialogue(rbPlaybackPlan(root));
+        if (!a || a == b || a == editor || b == editor || a.gain != 0.5) return NO;
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        __block BOOL valid = YES;
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            dispatch_semaphore_signal(started);
+            for (int i = 0; i < 32; i++) @autoreleasepool {
+                NSDictionary *plan = rbPlaybackPlan(root);
+                FixtureStack *bus = playDialogue(plan);
+                if (!bus || bus == editor || (bus.gain != 0.5 && bus.gain != 0.75) ||
+                    stackVolume(plan[@"master"]) != 0.8) valid = NO;
+            }
+        });
+        dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+        BOOL wrote = YES;
+        for (int i = 0; i < 4; i++) {
+            NSData *before = archive(dialogue()); dialogue().gain = 0.75;
+            if (rbm_commit(@{@"dialogue":before}, @"Level", @"level")) { wrote = NO; break; }
+            [host.undoManager undo];
+        }
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        return valid && wrote && a.gain == 0.5 && dialogue().gain == 0.5;
+    });
     test("detached and inactive same-ID copies cannot read or retime the active library", ^BOOL{
         FixtureProject *a = project(YES); toggle();
         gEnabled = YES;
@@ -17,7 +63,7 @@ static void audioTests(void) {
         rbRefreshLiveMix();
         if (rbs_sync(key, a)) return NO;
         a.URL = nil; a.start = kCMTimeInvalid;
-        if (seqKeyOf(a.primaryObject) || rbEngineClips(a.primaryObject).count || rbs_sync(storeFile(), a)) return NO;
+        if (seqKeyOf(a.primaryObject) || [rbPlaybackPlan(a.primaryObject)[@"busses"] count] || rbs_sync(storeFile(), a)) return NO;
         return !file() && [gStartRec[key] doubleValue] == 0;
     });
     test("failed timecode persistence never publishes the shifted cache", ^BOOL{

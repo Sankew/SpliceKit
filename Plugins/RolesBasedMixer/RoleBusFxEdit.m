@@ -96,7 +96,7 @@ static void rbf_commit(NSString *uuid) {
             paramOnly = [str(msg0(a[i], "effectID")) isEqual:str(msg0(b[i], "effectID"))] && rbf_fxOn(a[i]) == rbf_fxOn(b[i]);   // 2026-12-06: audio unit effects answer "enabled", not "isEnabled" (bypass in the window counted as parameter-only, no rebuild)
         if (paramOnly) { NSData *la = archive(msg0(rbm_levelCh(old), "channelState")), *lb = archive(msg0(rbm_levelCh(st), "channelState")); paramOnly = la && lb && [la isEqual:lb]; }
     } @catch (id e) { paramOnly = NO; }
-    if (paramOnly && !isClip && !gRBNoPlayCopy && rbStackHasEditor(st)) { paramOnly = NO; rb_log(@"fx commit: hidden bus plays a private copy (v625), rebuilding so the change is heard"); }
+    if (!isClip) paramOnly = NO; // Hidden playback uses a private stack for the life of the graph.
     gRBSkipRebuild = paramOnly;
     if (paramOnly) rb_log(@"fx commit: parameter-only change on %@, no stream rebuild", rbm_nameOf(root, uuid));
     BOOL customEdit = [gFxCustomRoles containsObject:uuid];
