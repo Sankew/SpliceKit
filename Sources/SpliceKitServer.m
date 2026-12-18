@@ -28308,7 +28308,7 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     }
 
     if (result[@"error"] && ![result[@"error"] isKindOfClass:[NSDictionary class]]) {
-        if ([method hasPrefix:@"mixer."] && result[@"partial"]) {
+        if (result[@"partial"] && ([method hasPrefix:@"mixer."] || [method isEqualToString:@"inspector.set"])) {
             return @{@"error": @{@"code": @(-32000), @"message": result[@"error"], @"data": result}};
         }
         return @{@"error": @{@"code": @(-32000), @"message": result[@"error"]}};

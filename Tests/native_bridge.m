@@ -481,7 +481,7 @@ static void checkGain(void) {
         CHECK(SpliceKit_handleInspectorSet(guarded)[@"error"] && !b.points.count && !b.operationDepth);
     }
     guarded[@"expectedPlayheadSeconds"] = @3603;
-    NSDictionary *write = SpliceKit_handleInspectorSet(guarded);
+    NSDictionary *write = SpliceKit_handleRequest(@{@"method":@"inspector.set", @"params":guarded})[@"result"];
     CHECK([write[@"status"] isEqual:@"ok"] && [write[@"property"] isEqual:@"volume"] &&
           [write[@"value"] isEqual:@0.25] && [write[@"clipHandle"] isEqual:handle]);
     CHECK(write[@"atPlayhead"] == (__bridge id)kCFBooleanTrue && write[@"keyframeVerified"] == (__bridge id)kCFBooleanTrue);
@@ -535,6 +535,20 @@ static void checkGain(void) {
     CHECK(b.staticWrites == 9 && b.points.count == 2);
     puts("PASS invalid single and batch gain never clear automation");
     checkGainKeys(b, point);
+    // This stand-in's constant setter leaves existing keys in place. Exercise
+    // the dispatcher's recovery details whether the saved curve restores or not.
+    for (NSNumber *reject in @[@NO, @YES]) {
+        GainClip *keyed = gainClip(@"Dialogue");
+        NSDictionary *before = keyed.channelState;
+        keyed.rejectRestore = reject.boolValue;
+        GainTimeline *project = gainProject(@[keyed]);
+        project.selectedItems = @[keyed];
+        NSDictionary *request = @{@"method":@"inspector.set", @"params":@{@"property":@"volume", @"value":@0.25}};
+        NSDictionary *error = SpliceKit_handleRequest(request)[@"error"];
+        CHECK([error[@"code"] isEqual:@(-32000)] && error[@"data"][@"partial"] == reject);
+        CHECK(keyed.begins == 1 && keyed.ends == 1 && !keyed.operationDepth);
+        CHECK(reject.boolValue ? !keyed.points.count : [keyed.channelState isEqual:before]);
+    }
     checkMixerGain();
     checkMixerSessions();
     checkPanelGain();
