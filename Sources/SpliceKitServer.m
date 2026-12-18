@@ -15019,14 +15019,14 @@ static NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain);
 
-static BOOL SpliceKit_readLinearGain(id value, double *gain) {
+static BOOL SpliceKit_readFiniteNumber(id value, double *gain) {
     if ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) {
         *gain = [value doubleValue];
     } else if ([value isKindOfClass:NSString.class]) {
         NSScanner *scanner = [NSScanner scannerWithString:value];
         if (![scanner scanDouble:gain] || !scanner.isAtEnd) return NO;
     } else return NO;
-    return isfinite(*gain) && *gain >= 0;
+    return isfinite(*gain);
 }
 
 static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
@@ -15043,7 +15043,7 @@ static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
     if (params[@"clipHandle"] && (!atPlayhead || ![params[@"clipHandle"] isKindOfClass:NSString.class]))
         return @{@"error": @"clipHandle requires a timed volume write and a string handle"};
     double gain = 0;
-    if ([property isEqualToString:@"volume"] && !SpliceKit_readLinearGain(value, &gain))
+    if ([property isEqualToString:@"volume"] && (!SpliceKit_readFiniteNumber(value, &gain) || gain < 0))
         return @{@"error": @"Volume must be a finite nonnegative linear gain"};
 
     __block NSDictionary *result = nil;
@@ -15492,29 +15492,25 @@ static SpliceKit_CMTime SpliceKit_clipLocalTime(id clip, SpliceKit_CMTime absTim
 }
 
 static BOOL SpliceKit_writeAutomationPointAtTime(id channel, double value, SpliceKit_CMTime localTime) {
-    BOOL beganOperation = NO;
-
+    SEL read = NSSelectorFromString(@"curveDoubleValueAtTime:");
+    if (![channel respondsToSelector:read]) read = NSSelectorFromString(@"doubleValueAtTime:");
+    SEL begin = NSSelectorFromString(@"operationBegin");
+    SEL end = NSSelectorFromString(@"operationEnd");
+    BOOL bracket = [channel respondsToSelector:begin];
+    if (![channel respondsToSelector:read] || (bracket && ![channel respondsToSelector:end])) return NO;
     @try {
-        SEL beginSel = NSSelectorFromString(@"operationBegin");
-        if ([channel respondsToSelector:beginSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(channel, beginSel);
-            beganOperation = YES;
+        if (bracket) ((void (*)(id, SEL))objc_msgSend)(channel, begin);
+        @try {
+            // Touch the current value as FCP's slider does. A failed read
+            // cannot be treated as silence or permission to keep writing.
+            double before = ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, localTime);
+            return isfinite(before) && SpliceKit_setChannelValueAtTimeWithOptions(channel, value, localTime, 1);
+        } @finally {
+            if (bracket) ((void (*)(id, SEL))objc_msgSend)(channel, end);
         }
-    } @catch (NSException *e) {}
-
-    // Match FCP's inspector/slider behavior: read current value first, then write
-    // a timed curve value with the auto-keyframe option enabled.
-    (void)SpliceKit_channelValueAtTime(channel, localTime);
-    BOOL ok = SpliceKit_setChannelValueAtTimeWithOptions(channel, value, localTime, 1);
-
-    @try {
-        SEL endSel = NSSelectorFromString(@"operationEnd");
-        if (beganOperation && [channel respondsToSelector:endSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(channel, endSel);
-        }
-    } @catch (NSException *e) {}
-
-    return ok;
+    } @catch (NSException *e) {
+        return NO;
+    }
 }
 
 // Refresh the live playhead for each drag write, independent of UI polling.
@@ -17794,27 +17790,24 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
     return result;
 }
 
+// Validate every value before removing any existing keyframes.
+static NSNumber *SpliceKit_mixerInputGain(NSDictionary *entry) {
+    if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"handle"] isKindOfClass:NSString.class] ||
+        ![entry[@"handle"] length]) return nil;
+    id linear = entry[@"volumeLinear"];
+    double value;
+    if (!SpliceKit_readFiniteNumber(linear ?: entry[@"volumeDB"], &value)) return nil;
+    if (linear && value < 0) return nil;
+    if (!linear) value = value <= -144.0 ? 0.0 : pow(10.0, MIN(value, 12.0) / 20.0);
+    return @(MIN(value, 3.98));
+}
+
 // mixer.setVolume — set volume on a specific channel handle
 static NSDictionary *SpliceKit_handleMixerSetVolume(NSDictionary *params) {
     NSString *handle = params[@"handle"];
-    if (!handle) return @{@"error": @"handle parameter required (volumeChannelHandle from mixer.getState)"};
-
-    // Accept either dB or linear
-    NSNumber *dbVal = params[@"volumeDB"];
-    NSNumber *linearVal = params[@"volumeLinear"];
-    if (!dbVal && !linearVal) return @{@"error": @"volumeDB or volumeLinear parameter required"};
-
-    double linear;
-    if (linearVal) {
-        linear = [linearVal doubleValue];
-    } else {
-        double db = [dbVal doubleValue];
-        linear = (db <= -144.0) ? 0.0 : pow(10.0, db / 20.0);
-    }
-
-    // Clamp to FCP's valid range (0.0 to ~12 dB = ~3.98)
-    if (linear < 0.0) linear = 0.0;
-    if (linear > 3.98) linear = 3.98;
+    NSNumber *gain = SpliceKit_mixerInputGain(params);
+    if (!gain) return @{@"error": @"A channel handle and valid volumeDB or volumeLinear are required"};
+    double linear = gain.doubleValue;
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -17825,8 +17818,11 @@ static NSDictionary *SpliceKit_handleMixerSetVolume(NSDictionary *params) {
                 return;
             }
 
+            if (![channel respondsToSelector:NSSelectorFromString(@"setCurveDoubleValue:atTime:options:")]) {
+                result = @{@"error": @"Channel is not writable"};
+                return;
+            }
             SpliceKit_removeChannelKeyframes(channel);
-
             BOOL ok = SpliceKit_mixerSetStaticChannelValue(channel, linear);
             if (ok) {
                 double readback = SpliceKit_channelValue(channel);
@@ -18894,34 +18890,29 @@ static NSDictionary *SpliceKit_handleMixerSetAllVolumes(NSDictionary *params) {
     if (!volumes || ![volumes isKindOfClass:[NSArray class]] || volumes.count == 0) {
         return @{@"error": @"volumes array required: [{handle, volumeDB or volumeLinear}, ...]"};
     }
+    NSMutableArray<NSNumber *> *gains = [NSMutableArray arrayWithCapacity:volumes.count];
+    for (NSDictionary *entry in volumes) {
+        NSNumber *gain = SpliceKit_mixerInputGain(entry);
+        if (!gain) return @{@"error": @"Each entry requires a channel handle and valid volumeDB or volumeLinear"};
+        [gains addObject:gain];
+    }
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
             NSMutableArray *results = [NSMutableArray array];
-            for (NSDictionary *entry in volumes) {
+            for (NSUInteger i = 0; i < volumes.count; i++) {
+                NSDictionary *entry = volumes[i];
                 NSString *handle = entry[@"handle"];
-                if (!handle) { [results addObject:@{@"error": @"missing handle"}]; continue; }
 
                 id channel = SpliceKit_resolveHandle(handle);
                 if (!channel) { [results addObject:@{@"error": @"handle not found"}]; continue; }
 
-                NSNumber *dbVal = entry[@"volumeDB"];
-                NSNumber *linearVal = entry[@"volumeLinear"];
-                double linear;
-                if (linearVal) {
-                    linear = [linearVal doubleValue];
-                } else if (dbVal) {
-                    double db = [dbVal doubleValue];
-                    linear = (db <= -144.0) ? 0.0 : pow(10.0, db / 20.0);
-                } else {
-                    [results addObject:@{@"error": @"volumeDB or volumeLinear required"}];
+                if (![channel respondsToSelector:NSSelectorFromString(@"setCurveDoubleValue:atTime:options:")]) {
+                    [results addObject:@{@"error": @"Channel is not writable"}];
                     continue;
                 }
-
-                if (linear < 0.0) linear = 0.0;
-                if (linear > 3.98) linear = 3.98;
-
+                double linear = gains[i].doubleValue;
                 SpliceKit_removeChannelKeyframes(channel);
                 BOOL ok = SpliceKit_mixerSetStaticChannelValue(channel, linear);
                 double readback = ok ? SpliceKit_channelValue(channel) : 0;

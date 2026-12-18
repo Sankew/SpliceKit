@@ -19,7 +19,12 @@ static NSString *importedXML;
 - (void)releaseGlobally { releases++; }
 @end
 @implementation TestPasteboard
-+ (instancetype)generalPasteboard { generalReads++; return (id)[TestBoardContents new]; }
++ (instancetype)generalPasteboard {
+    static TestBoardContents *board;
+    if (!board) board = [TestBoardContents new];
+    generalReads++;
+    return (id)board;
+}
 + (instancetype)pasteboardWithUniqueName { return (id)[TestBoardContents new]; }
 @end
 #define NSPasteboard TestPasteboard
@@ -62,19 +67,28 @@ static NSString *importedXML;
 @property NSInteger start;
 @property double gain;
 @property NSUInteger staticWrites;
-@property BOOL invalidTime, refuseWrite, ignoreWrite;
+@property BOOL invalidTime, refuseWrite, ignoreWrite, refuseBegin, refuseRead;
+@property NSInteger operationDepth;
 @property (strong) NSMutableDictionary *points;
 @end
 @implementation TestClip
 - (SpliceKit_CMTime)duration { return (SpliceKit_CMTime){5, 1, 1, 0}; }
 - (id)effectStack { return self; }
 - (id)audioLevelChannel { return self; }
+- (NSInteger)keyframeCount { return self.points.count; }
+- (void)removeAllKeyframes:(BOOL)remove { [self.points removeAllObjects]; }
+- (void)operationBegin {
+    if (self.refuseBegin) [NSException raise:@"fixture" format:@"operation rejected"];
+    self.operationDepth++;
+}
+- (void)operationEnd { self.operationDepth--; }
 - (SpliceKit_CMTime)containerToLocalTime:(SpliceKit_CMTime)time container:(id)primary {
     if (!primary || self.invalidTime) return (SpliceKit_CMTime){0, 0, 17, 0};
     time.value += (5 - self.start) * time.timescale;
     return time;
 }
 - (double)curveDoubleValueAtTime:(SpliceKit_CMTime)time {
+    if (self.refuseRead) [NSException raise:@"fixture" format:@"read rejected"];
     return time.timescale ? [self.points[@(time.value)] doubleValue] : self.gain;
 }
 - (void)setCurveDoubleValue:(double)gain atTime:(SpliceKit_CMTime)time options:(unsigned int)options {
@@ -318,6 +332,7 @@ static void checkGain(void) {
     for (NSArray *pair in @[@[@0, @1], @[@(-15), @0.177827941], @[@6, @1.995262315], @[@(-144), @0]]) {
         NSDictionary *mix = SpliceKit_handleMixerSetVolume(@{@"handle":handle, @"volumeDB":pair[0]});
         CHECK([mix[@"ok"] boolValue] && fabs(b.gain - [pair[1] doubleValue]) < 1e-8);
+        CHECK(fabs([mix[@"volumeDB"] doubleValue] - MAX(-96, [pair[0] doubleValue])) < 1e-8);
         CHECK([SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":pair[1]})[@"status"] isEqual:@"ok"]);
         NSDictionary *read = SpliceKit_handleInspectorGet(@{@"property":@"audio"});
         CHECK([read[@"properties"][@"audio"][@"volume"] isEqual:pair[1]]);
@@ -365,6 +380,28 @@ static void checkGain(void) {
     CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
     CHECK(!a.staticWrites && b.staticWrites == 9 && b.gain == 0.5 && b.points.count == 2);
     puts("PASS failed write, invalid selection and time never fall back to global gain");
+    b.ignoreWrite = NO;
+    b.refuseBegin = YES;
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"] && b.points.count == 2);
+    b.refuseBegin = NO;
+    b.refuseRead = YES;
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"] && b.points.count == 2);
+    b.refuseRead = NO;
+    CHECK(!b.operationDepth);
+    puts("PASS timed automation stops and balances operations on host failures");
+
+    for (id invalid in @[NSNull.null, @"loud", @(NAN), @NO, @""]) {
+        NSDictionary *bad = @{@"handle":handle, @"volumeDB":invalid};
+        CHECK(SpliceKit_handleMixerSetVolume(bad)[@"error"]);
+        CHECK(SpliceKit_handleMixerSetVolume(@{@"handle":handle, @"volumeLinear":invalid})[@"error"]);
+        NSArray *batch = @[@{@"handle":handle, @"volumeLinear":@1}, bad];
+        CHECK(SpliceKit_handleMixerSetAllVolumes(@{@"volumes":batch})[@"error"]);
+        CHECK(b.staticWrites == 9 && b.points.count == 2);
+    }
+    CHECK(SpliceKit_handleMixerSetVolume(@{@"handle":handle})[@"error"]);
+    CHECK(SpliceKit_handleMixerSetVolume(@{@"handle":handle, @"volumeLinear":@(-15)})[@"error"]);
+    CHECK(b.staticWrites == 9 && b.points.count == 2);
+    puts("PASS invalid single and batch gain never clear automation");
 }
 
 static void checkRegistries(void) {
