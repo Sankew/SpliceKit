@@ -13,9 +13,13 @@
 #import "SpliceKit.h"
 #import <dlfcn.h>
 
-// Keeps the original IMP for every method we've replaced.
-// Keyed by "ClassName.selectorName" so we can reverse any swizzle cleanly.
-static NSMutableDictionary<NSString *, NSValue *> *sOriginalImplementations = nil;
+// One entry per class (or metaclass) and selector. Keep both implementations
+// so a rollback cannot silently overwrite another plugin's later replacement.
+static NSMutableDictionary<NSString *, NSArray<NSValue *> *> *sOriginalImplementations;
+
+static NSString *swizzleKey(Class cls, SEL selector) {
+    return [NSString stringWithFormat:@"%p.%@", cls, NSStringFromSelector(selector)];
+}
 
 static void ensureStorage(void) {
     static dispatch_once_t onceToken;
@@ -24,9 +28,8 @@ static void ensureStorage(void) {
     });
 }
 
-IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl) {
-    ensureStorage();
-
+static IMP installSwizzle(Class cls, SEL selector, IMP newImpl) {
+    NSString *key = swizzleKey(cls, selector);
     Method method = class_getInstanceMethod(cls, selector);
     if (!method) {
         NSLog(@"[SpliceKit] Swizzle FAIL: -%@ not found on %@",
@@ -39,6 +42,14 @@ IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl) {
     // or point into freed memory — swizzling it would leave the method in a
     // broken state and likely crash when called.
     IMP currentImp = method_getImplementation(method);
+    NSArray *installed = sOriginalImplementations[key];
+    if (installed) {
+        if (currentImp == newImpl && (IMP)[installed[1] pointerValue] == newImpl) {
+            return (IMP)[installed[0] pointerValue];
+        }
+        NSLog(@"[SpliceKit] Swizzle SKIP: already replaced %@", key);
+        return NULL;
+    }
     if (currentImp) {
         Dl_info dlInfo;
         if (dladdr((void *)currentImp, &dlInfo) == 0) {
@@ -48,36 +59,38 @@ IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl) {
         }
     }
 
-    // Atomically swap in our implementation and grab the old one
-    IMP original = method_setImplementation(method, newImpl);
-
-    NSString *key = [NSString stringWithFormat:@"%@.%@",
-                     NSStringFromClass(cls), NSStringFromSelector(selector)];
-    sOriginalImplementations[key] = [NSValue valueWithPointer:original];
+    // class_getInstanceMethod also finds inherited methods. Editing that Method
+    // would affect every sibling class. Install an override on the target only.
+    IMP original = class_replaceMethod(cls, selector, newImpl, method_getTypeEncoding(method)) ?: currentImp;
+    sOriginalImplementations[key] = @[[NSValue valueWithPointer:original], [NSValue valueWithPointer:newImpl]];
 
     NSLog(@"[SpliceKit] Swizzled: -[%@ %@]",
           NSStringFromClass(cls), NSStringFromSelector(selector));
     return original;
 }
 
-BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) {
+IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl) {
+    if (!cls || !selector || !newImpl) return NULL;
     ensureStorage();
-
-    NSString *key = [NSString stringWithFormat:@"%@.%@",
-                     NSStringFromClass(cls), NSStringFromSelector(selector)];
-    NSValue *origVal = sOriginalImplementations[key];
-    if (!origVal) {
-        NSLog(@"[SpliceKit] Unswizzle FAIL: no original for -[%@ %@]",
-              NSStringFromClass(cls), NSStringFromSelector(selector));
-        return NO;
+    @synchronized (sOriginalImplementations) {
+        return installSwizzle(cls, selector, newImpl);
     }
+}
 
-    Method method = class_getInstanceMethod(cls, selector);
-    if (!method) return NO;
-
-    // Put the original implementation back where we found it
-    method_setImplementation(method, [origVal pointerValue]);
-    [sOriginalImplementations removeObjectForKey:key];
+BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) {
+    if (!cls || !selector) return NO;
+    ensureStorage();
+    @synchronized (sOriginalImplementations) {
+        NSString *key = swizzleKey(cls, selector);
+        NSArray *installed = sOriginalImplementations[key];
+        Method method = class_getInstanceMethod(cls, selector);
+        if (!installed || !method || method_getImplementation(method) != (IMP)[installed[1] pointerValue]) {
+            NSLog(@"[SpliceKit] Unswizzle SKIP: no matching implementation for %@", key);
+            return NO;
+        }
+        method_setImplementation(method, [installed[0] pointerValue]);
+        [sOriginalImplementations removeObjectForKey:key];
+    }
 
     NSLog(@"[SpliceKit] Unswizzled: -[%@ %@]",
           NSStringFromClass(cls), NSStringFromSelector(selector));

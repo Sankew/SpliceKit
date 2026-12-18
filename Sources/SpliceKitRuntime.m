@@ -65,19 +65,30 @@ BOOL SpliceKit_isMainThreadInRPCDispatch(void) {
     return [NSThread isMainThread] && sMainThreadRPCDispatchDepth > 0;
 }
 
+static void SpliceKit_runMainThreadRPC(dispatch_block_t block) {
+    sMainThreadRPCDispatchDepth++;
+    @try {
+        block();
+    } @finally {
+        sMainThreadRPCDispatchDepth--;
+    }
+}
+
 void SpliceKit_executeOnMainThread(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
-        sMainThreadRPCDispatchDepth++;
-        block();
-        sMainThreadRPCDispatchDepth--;
+        SpliceKit_runMainThreadRPC(block);
     } else {
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-            sMainThreadRPCDispatchDepth++;
-            block();
-            sMainThreadRPCDispatchDepth--;
-            dispatch_semaphore_signal(sem);
+        dispatch_block_t pending = dispatch_block_create(0, ^{
+            @try {
+                SpliceKit_runMainThreadRPC(block);
+            } @catch (NSException *exception) {
+                NSLog(@"[SpliceKit] Main thread RPC failed: %@", exception);
+            } @finally {
+                dispatch_semaphore_signal(sem);
+            }
         });
+        CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, pending);
         CFRunLoopWakeUp(CFRunLoopGetMain());
 
         // 20s timeout — better than a silent deadlock.
@@ -85,6 +96,10 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block) {
         long waitResult = dispatch_semaphore_wait(sem,
             dispatch_time(DISPATCH_TIME_NOW, 20LL * NSEC_PER_SEC));
         if (waitResult != 0) {
+            // A modal window may still be blocking the main run loop. Do not
+            // start a stale edit after the caller has timed out and retried.
+            // Cancellation cannot interrupt an action already in progress.
+            dispatch_block_cancel(pending);
             NSLog(@"[SpliceKit] WARNING: Main thread dispatch timed out (20s). "
                   @"Main thread may be blocked by startup or modal dialog.");
         }

@@ -104,8 +104,13 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
-.PHONY: test-native test-plugins
-test-native: test-plugins
+.PHONY: test-native test-plugins test-runtime
+test-native: test-plugins test-runtime
+
+test-runtime: | $(BUILD_DIR)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit \
+		Tests/runtime_lifecycle.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-runtime"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-runtime"
 
 # Isolate the fixture plugins from the user's Application Support directory.
 # Set TEST_RUNNER="arch -x86_64" to run the Intel slice under Rosetta.
