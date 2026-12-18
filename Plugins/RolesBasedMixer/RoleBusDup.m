@@ -81,7 +81,6 @@ static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq) {
 // 2026-11-30: the copy starts with the ORIGINAL's project id and gets its own later, always through
 // -[FFAnchoredSequence resetMediaIdentifier:] (Duplicate, Duplicate As, Snapshot, copy to another library). That moment is the trigger.
 static void (*gRBResetOrig)(id, SEL, id);
-static NSMutableDictionary *gDupOrigin;        // new project id -> id it had before
 static NSString *gDupSrcLib;                   // library of the last copied project (for copies into another library)
 static NSString *rbdup_path(NSString *lib, NSString *sid) {
     if (!lib.length || !sid.length) return nil;
@@ -129,7 +128,7 @@ static void rbdup_poll(void) {
     static NSString *done;
     @try {
         id seq = activeSequence(); NSString *sid = str(msg0(seq, "mediaIdentifier"));
-        if (!sid || !gDupOrigin.count || [sid isEqual:done]) return;
+        if (!sid || [sid isEqual:done]) return;
         NSString *old; @synchronized (gDupOrigin) { old = gDupOrigin[sid]; }
         if (!old) { done = [sid copy]; return; }
         NSString *dst = rbdup_storeFile(seq); if (!dst) return;

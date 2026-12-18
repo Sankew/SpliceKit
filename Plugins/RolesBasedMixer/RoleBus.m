@@ -2087,7 +2087,10 @@ static void rb_boot(void) {
     installTestAccessors(meta);
 #endif
     rbm_install(meta);
-    int rbxFlags = 0; if ([[NSUserDefaults standardUserDefaults] boolForKey:@"RBAllowTestFlags"]) { NSString *fs = [NSString stringWithContentsOfFile:@"/tmp/rbx.flags" encoding:NSUTF8StringEncoding error:nil]; rbxFlags = fs.intValue; }   // test flags only when explicitly allowed
+    int rbxFlags = 0;
+#ifdef ROLEBUS_TEST_ACCESSORS
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"RBAllowTestFlags"]) { NSString *fs = [NSString stringWithContentsOfFile:@"/tmp/rbx.flags" encoding:NSUTF8StringEncoding error:nil]; rbxFlags = fs.intValue; }
+#endif
     gRBXFlags = rbxFlags; rb_log(@"install flags=%d", rbxFlags);
     if (!(rbxFlags & 1)) rbl2_install(meta);
     if (!(rbxFlags & 2)) rbx_install(meta);
