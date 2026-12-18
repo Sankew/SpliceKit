@@ -27,14 +27,17 @@ static void rbsw_prepareShow(id root) {      // every Show starts with all subro
 static void rbsw_commit(id root, NSArray *shown, NSArray *hidden, NSArray *turnedOn, BOOL collapse, NSString *why) {
     NSString *k = seqKeyOf(root); if (!k) return; NSMutableSet *mains = [NSMutableSet set];
     for (NSString *u in turnedOn) { NSString *mu = rbsw_mainOf(root, u); if (mu && !rbsm_expanded(mu)) [mains addObject:mu]; }      // only the roles of the mixes turned on by this click
-    gSelFreeze++; rbsel_keep(^NSString *{
-        rbsw_set(k, @"swShown", shown); rbsw_set(k, @"swHidden", hidden); gUIVer++; rbui_save(k);
-        rbod_txIf(shown.count && rbod_subsTooLow(root), why, ^{      /* 2026-12-13: lanes, lane repair and the filter in ONE redraw (the first switch after Show redrew twice) */
-            if (mains.count) rbln_tx(^{ gUIExpandOnly = mains; @try { rbui_expandDialogue(); } @finally { gUIExpandOnly = nil; } });
-            else if (collapse) rbln_tx(^{ rbui_collapseSubroles(why); });
-            if (shown.count) @try { rbl_repair(root); } @catch (id e) {} });      // an expanded role's subrole mix belongs in the top lane of its own lane group
-        rbui_applyFilter(why); return @""; });
-    gSelFreeze--; gRBGen++; rb_log(@"single: %@ -> %lu subrole mix(es) on, %lu role mix(es) hidden, %lu role(s) expanded", why, (unsigned long)shown.count, (unsigned long)hidden.count, (unsigned long)mains.count);
+    gSelFreeze++;
+    @try {
+        rbsel_keep(^NSString *{
+            rbsw_set(k, @"swShown", shown); rbsw_set(k, @"swHidden", hidden); gUIVer++; rbui_save(k);
+            rbod_txIf((shown.count && rbod_subsTooLow(root)) || mains.count > 0 || collapse, why, ^{      /* 2026-12-13: lanes, lane repair and the filter in ONE redraw */
+                if (mains.count) rbln_tx(^{ gUIExpandOnly = mains; @try { rbui_expandDialogue(); } @finally { gUIExpandOnly = nil; } });
+                else if (collapse) rbln_tx(^{ rbui_collapseSubroles(why); });
+                if (shown.count) @try { rbl_repair(root); } @catch (id e) {} });      // an expanded role's subrole mix belongs in the top lane of its own lane group
+            rbui_applyFilter(why); return @""; });
+    } @finally { gSelFreeze--; }
+    gRBGen++; rb_log(@"single: %@ -> %lu subrole mix(es) on, %lu role mix(es) hidden, %lu role(s) expanded", why, (unsigned long)shown.count, (unsigned long)hidden.count, (unsigned long)mains.count);
 }
 // Roles-row button. mode 0 click, 1 Option (only this one; again = all), 2 Command (all off / all on). A subrole button only ever changes subrole mixes, a role button only role mixes.
 static void rbsw_tile(NSString *uid, int mode) {
@@ -59,8 +62,16 @@ static void rbsw_tile(NSString *uid, int mode) {
 // Option-click on the Role Mixes button while the mixes are shown: every subrole mix on (roles expanded) / off (roles collapsed). Role mixes and the focus stay.
 static NSString *rbsw_optSwitch(id root) { BOOL on = !rbsw_anySub(root); rbsw_commit(root, on ? rbsw_subKeys(root) : @[], rbsw_list(seqKeyOf(root), @"swHidden"), on ? rbsw_subKeys(root) : @[], !on, on ? @"all subrole mixes on" : @"all subrole mixes off"); return on ? @"subrole mixes on" : @"subrole mixes off"; }
 static NSString *rbsw_optShow(id root) {      // Option-click while the mixes are hidden: Show with every subrole mix on
-    rbfm_beforeShow(); rbln_remember(); rbsw_prepareShow(root); NSString *k = seqKeyOf(root); rbsw_set(k, @"swShown", subRoleMap(root).allKeys); gUIVer++; rbui_save(k); rbui_expandDialogue();
-    gRBFNoFocus = YES; NSString *r = nil; @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; } rb_log(@"single: option show -> %@", r); return r;
+    rbfm_beforeShow(); rbln_remember(); rbsw_prepareShow(root);
+    gRBFNoFocus = YES; NSString *r = nil; @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; }
+    id root2 = rbm_root();
+    if (root2 && ([r hasPrefix:@"shown"] || findBusClips(root2).count > 0)) {
+        gRBGen++;
+        NSArray *subs = rbsw_subKeys(root2);
+        if (!subs.count) subs = subRoleMap(root2).allKeys;
+        if (subs.count) rbsw_commit(root2, subs, @[], subs, NO, @"option show");
+    }
+    rb_log(@"single: option show -> %@", r); return r;
 }
 // Master Mix lane (and its kids) focused, every other lane minimized: what a click on Master Mix's Focus button does
 static int rbsw_focusMaster(void) {
@@ -98,14 +109,16 @@ static void rbsw_poll(void) {
 static void rbsw_setStyle(BOOL single) {
     if (rbsw_on() == single) return; [[NSUserDefaults standardUserDefaults] setObject:single ? @"single" : @"standard" forKey:@"RBMixingStyle"];
     id root = rbm_root(); BOOL on = gEnabled && root && findBusClips(root).count; gSelFreeze++;
-    rbsel_keep(^NSString *{ gUIHold++; @try { gSWOn = single ? 1 : 0; gUIVer++; gRBGen++; if (on && single) { rbsw_prepareShow(root); rbui_setHideClips(NO); } } @finally { gUIHold--; }
-        if (on) { if (single) rbsw_focusMaster(); else { NSDictionary *b = rbfm_read(root)[@"focusBefore"]; rbfm_put([b isKindOfClass:[NSDictionary class]] ? rbfm_noMaster(b) : @{}); 
-                // Standard comes back in the view it was left in: subrole view = roles expanded (else only Master Mix would be left), role view = subroles collapsed
-                BOOL sv = rbui_inSubsView(root); rbln_tx(^{ if (sv) rbui_expandDialogue(); else rbui_collapseSubroles(@"style switch"); }); }
-            @try { rbl_repair(root); } @catch (id e) {}
-            rbui_applyFilter(@"mixing style"); }
-        return @""; });
-    gSelFreeze--; rb_log(@"single: mixing style = %@", single ? @"Marcus Mode" : @"Parakeet Mode"); rbmn_mixTitleNow();
+    @try {
+        rbsel_keep(^NSString *{ gUIHold++; @try { gSWOn = single ? 1 : 0; gUIVer++; gRBGen++; if (on && single) { rbsw_prepareShow(root); rbui_setHideClips(NO); } } @finally { gUIHold--; }
+            if (on) { if (single) rbsw_focusMaster(); else { NSDictionary *b = rbfm_read(root)[@"focusBefore"]; rbfm_put([b isKindOfClass:[NSDictionary class]] ? rbfm_noMaster(b) : @{}); 
+                    // Standard comes back in the view it was left in: subrole view = roles expanded (else only Master Mix would be left), role view = subroles collapsed
+                    BOOL sv = rbui_inSubsView(root); rbln_tx(^{ if (sv) rbui_expandDialogue(); else rbui_collapseSubroles(@"style switch"); }); }
+                @try { rbl_repair(root); } @catch (id e) {}
+                rbui_applyFilter(@"mixing style"); }
+            return @""; });
+    } @finally { gSelFreeze--; }
+    rb_log(@"single: mixing style = %@", single ? @"Marcus Mode" : @"Parakeet Mode"); rbmn_mixTitleNow();
     if (on) dispatch_async(dispatch_get_main_queue(), ^{ @try { rbui_reloadKeepingAnchor([NSSet set]); } @catch (id e) {} });      // mix heights change with the style
 }
 // ---- probes ----

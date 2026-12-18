@@ -41,16 +41,26 @@ static void rbdup_collect(id o, NSMutableArray *out, int depth) {
 // copies the store file of oldSeq to newSeq (same or another library). Returns a log string.
 static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq);
 static NSString *rbdup_copyStore(id oldSeq, id newSeq) { return rbdup_copyFile(rbdup_storeFile(oldSeq), rbdup_storeFile(newSeq), newSeq); }
+static BOOL rbdup_hasPopulatedBusses(NSString *path) {
+    if (!path || ![[NSFileManager defaultManager] fileExistsAtPath:path]) return NO;
+    NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:path];
+    return [o isKindOfClass:[NSDictionary class]] && [o[@"busses"] isKindOfClass:[NSDictionary class]] && [o[@"busses"] count] > 0;
+}
+static BOOL rbdup_isNativeFile(NSString *path) {
+    if (!path) return NO;
+    if (gRBNNativeFiles && [gRBNNativeFiles containsObject:path]) return YES;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return NO;
+    NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:path];
+    return [o isKindOfClass:[NSDictionary class]] && [o[@"native"] boolValue];
+}
 static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq) {
     if (!src || !dst) return [NSString stringWithFormat:@"no path (src=%@ dst=%@)", src, dst];
     if ([src isEqual:dst]) return @"same project id";
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:src]) return [NSString stringWithFormat:@"source has no saved busses (%@)", src.lastPathComponent];
-    if (gRBNNativeFiles && [gRBNNativeFiles containsObject:dst]) return @"target is a Native Mix copy, kept without busses";
-    if ([fm fileExistsAtPath:dst] && [[NSDictionary dictionaryWithContentsOfFile:dst][@"native"] boolValue]) return @"target is a Native Mix copy, kept without busses";
-    if ([fm fileExistsAtPath:dst]) {       // only a file that already holds busses is kept (a view-state file without busses is filled)
-        NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:dst];
-        if (!o || ![o[@"busses"] isKindOfClass:[NSDictionary class]] || [o[@"busses"] count]) return [NSString stringWithFormat:@"target already has busses, kept (%@)", dst.lastPathComponent];
+    if (rbdup_isNativeFile(dst)) return @"target is a Native Mix copy, kept without busses";
+    if (rbdup_hasPopulatedBusses(dst)) {       // only a file that already holds populated busses is kept (view-state-only or empty files are filled)
+        return [NSString stringWithFormat:@"target already has busses, kept (%@)", dst.lastPathComponent];
     }
     NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:src] mutableCopy];
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
@@ -122,10 +132,11 @@ static void rbdup_poll(void) {
         NSString *old; @synchronized (gDupOrigin) { old = gDupOrigin[sid]; }
         if (!old) { done = [sid copy]; return; }
         NSString *dst = rbdup_storeFile(seq); if (!dst) return;
-        done = [sid copy];
-        if ([[NSFileManager defaultManager] fileExistsAtPath:dst]) return;
+        if (rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) { done = [sid copy]; return; }
         NSString *src = rbdup_findSrc(libPathOfSeq(seq), old); if (!src) return;
-        rb_log(@"dup (opened): '%@' %@ -> %@: %@", str(msg0(seq, "displayName")), old, sid, rbdup_copyFile(src, dst, seq));
+        NSString *res = rbdup_copyFile(src, dst, seq);
+        if ([res containsString:@"ok=1"] || rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) done = [sid copy];
+        rb_log(@"dup (opened): '%@' %@ -> %@: %@", str(msg0(seq, "displayName")), old, sid, res);
     } @catch (id e) { rb_log(@"dup: poll exception %@", e); }
 }
 // 2026-12-16: a project copied or moved into ANOTHER library keeps its project id (Copy/Move Project to Library, drag between libraries;
@@ -153,7 +164,7 @@ static NSString *rbdup_fillFromOthers(id seq, NSString *why) {
     for (NSString *other in rbdup_openLibs()) {
         if ([other isEqual:lib]) continue;
         NSString *src = rbdup_path(other, sid); if (![fm fileExistsAtPath:src]) continue;
-        if (![fm fileExistsAtPath:dst]) {
+        if (!rbdup_hasPopulatedBusses(dst) && !rbdup_isNativeFile(dst)) {
             r = rbdup_copyFile(src, dst, seq); rbNativeForget(dst);
             rb_log(@"dup (%@): '%@' %@ -> %@: %@", why, str(msg0(seq, "displayName")), other.lastPathComponent, lib.lastPathComponent, r);
         }
@@ -243,7 +254,17 @@ static id rbdup_prepareMove(id cls, SEL sel, id move, id to, id options, BOOL co
             for (id v in vals) { id ns = rbdup_seqOf(v); if (ns && ![oldSeqs containsObject:ns] && ![news containsObject:ns] && [ns respondsToSelector:SEL_("isProject")] && bool0(ns, "isProject")) [news addObject:ns]; }
             rb_log(@"dup: keys did not match (%lu old, %lu new project(s)); old keys %@, map keys %@", (unsigned long)oldSeqs.count, (unsigned long)news.count, [byPID allKeys], [map allKeys]);
             if (oldSeqs.count == 1 && news.count == 1) [pairs addObject:@[oldSeqs[0], news[0]]];
-            else for (id os in oldSeqs) { id hit = nil; for (id ns in news) if ([str(msg0(ns, "displayName")) isEqual:str(msg0(os, "displayName"))]) hit = ns; if (hit) [pairs addObject:@[os, hit]]; }
+            else {
+                NSMutableDictionary *oldCounts = [NSMutableDictionary dictionary], *newCounts = [NSMutableDictionary dictionary];
+                for (id os in oldSeqs) { NSString *nm = str(msg0(os, "displayName")); if (nm.length) oldCounts[nm] = @([oldCounts[nm] intValue] + 1); }
+                for (id ns in news) { NSString *nm = str(msg0(ns, "displayName")); if (nm.length) newCounts[nm] = @([newCounts[nm] intValue] + 1); }
+                NSMutableSet *usedNews = [NSMutableSet set];
+                for (id os in oldSeqs) {
+                    NSString *nm = str(msg0(os, "displayName"));
+                    if (!nm.length || [oldCounts[nm] intValue] != 1 || [newCounts[nm] intValue] != 1) continue;
+                    for (id ns in news) if (![usedNews containsObject:ns] && [str(msg0(ns, "displayName")) isEqual:nm]) { [usedNews addObject:ns]; [pairs addObject:@[os, ns]]; break; }
+                }
+            }
         }
         if (!pairs.count) { rb_log(@"dup: %lu project(s) copied, no new sequence found in the map (%lu entries)", (unsigned long)byPID.count, (unsigned long)map.count); return task; }
         // the new sequence may get its library/id set a moment later: copy on the main queue, retry once
@@ -300,20 +321,41 @@ static id rbdup_c_apply(id self, SEL _cmd, NSString *path) {
     NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:path];
     NSDictionary *busses = [file[@"busses"] isKindOfClass:[NSDictionary class]] ? file[@"busses"] : nil;
     if (!busses) return [NSString stringWithFormat:@"no busses in %@", path];
-    NSMutableString *o = [NSMutableString stringWithFormat:@"'%@': ", str(msg0(seq, "displayName"))]; int n = 0, off = 0;
+    NSMutableString *o = [NSMutableString stringWithFormat:@"'%@': ", str(msg0(seq, "displayName"))]; int n = 0, off = 0, stored = 0;
+    NSString *key = seqKeyOf(root);
+    if (key) {
+        NSMutableDictionary *ents = rbm_entries(root, YES);
+        for (NSString *u in busses) {
+            NSDictionary *se = busses[u]; if (![se isKindOfClass:[NSDictionary class]]) continue;
+            NSData *sd = [se[@"stackData"] isKindOfClass:[NSData class]] ? se[@"stackData"] : nil;
+            id st = sd ? unarchive(sd) : nil;
+            if (!st) continue;
+            NSMutableDictionary *e = [ents[u] isKindOfClass:[NSMutableDictionary class]] ? ents[u] : [NSMutableDictionary dictionary];
+            e[@"stack"] = st; e[@"stackData"] = sd;
+            if ([se[@"name"] isKindOfClass:[NSString class]]) e[@"name"] = se[@"name"];
+            if ([se[@"clipData"] isKindOfClass:[NSData class]]) e[@"clipData"] = se[@"clipData"];
+            if ([se[@"enabled"] isKindOfClass:[NSNumber class]]) e[@"enabled"] = se[@"enabled"];
+            ents[u] = e; stored++;
+        }
+        @synchronized (gStore) { gStore[key] = ents; }
+        writeStore(key, seqNameOf(root), ents);
+    }
     NSString *act = @"Apply Copied Busses"; BOOL grouped = NO;
     @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), act); grouped = YES; } @catch (id e) { rb_log(@"dup apply: begin exception %@", e); }
-    for (NSDictionary *cd in findBusClips(root)) {
-        id clip = cd[@"clip"]; NSString *key = isMasterClip(clip) ? kMasterUID : busKeyOfClip(clip);
-        NSDictionary *e = key ? busses[key] : nil; if (!e) continue;
-        id src = unarchive(e[@"stackData"]); id dst = msg0(clip, "localAudioEffects");
-        if (!src || !dst) { [o appendFormat:@"[%@ failed] ", str(msg0(clip, "displayName"))]; continue; }
-        @try { rbm_syncStack(dst, src); rbm_markDirty(dst); n++; } @catch (id ex) { [o appendFormat:@"[%@ exception] ", str(msg0(clip, "displayName"))]; continue; }
-        if ([e[@"enabled"] isKindOfClass:[NSNumber class]] && ![e[@"enabled"] boolValue] && clipOn(clip)) { rbsm_setClipOn(seq, clip, NO); off++; }
+    @try {
+        for (NSDictionary *cd in findBusClips(root)) {
+            id clip = cd[@"clip"]; NSString *ck = isMasterClip(clip) ? kMasterUID : busKeyOfClip(clip);
+            NSDictionary *e = ck ? busses[ck] : nil; if (!e) continue;
+            id src = unarchive(e[@"stackData"]); id dst = msg0(clip, "localAudioEffects");
+            if (!src || !dst) { [o appendFormat:@"[%@ failed] ", str(msg0(clip, "displayName"))]; continue; }
+            @try { rbm_syncStack(dst, src); rbm_markDirty(dst); n++; } @catch (id ex) { [o appendFormat:@"[%@ exception] ", str(msg0(clip, "displayName"))]; continue; }
+            if ([e[@"enabled"] isKindOfClass:[NSNumber class]] && ![e[@"enabled"] boolValue] && clipOn(clip)) { rbsm_setClipOn(seq, clip, NO); off++; }
+        }
+    } @finally {
+        if (grouped) { NSError *ge = nil; @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), act, YES, &ge); } @catch (id e) { rb_log(@"dup apply: end exception %@", e); } }
     }
-    if (grouped) { NSError *ge = nil; @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), act, YES, &ge); } @catch (id e) { rb_log(@"dup apply: end exception %@", e); } }
     rbm_rebuild();
-    [o appendFormat:@"%d mix clip(s) given their saved bus, %d disabled", n, off];
+    [o appendFormat:@"%d saved, %d mix clip(s) given their saved bus, %d disabled", stored, n, off];
     rb_log(@"dup apply from %@: %@", path.lastPathComponent, o);
     return o;
 }

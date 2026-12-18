@@ -3,13 +3,41 @@
 Run:  python3 manual/build.py      (images live in manual/img/, the viewer must be black in every screenshot)
 A callout is (number, target_x, target_y, label_x, label_y) in the image's own pixels; when the label sits
 away from the target a line is drawn from the number to the target."""
-import os, html
-from PIL import Image
+import os, html, struct
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
+def _img_size(path):
+    with open(path, 'rb') as f:
+        head = f.read(24)
+        if head[:8] == b'\x89PNG\r\n\x1a\n' and head[12:16] == b'IHDR':
+            return struct.unpack('>II', head[16:24])
+        if head[:2] == b'\xff\xd8':
+            f.seek(2)
+            while True:
+                b = f.read(1)
+                if not b:
+                    break
+                while b == b'\xff':
+                    b = f.read(1)
+                if not b:
+                    break
+                marker = b[0]
+                if marker in (0xd8, 0xd9) or 0xd0 <= marker <= 0xd7 or marker == 0x01:
+                    continue
+                seg_len_bytes = f.read(2)
+                if len(seg_len_bytes) < 2:
+                    break
+                seg_len = struct.unpack('>H', seg_len_bytes)[0]
+                if 0xc0 <= marker <= 0xcf and marker not in (0xc4, 0xc8, 0xcc):
+                    data = f.read(5)
+                    h, w = struct.unpack('>HH', data[1:5])
+                    return w, h
+                f.seek(seg_len - 2, os.SEEK_CUR)
+    raise ValueError(f'Unsupported or unreadable image format: {path}')
+
 def fig(img, callouts, caption, width=None, pad_right=0):
-    w, h = Image.open(os.path.join(HERE, 'img', img)).size
+    w, h = _img_size(os.path.join(HERE, 'img', img))
     vw = w + pad_right
     parts = [f'<svg viewBox="0 0 {vw} {h}" class="shot" role="img" aria-label="{html.escape(caption)}"'
              + (f' style="max-width:{width}px"' if width else '') + '>',
@@ -81,7 +109,7 @@ BODY = f"""
 </ul>
 {F['overview']}
 {legend((1, 'On/off switch for the plugin (toolbar).'), (2, 'The Role Mixer.'), (3, 'Master Mix component (whole mix).'),
-        (4, 'Dialogue\'s mix component, showing the role\'s real waveform after its effects.'), (5, 'Dialogue\'s clips, below their mix.'),
+        (4, "Dialogue's mix component, showing the role's real waveform after its effects."), (5, "Dialogue's clips, below their mix."),
         (6, 'Plugin controls on the Roles list rows.'), (7, 'Show / Hide Role Mixes.'), (8, 'Hide / Show Clips.'))}
 
 <h2 id="start">Getting started</h2>
@@ -112,8 +140,8 @@ BODY = f"""
 {legend((1, '<b>Master Mix</b>: effects and volume here act on the whole mix.'),
         (2, '<b>Mix</b> for Dialogue: effects and volume here act on all Dialogue clips together.'),
         (3, 'The Dialogue clips themselves. They still keep their own clip effects and volume.'),
-        (4, 'Volume keyframes on a mix component: a bus level ride, drawn and edited like any clip\'s volume line.'),
-        (5, 'fx tag: bypass this mix\'s effects (see <a href="#roles">below</a>).'),
+        (4, "Volume keyframes on a mix component: a bus level ride, drawn and edited like any clip's volume line."),
+        (5, '''fx tag: bypass this mix's effects (see <a href="#roles">below</a>).'''),
         (6, 'Mix button: show or hide this mix component.'),
         (7, 'Show / Hide Role Mixes.'), (8, 'Hide / Show Clips.'))}
 <h3>Working with a mix component</h3>
@@ -131,21 +159,21 @@ BODY = f"""
 <h2 id="roles">Controls in the Roles list</h2>
 {F['roles']}
 {legend((1, '<b>fx tag</b>. White: the mix has effects that are on. Struck through: bypassed. Dim: nothing to bypass. '
-            'Click to bypass the mix\'s effects or turn them back on. Option-click: the role and all its subroles. '
+            "Click to bypass the mix's effects or turn them back on. Option-click: the role and all its subroles. "
             'On the Master Mix row: every mix. While something is bypassed this way the Role Mixes button shows a yellow warning triangle.'),
         (2, '<b>Mix button</b>: shows or hides this one mix component in the timeline; the bus keeps working. '
             'Option-click: show only this mix (Master Mix always stays). Command-click: hide all, click again to show all. '
             'The Master Mix row has none.'),
-        (3, 'Final Cut\'s own lane buttons (Show/collapse lane, Focus). They work as always.'),
+        (3, "Final Cut's own lane buttons (Show/collapse lane, Focus). They work as always."),
         (4, '<b>Show / Hide Role Mixes</b>. With Option held it says what Option-click does (Show Subrole Mixes or Show Role Mixes).'),
         (5, '<b>Hide / Show Clips</b>: leave only the mixes in view.'))}
 
 <h2 id="subroles">Subrole mixes</h2>
 <p>A subrole (for example each speaker under Dialogue) can have its own <b>Subrole Mix</b> component. Its effects and volume act on that subrole; it then feeds the role's mix, which feeds the Master Mix.</p>
 {F['subroles']}
-{legend((1, '<b>Subrole Mix</b> for subrole C.'), (2, 'Subrole C\'s clips, below their mix.'),
-        (3, 'Dialogue\'s own mix is hidden in this view (dashed mix button) but keeps working.'),
-        (4, 'The mix button on a subrole row shows or hides that subrole\'s mix.'),
+{legend((1, '<b>Subrole Mix</b> for subrole C.'), (2, "Subrole C's clips, below their mix."),
+        (3, "Dialogue's own mix is hidden in this view (dashed mix button) but keeps working."),
+        (4, "The mix button on a subrole row shows or hides that subrole's mix."),
         (5, 'The button now reads <b>Hide Subrole Mixes</b>.'))}
 <ul>
 <li><b>Option-click Show Role Mixes</b> to switch between the role mixes and the subrole mixes. The button title changes while you hold Option.</li>
@@ -175,7 +203,7 @@ BODY = f"""
         (5, '<b>Peak</b> left and right, held since you last clicked them. Click to reset.'),
         (6, '<b>Fader</b>. Drag; hold Shift or Option for fine moves; mouse wheel or trackpad over the meter = small steps; '
             'click on the track to jump; double-click = 0 dB. It stops briefly at 0 dB. One drag = one undo step.'),
-        (7, '<b>Meter</b>, after the bus (left and right), with a peak line. Same scale as Final Cut\'s own meter.'),
+        (7, "<b>Meter</b>, after the bus (left and right), with a peak line. Same scale as Final Cut's own meter."),
         (8, '<b>M</b> Mute: silences this role or subrole (it disables its mix component).'),
         (9, '<b>S</b> Solo: hear only this role or subrole.'),
         (10, '<b>Record</b> (arm): see <a href="#auto">Writing level automation</a>.'),
@@ -206,7 +234,7 @@ BODY = f"""
 <h2 id="layout">Mixer layout: beside or below the viewer</h2>
 <p>Choose <b>View &gt; Below the Viewer</b> in the mixer's own header to put it under the picture, like Scopes in vertical layout.</p>
 {F['below']}
-{legend((1, 'Drag the mixer\'s top edge to give it more or less height; double-click it to go back to the Scopes height. Final Cut\'s divider above the timeline also resizes it.'),
+{legend((1, "Drag the mixer's top edge to give it more or less height; double-click it to go back to the Scopes height. Final Cut's divider above the timeline also resizes it."),
         (2, 'The <b>View</b> menu switches back to Beside the Viewer.'),
         (3, 'When there is little height the strips get compact: one row of effect chips, fader over the meter.'))}
 

@@ -179,6 +179,21 @@ static void rbm_chSync(id dc, id sc) {
         if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(dc, SEL_("removeKeyframeAtTime:"), t)) break; }
     ((void(*)(id,SEL,id))objc_msgSend)(dc, SEL_("configureWithChannelState:"), st);
 }
+static void rbm_syncPan(id dst, id src) {
+    if (!dst || !src || dst == src) return;
+    id spSrc = msg0(src, "surroundPannerEffect"), spDst = msg0(dst, "surroundPannerEffect");
+    if (spSrc) {
+        if (!spDst) ((id(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addSurroundPannerEffectWithPanMode:"), @1);
+        rbm_chSync(rbn_panCh(dst), rbn_panCh(src));
+    } else if (spDst) {
+        id c0 = rbn_panCh(dst);
+        if (c0) {
+            ((void(*)(id,SEL,double))objc_msgSend)(c0, SEL_("setInitialCurveDoubleValue:"), 0.0);
+            ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(c0, SEL_("setCurveDoubleValue:atTime:options:"), 0.0, kCMTimeZero, 0u);
+        }
+        ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeSurroundPannerEffect"));
+    }
+}
 static void rbm_syncStack(id dst, id src) {
     if (!dst || !src || dst == src) return;
     @try {
@@ -192,20 +207,28 @@ static void rbm_syncStack(id dst, id src) {
                 if (cs && df) ((void(*)(id,SEL,id))objc_msgSend)(df, SEL_("configureWithChannelState:"), cs);
                 BOOL en = [se[i] respondsToSelector:SEL_("enabled")] ? bool0(se[i], "enabled") : bool0(se[i], "isEnabled"); BOOL den = [de[i] respondsToSelector:SEL_("enabled")] ? bool0(de[i], "enabled") : bool0(de[i], "isEnabled"); if (den != en) ((void(*)(id,SEL,BOOL))objc_msgSend)(de[i], SEL_("setEnabled:"), en);
             }
-            rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_chSync(rbn_panCh(dst), rbn_panCh(src));
+            rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
             rb_sanitizeStack(dst, @"synced stack (in place)");
             return;
         }
         ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
         for (id fx in [msg0(src, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
-        rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_chSync(rbn_panCh(dst), rbn_panCh(src));
+        rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
         rb_sanitizeStack(dst, @"synced stack");      // v470
     } @catch (id e) { rb_log(@"rbm: sync exception %@", e); }
 }
-// Put a snapshot back: plugin-owned stack -> replace the stack object; shown clip -> sync in place.
-static void rbm_restore(id root, NSString *uuid, NSData *snap) {
-    id tmp = unarchive(snap); if (!tmp) { rb_log(@"rbm: restore failed to unarchive"); return; }
+// Put a snapshot back: plugin-owned stack -> replace or remove the stack entry; shown clip -> sync in place.
+static void rbm_restore(id root, NSString *uuid, id snapObj) {
+    NSData *snap = [snapObj isKindOfClass:[NSData class]] ? (NSData *)snapObj : nil;
     BOOL isClip = NO; id cur = rbm_stack(root, uuid, NO, &isClip);
+    if (!snap || !snap.length) {
+        if (isClip) return;
+        rbf_closeEditorsFor(uuid);
+        NSMutableDictionary *ents = rbm_entries(root, NO);
+        if ([ents isKindOfClass:[NSMutableDictionary class]]) [ents removeObjectForKey:uuid];
+        return;
+    }
+    id tmp = unarchive(snap); if (!tmp) { rb_log(@"rbm: restore failed to unarchive"); return; }
     if (isClip) {           // v587: windows stay open when the effect list is unchanged (sync is in place then)
         NSArray *de = [msg0(cur, "effects") copy], *se = [msg0(tmp, "effects") copy]; BOOL same = de.count == se.count;
         for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
@@ -245,9 +268,9 @@ static NSString *rbm_saveNow(void) {
     id root = rbm_root(); NSString *key = seqKeyOf(root);
     if (!root || !key) return @"no project";
     NSMutableDictionary *ents = rbm_entries(root, NO);
-    if (!ents.count) return @"nothing to save";
+    if (!ents.count && ![[NSFileManager defaultManager] fileExistsAtPath:storePath(key)]) return @"nothing to save";
     for (NSString *u in ents) { NSMutableDictionary *e = ents[u]; NSData *d = archive(e[@"stack"]); if (d) e[@"stackData"] = d; }
-    return writeStore(key, seqNameOf(root), ents) ? @"saved" : @"NOT saved";
+    return writeStore(key, seqNameOf(root), ents ?: [NSMutableDictionary dictionary]) ? @"saved" : @"NOT saved";
 }
 static void rbm_notify(NSString *what, NSArray *uuids) {
     id root = rbm_root(); gBYTags = nil;
@@ -306,7 +329,7 @@ static void rbm_afterChange(NSArray *uuids, NSString *what) {
 static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *name) {
     [um registerUndoWithTarget:[NSBlockOperation class] handler:^(id t) {
         id root = rbm_root(); NSMutableDictionary *cur = [NSMutableDictionary dictionary];
-        for (NSString *u in states) { id st = rbm_stack(root, u, NO, NULL); NSData *d = archive(st); if (d) cur[u] = d; }
+        for (NSString *u in states) { id st = rbm_stack(root, u, NO, NULL); NSData *d = st ? archive(st) : nil; cur[u] = d ?: [NSNull null]; }
         for (NSString *u in states) rbm_restore(root, u, states[u]);
         rbm_registerUndo(um, cur, name);                    // the inverse (undo <-> redo)
         rbm_afterChange(states.allKeys, @"undo");
@@ -336,20 +359,25 @@ static NSString *rbm_end(void) {
 static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
     id root = rbm_root(); if (!root) return @"ERR no open project";
     NSString *u = rbm_resolve(root, roleArg); if (!u) return [NSString stringWithFormat:@"ERR no audio role '%@' in this project", roleArg];
-    id st = rbm_stack(root, u, YES, NULL); if (!st) return @"ERR could not get or create the bus stack";
-    NSData *before = (gEditDepth > 0 && gEditBefore[u]) ? nil : archive(st);   // during a drag only the first snapshot is needed
-    if (gEditDepth > 0) { if (!gEditBefore[u] && before) gEditBefore[u] = before; if (!gEditWhat) gEditWhat = what; }
+    id existing = rbm_stack(root, u, NO, NULL);
+    id callBefore = existing ? (archive(existing) ?: [NSNull null]) : [NSNull null];
+    id st = existing ?: rbm_stack(root, u, YES, NULL); if (!st) return @"ERR could not get or create the bus stack";
+    BOOL addedEditEntry = NO;
+    if (gEditDepth > 0) {
+        if (!gEditBefore[u]) { gEditBefore[u] = callBefore; addedEditEntry = YES; }
+        if (!gEditWhat) gEditWhat = what;
+    }
     NSString *err = blk(st);
     if (!err && rb_stackBad(st)) {                  // v470 backstop: whatever the block did, never leave NaN/Inf in a level or pan
-        rb_log(@"rbm_mutate '%@' on %@ produced a non-finite level/pan; %@", action, rbm_nameOf(root, u), gEditDepth == 0 ? @"restoring the previous state" : @"resetting to 0 dB");
-        if (gEditDepth > 0) { rb_sanitizeStack(st, rbm_nameOf(root, u) ?: @"?"); }
+        rb_log(@"rbm_mutate '%@' on %@ produced a non-finite level/pan; restoring the previous state", action, rbm_nameOf(root, u));
         err = @"non-finite level/pan refused";
     }
     if (err) {
-        if (gEditDepth == 0) rbm_restore(root, u, before);          // leave nothing half-done
+        rbm_restore(root, u, callBefore);           // leave nothing half-done (including inside beginEdit/endEdit)
+        if (addedEditEntry) [gEditBefore removeObjectForKey:u];
         return [@"ERR " stringByAppendingString:err];
     }
-    if (gEditDepth == 0) rbm_commit(@{ u: before ?: [NSData data] }, action, what);
+    if (gEditDepth == 0) rbm_commit(@{ u: callBefore }, action, what);
     return [NSString stringWithFormat:@"%@ ok: fx=%lu lvl0=%.2fdB keys=%@", rbm_nameOf(root, u), (unsigned long)[msg0(st, "effects") count], rbm_dB(rbm_levelAt(st, 0)), rbm_keysStr(st)];
 }
 
@@ -582,25 +610,40 @@ static BOOL rbm_meterReadLR(NSString *uuid, double *rmsL, double *rmsR, double *
 + (NSString *)addEffectID:(NSString *)effectID forRole:(NSString *)role;
 + (NSString *)removeEffectAt:(NSUInteger)i forRole:(NSString *)role;
 + (NSString *)setEffectAt:(NSUInteger)i enabled:(BOOL)on forRole:(NSString *)role;
-+ (NSString *)openEffectAt:(NSUInteger)i forRole:(NSString *)role;      // RoleBusFxEdit.m
-+ (NSArray *)paramsOfEffectAt:(NSUInteger)i forRole:(NSString *)role;
-+ (NSDictionary *)presetsOfEffectAt:(NSUInteger)i forRole:(NSString *)role;      // v159 @{names, active} or nil
-+ (NSString *)setPreset:(NSInteger)idx effectAt:(NSUInteger)i forRole:(NSString *)role;
-+ (NSString *)setParam:(NSString *)name toValue:(double)v effectAt:(NSUInteger)i forRole:(NSString *)role;
-+ (NSString *)setPan:(double)pan forRole:(NSString *)role;     // -100..100 (RoleBusPan.m)
-+ (double)panForRole:(NSString *)role;
-+ (NSString *)setPan:(double)pan atSeconds:(double)t forRole:(NSString *)role;      // v158 pan keyframes
-+ (NSString *)clearPanKeysForRole:(NSString *)role;
-+ (double)panAtSeconds:(double)t forRole:(NSString *)role;
-+ (BOOL)hasPanKeysForRole:(NSString *)role;
-+ (NSString *)faderSetDB:(double)dB currentDB:(double)cur forRole:(NSString *)role;   // v214: arm-aware fader (RoleBusGuard.m)
-+ (NSString *)panDragTo:(double)pan currentPan:(double)cur forRole:(NSString *)role;
-+ (BOOL)isArmedForRole:(NSString *)role;
-+ (void)setArmed:(BOOL)on forRole:(NSString *)role;
 + (void)beginEdit:(NSString *)undoName;
 + (void)endEdit;
 + (void)undo;
 + (void)redo;
+@end
+
+@interface RBBusModel (FxEdit)
++ (NSString *)openEffectAt:(NSUInteger)i forRole:(NSString *)role;      // RoleBusFxEdit.m
+@end
+
+@interface RBBusModel (FxParams)
++ (NSArray *)paramsOfEffectAt:(NSUInteger)i forRole:(NSString *)role;
++ (NSDictionary *)presetsOfEffectAt:(NSUInteger)i forRole:(NSString *)role;      // v159 @{names, active} or nil
++ (NSString *)setPreset:(NSInteger)idx effectAt:(NSUInteger)i forRole:(NSString *)role;
++ (NSString *)setParam:(NSString *)name toValue:(double)v effectAt:(NSUInteger)i forRole:(NSString *)role;
+@end
+
+@interface RBBusModel (RBPan)
++ (NSString *)setPan:(double)pan forRole:(NSString *)role;     // -100..100 (RoleBusPan.m)
++ (double)panForRole:(NSString *)role;
+@end
+
+@interface RBBusModel (RBPanKeys)
++ (NSString *)setPan:(double)pan atSeconds:(double)t forRole:(NSString *)role;      // v158 pan keyframes
++ (NSString *)clearPanKeysForRole:(NSString *)role;
++ (double)panAtSeconds:(double)t forRole:(NSString *)role;
++ (BOOL)hasPanKeysForRole:(NSString *)role;
+@end
+
+@interface RBBusModel (RBGuard)
++ (NSString *)faderSetDB:(double)dB currentDB:(double)cur forRole:(NSString *)role;   // v214: arm-aware fader (RoleBusGuard.m)
++ (NSString *)panDragTo:(double)pan currentPan:(double)cur forRole:(NSString *)role;
++ (BOOL)isArmedForRole:(NSString *)role;
++ (void)setArmed:(BOOL)on forRole:(NSString *)role;
 @end
 
 static NSMutableDictionary *gBusObjs;

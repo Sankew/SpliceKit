@@ -6,7 +6,7 @@
 // undo registration off, no selection calls, removed objects kept in rbGrave. Subrole mixes first, then the role mix. Checked after undo-group close, project open, expand/collapse.
 static BOOL rbst_moveUp(id clip);
 static long rbl_topSubMixLane(id root, NSString *mu) { long t = LONG_MIN; for (NSDictionary *d in rbg_allAnchored(root)) { id m = d[@"item"]; if (isSubMixClip(m) && [mainUUIDOfClip(m) isEqual:mu]) { long l = rbg_lane(m); if (l > t) t = l; } } return t; }
-static int gOFFixes; static BOOL gOFBusy; static NSString *gOFSig; static int gOFSigTries;
+static int gOFFixes; static NSString *gOFFixKey; static BOOL gOFBusy; static NSString *gOFSig; static int gOFSigTries; static double gOFNextRetryAt;
 // v487: a sub mix that is hidden from the view (Dialogue lanes collapsed, or hidden by its Roles-row tile) takes no part in the order rules: nothing visible can be wrong, and a replant would be churn that makes FCP rebuild the layers
 static BOOL rbl_hiddenSub(id x) { if (!isSubMixClip(x)) return NO; NSString *k = busKeyOfClip(x), *mu = mainUUIDOfClip(x); return (k && rbui_subHidden(k)) || (mu && !rbsm_expanded(mu)); }
 // 2026-12-17: lane numbers only conflict where clips OVERLAP IN TIME. A clip that never overlaps the mix (e.g. a whoosh hanging before the
@@ -22,7 +22,7 @@ static NSArray *rbl_violations(id root) {
     NSArray *all = rbg_allAnchored(root);
     for (NSDictionary *d in all) {
         id m = d[@"item"]; if (!isBusClip(m) || isMasterClip(m)) continue;
-        BOOL isSub = isSubMixClip(m); NSString *key = isSub ? busKeyOfClip(m) : mainUUIDOfClip(m); if (!key) continue; if (isSub && rbl_hiddenSub(m)) continue;
+        BOOL isSub = isSubMixClip(m); NSString *key = isSub ? busKeyOfClip(m) : mainUUIDOfClip(m); if (!key) continue; if (isSub ? rbl_hiddenSub(m) : rbui_subHidden(key)) continue;
         NSString *main = isSub ? mainUUIDOfClip(m) : key;
         BOOL subRuleOnly = !isSub && main && (!org || rbsm_expanded(main));      // v480: role mix in an expanded / unorganized layout: clips are not comparable, but it must still be ABOVE every subrole mix of its role (raw lane numbers), in every lane mode
         // 2026-11-22: expanded = each subrole is its own lane group; its mix belongs on that group's top lane (-1). Needed when the subrole's audio is a COMPONENT of a storyline clip (interview lavs):
@@ -98,10 +98,20 @@ static void rbl_poll(void) {
     BOOL changed = ![sig isEqual:gOFLastSig]; gOFLastSig = sig; if (!changed && (++gOFTick % 3)) return;
     static long cleanGen = -1; static double cleanAt; double nowt = CACurrentMediaTime();
     if (!gPerfOff && !changed && cleanGen == gRBGen && nowt - cleanAt < 20.0) return;      // v458: nothing was edited since the last clean verdict: no full scan (an edit bumps gRBGen)
+    NSString *sk = seqKeyOf(root);
+    if (sk && ![sk isEqual:gOFFixKey]) { gOFFixKey = sk; gOFFixes = 0; gOFSig = nil; gOFSigTries = 0; gOFNextRetryAt = 0; }
     if (gOFFixes > 300) return;
-    if (!rbl_violations(root).count) { gOFSig = nil; gOFSigTries = 0; cleanGen = gRBGen; cleanAt = nowt; return; }
-    NSString *vs = [NSString stringWithFormat:@"%@|%lu", sig, (unsigned long)rbl_violations(root).count]; if ([vs isEqual:gOFSig]) { if (++gOFSigTries > 2) return; } else { gOFSig = vs; gOFSigTries = 0; }
-    { static NSString *pend; NSString *pv = [NSString stringWithFormat:@"%@|%lu", sig, (unsigned long)rbl_violations(root).count]; if (![pv isEqual:pend]) { pend = pv; return; }      /* v487: a violation must survive one more poll second (FCP renumbers lanes a moment after its own expand/collapse): no replant for a transient state */ pend = nil; }
+    NSArray *viols = rbl_violations(root);
+    if (!viols.count) { gOFFixes = 0; gOFSig = nil; gOFSigTries = 0; gOFNextRetryAt = 0; cleanGen = gRBGen; cleanAt = nowt; return; }
+    NSString *vs = [NSString stringWithFormat:@"%@|%lu", sig, (unsigned long)viols.count];
+    if ([vs isEqual:gOFSig]) {
+        if (nowt < gOFNextRetryAt) return;
+        gOFSigTries++;
+        gOFNextRetryAt = nowt + MIN(60.0, 4.0 * (1 << MIN(gOFSigTries, 4)));
+    } else {
+        gOFSig = vs; gOFSigTries = 0; gOFNextRetryAt = 0;
+    }
+    { static NSString *pend; NSString *pv = vs; if (![pv isEqual:pend]) { pend = pv; return; }      /* v487: a violation must survive one more poll second (FCP renumbers lanes a moment after its own expand/collapse): no replant for a transient state */ pend = nil; }
     rb_log(@"order: violation, repairing"); rbl_repair(root);
 }
 static NSString *rbl_probe(id s, SEL c, NSString *pid) { return RBM_ON_MAIN(({ NSString *r; id root = rbm_root(); if (![str(msg0(activeSequence(), "mediaIdentifier")) isEqual:pid]) r = @"REFUSED: wrong project"; else { NSMutableString *o = [NSMutableString string]; for (NSDictionary *d in rbl_violations(root)) [o appendFormat:@"%@(top %@) ", str(msg0(d[@"clip"], "displayName")), d[@"top"]]; r = o.length ? o : @"order ok"; } r; })); }
@@ -180,21 +190,25 @@ static NSString *rbl_auFresh(id s0, SEL c0, NSString *needle) { dispatch_async(d
     NSString *eid = str(msg0(src, "effectID")); id fresh = ((id(*)(id,SEL,id))objc_msgSend)((id)objc_getClass("FFEffect"), SEL_("newEffectWithID:"), eid);
     rb_log(@"aufresh: fresh %@ class=%@", fresh ? @"made" : @"NIL", fresh ? NSStringFromClass([fresh class]) : @"");
     if (fresh) ((void(*)(id,SEL,id))objc_msgSend)(fresh, SEL_("requestMasterUnitUsingCompletionBlock:"), ^(id unit) { rb_log(@"aufresh: fresh -> unit=%@", unit ? @"OK" : @"NIL"); });
-    id copy = nil; @try { NSData *d = [NSKeyedArchiver archivedDataWithRootObject:src]; copy = [NSKeyedUnarchiver unarchiveObjectWithData:d]; } @catch (id x) { rb_log(@"aufresh: archive exception %@", x); }
+    id copy = nil; @try { NSData *d = archive(src); copy = unarchive(d); } @catch (id x) { rb_log(@"aufresh: archive exception %@", x); }
     if (copy) ((void(*)(id,SEL,id))objc_msgSend)(copy, SEL_("requestMasterUnitUsingCompletionBlock:"), ^(id unit) { rb_log(@"aufresh: archived copy -> unit=%@", unit ? @"OK" : @"NIL"); });
     rb_log(@"aufresh: src persistedOffline=%d isOffline=%d hasOfflineRefs=%d", bool0(src, "persistedOfflineEffectFlag"), bool0(src, "isOffline"), [src respondsToSelector:SEL_("hasOfflineReferences")] ? bool0(src, "hasOfflineReferences") : -1);
     } @catch (id x) { rb_log(@"aufresh exception %@", x); } }); return @"see log"; }
 static NSString *rbl_imp(id s0, SEL c0, NSString *cls, NSString *sel) { Class q = objc_getClass(cls.UTF8String); Method m = q ? class_getInstanceMethod(q, NSSelectorFromString(sel)) : NULL; if (!m) return @"no method";
     IMP imp = method_getImplementation(m); Dl_info di; dladdr((void *)imp, &di); return [NSString stringWithFormat:@"imp=%p base=%p off=0x%lx file=%s sym=%s", imp, di.dli_fbase, (unsigned long)((char *)imp - (char *)di.dli_fbase), di.dli_fname, di.dli_sname]; }
 static BOOL rbl_actFlag(id e) { Ivar iv = class_getInstanceVariable([e class], "_isEffectActivatedForMasterUnit"); if (!iv) return NO; return *(BOOL *)((char *)(__bridge void *)e + ivar_getOffset(iv)); }
-static NSString *rbl_auAct(id s0, SEL c0, NSString *needle) { NSMutableString *o = [NSMutableString string]; id root = rbm_root();
-    for (NSDictionary *cd in findBusClips(root)) for (id e in [msg0(msg0(cd[@"clip"], "localAudioEffects"), "effects") copy]) { NSString *nm = str(msg0(e, "displayName")) ?: @"?"; if (![e respondsToSelector:SEL_("activeMasterUnit")]) continue;
-        [o appendFormat:@"%@ / %@ activated=%d", str(msg0(cd[@"clip"], "displayName")), nm, rbl_actFlag(e)];
-        if (needle.length && [nm containsString:needle] && !rbl_actFlag(e)) { NSString *tag = nm;
-            ((void(*)(id,SEL,BOOL,id))objc_msgSend)(e, SEL_("_requestMasterUnitForEffectActivation:usingCompletionBlock:"), YES, ^(id unit) { rb_log(@"auact: %@ activation -> unit=%@", tag, unit ? @"OK" : @"NIL"); });
-            [o appendFormat:@" -> activation requested, now activated=%d", rbl_actFlag(e)]; }
-        [o appendString:@"\n"]; }
-    return o; }
+static NSString *rbl_auAct(id s0, SEL c0, NSString *needle) {
+    return RBM_ON_MAIN(({
+        NSMutableString *o = [NSMutableString string]; id root = rbm_root();
+        for (NSDictionary *cd in findBusClips(root)) for (id e in [msg0(msg0(cd[@"clip"], "localAudioEffects"), "effects") copy]) { NSString *nm = str(msg0(e, "displayName")) ?: @"?"; if (![e respondsToSelector:SEL_("activeMasterUnit")]) continue;
+            [o appendFormat:@"%@ / %@ activated=%d", str(msg0(cd[@"clip"], "displayName")), nm, rbl_actFlag(e)];
+            if (needle.length && [nm containsString:needle] && !rbl_actFlag(e)) { NSString *tag = nm;
+                ((void(*)(id,SEL,BOOL,id))objc_msgSend)(e, SEL_("_requestMasterUnitForEffectActivation:usingCompletionBlock:"), YES, ^(id unit) { rb_log(@"auact: %@ activation -> unit=%@", tag, unit ? @"OK" : @"NIL"); });
+                [o appendFormat:@" -> activation requested, now activated=%d", rbl_actFlag(e)]; }
+            [o appendString:@"\n"]; }
+        o;
+    }));
+}
 static void rbl_register(Class meta) {
     rbl_installUIRes();
     (void)rbl_installSetLane; /* v508: lane-change stack logger (v504 diagnostic) kept but not installed */

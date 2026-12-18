@@ -1,10 +1,18 @@
 // RoleBusRoleGuard (v266): the library role "Master Mix" (the dedicated main audio role of the Master Mix clip) cannot be deleted or renamed,
 // and is recreated + re-applied to the Master Mix clip when it went missing (self-heal). Normal roles stay deletable/renamable.
+static BOOL rbrg_isActualMasterRole(id r) {
+    if (!r) return NO;
+    @try {
+        if ([r isKindOfClass:[NSString class]]) return NO;
+        id m = msg0(r, "mainRole") ?: r;
+        if ([mainNameOfRole(r) isEqual:kMasterMixName] && [[m description] rangeOfString:@">: A: "].location != NSNotFound) return YES;
+        return [str(msg0(m, "displayName")) isEqual:kMasterMixName];
+    } @catch (id e) { return NO; }
+}
 static BOOL rbrg_isMasterRole(id r) {
     if (!r) return NO;
     @try { if ([r isKindOfClass:[NSString class]]) return NO; if (rbIsMixSubrole(r)) return YES;      // v278: the "<Role> Mix" subroles are protected like the Master Mix role
-        if ([mainNameOfRole(r) isEqual:kMasterMixName] && [[(msg0(r, "mainRole") ?: r) description] rangeOfString:@">: A: "].location != NSNotFound) return YES;
-        id m = msg0(r, "mainRole") ?: r; return [str(msg0(m, "displayName")) isEqual:kMasterMixName]; } @catch (id e) { return NO; }
+        return rbrg_isActualMasterRole(r); } @catch (id e) { return NO; }
 }
 static NSSet *rbrg_masterUIDs(id lib) {      // uids of the Master Mix role + its subroles + every "<Role> Mix" subrole
     NSMutableSet *s = [NSMutableSet set];
@@ -69,8 +77,8 @@ static NSString *rbrg_healMaster(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !gEnabled) return @"nothing to do";
     NSArray *mix = findBusClips(root); id mc = nil; for (NSDictionary *d in mix) if (isMasterClip(d[@"clip"])) mc = d[@"clip"];
     if (!mc) return @"no Master Mix clip";
-    id lib = msg0(seq, "library"); BOOL had = NO; for (id r in [msg0(lib, "mainRoles") copy]) if (rbrg_isMasterRole(r)) had = YES;
-    BOOL wrong = YES; for (id r in [msg0(mc, "roles") copy]) if (rbrg_isMasterRole(r)) wrong = NO;
+    id lib = msg0(seq, "library"); BOOL had = NO; for (id r in [msg0(lib, "mainRoles") copy]) if (rbrg_isActualMasterRole(r)) had = YES;
+    BOOL wrong = YES; for (id r in [msg0(mc, "roles") copy]) if (rbrg_isActualMasterRole(r)) wrong = NO;
     if (had && !wrong) return @"ok";
     BOOL was = gOwnEdit; gOwnEdit = YES; id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
     BOOL dis = [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
@@ -131,18 +139,51 @@ static NSString *rbrg_ui(id s, SEL c) { return RBM_ON_MAIN(({ id lib = msg0(acti
 
 // ---- Roles editor: no hover delete (x/minus) button on the Master Mix row or its subroles (v269) ----
 static int gRGHidden;
+static char kRBRGOrigHidden, kRBRGOrigEnabled;
+static void rbrg_applyButtonGuard(NSView *cell, id item) {
+    id b = msg0(cell, "removeButton");
+    if (![b isKindOfClass:[NSView class]]) return;
+    NSView *bv = (NSView *)b;
+    BOOL hide = gEnabled && rbrg_isMasterRole(item);
+    if (hide) {
+        if (!objc_getAssociatedObject(bv, &kRBRGOrigHidden)) {
+            objc_setAssociatedObject(bv, &kRBRGOrigHidden, @(bv.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if ([b respondsToSelector:@selector(isEnabled)])
+                objc_setAssociatedObject(bv, &kRBRGOrigEnabled, @([(NSControl *)b isEnabled]), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        if (!bv.hidden) gRGHidden++;
+        bv.hidden = YES;
+        if ([b respondsToSelector:@selector(setEnabled:)]) [(NSControl *)b setEnabled:NO];
+    } else {
+        NSNumber *oh = objc_getAssociatedObject(bv, &kRBRGOrigHidden);
+        if (oh) {
+            bv.hidden = oh.boolValue;
+            objc_setAssociatedObject(bv, &kRBRGOrigHidden, nil, OBJC_ASSOCIATION_ASSIGN);
+        }
+        NSNumber *oe = objc_getAssociatedObject(bv, &kRBRGOrigEnabled);
+        if (oe) {
+            if ([b respondsToSelector:@selector(setEnabled:)]) [(NSControl *)b setEnabled:oe.boolValue];
+            objc_setAssociatedObject(bv, &kRBRGOrigEnabled, nil, OBJC_ASSOCIATION_ASSIGN);
+        }
+    }
+}
 static void rbrg_hideButtonsIn(NSOutlineView *ov) {
-    if (!gEnabled || ![ov isKindOfClass:[NSOutlineView class]]) return;
-    @try { for (NSInteger r = 0; r < ov.numberOfRows; r++) { id item = [ov itemAtRow:r]; if (!rbrg_isMasterRole(item)) continue;
-        NSView *cell = [ov viewAtColumn:0 row:r makeIfNecessary:NO]; id b = msg0(cell, "removeButton");
-        if ([b isKindOfClass:[NSView class]]) { if (![(NSView *)b isHidden]) gRGHidden++; [(NSView *)b setHidden:YES]; if ([b respondsToSelector:@selector(setEnabled:)]) [(NSControl *)b setEnabled:NO]; } } } @catch (id e) {}
+    if (![ov isKindOfClass:[NSOutlineView class]]) return;
+    @try {
+        for (NSInteger r = 0; r < ov.numberOfRows; r++) {
+            id item = [ov itemAtRow:r];
+            NSView *cell = [ov viewAtColumn:0 row:r makeIfNecessary:NO];
+            if (cell) rbrg_applyButtonGuard(cell, item);
+        }
+    } @catch (id e) {}
 }
 static IMP gO_viewFor, gO_mouseOver, gO_hoverChanged, gO_didAddRow;
 static void rbrg_installEditorButtons(void) {
     Class ed = objc_getClass("FFRoleEditorController"); if (!ed) return;
     Method m1 = class_getInstanceMethod(ed, SEL_("outlineView:viewForTableColumn:item:")); if (m1 && !gO_viewFor) { gO_viewFor = method_getImplementation(m1);
         method_setImplementation(m1, imp_implementationWithBlock(^id(id me, id ov, id col, id item) { id v = ((id(*)(id,SEL,id,id,id))gO_viewFor)(me, SEL_("outlineView:viewForTableColumn:item:"), ov, col, item);
-            if (gEnabled && rbrg_isMasterRole(item)) { id b = msg0(v, "removeButton"); if ([b isKindOfClass:[NSView class]]) { [(NSView *)b setHidden:YES]; if ([b respondsToSelector:@selector(setEnabled:)]) [(NSControl *)b setEnabled:NO]; } } return v; })); }
+            if ([v isKindOfClass:[NSView class]]) rbrg_applyButtonGuard((NSView *)v, item);
+            return v; })); }
     Method m2 = class_getInstanceMethod(ed, SEL_("mouseOverRole:forOutlineView:")); if (m2 && !gO_mouseOver) { gO_mouseOver = method_getImplementation(m2);
         method_setImplementation(m2, imp_implementationWithBlock(^(id me, id role, id ov) { ((void(*)(id,SEL,id,id))gO_mouseOver)(me, SEL_("mouseOverRole:forOutlineView:"), role, ov); rbrg_hideButtonsIn(ov); })); }
     Method m3 = class_getInstanceMethod(ed, SEL_("_hoverRoleHasChangedForOutlineView:")); if (m3 && !gO_hoverChanged) { gO_hoverChanged = method_getImplementation(m3);

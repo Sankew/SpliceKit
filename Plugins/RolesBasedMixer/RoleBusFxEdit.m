@@ -21,9 +21,16 @@ static void rbf_collect(id ch, NSMutableArray *out, int depth) {
     if ([nm isEqualToString:@"Display Select"] || [nm isEqualToString:@"View Select"] || [nm isEqualToString:@"Preset"]) return;      // Preset: setting the enum alone does not apply the preset values (measured), so it is not offered
     CMTime z = kCMTimeZero;
     if ([ch respondsToSelector:SEL_("curveDoubleValueAtTime:")]) {
-        double mn = [ch respondsToSelector:SEL_("minUIDoubleValue")] ? ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("minUIDoubleValue")) : 0, mx = [ch respondsToSelector:SEL_("maxUIDoubleValue")] ? ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("maxUIDoubleValue")) : 1;
-        if (!(mx > mn)) { mn = ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("minCurveDoubleValue")); mx = ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("maxCurveDoubleValue")); }
-        if (mx > mn) [out addObject:@{ @"ch": ch, @"name": nm, @"kind": @"d", @"min": @(mn), @"max": @(mx), @"value": @(((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), z)) }];
+        double mn = NAN, mx = NAN;
+        if ([ch respondsToSelector:SEL_("minUIDoubleValue")] && [ch respondsToSelector:SEL_("maxUIDoubleValue")]) {
+            mn = ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("minUIDoubleValue"));
+            mx = ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("maxUIDoubleValue"));
+        }
+        if (!isfinite(mn) || !isfinite(mx) || !(mx > mn)) {
+            mn = [ch respondsToSelector:SEL_("minCurveDoubleValue")] ? ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("minCurveDoubleValue")) : NAN;
+            mx = [ch respondsToSelector:SEL_("maxCurveDoubleValue")] ? ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("maxCurveDoubleValue")) : NAN;
+        }
+        if (isfinite(mn) && isfinite(mx) && mx > mn) [out addObject:@{ @"ch": ch, @"name": nm, @"kind": @"d", @"min": @(mn), @"max": @(mx), @"value": @(((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), z)) }];
     } else if ([ch respondsToSelector:SEL_("curveBoolValueAtTime:")]) {
         [out addObject:@{ @"ch": ch, @"name": nm, @"kind": @"b", @"min": @0, @"max": @1, @"value": @(((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveBoolValueAtTime:"), z)) }];
     } else if ([ch respondsToSelector:SEL_("intValueAtTime:")]) {
@@ -39,6 +46,7 @@ static NSMutableDictionary *gFxSnap;       // uuid -> archive before the current
 static NSMutableDictionary *gFxHash;       // uuid -> NSNumber hash of the last seen archive (only for roles with an open editor window)
 static NSMutableDictionary *gFxLast;       // uuid -> CFAbsoluteTime of the last change
 static NSMutableSet *gFxWindowRoles;       // uuids with an effect window opened by us
+static NSMutableSet *gFxCustomRoles;       // uuids edited via custom mixer controls (need plugin undo even on shown clips)
 static long gFxCommits, gFxPolls; static NSString *gFxNote = @"-";
 static void rbf_closeEffectWindow(id fx);
 
@@ -79,8 +87,10 @@ static void rbf_commit(NSString *uuid) {
     if (paramOnly && !isClip && !gRBNoPlayCopy && rbStackHasEditor(st)) { paramOnly = NO; rb_log(@"fx commit: hidden bus plays a private copy (v625), rebuilding so the change is heard"); }
     gRBSkipRebuild = paramOnly;
     if (paramOnly) rb_log(@"fx commit: parameter-only change on %@, no stream rebuild", rbm_nameOf(root, uuid));
+    BOOL customEdit = [gFxCustomRoles containsObject:uuid];
+    [gFxCustomRoles removeObject:uuid];
     @try {
-    if (isClip) rbm_afterChange(@[uuid], @"effects (clip, FCP's own undo)");   // v587: a shown mix clip's stack is FCP's model; FCP records the editor's undo itself. Our extra undo step + object-replacing restore broke FCP's (crash 2026-11-22 22:09)
+    if (isClip && !customEdit) rbm_afterChange(@[uuid], @"effects (clip, FCP's own undo)");   // v587: a shown mix clip's stack is FCP's model; FCP records the native AU editor's undo itself
     else rbm_commit(@{ uuid: before }, @"Edit Bus Effect", @"effects");            // undo step + save + rebuild + notification
     } @finally { gRBSkipRebuild = NO; }
     if (rbf_windowOpenFor(st)) { gFxSnap[uuid] = now; gFxHash[uuid] = @(rbf_fnv(now)); } else { [gFxSnap removeObjectForKey:uuid]; [gFxHash removeObjectForKey:uuid]; [gFxWindowRoles removeObject:uuid]; }
@@ -213,10 +223,12 @@ static NSString *f_auSet(id s, SEL c, int pidx, double v, int i, NSString *role)
         AudioUnit au = wc ? ((AudioUnit(*)(id,SEL))objc_msgSend)(wc, SEL_("audioUnit")) : NULL;
         if (!au) r = @"no AudioUnit (window not open?)";
         else {
-            UInt32 sz = 0; AudioUnitGetPropertyInfo(au, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, &sz, NULL);
-            UInt32 n = sz / sizeof(AudioUnitParameterID); AudioUnitParameterID ids[256]; if (n > 256) n = 256; sz = n * sizeof(AudioUnitParameterID);
-            AudioUnitGetProperty(au, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, ids, &sz);
+            UInt32 sz = 0; OSStatus stInfo = AudioUnitGetPropertyInfo(au, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, &sz, NULL);
+            UInt32 n = (stInfo == noErr) ? (sz / sizeof(AudioUnitParameterID)) : 0; AudioUnitParameterID ids[256]; if (n > 256) n = 256; sz = n * sizeof(AudioUnitParameterID);
+            OSStatus stGet = n ? AudioUnitGetProperty(au, kAudioUnitProperty_ParameterList, kAudioUnitScope_Global, 0, ids, &sz) : noErr;
+            if (stGet != noErr) n = 0; else { n = sz / sizeof(AudioUnitParameterID); if (n > 256) n = 256; }
             if (pidx < 0) { NSMutableString *m = [NSMutableString stringWithFormat:@"%u params:", n]; for (UInt32 k = 0; k < n; k++) { AudioUnitParameterInfo inf; UInt32 isz = sizeof(inf); AudioUnitGetProperty(au, kAudioUnitProperty_ParameterInfo, kAudioUnitScope_Global, ids[k], &inf, &isz); [m appendFormat:@" [%u]%u=%s(%.1f..%.1f)", k, ids[k], inf.name, inf.minValue, inf.maxValue]; } r = m; }
+            else if ((UInt32)pidx >= n) { r = [NSString stringWithFormat:@"ERR parameter index %d out of range (0..%u)", pidx, n]; }
             else { AudioUnitParameter p = { au, ids[pidx], kAudioUnitScope_Global, 0 }; OSStatus e = AUParameterSet(NULL, NULL, &p, (AudioUnitParameterValue)v, 0); r = [NSString stringWithFormat:@"AUParameterSet id=%u v=%g err=%d", ids[pidx], v, (int)e]; }
         }
         r; }));
@@ -244,6 +256,8 @@ static NSString *f_presetMode(id s, SEL c, int m) { gRBPresetMode = m; return @"
         else { rbf_snapIfNone(u); @try { id pc = [fx respondsToSelector:SEL_("presetChannel")] ? msg0(fx, "presetChannel") : nil;     // v182: the preset popup of the inspector = the bundle's preset channel + active part
             if (pc && [fx respondsToSelector:SEL_("_setActivePart:initialize:notify:")]) { NSArray *parts = msg0(fx, "availableBundleParts"); ((void(*)(id,SEL,int))objc_msgSend)(pc, SEL_("setIntValue:"), (int)idx); if (gRBPresetMode == 0) ((void(*)(id,SEL,id))objc_msgSend)(fx, SEL_("presetChanged:"), pc); else if (idx >= 0 && (NSUInteger)idx < parts.count) ((void(*)(id,SEL,id,BOOL,BOOL))objc_msgSend)(fx, SEL_("_setActivePart:initialize:notify:"), parts[idx], gRBPresetMode == 2, YES); }
             else ((void(*)(id,SEL,int))objc_msgSend)(fx, SEL_("setActivePresetIndex:"), (int)idx);
+            if (!gFxCustomRoles) gFxCustomRoles = [NSMutableSet set];
+            [gFxCustomRoles addObject:u];
             rbf_noteChanged(u); r = @"ok"; } @catch (id e) { r = [NSString stringWithFormat:@"ERR exception %@", e]; } }
         r; }));
 }
@@ -260,6 +274,8 @@ static NSString *f_presetMode(id s, SEL c, int m) { gRBPresetMode = m; return @"
                         if (fabs(((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), z) - v) > 1e-6) ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), v, z, 0u); }
                     else if ([kind isEqual:@"b"]) ((void(*)(id,SEL,BOOL,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveBoolValue:atTime:options:"), v > 0.5, z, 0u);
                     else ((void(*)(id,SEL,int))objc_msgSend)(ch, SEL_("setIntValue:"), (int)lround(v));
+                    if (!gFxCustomRoles) gFxCustomRoles = [NSMutableSet set];
+                    [gFxCustomRoles addObject:u];
                     rbf_noteChanged(u); r = @"ok";
                 } @catch (id e) { r = [NSString stringWithFormat:@"ERR exception %@", e]; } } }
         r; }));
@@ -282,6 +298,8 @@ static NSString *f_keyParam(id s, SEL c, NSString *name, double v, double t, int
         else { id ch = nil; for (NSDictionary *d in rbf_params(fx)) if ([d[@"name"] isEqualToString:name] && [d[@"kind"] isEqual:@"d"]) ch = d[@"ch"];
             if (!ch) r = @"ERR no such numeric parameter";
             else { rbf_snapIfNone(u); @try { ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), v, CMTimeMakeWithSeconds(t, 24000), 1u);
+                if (!gFxCustomRoles) gFxCustomRoles = [NSMutableSet set];
+                [gFxCustomRoles addObject:u];
                 rbf_noteChanged(u); r = [NSString stringWithFormat:@"ok %@=%.3f at %.3f s", name, ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), CMTimeMakeWithSeconds(t, 24000)), t]; }
                 @catch (id e) { r = [NSString stringWithFormat:@"ERR exception %@", e]; } } }
         r; }));

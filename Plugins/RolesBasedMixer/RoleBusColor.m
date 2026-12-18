@@ -15,26 +15,28 @@ static NSString *rbc_layerColors(CALayer *l) {
 }
 static NSString *rbc_dump(id s, SEL c, NSString *filter) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSView *tv = rbl2_tv();
     if (!tv) { [o appendString:@"no timeline view"]; } else {
-        __block void (^walk)(CALayer *, int, id); __block int shown = 0;
+        __block void (^walk)(CALayer *, int, id); __weak __block void (^weakWalk)(CALayer *, int, id); __block int shown = 0;
         walk = ^(CALayer *l, int depth, id itemLayer) {
+            void (^goWalk)(CALayer *, int, id) = weakWalk;
             NSString *cn = NSStringFromClass([l class]); BOOL isItem = [cn isEqual:@"PETimelineItemLayer"] || [cn isEqual:@"TLKItemLayer"];
             if (isItem) { id item = msg0(l, "item") ?: msg0(l, "representedObject"); NSString *nm = str(msg0(item, "displayName")) ?: @"?";
                 if (!filter.length || [nm rangeOfString:filter].location != NSNotFound) { id sch = msg0(l, "colorScheme");
                     [o appendFormat:@"ITEM '%@' %@ audioComp=%d scheme=%@ base=%@ itemBg=%@ itemBgDarker=%@ webbing=%@ waveform=%@ fg=%@\n", nm, cn, (int)bool0(l, "audioComponent"), [sch class], rbc_rgb(msg0(sch, "baseColor")), rbc_rgb(msg0(sch, "itemBackgroundColor")), rbc_rgb(msg0(sch, "itemBackgroundDarkerColor")), rbc_rgb(msg0(sch, "componentWebbingBackgroundColor")), rbc_rgb(msg0(sch, "audioWaveformColor")), rbc_rgb(msg0(sch, "itemForegroundColor"))];
-                    { NSMutableString *fills = [NSMutableString string]; __block void (^fw)(CALayer *, int) = ^(CALayer *q, int dd) { NSString *qc = NSStringFromClass(q.class); if ([qc containsString:@"BackgroundFillLayer"] || [qc containsString:@"Waveform"]) [fills appendFormat:@"   %@%@\n", qc, rbc_layerColors(q)]; if (dd < 6) for (CALayer *z in q.sublayers) fw(z, dd + 1); }; fw(l, 0); [o appendString:fills]; [o appendFormat:@"   lighter=%@ highlighted=%@\n", rbc_rgb(msg0(sch, "itemBackgroundLighterColor")), rbc_rgb(msg0(sch, "itemUnfocusedBackgroundColor"))]; } shown++; } }
-            for (CALayer *sl in [l.sublayers copy]) if (shown < 60) walk(sl, depth + 1, itemLayer); };
+                    { NSMutableString *fills = [NSMutableString string]; __block void (^fw)(CALayer *, int); __weak __block void (^weakFw)(CALayer *, int); fw = ^(CALayer *q, int dd) { void (^goFw)(CALayer *, int) = weakFw; NSString *qc = NSStringFromClass(q.class); if ([qc containsString:@"BackgroundFillLayer"] || [qc containsString:@"Waveform"]) [fills appendFormat:@"   %@%@\n", qc, rbc_layerColors(q)]; if (dd < 6 && goFw) for (CALayer *z in q.sublayers) goFw(z, dd + 1); }; weakFw = fw; fw(l, 0); [o appendString:fills]; [o appendFormat:@"   lighter=%@ highlighted=%@\n", rbc_rgb(msg0(sch, "itemBackgroundLighterColor")), rbc_rgb(msg0(sch, "itemUnfocusedBackgroundColor"))]; } shown++; } }
+            if (goWalk) for (CALayer *sl in [l.sublayers copy]) if (shown < 60) goWalk(sl, depth + 1, itemLayer); };
+        weakWalk = walk;
         walk(tv.layer, 0, nil); [o appendFormat:@"items shown %d\n", shown]; }
     o; })); }
-static NSString *rbc_item2(id s, SEL c, NSString *name) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSView *tv = rbl2_tv(); __block void (^walk)(CALayer *, int); __block BOOL in = NO;
-    if (tv) { walk = ^(CALayer *l, int d) { NSString *cn = NSStringFromClass([l class]); BOOL was = in; if ([cn isEqual:@"PETimelineItemLayer"]) { id it = msg0(l, "item"); in = [str(msg0(it, "displayName")) isEqual:name]; was = in; }
+static NSString *rbc_item2(id s, SEL c, NSString *name) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSView *tv = rbl2_tv(); __block void (^walk)(CALayer *, int); __weak __block void (^weakWalk)(CALayer *, int); __block BOOL in = NO;
+    if (tv) { walk = ^(CALayer *l, int d) { void (^goWalk)(CALayer *, int) = weakWalk; NSString *cn = NSStringFromClass([l class]); BOOL was = in; if ([cn isEqual:@"PETimelineItemLayer"]) { id it = msg0(l, "item"); in = [str(msg0(it, "displayName")) isEqual:name]; was = in; }
         if (in) { NSRect r = [tv.layer convertRect:l.bounds fromLayer:l]; [o appendFormat:@"%*s%@ r=%@ hidden=%d op=%.2f%@\n", d, "", cn, NSStringFromRect(r), l.hidden, l.opacity, rbc_layerColors(l)]; }
-        for (CALayer *sl in [l.sublayers copy]) walk(sl, d + 1); if ([cn isEqual:@"PETimelineItemLayer"]) in = NO; }; walk(tv.layer, 0); } o; })); }
-static NSString *rbc_deep(id s, SEL c, int maxDepth) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSView *tv = rbl2_tv(); __block void (^walk)(CALayer *, int); __block int n = 0; __block BOOL inItems = NO;
-    if (!tv) { [o appendString:@"no tv"]; } else { walk = ^(CALayer *l, int d) { NSString *cn = NSStringFromClass([l class]);
+        if (goWalk) for (CALayer *sl in [l.sublayers copy]) goWalk(sl, d + 1); if ([cn isEqual:@"PETimelineItemLayer"]) in = NO; }; weakWalk = walk; walk(tv.layer, 0); } o; })); }
+static NSString *rbc_deep(id s, SEL c, int maxDepth) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSView *tv = rbl2_tv(); __block void (^walk)(CALayer *, int); __weak __block void (^weakWalk)(CALayer *, int); __block int n = 0; __block BOOL inItems = NO;
+    if (!tv) { [o appendString:@"no tv"]; } else { walk = ^(CALayer *l, int d) { void (^goWalk)(CALayer *, int) = weakWalk; NSString *cn = NSStringFromClass([l class]);
         BOOL item = [cn containsString:@"ItemLayer"] || [cn containsString:@"Component"] || [cn containsString:@"Fragment"] || [cn containsString:@"Waveform"] || [cn containsString:@"Filmstrip"] || [cn containsString:@"Background"];
         if (item && n < 400) { n++; NSRect r = [tv.layer convertRect:l.bounds fromLayer:l]; [o appendFormat:@"%*s%@ r=%@%@\n", d, "", cn, NSStringFromRect(r), rbc_layerColors(l)]; }
-        if (d < maxDepth) for (CALayer *sl in [l.sublayers copy]) walk(sl, d + 1); };
-        walk(tv.layer, 0); } o; })); }
+        if (d < maxDepth && goWalk) for (CALayer *sl in [l.sublayers copy]) goWalk(sl, d + 1); };
+        weakWalk = walk; walk(tv.layer, 0); } o; })); }
 static NSString *rbc_reload(id s, SEL c) { return RBM_ON_MAIN(({ NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); @"reloaded"; })); }
 static NSString *rbc_expand(id s, SEL c, NSString *name, BOOL on) { return RBM_ON_MAIN(({ id tl = activeTimeline(), root = rbm_root(), it = nil; for (NSDictionary *d in rbg_allAnchored(root)) if ([str(msg0(d[@"item"], "displayName")) isEqual:name]) it = d[@"item"];
     if (!it) { id cs = msg0(root, "containedItems"); for (id x in cs) if ([str(msg0(x, "displayName")) isEqual:name]) it = x; }
@@ -189,7 +191,9 @@ static NSString *rbc_expandClick(id s, SEL c, NSString *name) { return RBM_ON_MA
     for (NSInteger i = 0; i < ol.numberOfRows; i++) { NSView *cell = [ol viewAtColumn:0 row:i makeIfNecessary:YES]; id nd = msg0(cell, "objectValue"); id lane = msg0(nd, "representedObject"); if (![str(msg0(lane, "name")) isEqual:name]) continue;
         NSButton *b = msg0(cell, "glyphExpandCollapseButton"); if (!b || b.hidden) b = msg0(cell, "textExpandCollapseButton"); if (!b) { r = @"no expand button"; break; } [b performClick:nil]; r = [NSString stringWithFormat:@"clicked %@ hidden=%d", NSStringFromClass([b class]), b.hidden]; break; } } r; })); }
 static NSString *rbc_roleStat(id s, SEL c) { return [NSString stringWithFormat:@"greyRole=%d greyLane=%d", gGreyRole, gGreyLane]; }
-static void rbc_setGrey(id s, SEL c, BOOL on) { gGreyOn = on; NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); }
+static void rbc_setGrey(id s, SEL c, BOOL on) {
+    (void)RBM_ON_MAIN(({ gGreyOn = on; NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); @"ok"; }));
+}
 static void rbc_tilesWalk(CALayer *l, int d, BOOL in, NSString *name, NSMutableString *o) { NSString *cn = NSStringFromClass(l.class); if ([cn isEqual:@"PETimelineItemLayer"]) { id it = msg0(l, "item") ?: msg0(l, "representedObject"); in = [str(msg0(it, "displayName")) rangeOfString:name].location != NSNotFound; }
     if (in && d < 16 && ![cn containsString:@"Background"]) { NSString *mc = @"-"; @try { id v = [l valueForKey:@"contentsMultiplyColor"]; if (v) mc = rbc_rgb(v); } @catch (id e) {}
         [o appendFormat:@"%*s%@ %@ contents=%d mult=%@ filters=%lu comp=%@ opacity=%.2f%@\n", d, "", cn, NSStringFromRect(l.frame), l.contents != nil, mc, (unsigned long)l.filters.count, l.compositingFilter, l.opacity, rbc_layerColors(l)]; }
@@ -199,19 +203,26 @@ static void rbc_clsWalk(CALayer *l, NSMutableDictionary *cnt, NSMutableString *o
     if (flt.length && [cn rangeOfString:flt options:NSCaseInsensitiveSearch].location != NSNotFound && [cnt[cn] intValue] <= 4) [o appendFormat:@"%@ frame=%@ super=%@ hidden=%d%@\n", cn, NSStringFromRect(l.frame), NSStringFromClass(l.superlayer.class), l.hidden, rbc_layerColors(l)];
     for (CALayer *z in [l.sublayers copy]) rbc_clsWalk(z, cnt, o, flt, d + 1); }
 static NSString *rbc_chain(id s, SEL c) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSMutableDictionary *cnt = [NSMutableDictionary dictionary]; NSMutableString *tmp = [NSMutableString string]; (void)tmp; NSView *tv = rbl2_tv();
-    __block void (^w)(CALayer *) = ^(CALayer *l) { if ([NSStringFromClass(l.class) isEqual:@"FFCurveEditorAssetLayer"] && l.frame.size.width > 1000) { [o appendString:@"chain:"]; CALayer *q = l; for (int i = 0; q && i < 16; i++, q = q.superlayer) [o appendFormat:@" %@%@", NSStringFromClass(q.class), NSStringFromRect(q.frame).length ? @"" : @""]; [o appendString:@"\n"]; id sch = [l respondsToSelector:SEL_("roleColorScheme")] ? ((id(*)(id,SEL))objc_msgSend)(l, SEL_("roleColorScheme")) : nil; [o appendFormat:@" scheme=%@ base=%@\n", [sch class], rbc_rgb(msg0(sch, "baseColor"))]; }
-        for (CALayer *z in [l.sublayers copy]) w(z); }; if (tv) w(tv.layer); o; })); }
+    __block void (^w)(CALayer *); __weak __block void (^weakW)(CALayer *);
+    w = ^(CALayer *l) { void (^goW)(CALayer *) = weakW; if ([NSStringFromClass(l.class) isEqual:@"FFCurveEditorAssetLayer"] && l.frame.size.width > 1000) { [o appendString:@"chain:"]; CALayer *q = l; for (int i = 0; q && i < 16; i++, q = q.superlayer) [o appendFormat:@" %@%@", NSStringFromClass(q.class), NSStringFromRect(q.frame).length ? @"" : @""]; [o appendString:@"\n"]; id sch = [l respondsToSelector:SEL_("roleColorScheme")] ? ((id(*)(id,SEL))objc_msgSend)(l, SEL_("roleColorScheme")) : nil; [o appendFormat:@" scheme=%@ base=%@\n", [sch class], rbc_rgb(msg0(sch, "baseColor"))]; }
+        if (goW) for (CALayer *z in [l.sublayers copy]) goW(z); }; weakW = w; if (tv) w(tv.layer); o; })); }
 static NSString *rbc_classes(id s, SEL c, NSString *flt) { return RBM_ON_MAIN(({ NSMutableDictionary *cnt = [NSMutableDictionary dictionary]; NSMutableString *o = [NSMutableString string]; NSView *tv = rbl2_tv(); if (tv) rbc_clsWalk(tv.layer, cnt, o, flt, 0);
     [o appendFormat:@"greyCurve=%d greyCell=%d\n", gGreyCurve, gGreyCell]; [o appendFormat:@"CLASSES %@\n", [[cnt.allKeys sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","]]; o; })); }
 static void rbc_setLog(id s, SEL c, BOOL on) { gColorLog = on; gColorLogN = 0; }
 static void rbc_installHook(void) {
-    Class q = objc_getClass("PETimelineItemLayer"); Method m = q ? class_getInstanceMethod(q, SEL_("_backgroundFillLayerColor:")) : NULL; if (!m || gOrigFill) return;
-    gOrigFill = (id(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_fillColor);
-    { Method ms = class_getInstanceMethod(q, SEL_("colorScheme")); if (ms && !gOrigScheme) { gOrigScheme = (id(*)(id,SEL))method_getImplementation(ms); method_setImplementation(ms, (IMP)rbc_scheme); } } rb_log(@"color: fill hook installed");
+    Class q = objc_getClass("PETimelineItemLayer"); if (!q) return;
+    Method m = class_getInstanceMethod(q, SEL_("_backgroundFillLayerColor:"));
+    if (m && !gOrigFill) { gOrigFill = (id(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_fillColor); rb_log(@"color: fill hook installed"); }
+    Method ms = class_getInstanceMethod(q, SEL_("colorScheme"));
+    if (ms && !gOrigScheme) { gOrigScheme = (id(*)(id,SEL))method_getImplementation(ms); method_setImplementation(ms, (IMP)rbc_scheme); }
+}
+static BOOL rbc_installAll(void) {
+    rbc_installHook(); rbc_installCell(); rbc_installCurve(); rbc_installRole(); rbc_installTint(); rbc_installUpd();
+    return gOrigFill && gOrigScheme && gOrigColorize && gOrigCurveScheme && gOrigRoleScheme && gOrigLaneScheme && gOrigLaneMgr2 && gOrigNodeScheme && gOrigLaneObjScheme && gOrigSetTint && gOrigUpdLane;
 }
 static NSString *rbc_refresh(id s, SEL c) { return RBM_ON_MAIN(({ NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); @"reloaded"; })); }
 static void rbc_register2(Class meta) {
-    rbc_installHook(); rbc_installCell(); rbc_installCurve(); rbc_installRole(); rbc_installTint(); rbc_installUpd();
+    (void)rbc_installAll();
 #ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_cl_paint"), (IMP)rbc_paintNow, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_curveColors"), (IMP)rbc_curveColors, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_chain"), (IMP)rbc_chain, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_classes:"), (IMP)rbc_classes, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_tiles:"), (IMP)rbc_tiles, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_log:"), (IMP)rbc_setLog, "v@:B"); class_replaceMethod(meta, SEL_("rb_cl_grey:"), (IMP)rbc_setGrey, "v@:B"); class_replaceMethod(meta, SEL_("rb_cl_reloadAll"), (IMP)rbc_reloadAll, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_cellUpdate"), (IMP)rbc_cellUpdate, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_tintLog:"), (IMP)rbc_tintLog, "@@:B"); class_replaceMethod(meta, SEL_("rb_cl_btnClasses"), (IMP)rbc_btnClasses, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_expandClick:"), (IMP)rbc_expandClick, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_roleStat"), (IMP)rbc_roleStat, "@@:");
 #else

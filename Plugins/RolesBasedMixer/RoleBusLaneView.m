@@ -352,14 +352,22 @@ static void rbl2_arrangeRole(NSString *roleName) {
     } @catch (id e) { rb_log(@"lane arrangeRole exception %@", e); }
 }
 
-// turn the role's Audio Lane on (per role first, then toggleAllAudioLanes as fallback). Used by Show and when lane state is restored.
+static void rbm_ensureAudioLanes(void);
+static BOOL rbl2_roleArranged(NSString *roleName) {
+    @try {
+        id root = rbm_root(); NSString *u = roleName ? rbm_resolve(root, roleName) : nil; id mgr = rbl2_laneMgr(); if (!u || !mgr) return NO;
+        id lane = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("findLaneByID:"), u);
+        return lane ? ((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("arrangedStateForOrganizedLane:"), lane) : NO;
+    } @catch (id e) { return NO; }
+}
+// turn the role's Audio Lane on (per role first, then rbm_ensureAudioLanes as fallback). Used by Show and when lane state is restored.
 static void rbl2_ensureLane(NSString *roleName, NSString *lc) {
-    NSView *tv0 = rbl2_tv(); if (!tv0 || (rbl2_organized() && rbl2_laneLayer(tv0.layer, lc))) return;
+    NSView *tv0 = rbl2_tv(); if (!tv0 || ((rbl2_organized() || rbl2_roleArranged(roleName)) && rbl2_laneLayer(tv0.layer, lc))) return;
     rbl2_arrangeRole(roleName);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{      // fallback: all audio lanes
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{      // fallback: ensure audio lanes on (never toggle them off)
         NSView *tv1 = rbl2_tv(); NSSet *w = rbl2_shownSet(NO);
-        if (tv1 && [w containsObject:lc] && !rbl2_organized()) {
-            @try { ((void(*)(id,SEL,id))objc_msgSend)(activeTimeline(), SEL_("toggleAllAudioLanes:"), nil); gLLaneNote = [NSString stringWithFormat:@"%@: per-role arrange not enough, toggleAllAudioLanes", roleName]; } @catch (id e) {}
+        if (tv1 && [w containsObject:lc] && !rbl2_roleArranged(roleName) && !rbl2_laneLayer(tv1.layer, lc)) {
+            @try { rbm_ensureAudioLanes(); gLLaneNote = [NSString stringWithFormat:@"%@: per-role arrange not enough, ensureAudioLanes", roleName]; } @catch (id e) {}
         } });
 }
 
@@ -499,7 +507,7 @@ static NSView *tvForCheck(void) { return rbl2_tv(); }
     for (NSString *lc in want) {
         NSString *roleName = nil; for (NSDictionary *r in rbm_roleList(root)) if ([rbl2_lc(r[@"name"]) isEqualToString:lc]) roleName = r[@"name"];
         if (!roleName) { RBLaneView *v = _views[lc]; v.hidden = YES; continue; }       // role left the project: keep intent
-        id lane = organized ? rbl2_laneLayer(vl, lc) : nil;      // with Audio Lanes off the layer named like the role is just a connected-clip lane: no band there
+        id lane = (organized || rbl2_roleArranged(roleName)) ? rbl2_laneLayer(vl, lc) : nil;      // organizedMode can be NO while individual role lanes are arranged
         if (!lane) {                                                                   // no lane layer: Audio Lanes off / recycled / no clips
             if ([gLApplied containsObject:lc]) { [gLApplied removeObject:lc]; needReload = YES; }
             ((RBLaneView *)_views[lc]).hidden = YES; continue;

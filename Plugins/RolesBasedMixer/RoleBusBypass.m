@@ -34,13 +34,13 @@ static NSString *rbby_off(id root, NSString *uid, NSString *by, NSMutableDiction
 }
 static NSString *rbby_on(id root, NSString *uid, NSMutableDictionary *mem, NSString *name) {
     NSMutableArray *old = [mem[uid][@"fx"] isKindOfClass:[NSArray class]] ? [mem[uid][@"fx"] mutableCopy] : [NSMutableArray array];
-    NSMutableArray *w = [NSMutableArray array]; BOOL any = NO;      // match by effect ID in order; an effect not remembered comes on
+    NSMutableArray *w = [NSMutableArray array];      // match by effect ID in order; an effect not remembered comes on, remembered-off stays off
     for (NSDictionary *d in rbm_effects(rbm_stack(root, uid, NO, NULL))) {
         NSUInteger hit = NSNotFound; for (NSUInteger j = 0; j < old.count; j++) if ([old[j][@"id"] isEqual:d[@"effectID"]]) { hit = j; break; }
         BOOL on = YES; if (hit != NSNotFound) { on = [old[hit][@"on"] boolValue]; [old removeObjectAtIndex:hit]; }
-        any |= on; [w addObject:@(on)];
+        [w addObject:@(on)];
     }
-    return rbby_set(uid, ^BOOL(NSUInteger i, NSDictionary *d) { return !any || (i < w.count && [w[i] boolValue]); }, name);
+    return rbby_set(uid, ^BOOL(NSUInteger i, NSDictionary *d) { return i < w.count && [w[i] boolValue]; }, name);
 }
 static NSString *rbby_click(NSString *uid, BOOL group) {
     id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || !uid) return @"ERR no project";

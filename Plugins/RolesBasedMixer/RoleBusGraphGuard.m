@@ -13,12 +13,17 @@ static BOOL gg_fix(id table, const char *why) { if (!table) return NO; NSArray *
     NSArray *now = msg0(table, "orderedVerticalIndexTableKeys"); if (gGGResort <= 60) rb_log(@"graph: stale row order re-sorted (%s) sorted now=%d\n   was %@\n   now %@", why, gg_sorted(now), was, gg_list(now)); return YES; }
 static void gg_fixAll(id op, const char *why) { id db = msg0(op, "database"); for (id ci in [msg0(db, "containerInfoRecords") copy]) for (NSString *s in @[@"verticalIndexTableBelowSpine", @"verticalIndexTableAboveSpine"]) if ([ci respondsToSelector:NSSelectorFromString(s)]) gg_fix(msg0(ci, s.UTF8String), why); }
 static _Thread_local int tGGVerified;      // 2026-12-06: set while a pass runs whose tables gg_fixAll just verified; per-node checks are then redundant
-static void gg_all(id self, SEL c, id nodes) { @try { gg_fixAll(self, "dependency pass"); } @catch (id e) {} tGGVerified++; @try { gGGOrigAll(self, c, nodes); } @finally { tGGVerified--; } }
+static void gg_all(id self, SEL c, id nodes) {
+    BOOL verified = NO;
+    @try { gg_fixAll(self, "dependency pass"); verified = YES; } @catch (id e) { rb_log(@"graph: gg_fixAll exception %@", e); }
+    if (verified) tGGVerified++;
+    @try { gGGOrigAll(self, c, nodes); } @finally { if (verified) tGGVerified--; }
+}
 static BOOL gg_found(id table, id node) { id key = ((id(*)(id,SEL,id))objc_msgSend)(table, SEL_("verticalIndexTableKeyForLayoutGraphNode:"), node); if (!key) return NO; NSArray *keys = msg0(table, "orderedVerticalIndexTableKeys");
     NSUInteger i = [keys indexOfObject:key inSortedRange:NSMakeRange(0, keys.count) options:0 usingComparator:^NSComparisonResult(id a, id b) { return gg_cmp(a, b); }]; return i != NSNotFound && i < [msg0(table, "orderedRows") count]; }
 static void gg_node(id self, SEL c, id node) {
     if (tGGVerified) { gGGOrigNode(self, c, node); return; }
-    BOOL ok = YES; @try { id table = msg0(msg0(node, "representedObject"), "verticalIndexTable"); if (table && !gg_found(table, node)) { gg_fix(table, "node not found"); ok = gg_found(table, node); } } @catch (id e) {}
+    BOOL ok = YES; @try { id table = msg0(msg0(node, "representedObject"), "verticalIndexTable"); if (table && !gg_found(table, node)) { gg_fix(table, "node not found"); ok = gg_found(table, node); } } @catch (id e) { ok = NO; rb_log(@"graph: gg_node guard exception %@", e); }
     if (!ok) { if (gGGSkip++ < 20) rb_log(@"graph: node %@ has no row in its table, dependencies skipped (FCP would abort here)", str(msg0(msg0(node, "representedObject"), "displayName"))); return; }
     gGGOrigNode(self, c, node); }
 static void gg_install(void) { static BOOL done; if (done) return; Class q = objc_getClass("TLKReloadLayoutGraphOperation"); Method a = q ? class_getInstanceMethod(q, SEL_("_reloadDependenciesForLayoutGraphNodes:")) : NULL, n = q ? class_getInstanceMethod(q, SEL_("reloadDependenciesForNode:")) : NULL; if (!a || !n) return; done = YES;

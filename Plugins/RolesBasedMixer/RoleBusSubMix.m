@@ -225,7 +225,9 @@ static NSString *gRMPend; static int gRMTries;
 static void rbrm_reconcile(void) {
     if (!gEnabled || gEnforcing || gOwnEdit) return; id root = rbm_root(); if (!root) return;
     NSArray *all = findBusClips(root); BOOL base = NO; for (NSDictionary *c in all) if (!isSubMixClip(c[@"clip"])) base = YES; if (!base) { gRMPend = nil; return; }
-    NSSet *used = rbrm_usedMains(root); if (!used.count) return;      // nothing recognised (e.g. no library yet): never remove everything
+    id lib = msg0(activeSequence(), "library");
+    if (!lib || ![msg0(lib, "mainRoles") count]) return;      // uninitialized library: never remove everything
+    NSSet *used = rbrm_usedMains(root);
     NSMutableSet *have = [NSMutableSet set]; NSMutableArray *gone = [NSMutableArray array];
     for (NSDictionary *c in all) { id clip = c[@"clip"]; if (isSubMixClip(clip) || isMasterClip(clip)) continue; NSString *k = mainUUIDOfClip(clip); if (!k) continue; [have addObject:k]; if (![used containsObject:k]) [gone addObject:c]; }
     NSMutableSet *add = [used mutableCopy]; [add minusSet:have];
@@ -233,10 +235,13 @@ static void rbrm_reconcile(void) {
     NSString *sig = [NSString stringWithFormat:@"%@|%@|%@", seqKeyOf(root), [[add.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","], @(gone.count)];
     if (![sig isEqual:gRMPend]) { gRMPend = sig; gRMTries = 0; return; }      // first sight: wait one more poll second (FCP may be in the middle of an edit)
     if (++gRMTries > 3) return;
-    gSelFreeze++; rbsel_keep(^NSString *{ rb_quiet(^{
-        if (gone.count) rb_log(@"rolemix reconcile: role without clips, hiding %@ -> %@", [gone valueForKeyPath:@"clip.displayName"], hideClips(gone));
-        if (add.count) rb_log(@"rolemix reconcile: roles with new clips %@ -> %@", add.allObjects, doShow()); });
-        return @""; }); gSelFreeze--;
+    gSelFreeze++;
+    @try {
+        rbsel_keep(^NSString *{ rb_quiet(^{
+            if (gone.count) rb_log(@"rolemix reconcile: role without clips, hiding %@ -> %@", [gone valueForKeyPath:@"clip.displayName"], hideClips(gone));
+            if (add.count) rb_log(@"rolemix reconcile: roles with new clips %@ -> %@", add.allObjects, doShow()); });
+            return @""; });
+    } @finally { gSelFreeze--; }
     gRMPend = nil;
 }
 

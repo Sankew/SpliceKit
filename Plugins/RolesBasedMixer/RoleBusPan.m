@@ -27,9 +27,16 @@ static NSString *rbn_add(id s, SEL c, NSString *role, int kind, NSString *str1, 
 // v158: keyframed pan. Same rules as level keys: key add = options 1; the first key on a constant pan keeps the old value only through the key itself.
 static NSArray *rbn_panKeys(id st) {
     id ch = rbn_panCh(st); NSMutableArray *out = [NSMutableArray array]; if (!ch) return out;
+    long total = [ch respondsToSelector:SEL_("keyframeCount")] ? ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount")) : 0;
+    long limit = total > 0 ? total + 16 : 500;
     CMTime t = kCMTimeZero; double v = 0;
-    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v); int n = 0;
-    while (ok && n++ < 500) { [out addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"pan": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }]; CMTime a = t; ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), a, &t, &v); }
+    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v); long n = 0;
+    while (ok && n++ < limit) {
+        [out addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"pan": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }];
+        CMTime a = t;
+        ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), a, &t, &v);
+        if (ok && CMTimeCompare(t, a) <= 0) break;
+    }
     return out;
 }
 @implementation RBBusModel (RBPanKeys)
@@ -46,7 +53,8 @@ static NSArray *rbn_panKeys(id st) {
 + (NSString *)clearPanKeysForRole:(NSString *)role {      // removes every pan key; the pan keeps the value it had at time 0 as a constant
     return RBM_ON_MAIN(rbm_mutate(role, @"Clear Pan Keyframes", @"pan", ^NSString *(id st) {
         id ch = rbn_panCh(st); if (!ch) return nil;
-        double keep = 0; NSArray *ks = rbn_panKeys(st); if (ks.count) keep = [ks[0][@"pan"] doubleValue];
+        double keep = rbn_panAtT(st, 0);
+        NSArray *ks = rbn_panKeys(st);
         for (NSDictionary *k in ks) { CMTime ex; [k[@"t"] getValue:&ex size:sizeof(CMTime)]; ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex); }
         ((void(*)(id,SEL,double))objc_msgSend)(ch, SEL_("setInitialCurveDoubleValue:"), keep);
         return rbn_panKeyCount(st) > 0 ? @"could not remove all pan keys" : nil; }));

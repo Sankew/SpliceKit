@@ -38,8 +38,8 @@ static BOOL menuValidate(id self, SEL _cmd, NSMenuItem *item) {
     item.title = rbui_mixTitle(NO);      // 2026-11-30: "Hide Subrole Mixes" in the subrole view, like the Roles-index button
     return root != nil;
 }
-// ---- Role Bus Enabled (v268): OFF = mixes leave the timeline (like Hide, undo registration off), playback and export dry at once; ON = they come back ----
-static NSString *const kShownWhenOff = @"RBShownWhenOff";        // NSUserDefaults array of project keys whose mixes were shown when the switch went off
+// ---- Role Bus Enabled: OFF = bus processing and edit guards bypassed, mixer closed, shown mix clips left in place; ON = processing and guards resume ----
+static NSString *const kShownWhenOff = @"RBShownWhenOff";        // legacy NSUserDefaults array of project keys flagged by older builds
 static void rb_quiet(void (^blk)(void)) {
     id seq = activeSequence(); id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
     BOOL dis = [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
@@ -51,19 +51,17 @@ static void rb_flagShown(NSString *key, BOOL on) {
     [[NSUserDefaults standardUserDefaults] setObject:a forKey:kShownWhenOff];
 }
 static BOOL rb_flagged(NSString *key) { return key && [[[NSUserDefaults standardUserDefaults] arrayForKey:kShownWhenOff] containsObject:key]; }
-static void rb_hideIfShown(id root) {      // OFF: remember + hide the open project's mixes (gEnabled may already be NO)
-    if (!root || !findBusClips(root).count) return;
-    rb_flagShown(seqKeyOf(root), YES); BOOL e = gEnabled; gEnabled = YES; @try { if (rbsw_on()) rbfm_onHide(root); else if (rbfm_masterOnly()) rbfm_put(@{}); } @catch (id x) {}      // Single Window focuses Master Mix on Show
-    rb_quiet(^{ NSString *r = doHide(); rb_log(@"off: hide mixes -> %@", r); }); gEnabled = e;
-}
-static NSString *gSweepKey;
-static void rb_sweepWhileOff(void) {          // poll: a project opened while OFF gets its mixes taken out too
-    id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || [k isEqual:gSweepKey]) return; gSweepKey = k; rb_hideIfShown(root);
-}
-static void rb_restoreIfFlagged(id root) {    // ON: give the mixes back to a project that had them when the switch went off
+static void rb_restoreIfFlagged(id root) {    // ON: restore mixes for projects flagged by an older build while switched off
     NSString *k = root ? seqKeyOf(root) : nil; if (!k || !rb_flagged(k)) return;
     if (findBusClips(root).count) { rb_flagShown(k, NO); return; }
-    if (rbsw_on()) rbfm_beforeShow(); rb_quiet(^{ NSString *r = doShow(); rb_log(@"on: show mixes -> %@", r); }); if (rbsw_on()) @try { rbfm_onShow(root); } @catch (id x) {} rb_flagShown(k, NO);
+    if (rbsw_on()) rbfm_beforeShow();
+    __block NSString *res = nil;
+    rb_quiet(^{ res = doShow(); rb_log(@"on: show mixes -> %@", res); });
+    BOOL restored = [res hasPrefix:@"shown"] || findBusClips(root).count > 0;
+    if (restored) {
+        if (rbsw_on()) @try { rbfm_onShow(root); } @catch (id x) {}
+        rb_flagShown(k, NO);
+    }
 }
 static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s while playing; stopped: nudge the playhead so the next play builds a fresh root stream
     @try { if (rbm_root() && !rbm_rebuild()) rb_log(@"rebuild: stopped, next play builds a fresh stream"); } @catch (id e) {}
@@ -72,13 +70,16 @@ static void menuEnable(id self, SEL _cmd, id sender) {
     if (gRBNBusy) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
     BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
     rb_log(@"menu: Role Bus Enabled=%d", v);
-    if (!v) { rbx_linkClose(@"Role Bus off"); rb_hideIfShown(rbm_root()); gEnabled = NO; gSweepKey = rbm_root() ? seqKeyOf(rbm_root()) : nil; }
+    if (!v) { rbx_linkClose(@"Role Bus off"); gEnabled = NO; }
     else gEnabled = YES;
     gBuildCount = 0; rbl2_enabledChanged(v); rbx_enabledChanged(v);
     if (v) { rb_restoreIfFlagged(rbm_root()); }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rb_forceRebuild(); });
 }
-static void menuMixer(id self, SEL _cmd, id sender) { [[RBMixerCtl shared] setMixerOn:![[RBMixerCtl shared] mixerOn] && ![[RBMixerCtl shared] wanted]]; }
+static void menuMixer(id self, SEL _cmd, id sender) {
+    if (!gEnabled) return;
+    [[RBMixerCtl shared] setMixerOn:![[RBMixerCtl shared] mixerOn] && ![[RBMixerCtl shared] wanted]];
+}
 static void rb_buildMenu(NSMenu *host) {
     static id target; static Class tc;
     if (!tc) { NSString *cn = rb_uniq(@"RBMenuTarget");
@@ -93,8 +94,9 @@ static void rb_buildMenu(NSMenu *host) {
     NSMenuItem *i1b = [[NSMenuItem alloc] initWithTitle:@"Hide Clips" action:SEL_("rbClips:") keyEquivalent:@""]; i1b.target = target; [sub addItem:i1b];
     NSMenuItem *i2 = [[NSMenuItem alloc] initWithTitle:@"Show Role Mixer" action:SEL_("rbxToggle:") keyEquivalent:@"8"]; i2.keyEquivalentModifierMask = NSEventModifierFlagCommand; i2.target = target; [sub addItem:i2];
     // 2026-12-13 (Brian): "Master Strip on Right" removed from the Splices menu; the mixer header's View menu still has Master left/right.
-    static id sRBCmd8;      /* 2026-11-22 (Brian): Command-8 opens/closes the Role Mixer pane. Caught before FCP's own Command-8 (Audio Enhancements), which it replaces. */
+    static id sRBCmd8;      /* 2026-11-22 (Brian): Command-8 opens/closes the Role Mixer pane when enabled. Caught before FCP's own Command-8 (Audio Enhancements). */
     if (!sRBCmd8) sRBCmd8 = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *ev) {
+        if (!gEnabled) return ev;
         @try { NSEventModifierFlags m = ev.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
             if (m == NSEventModifierFlagCommand && !ev.isARepeat && [ev.charactersIgnoringModifiers isEqualToString:@"8"]) { rb_log(@"menu: Command-8 -> Role Mixer"); dispatch_async(dispatch_get_main_queue(), ^{ menuMixer(nil, NULL, nil); }); return nil; } } @catch (id e) {}
         return ev; }];
@@ -185,4 +187,9 @@ static void installMenu(void) {
 }
 
 static NSString *gRestoreKey;
-static void rb_restoreOnOpen(void) { id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || [k isEqual:gRestoreKey]) return; gRestoreKey = k; rb_restoreIfFlagged(root); }
+static void rb_restoreOnOpen(void) {
+    id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil;
+    if (!k || [k isEqual:gRestoreKey]) return;
+    rb_restoreIfFlagged(root);
+    if (!rb_flagged(k)) gRestoreKey = k;
+}

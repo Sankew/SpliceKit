@@ -13,12 +13,17 @@ static BOOL gFocusReload;
 static NSString *rbfm_setReload(id s, SEL c, BOOL on) { gFocusReload = on; return @"ok"; }
 static void rbfm_apply(NSString *uid) {      // "" clears the focus; otherwise like FCP: focused lane 2, every other lane 1
     id mgr = rbl2_laneMgr(), f = rbo_audioFolder(); if (!mgr || !f) return;
-    @try { ((void(*)(id,SEL))objc_msgSend)(mgr, SEL_("beginTransaction"));
-        for (id L in rbo_childLanes(f)) { NSString *lid = rbo_laneID(L); id kids = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), L); BOOL topHit = uid.length && [lid isEqual:uid], kidHit = NO;
-            for (id k in ([kids isKindOfClass:[NSArray class]] ? kids : @[])) if (uid.length && [rbo_laneID(k) isEqual:uid]) kidHit = YES;
-            for (id k in ([kids isKindOfClass:[NSArray class]] ? kids : @[])) { BOOL me = uid.length && [rbo_laneID(k) isEqual:uid]; ((void(*)(id,SEL,int,id))objc_msgSend)(mgr, SEL_("setFocusedState:forOrganizedLane:"), !uid.length ? 0 : ((topHit || me) ? 2 : 1), k); }
-            ((void(*)(id,SEL,int,id))objc_msgSend)(mgr, SEL_("setFocusedState:forOrganizedLane:"), !uid.length ? 0 : ((topHit || kidHit) ? 2 : 1), L); }
-        ((void(*)(id,SEL))objc_msgSend)(mgr, SEL_("endTransaction")); } @catch (id e) { rb_log(@"focus apply exception %@", e); }
+    @try {
+        ((void(*)(id,SEL))objc_msgSend)(mgr, SEL_("beginTransaction"));
+        @try {
+            for (id L in rbo_childLanes(f)) { NSString *lid = rbo_laneID(L); id kids = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), L); BOOL topHit = uid.length && [lid isEqual:uid], kidHit = NO;
+                for (id k in ([kids isKindOfClass:[NSArray class]] ? kids : @[])) if (uid.length && [rbo_laneID(k) isEqual:uid]) kidHit = YES;
+                for (id k in ([kids isKindOfClass:[NSArray class]] ? kids : @[])) { BOOL me = uid.length && [rbo_laneID(k) isEqual:uid]; ((void(*)(id,SEL,int,id))objc_msgSend)(mgr, SEL_("setFocusedState:forOrganizedLane:"), !uid.length ? 0 : ((topHit || me) ? 2 : 1), k); }
+                ((void(*)(id,SEL,int,id))objc_msgSend)(mgr, SEL_("setFocusedState:forOrganizedLane:"), !uid.length ? 0 : ((topHit || kidHit) ? 2 : 1), L); }
+        } @finally {
+            ((void(*)(id,SEL))objc_msgSend)(mgr, SEL_("endTransaction"));
+        }
+    } @catch (id e) { rb_log(@"focus apply exception %@", e); }
     if (gFocusReload) { NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); }      // v340: the explicit reload is off by default (FCP relayouts itself; a reload rebuilds every layer and drops the selection highlight for a moment)
 }
 static NSString *rbfm_masterLaneUID(void) { id f = rbo_audioFolder(); for (id L in rbo_childLanes(f)) if ([rbfm_laneName(L) isEqual:@"Master Mix"]) return rbo_laneID(L); return nil; }
@@ -76,12 +81,25 @@ static void rbfm_onHide(id root) {
     rb_log(@"focus: hide put back the focus from before Show (%d lane(s) set)", c);
 }
 // selection: exactly what it was before, also after a delete reset it (the visible selection must not flash or change)
+static NSUInteger gSelKeepGen;
 static NSString *rbsel_keep(NSString *(^op)(void)) {
     id tl = activeTimeline(); NSArray *saved = [[msg0(tl, "selectedItems") copy] isKindOfClass:[NSArray class]] ? [msg0(tl, "selectedItems") copy] : @[];
+    NSUInteger myGen = ++gSelKeepGen;
     NSString *r = op();
-    void (^restore)(void) = ^{ @try { NSMutableArray *keep = [NSMutableArray array]; for (id x in saved) if (msg0(x, "sequence") && !(isBusClip(x) && !msg0(x, "container"))) [keep addObject:x];
-        id cur = msg0(tl, "selectedItems"); BOOL same = [cur isKindOfClass:[NSArray class]] && [cur count] == keep.count; if (same) for (id x in keep) if (![cur containsObject:x]) same = NO;
-        if (!same) { BOOL w = gOwnEdit; gOwnEdit = YES; ((void(*)(id,SEL,id))objc_msgSend)(tl, SEL_("setSelectedItems:"), keep); gOwnEdit = w; } } @catch (id e) {} };
+    void (^restore)(void) = ^{
+        if (myGen != gSelKeepGen) return;
+        @try {
+            NSMutableArray *keep = [NSMutableArray array];
+            for (id x in saved) if (msg0(x, "sequence") && !(isBusClip(x) && !msg0(x, "container"))) [keep addObject:x];
+            id cur = msg0(tl, "selectedItems"); BOOL same = [cur isKindOfClass:[NSArray class]] && [cur count] == keep.count;
+            if (same) for (id x in keep) if (![cur containsObject:x]) same = NO;
+            if (!same) {
+                BOOL w = gOwnEdit; gOwnEdit = YES; gSelAllow++;
+                @try { ((void(*)(id,SEL,id))objc_msgSend)(tl, SEL_("setSelectedItems:"), keep); }
+                @finally { gSelAllow--; gOwnEdit = w; }
+            }
+        } @catch (id e) {}
+    };
     restore();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), restore);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), restore);
@@ -161,27 +179,42 @@ static BOOL rbod_subsTooLow(id root) { @try { for (NSDictionary *d in findBusCli
 static void rbod_txIf(BOOL wrap, NSString *why, void (^body)(void)) { if (wrap) rbod_tx(why, body); else body(); }
 static NSString *rbod_pOn(id s, SEL c, BOOL on) { gODOn = on ? 1 : 0; return on ? @"one redraw on" : @"one redraw off"; }
 static NSString *doShowUser(void) {
-    gSelFreeze++; if (!gRBFNoFocus) rbfm_beforeShow();      /* Option-Show reads it before it expands the lanes */
-    NSString *r = rbsel_keep(^NSString *{
-        __block NSString *r = nil; __block BOOL swPre = NO;
-        rbod_tx(@"show", ^{
-            if (!gRBFNoFocus) { rbln_remember(); rbui_prepareShow(NO); rbui_collapseSubroles(@"Show Role Mixes"); }
-            swPre = !gRBFNoFocus && rbsw_on() && rbsw_preMinimize(); rbm_ensureAudioLanes(); r = doShow();
-            if (swPre && ![r hasPrefix:@"shown"]) rbsw_preMinimizeUndo(); else gSWPreSaved = nil;
-            if (!gRBFNoFocus) rbui_collapseSubroles(@"after the Show edit");      /* the new Master Mix lane can come back expanded */
-            gRBGen++;      /* 2026-11-29: drop the 0.5 s "are the mixes on" caches (primed with NO by the collapse right before), else Hide Clips left the storyline audio strip */
-            /* v522: v521 focus inside the edit made FCP redraw mid-Show (jump back); focus right after the edit (v520) */
-            id root = rbm_root(); if ([r hasPrefix:@"shown"]) { @try { rbfm_onShow(root); } @catch (id e) {} }
-            if (gODTx && gODUseFull && swPre && [r hasPrefix:@"shown"]) gODFull = YES;
-        });
-        if (swPre && [r hasPrefix:@"shown"] && (!rbod_on() || gODFull)) { gODFull = NO; double t0 = CACurrentMediaTime(); BOOL did = rbui_applyFilter(@"single: show"); rb_log(@"single: timeline reloaded at the end of Show (%d) %.0f ms", did, (CACurrentMediaTime() - t0) * 1000); }      /* 2026-12-07: clips inside connected storylines only take the minimized look on a FULL reload; the filter's first look did it 0.6 s later (Music full, then collapsed) */
-        gODFull = NO;
-        if ([r hasPrefix:@"shown"] && !rbsw_on() && !rbui_showClipsOnShow()) { gUIForceHC = YES; rbui_setHideClips(YES); gUIForceHC = NO; }      /* v554: menu "Show Clips with Role Mixes" off */
-        return r ?: @"show failed (see /tmp/rb.log)"; });
-    gSelFreeze--; return r; }
+    gSelFreeze++;
+    @try {
+        if (!gRBFNoFocus) rbfm_beforeShow();      /* Option-Show reads it before it expands the lanes */
+        return rbsel_keep(^NSString *{
+            __block NSString *r = nil; __block BOOL swPre = NO;
+            rbod_tx(@"show", ^{
+                if (!gRBFNoFocus) { rbln_remember(); rbui_prepareShow(NO); rbui_collapseSubroles(@"Show Role Mixes"); }
+                swPre = !gRBFNoFocus && rbsw_on() && rbsw_preMinimize(); rbm_ensureAudioLanes(); r = doShow();
+                if (swPre && ![r hasPrefix:@"shown"]) rbsw_preMinimizeUndo(); else gSWPreSaved = nil;
+                if (!gRBFNoFocus) rbui_collapseSubroles(@"after the Show edit");      /* the new Master Mix lane can come back expanded */
+                gRBGen++;      /* 2026-11-29: drop the 0.5 s "are the mixes on" caches (primed with NO by the collapse right before), else Hide Clips left the storyline audio strip */
+                /* v522: v521 focus inside the edit made FCP redraw mid-Show (jump back); focus right after the edit (v520) */
+                id root = rbm_root(); if ([r hasPrefix:@"shown"]) { @try { rbfm_onShow(root); } @catch (id e) {} }
+                if (gODTx && gODUseFull && swPre && [r hasPrefix:@"shown"]) gODFull = YES;
+            });
+            if (swPre && [r hasPrefix:@"shown"] && (!rbod_on() || gODFull)) { gODFull = NO; double t0 = CACurrentMediaTime(); BOOL did = rbui_applyFilter(@"single: show"); rb_log(@"single: timeline reloaded at the end of Show (%d) %.0f ms", did, (CACurrentMediaTime() - t0) * 1000); }      /* 2026-12-07: clips inside connected storylines only take the minimized look on a FULL reload; the filter's first look did it 0.6 s later (Music full, then collapsed) */
+            gODFull = NO;
+            if ([r hasPrefix:@"shown"] && !rbsw_on() && !rbui_showClipsOnShow()) { gUIForceHC = YES; rbui_setHideClips(YES); gUIForceHC = NO; }      /* v554: menu "Show Clips with Role Mixes" off */
+            return r ?: @"show failed (see /tmp/rb.log)"; });
+    } @finally { gSelFreeze--; }
+}
 // v509: the v503-v507 "focus first" Show was reverted (Brian's eye test 2026-11-21: clips not minimized, sub mixes shown while collapsed, role mix under its sub mixes when expanded)
-static NSString *doHideUser(void) { rbx_beforeHide(); gSelFreeze++; NSString *r = rbsel_keep(^NSString *{ if (rbod_on() && !gEnforcing) rbui_resetOnHide();      /* clips hidden by Hide Clips come back in a redraw of their own, before the transaction */
-        __block NSString *hr = nil; rbod_tx(@"hide", ^{ id root = rbm_root(); @try { rbfm_onHide(root); } @catch (id e) {} hr = doHide(); rbln_restore(); }); return hr ?: @"hide failed (see /tmp/rb.log)"; }); gSelFreeze--; return r; }      // v641: hiding the mixes closes the bus effect windows; the mixer stays open, dimmed
+static NSString *doHideUser(void) {
+    rbx_beforeHide(); gSelFreeze++;
+    @try {
+        return rbsel_keep(^NSString *{
+            if (rbod_on() && !gEnforcing) rbui_resetOnHide();      /* clips hidden by Hide Clips come back in a redraw of their own, before the transaction */
+            __block NSString *hr = nil;
+            rbod_tx(@"hide", ^{
+                hr = doHide();
+                id root = rbm_root();
+                if (!findBusClips(root).count) { @try { rbfm_onHide(root); } @catch (id e) {} rbln_restore(); }
+            });
+            return hr ?: @"hide failed (see /tmp/rb.log)"; });
+    } @finally { gSelFreeze--; }
+}      // v641: hiding the mixes closes the bus effect windows; the mixer stays open, dimmed
 static NSString *doToggleUser(void) { id root = msg0(activeSequence(), "primaryObject"); return findBusClips(root).count ? doHideUser() : doShowUser(); }
 
 static NSString *rbfm_state(id s, SEL c) { return RBM_ON_MAIN(({ id root = rbm_root(); NSDictionary *d = rbfm_read(root); id mgr = rbl2_laneMgr(); NSMutableString *o = [NSMutableString stringWithFormat:@"current=%@ master=%@ store=%@\n", rbfm_current(), rbfm_masterLaneUID(), d];
@@ -197,6 +230,7 @@ static void rbsf_set(id self, SEL c, id items) {
     if (gSelLog) { NSArray *st = [NSThread callStackSymbols]; NSMutableString *f = [NSMutableString string]; for (NSUInteger i = 1; i < MIN(st.count, 9); i++) { NSString *l = st[i]; NSRange r = [l rangeOfString:@"0x"]; [f appendFormat:@" | %@", r.location != NSNotFound && l.length > r.location + 19 ? [l substringFromIndex:r.location + 19] : l]; }
         rb_log(@"selLog: setSelectedItems [%@] change=%d freeze=%d allow=%d%@", rbsf_names(items), change, gSelFreeze, gSelAllow, f); }
     if (gSelFreeze > 0 && gSelAllow == 0 && change) { gSelBlocked++; return; }
+    if (gSelFreeze == 0 && gSelAllow == 0 && !gOwnEdit && change) gSelKeepGen++;
     gSelOrig2(self, c, items);
 }
 static void rbsf_install(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("setSelectedItems:")) : NULL; if (!m || gSelOrig2) return; gSelOrig2 = (void(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbsf_set); }
@@ -244,18 +278,21 @@ static void rbln_tx(void (^body)(void)) {
 }
 static NSString *doSwitchMixViewUser(id root) {
     BOOL toSubs = !rbui_inSubsView(root); gSelFreeze++;
-    NSString *r = rbsel_keep(^NSString *{
-        BOOL hc = rbui_hideClipsRaw();      /* 2026-11-30 (Brian): Show/Hide Clips stays as it is across the switch; "Show Clips with Role Mixes" only counts when the mixes are turned on */
-        gUIHold++; @try { rbui_prepareShow(toSubs); if (hc && !rbui_hideClipsRaw()) { gUIForceHC = YES; rbui_setHideClips(YES); gUIForceHC = NO; } } @finally { gUIHold--; }      // view state first, drawn together with the lanes below
-        rbod_txIf(toSubs && rbod_subsTooLow(root), toSubs ? @"switch to subrole mixes" : @"switch to role mixes", ^{      /* 2026-12-13: lanes + lane repair in ONE redraw */
-            rbln_tx(^{ if (toSubs) rbui_expandDialogue(); else rbui_collapseSubroles(@"switch to role mixes"); });      // the focus is left alone (2026-11-29)
-            if (toSubs) @try { rbl_repair(root); } @catch (id e) {} });      // a collapsed Show leaves the subrole mixes a lane too low for the expanded layout
-        rbui_applyFilter(toSubs ? @"switch to subrole mixes" : @"switch to role mixes");
-        return toSubs ? @"switched to the subrole mixes view" : @"switched to the role mixes view"; });
-    gSelFreeze--; rb_log(@"option-click: %@", r); return r; }
+    NSString *r = nil;
+    @try {
+        r = rbsel_keep(^NSString *{
+            BOOL hc = rbui_hideClipsRaw();      /* 2026-11-30 (Brian): Show/Hide Clips stays as it is across the switch; "Show Clips with Role Mixes" only counts when the mixes are turned on */
+            gUIHold++; @try { rbui_prepareShow(toSubs); if (hc && !rbui_hideClipsRaw()) { gUIForceHC = YES; rbui_setHideClips(YES); gUIForceHC = NO; } } @finally { gUIHold--; }      // view state first, drawn together with the lanes below
+            rbod_txIf(toSubs && rbod_subsTooLow(root), toSubs ? @"switch to subrole mixes" : @"switch to role mixes", ^{      /* 2026-12-13: lanes + lane repair in ONE redraw */
+                rbln_tx(^{ if (toSubs) rbui_expandDialogue(); else rbui_collapseSubroles(@"switch to role mixes"); });      // the focus is left alone (2026-11-29)
+                if (toSubs) @try { rbl_repair(root); } @catch (id e) {} });      // a collapsed Show leaves the subrole mixes a lane too low for the expanded layout
+            rbui_applyFilter(toSubs ? @"switch to subrole mixes" : @"switch to role mixes");
+            return toSubs ? @"switched to the subrole mixes view" : @"switched to the role mixes view"; });
+    } @finally { gSelFreeze--; }
+    rb_log(@"option-click: %@", r); return r; }
 static NSString *doShowSubsOnlyUser(void) {
     id root = msg0(activeSequence(), "primaryObject"); if (!root) return @"no project"; if (rbsw_on()) return findBusClips(root).count ? rbsw_optSwitch(root) : rbsw_optShow(root); if (findBusClips(root).count) return doSwitchMixViewUser(root);      // 2026-11-22 (Brian): already shown -> Option-click SWITCHES between the subrole-mixes and role-mixes views; only a plain click hides
-    rbfm_beforeShow(); rbln_remember(); rbui_prepareShow(YES); rbui_expandDialogue(); gRBFNoFocus = YES; NSString *r = nil; @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; }
+    rbfm_beforeShow(); rbln_remember(); rbui_prepareShow(YES); rbln_tx(^{ rbui_expandDialogue(); }); gRBFNoFocus = YES; NSString *r = nil; @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; }
     rb_log(@"subs-only show -> %@", r); return r;
 }
 static NSString *rbui_pShowSubs(id s, SEL c, NSString *pid) { return RBM_ON_MAIN(([str(msg0(activeSequence(), "mediaIdentifier")) isEqual:pid] ? onMain(doShowSubsOnlyUser) : @"REFUSED: wrong project")); }      // v555 probe: the Option-click path of Show Role Mixes

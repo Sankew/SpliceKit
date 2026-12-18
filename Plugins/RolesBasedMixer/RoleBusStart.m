@@ -41,33 +41,96 @@ static void rbs_sync(NSString *key, id seq) {
     if (!rec) { (void)savedBusses(key, nil); @synchronized (gStartRec) { rec = gStartRec[key]; } }   // loads the file -> records its startTC
     if (!rec) { @synchronized (gStartRec) { gStartRec[key] = @(cur); } return; }                    // no file yet: the first save records the current start
     if (![rec isKindOfClass:[NSNumber class]]) {                                                    // legacy file (no startTC): its keys are absolute = valid for the current start
-        @synchronized (gStartRec) { gStartRec[key] = @(cur); }
-        rb_log(@"startTC: legacy store %@ adopted at start %.3f s (no shift)", key.lastPathComponent, cur);
-        dispatch_async(dispatch_get_main_queue(), ^{ NSMutableDictionary *e; @synchronized (gStore) { e = gStore[key]; }
-            if ([e isKindOfClass:[NSMutableDictionary class]] && e.count) { for (NSString *u in e) { NSMutableDictionary *x = e[u]; NSData *d = archive(x[@"stack"]); if (d) x[@"stackData"] = d; } writeStore(key, nil, e); } });
+        if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ rbs_sync(key, seq); }); return; }
+        if (gRBSBusy) return; gRBSBusy = YES;
+        @try {
+            NSMutableDictionary *e; @synchronized (gStore) { e = gStore[key]; }
+            if ([e isKindOfClass:[NSMutableDictionary class]] && e.count) {
+                NSMutableDictionary *prevData = [NSMutableDictionary dictionary];
+                BOOL allArchived = YES;
+                for (NSString *u in e.allKeys) {
+                    NSMutableDictionary *x = e[u]; if (!x[@"stack"]) continue;
+                    if (x[@"stackData"]) prevData[u] = x[@"stackData"];
+                    NSData *d = archive(x[@"stack"]);
+                    if (!d) { allArchived = NO; break; }
+                    x[@"stackData"] = d;
+                }
+                if (!allArchived) {
+                    for (NSString *u in prevData) e[u][@"stackData"] = prevData[u];
+                    rb_log(@"startTC: legacy store %@ archive failed, keeping legacy record", key.lastPathComponent);
+                    return;
+                }
+                @synchronized (gStartRec) { gStartRec[key] = @(cur); }
+                if (!writeStore(key, nil, e)) {
+                    for (NSString *u in prevData) e[u][@"stackData"] = prevData[u];
+                    @synchronized (gStartRec) { gStartRec[key] = rec; }
+                    rb_log(@"startTC: legacy store %@ write failed, rolled back startTC", key.lastPathComponent);
+                    return;
+                }
+            } else {
+                @synchronized (gStartRec) { gStartRec[key] = @(cur); }
+            }
+            rb_log(@"startTC: legacy store %@ adopted at start %.3f s (no shift)", key.lastPathComponent, cur);
+        } @catch (id ex) {
+            @synchronized (gStartRec) { gStartRec[key] = rec; }
+            rb_log(@"startTC legacy adopt exception %@", ex);
+        } @finally { gRBSBusy = NO; }
         return;
     }
     double delta = cur - rec.doubleValue; if (fabs(delta) < 1e-4) return;
     if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ rbs_sync(key, seq); }); return; }
     if (gRBSBusy) return; gRBSBusy = YES;
+    NSMutableArray *shiftedStacks = [NSMutableArray array];
+    NSMutableDictionary *prevData = [NSMutableDictionary dictionary];
+    NSMutableDictionary *e = nil;
+    BOOL committed = NO;
     @try {
-        NSMutableDictionary *e; @synchronized (gStore) { e = gStore[key]; }
+        @synchronized (gStore) { e = gStore[key]; }
         NSUInteger moved = 0, stacks = 0;
+        BOOL allArchived = YES;
         if ([e isKindOfClass:[NSMutableDictionary class]]) for (NSString *u in e.allKeys) {
             NSMutableDictionary *x = e[u]; id st = x[@"stack"]; if (!st) continue; stacks++;
+            if (x[@"stackData"]) prevData[u] = x[@"stackData"];
             moved += rbs_shiftChannel(msg0(st, "audioLevelChannel"), delta);
             moved += rbs_shiftChannel(rbn_panCh(st), delta);
-            NSData *d = archive(st); if (d) x[@"stackData"] = d;
+            [shiftedStacks addObject:st];
+            NSData *d = archive(st);
+            if (!d) { allArchived = NO; break; }
+            x[@"stackData"] = d;
         }
-        @synchronized (gStartRec) { gStartRec[key] = @(cur); }
-        if ([e isKindOfClass:[NSMutableDictionary class]] && e.count) writeStore(key, nil, e);
-        gRBGen++;
-        rb_log(@"startTC: project start %.3f -> %.3f s, shifted %lu keys in %lu stacks by %+.3f s", rec.doubleValue, cur, (unsigned long)moved, (unsigned long)stacks, delta);
-        rbm_rebuild();
-        NSMutableArray *uu = [NSMutableArray array]; for (NSString *u in e.allKeys) if (![u hasPrefix:@"__"]) [uu addObject:u];
-        rbm_notify(@"start timecode", uu);
-    } @catch (id ex) { rb_log(@"startTC shift exception %@", ex); }
-    gRBSBusy = NO;
+        if (allArchived) {
+            @synchronized (gStartRec) { gStartRec[key] = @(cur); }
+            BOOL wrote = !([e isKindOfClass:[NSMutableDictionary class]] && e.count) || writeStore(key, nil, e);
+            if (wrote) {
+                committed = YES;
+                gRBGen++;
+                rb_log(@"startTC: project start %.3f -> %.3f s, shifted %lu keys in %lu stacks by %+.3f s", rec.doubleValue, cur, (unsigned long)moved, (unsigned long)stacks, delta);
+                rbm_rebuild();
+                NSMutableArray *uu = [NSMutableArray array]; for (NSString *u in e.allKeys) if (![u hasPrefix:@"__"]) [uu addObject:u];
+                rbm_notify(@"start timecode", uu);
+            }
+        }
+        if (!committed) {
+            for (id st in shiftedStacks) {
+                rbs_shiftChannel(msg0(st, "audioLevelChannel"), -delta);
+                rbs_shiftChannel(rbn_panCh(st), -delta);
+            }
+            if ([e isKindOfClass:[NSMutableDictionary class]]) for (NSString *u in prevData) e[u][@"stackData"] = prevData[u];
+            @synchronized (gStartRec) { gStartRec[key] = rec; }
+            rb_log(@"startTC: shift %.3f -> %.3f s failed to persist; rolled back %lu stack(s)", rec.doubleValue, cur, (unsigned long)shiftedStacks.count);
+        }
+    } @catch (id ex) {
+        if (!committed) {
+            for (id st in shiftedStacks) {
+                @try { rbs_shiftChannel(msg0(st, "audioLevelChannel"), -delta); rbs_shiftChannel(rbn_panCh(st), -delta); } @catch (id e2) {}
+            }
+            if ([e isKindOfClass:[NSMutableDictionary class]]) for (NSString *u in prevData) e[u][@"stackData"] = prevData[u];
+            @synchronized (gStartRec) { gStartRec[key] = rec; }
+        }
+        rb_log(@"startTC shift exception %@", ex);
+    } @finally {
+        gRBSBusy = NO;
+    }
 }
 static NSString *rbs_info(id s, SEL c) { return RBM_ON_MAIN(({ id seq = activeSequence(); NSString *k = seqKeyOf(msg0(seq, "primaryObject")); NSNumber *r; @synchronized (gStartRec) { r = k ? gStartRec[k] : nil; } [NSString stringWithFormat:@"start=%.3f recorded=%@", rbs_startOf(seq), r]; })); }
 static NSString *rbs_setStart(id s, SEL c, double seconds) {      // test: set the project's starting timecode via the primary object

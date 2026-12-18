@@ -41,7 +41,7 @@ static BOOL gUIForceHC;      // v555: set by Show itself (the mixes-on cache can
 static BOOL gUICompReload = NO;      /* the anchor-keeping reload made the storyline audio blink; the animated ride does it now. rb_u_compReload:YES brings the reload back */
 static void rbui_compReloadSoon(void) { if (!gUICompReload) return; static int gen; int my = ++gen; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (my != gen || !gEnabled) return; @try { rbui_reloadKeepingAnchor(nil); } @catch (id e) {} }); }
 static NSString *gUILastSig; static int gUIDebounce; static double gUIDelay = 0.4; static NSSet *gUIHidden;      // items currently left out of the view (identity set)
-static BOOL gUIRideOK = YES; static int gUIMode = 3; static BOOL gUIAnimated = YES; static int gUIAnimN, gUIFullN;      // 0 reloadData, 1 queued animated reload, 2 reloadDataPreservingState
+static BOOL gUIRideOK = YES; static NSString *gUIRideFailKey; static double gUIRideFailAt; static int gUIMode = 3; static BOOL gUIAnimated = YES; static int gUIAnimN, gUIFullN;      // 0 reloadData, 1 queued animated reload, 2 reloadDataPreservingState
 static BOOL gUINdMix = YES; static NSSet *rbui_computeHidden(id root);
 static BOOL gUISeedHC = YES;
 static void rbui_setHideClips(BOOL on) {
@@ -125,13 +125,16 @@ static BOOL rbui_applyFilter(NSString *why) {
     NSString *sig = [NSString stringWithFormat:@"%@|%@|%lu|%ld", seqKeyOf(root), exp, (unsigned long)mixes.count, gUIVer];
     if ([sig isEqual:gUILastSig]) return NO;
     BOOL first = (gUILastSig == nil || gUIHidden == nil); NSSet *oldH = gUIHidden; NSString *oldSig = gUILastSig; gUILastSig = sig; NSSet *newH = rbui_computeHidden(root); gUIHidden = newH;
-    if (gUIMode == 3 && !first && gUIRideOK) {      // FCP's own animated reload does the work: trigger it the way FCP's lane changes do (_storyPresentationChanged: -> _reloadTimelineViewWithChangeLog:); rbui_hookLog queues our items into it
+    NSString *seqKey = seqKeyOf(root);
+    double nowt = CACurrentMediaTime();
+    BOOL rideAllowed = gUIRideOK && (!gUIRideFailKey || ![gUIRideFailKey isEqual:seqKey] || (nowt - gUIRideFailAt) >= 30.0);
+    if (gUIMode == 3 && !first && rideAllowed) {      // FCP's own animated reload does the work: trigger it the way FCP's lane changes do (_storyPresentationChanged: -> _reloadTimelineViewWithChangeLog:); rbui_hookLog queues our items into it
         double t0 = CACurrentMediaTime(); gUILastSig = oldSig; gUIHidden = oldH; BOOL ok = NO;
         @try { id tl = activeTimeline(); ((void(*)(id,SEL,id))objc_msgSend)(tl, SEL_("_storyPresentationChanged:"), [NSNotification notificationWithName:@"RoleBusFilterChanged" object:nil]); ok = [gUILastSig isEqual:sig]; } @catch (id e) { rb_log(@"filter: story trigger exception %@", e); }
-        if (ok) { rb_log(@"filter: rode FCP's animated reload (%@) %.0f ms", why, (CACurrentMediaTime() - t0) * 1000); return YES; }
-        rb_log(@"filter: ride did not take (%@), anchored full reload", why); gUILastSig = sig; gUIHidden = newH; gUIRideOK = NO; }
+        if (ok) { gUIRideFailKey = nil; gUIRideFailAt = 0; rb_log(@"filter: rode FCP's animated reload (%@) %.0f ms", why, (CACurrentMediaTime() - t0) * 1000); return YES; }
+        rb_log(@"filter: ride did not take (%@), anchored full reload (temporary cooldown)", why); gUILastSig = sig; gUIHidden = newH; gUIRideFailKey = seqKey; gUIRideFailAt = nowt; }
     if (gUIMode == 3 && !first) { NSMutableSet *lv = [newH mutableCopy]; [lv minusSet:oldH]; double t0 = CACurrentMediaTime(); rbui_reloadKeepingAnchor(lv); gUIFullN++; rb_log(@"filter: reload keeping the scroll anchor (%@) %.0f ms: %@", why, (CACurrentMediaTime() - t0) * 1000, sig); return YES; }
-    if (first || gUIMode == 0) { gUIFullN++; rbui_reloadTimeline(); rb_log(@"filter: full reload (%@, first=%d): %@", why, first, sig); return YES; }
+    if (first || gUIMode == 0) { gUIFullN++; rbui_reloadTimeline(); gUIRideFailKey = nil; gUIRideFailAt = 0; rb_log(@"filter: full reload (%@, first=%d): %@", why, first, sig); return YES; }
     if (gUIMode == 2) { NSView *tv0 = rbl2_tv(); NSMutableSet *chg = [newH mutableCopy]; [chg unionSet:oldH]; if (!chg.count) { rb_log(@"filter: nothing enters or leaves the view (%@): no reload", why); return YES; }
         rbui_rlInstall(); double t0 = CACurrentMediaTime(); if ([tv0 respondsToSelector:SEL_("reloadDataPreservingState")]) { ((void(*)(id,SEL))objc_msgSend)(tv0, SEL_("reloadDataPreservingState")); gUIFullN++; } else rbui_reloadTimeline();
         rb_log(@"filter: reloadDataPreservingState (%@) %.0f ms: %@", why, (CACurrentMediaTime() - t0) * 1000, sig); return YES; }
