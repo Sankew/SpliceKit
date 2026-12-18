@@ -56,3 +56,42 @@ class BridgeTests(unittest.TestCase):
         self.bridge.sock = self.sock
         self.assertIn("object", self.server.raw_call("test", "[]"))
         self.sock.sendall.assert_not_called()
+
+    def test_batch_and_ai_repeats_seek_once_using_project_rate(self):
+        actions = [{"type": "playback", "action": "nextFrame", "repeat": 30},
+                   {"type": "playback", "action": "prevFrame10", "repeat": 100}]
+        position = {"frameRate": 30000 / 1001, "seconds": 4, "duration": {"seconds": 20}}
+        for ai in (False, True):
+            with self.subTest(ai=ai):
+                responses = ([{"actions": actions}] if ai else []) + [position, {}, position, {}]
+                with patch.object(self.bridge, "call", side_effect=responses) as call:
+                    if ai:
+                        self.server.ai_command("move playhead")
+                    else:
+                        self.server.batch_timeline_actions(json.dumps(actions))
+                self.assertEqual([c.args[0] for c in call.call_args_list[-4:]],
+                                 ["playback.getPosition", "playback.seekToTime"] * 2)
+                self.assertAlmostEqual(call.call_args_list[-3].kwargs["seconds"], 5.001)
+                self.assertEqual(call.call_args_list[-1].kwargs["seconds"], 0)
+
+    def test_failed_repeat_is_not_masked_by_later_success(self):
+        with patch.object(self.bridge, "call", side_effect=[{"error": "lost reply"}, {}]) as call:
+            result = self.server.batch_timeline_actions('[{"action":"blade","repeat":2}]')
+        self.assertIn("FAILED: lost reply", result)
+        call.assert_called_once()
+
+    def test_beat_cuts_use_project_fps_and_respect_range_after_shift(self):
+        with patch.object(self.server, "_run_structure_analyzer", return_value={"bars": [1, 2]}), \
+                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50}, {"applied": 1}]) as call:
+            self.server.beat_sync_blade("音楽.wav", offset_frames=5, range_end=2)
+        self.assertEqual(call.call_args_list[0].args, ("playback.getPosition",))
+        call.assert_called_with("timeline.bladeAtTimes", times=[1.1])
+
+    def test_audio_failures_report_helper_json_stderr_or_exit_status(self):
+        for stdout, stderr, detail in [('{"error":"No audio tracks"}', "", "No audio tracks"),
+                                       ("", "decoder failed", "decoder failed"), ("", "", "exit status 7")]:
+            result = Mock(returncode=7, stdout=stdout, stderr=stderr)
+            with self.subTest(detail=detail), patch.object(self.server, "_find_audio_analysis_tool", return_value="helper"), \
+                    patch("subprocess.run", return_value=result):
+                self.assertIn(detail, self.server.detect_beats("unsupported.mp4"))
+                self.assertIn(detail, self.server.analyze_song_structure("unsupported.mp4"))

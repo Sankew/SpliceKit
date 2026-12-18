@@ -217,6 +217,40 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     #expect(requests[3]["params"]["seconds"].number == 0)
 }
 
+@Test func shiftedBeatsRespectProjectRateAndRequestedRange() async throws {
+    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50]), reply(2, ["applied": 1])]) { bridge in
+        let args = try arguments("beat_sync_blade", ["file_path": "音楽.wav", "offset_frames": 5, "range_end": 2])
+        _ = try await AudioWorkflows(bridge: bridge).blade(args, ["bars": [1, 2]], "音楽")
+    }
+    #expect(requests.map { $0["method"].text } == ["playback.getPosition", "timeline.bladeAtTimes"])
+    #expect(requests.last?["params"]["times"] == [1.1])
+}
+
+@Test func subprocessFailuresPreserveDiagnosticsAndStatus() async throws {
+    let shell = URL(fileURLWithPath: "/bin/sh")
+    for (command, expected) in [(#"echo '{"error":"No audio tracks"}'; exit 1"#, "No audio tracks"),
+                                ("echo 'decoder failed' >&2; exit 1", "decoder failed"),
+                                ("exit 7", "exit status 7")] {
+        do {
+            _ = try await CompanionTools.run(shell, arguments: ["-c", command])
+            Issue.record("Unexpected subprocess success")
+        } catch let error as ToolFailure {
+            #expect(error.message.contains(expected))
+        }
+    }
+}
+
+@Test func subprocessTimeoutAndCancellationAreDistinct() async throws {
+    let sleep = URL(fileURLWithPath: "/bin/sleep")
+    await #expect(throws: ToolFailure.self) {
+        try await CompanionTools.run(sleep, arguments: ["3"], timeout: 0.05)
+    }
+    let task = Task { try await CompanionTools.run(sleep, arguments: ["3"], timeout: 1) }
+    try await Task.sleep(for: .milliseconds(100))
+    task.cancel()
+    await #expect(throws: CancellationError.self) { try await task.value }
+}
+
 @Test func dynamicToolsBelongToRegisteredPluginNamespaces() async throws {
     let methods: Value = ["methods": [["name": "org.example.colors.grade", "pluginId": "org.example.colors", "readOnly": true],
                                      ["name": "org.example.audio.meters"], ["name": "unowned.method"]]]

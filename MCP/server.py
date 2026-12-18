@@ -89,8 +89,7 @@ Use playback_action() to navigate before performing edits:
   - goToStart, goToEnd -- jump to boundaries
   - nextFrame, prevFrame -- single frame steps (1/24s at 24fps)
   - nextFrame10, prevFrame10 -- 10-frame jumps
-  - For precise positioning, use batch: nextFrame with repeat count
-    e.g., batch_timeline_actions('[{"type":"playback","action":"nextFrame","repeat":72}]')
+  - For precise positioning, use seek_to_time(seconds). Repeated frame moves use a single seek.
     (72 frames = 3 seconds at 24fps)
 
 ## Timeline Actions (timeline_action)
@@ -1719,6 +1718,26 @@ def get_clip_effects(handle: str = "") -> str:
 # Lets the AI chain many small edits in one round-trip instead
 # of making a separate tool call for each step.
 
+def _perform_action(action_type, action, repeat):
+    if type(repeat) is not int or repeat < 0:
+        raise BridgeError("Expected a non-negative integer repeat count")
+    steps = {"nextFrame": 1, "prevFrame": -1, "nextFrame10": 10, "prevFrame10": -10}
+    if action_type == "playback" and repeat > 1 and action in steps:
+        position = _call("playback.getPosition")
+        rate = position.get("frameRate", 0)
+        if not rate or rate <= 0 or position.get("seconds") is None:
+            raise BridgeError("Cannot seek without the timeline position and frame rate")
+        target = max(0, position["seconds"] + repeat * steps[action] / rate)
+        duration = (position.get("duration") or {}).get("seconds", 0)
+        if duration > 0:
+            target = min(duration, target)
+        _call("playback.seekToTime", seconds=target)
+        return
+
+    for _ in range(repeat):
+        _call(f"{action_type}.action", action=action)
+
+
 @mcp.tool(annotations=_tool_annotations("batch_timeline_actions"))
 def batch_timeline_actions(actions: str) -> str:
     """Execute multiple timeline/playback actions in sequence.
@@ -1748,26 +1767,14 @@ def batch_timeline_actions(actions: str) -> str:
             secs = act.get("seconds", 0.5)
             time.sleep(secs)
             results.append(f"[{i}] wait {secs}s -> OK")
-        elif act_type == "playback":
-            r = None
-            for _ in range(repeat):
-                r = bridge.call("playback.action", action=action_name)
-            label = f"[{i}] playback.{action_name}" + (f" x{repeat}" if repeat > 1 else "")
-            if r and _err(r):
+        elif act_type in ("playback", "timeline"):
+            label = f"[{i}] {act_type}.{action_name}"
+            try:
+                _perform_action(act_type, action_name, repeat)
+                results.append(label + (f" x{repeat}" if repeat > 1 else "") + " -> OK")
+            except BridgeError as exc:
                 errors += 1
-                results.append(f"{label} -> FAILED: {r.get('error', '?')}")
-            else:
-                results.append(f"{label} -> OK")
-        elif act_type == "timeline":
-            r = None
-            for _ in range(repeat):
-                r = bridge.call("timeline.action", action=action_name)
-            label = f"[{i}] timeline.{action_name}" + (f" x{repeat}" if repeat > 1 else "")
-            if r and _err(r):
-                errors += 1
-                results.append(f"{label} -> FAILED: {r.get('error', '?')}")
-            else:
-                results.append(f"{label} -> OK")
+                results.append(f"{label} -> FAILED: {exc}")
         else:
             errors += 1
             results.append(f"[{i}] unknown type: {act_type} -> SKIPPED")
@@ -3141,7 +3148,9 @@ def ai_command(query: str) -> str:
         if act_type == "effect":
             eff_name = act.get("name", "")
             # Auto-select clip at playhead first
-            bridge.call("timeline.action", action="selectClipAtPlayhead")
+            selection = bridge.call("timeline.action", action="selectClipAtPlayhead")
+            if _err(selection):
+                return f"Error selecting clip: {selection['error']}"
             er = bridge.call("effects.apply", name=eff_name)
             if _err(er):
                 return f"Error on effect '{eff_name}': {er.get('error', er)}"
@@ -3176,10 +3185,10 @@ def ai_command(query: str) -> str:
             return f"scene_markers -> {er.get('count', 0)} markers"
 
         # timeline, playback, or any other type with an action field
-        for _ in range(repeat):
-            er = bridge.call(f"{act_type}.action", action=action_name)
-            if _err(er):
-                return f"Error on {act_type}.{action_name}: {er.get('error', er)}"
+        try:
+            _perform_action(act_type, action_name, repeat)
+        except BridgeError as exc:
+            return f"Error on {act_type}.{action_name}: {exc}"
         return f"{act_type}.{action_name}" + (f" x{repeat}" if repeat > 1 else "") + " -> ok"
 
     # Apple Intelligence returns a list of FCP actions — execute them in order
@@ -4626,6 +4635,16 @@ def _find_audio_analysis_tool(name):
     return None
 
 
+def _audio_tool_failure(tool, result):
+    try:
+        output = json.loads(result.stdout)
+    except ValueError:
+        output = {}
+    message = output.get("error") if isinstance(output, dict) else None
+    detail = message or result.stderr.strip() or f"exit status {result.returncode}"
+    return f"{tool} failed: {detail}"
+
+
 @mcp.tool(annotations=_tool_annotations("detect_beats"))
 def detect_beats(file_path: str, sensitivity: float = 0.5, min_bpm: float = 60.0, max_bpm: float = 200.0) -> str:
     """Detect beats, bars, and sections in any audio file (MP3, WAV, M4A, etc.).
@@ -4655,7 +4674,7 @@ def detect_beats(file_path: str, sensitivity: float = 0.5, min_bpm: float = 60.0
             capture_output=True, text=True, timeout=60
         )
         if result.returncode != 0:
-            return f"Error: beat-detector failed: {result.stderr}"
+            return "Error: " + _audio_tool_failure("beat-detector", result)
         return result.stdout.strip()
     except subprocess.TimeoutExpired:
         return "Error: beat-detector timed out"
@@ -4683,7 +4702,7 @@ def _run_structure_analyzer(file_path: str, sensitivity: float = 0.5,
             capture_output=True, text=True, timeout=60
         )
         if result.returncode != 0:
-            return {"error": f"structure-analyzer failed: {result.stderr}"}
+            return {"error": _audio_tool_failure("structure-analyzer", result)}
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
         return {"error": "structure-analyzer timed out"}
@@ -4805,21 +4824,17 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
     if not times:
         return f"Error: no {level_desc} timestamps found in audio analysis"
 
-    # Apply time range filter
-    if range_start >= 0:
-        times = [t for t in times if t >= range_start]
-    if range_end >= 0:
-        times = [t for t in times if t <= range_end]
-
-    # Apply frame offset (convert frames to seconds using common frame rates)
-    if offset_frames != 0:
-        # Estimate frame rate from beat interval: use 24fps as default
-        # (FCP projects are typically 23.976, 24, 25, 29.97, or 30 fps)
-        frame_duration = 1.0 / 24.0  # ~0.0417s per frame
-        offset_seconds = offset_frames * frame_duration
-        times = [t + offset_seconds for t in times]
-        # Remove any that went negative
-        times = [t for t in times if t > 0]
+    # Apply the range to the actual edit positions after shifting by frames.
+    if offset_frames:
+        position = bridge.call("playback.getPosition")
+        if _err(position):
+            return f"Error: {position['error']}"
+        rate = position.get("frameRate", 0)
+        if not rate or rate <= 0:
+            return "Error: cannot shift cuts without the timeline's frame rate"
+        times = [t + offset_frames / rate for t in times]
+    times = [t for t in times if t > 0.05 and (range_start < 0 or t >= range_start)
+             and (range_end < 0 or t <= range_end)]
 
     # Apply minimum clip duration filter
     if min_clip_duration > 0 and len(times) > 1:
@@ -4828,9 +4843,6 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
             if (t - filtered[-1]) >= min_clip_duration:
                 filtered.append(t)
         times = filtered
-
-    # Skip the first timestamp if it's at 0.0 (nothing to blade there)
-    times = [t for t in times if t > 0.05]
 
     if not times:
         return "No cut points remain after filtering"
