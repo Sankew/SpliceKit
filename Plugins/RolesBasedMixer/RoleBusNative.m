@@ -432,8 +432,9 @@ static id rbn2_innerSeq(id clip) {
     }
     return [o isKindOfClass:sc] ? o : nil;
 }
-// Final Cut's audio-component layout change info dictionary; returning an empty dictionary avoids brittle FCP binary offsets.
-static NSDictionary *rbn2_changeInfo(void) { return @{}; }
+// Final Cut's audio-component layout change info dictionary (the same flags the FCPXML importer passes). The key is
+// FCP's FFAudioComponentsChange_FlagsKey constant, written out as text so no binary offset is needed.
+static NSDictionary *rbn2_changeInfo(void) { return @{ @"FFAudioComponentsChange_FlagsKey": @4 }; }
 // copy a bus stack onto a component / clip stack: effects (copies), parameters, level curve, pan
 static NSString *rbn2_copyStack(id dst, id src, BOOL *panned, BOOL *okOut) {
     if (okOut) *okOut = NO;
