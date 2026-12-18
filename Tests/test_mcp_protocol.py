@@ -35,13 +35,15 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                         result = await session.call_tool(name, args)
                         self.assertTrue(result.isError, name)
                         self.assertIn("Lost reply", result.content[0].text)
-                documents = [{"summary": {"name": "A"}, "xml": "<fcpxml/>"},
+                documents = [{"summary": {"name": "A"}, "xml": "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"},
                              {"summary": {"name": "B"}, "error": "Bad source"}]
                 with patch.object(server.otio_adapter, "convert", return_value=documents), \
-                        patch.object(server.bridge, "call", return_value={"status": "ok"}) as call:
+                        patch.object(server.bridge, "call", side_effect=[
+                            {"capabilities": {"fcpxmlImportAcknowledgement": True}},
+                            {"status": "imported", "importOK": True, "importKind": "project"}]) as call:
                     result = await session.call_tool("import_otio", {"path": "example.edl"})
                     self.assertTrue(result.isError)
                     self.assertIn("partial", result.content[0].text)
                     self.assertIn("Bad source", result.content[0].text)
-                    call.assert_called_once()
+                    self.assertEqual(call.call_count, 2)
             connect.assert_not_called()

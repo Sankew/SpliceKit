@@ -140,8 +140,6 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
             parameters["folder"] = arguments["folder"]
         }
         return BridgeRequest("timeline.batchExport", parameters)
-    case "import_fcpxml":
-        return BridgeRequest("fcpxml.import", ["xml": arguments["xml"], "internal": arguments["internal"]])
     case "import_url":
         var parameters: [String: Value] = ["url": arguments["url"], "mode": arguments["mode"]]
         if arguments["target_event"].truthy {

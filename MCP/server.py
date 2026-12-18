@@ -20,6 +20,7 @@ import time
 import functools
 import math
 import threading
+import xml.etree.ElementTree as ET
 from pathlib import Path
 import shlex
 
@@ -719,6 +720,16 @@ class BridgeConnection:
         # entire exchange so two callers cannot discard one another's replies.
         with self._lock:
             return self._exchange(method, {**(params_dict or {}), **params})
+
+    def guarded_call(self, method, required, **params):
+        """Probe on the same connection. A later request must probe again after reconnect."""
+        with self._lock:
+            version = self.call("system.version")
+            capabilities = version.get("capabilities") if isinstance(version, dict) and "error" not in version else None
+            if not isinstance(capabilities, dict) or not all(capabilities.get(key) is True for key in required):
+                return {"error": f"Update the SpliceKit bridge before {method}. Requires {', '.join(required)}.",
+                        "probe": version}
+            return self.call(method, **params)
 
     def _exchange(self, method, params):
         try:
@@ -1503,16 +1514,53 @@ def set_object_property(handle: str, key: str, value: str, value_type: str = "st
 # generate it programmatically and import it to create complex
 # timelines without clicking through FCP's UI.
 
+def _xml_kind(xml):
+    if not isinstance(xml, (str, bytes)):
+        raise ValueError("Expected FCPXML")
+    try:
+        root = ET.fromstring(xml)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid FCPXML: {exc}") from exc
+    if root.tag != "fcpxml":
+        raise ValueError("Expected FCPXML")
+    projects = list(root.iter("project"))
+    if projects:
+        if any(project.find("sequence/spine") is None for project in projects):
+            raise ValueError("Each FCPXML project requires a sequence and spine")
+        return "project"
+    if any(child.tag in ("asset-clip", "clip", "ref-clip", "sync-clip", "mc-clip", "audition", "video", "audio",
+                         "title", "gap", "generator", "caption", "storyline")
+           for parent in (root, *root.iter("event"), *root.iter("library")) for child in parent):
+        return "clips"
+    raise ValueError("FCPXML has no project or browser items")
+
+
+def _insert_xml(xml, internal=True, *, require_project=False):
+    kind = _xml_kind(xml)
+    if require_project and kind != "project":
+        raise ValueError("Timeline conversion did not produce a project")
+    if internal and kind == "project":
+        r = bridge.guarded_call("fcpxml.import", ["fcpxmlImportAcknowledgement"], xml=xml, internal=True)
+    else:
+        r = bridge.call("fcpxml.import", xml=xml, internal=internal)
+    if isinstance(r, dict) and _err(r):
+        raise BridgeError(r["error"])
+    if (not isinstance(r, dict) or r.get("importOK") is not True or r.get("importKind") != kind
+            or r.get("status") not in (("accepted", "imported") if internal else ("accepted",))):
+        raise BridgeError(f"Unconfirmed {kind} import. Check Final Cut Pro before retrying: {_fmt(r)}")
+    return r
+
+
 @mcp.tool(annotations=_tool_annotations("import_fcpxml"))
 def import_fcpxml(xml: str, internal: bool = True) -> str:
     """Import FCPXML into FCP. If internal=True, uses PEAppController's import method
     (imports into the running instance without restart). If internal=False, opens via NSWorkspace.
-    Provide valid FCPXML as a string.
+    Provide valid FCPXML as a string. An accepted handoff does not prove completion.
     """
-    r = bridge.call("fcpxml.import", xml=xml, internal=internal)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    try:
+        return _fmt(_insert_xml(xml, internal))
+    except (BridgeError, OSError, ValueError) as exc:
+        return f"Error: {exc}"
 
 
 @mcp.tool(annotations=_tool_annotations("import_url"))
@@ -3386,17 +3434,12 @@ def set_inspector_property(property: str, value: float | str | bool,
     if at_playhead:
         if property != "volume" or type(value) not in (float, int) or not math.isfinite(value) or value < 0:
             return "Error: timed volume writes require non-negative linear gain"
-        version = bridge.call("system.version")
-        if _err(version):
-            return f"Error: {version['error']}"
-        capabilities = version.get("capabilities")
-        if (not isinstance(capabilities, dict) or capabilities.get("volumeAtPlayhead") is not True
-                or capabilities.get("volumeKeyframeVerified") is not True):
-            return "Error: this bridge does not support timed volume writes"
         params["atPlayhead"] = True
         if clip_handle:
             params["clipHandle"] = clip_handle
-    r = bridge.call("inspector.set", **params)
+        r = bridge.guarded_call("inspector.set", ["volumeAtPlayhead", "volumeKeyframeVerified"], **params)
+    else:
+        r = bridge.call("inspector.set", **params)
     if _err(r):
         return f"Error: {r.get('error', r)}"
     if at_playhead:
@@ -4334,22 +4377,30 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
         # Only conversion can fall back to the adapter. Never replay an import
         # after a lost reply, or after a failure in optional summary generation.
         params = {"path": str(Path(path).absolute())} if path else {"path": "/dev/null", "otio_json": otio_json}
-        converted = bridge.call("otio.toFCPXML", **params)
-        if not _err(converted) and converted.get("fcpxml"):
-            xml = otio_adapter._otio_fcpxml_clean_for_paste(converted["fcpxml"])
-            summary["converter"] = "native"
+        converted = bridge.guarded_call("otio.toFCPXML", ["otioTimelineConversionV2"], **params)
+        if isinstance(converted, dict) and not _err(converted) and converted.get("status") == "ok":
+            try:
+                candidate = otio_adapter._otio_fcpxml_clean_for_paste(converted["fcpxml"])
+                if _xml_kind(candidate) == "project":
+                    xml = candidate
+                    summary["converter"] = "native"
+            except (KeyError, TypeError, ET.ParseError, ValueError):
+                pass  # Only a pure conversion can fall back to the adapter.
 
     if xml is not None:
-        reply = bridge.call("fcpxml.import", xml=xml, internal=True)
-        if _err(reply):
-            return FailedResult(_fmt({**summary, "status": "error", "error": reply["error"]}))
+        try:
+            reply = _insert_xml(xml, require_project=summary.get("converter") == "native")
+        except (BridgeError, ValueError, OSError) as exc:
+            return FailedResult(_fmt({**summary, "status": "error", "error": str(exc)}))
         try:
             timelines = otio_adapter._otio_all_timelines(otio_adapter._otio_read_fcpx_string(xml))
-            summary["timelines_total"] = len(timelines)
             summary["details"] = [otio_adapter._otio_timeline_summary(tl) for tl in timelines]
         except Exception:
-            pass  # The import succeeded. Optional metadata is best effort.
-        return _fmt({**summary, "status": "ok"})
+            pass  # Metadata is optional. Never retry a submitted import.
+        total = len(list(ET.fromstring(xml).iter("project")))
+        return _fmt({**summary, **reply, "timelines_total": total,
+                     "timelines_imported": total if reply["status"] == "imported" else 0,
+                     "timelines_accepted": total if reply["status"] == "accepted" else 0})
 
     try:
         documents = otio_adapter.convert({"operation": "import", "path": path, "otio_json": otio_json, "rate": rate})
@@ -4359,24 +4410,35 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
         hint = " (try setting rate=29.97 for drop-frame EDLs)" if ext == ".edl" and "drop frame" in str(exc).lower() else ""
         return f"Error: reading file: {exc}{hint}"
 
-    imported = 0
+    if not isinstance(documents, list) or not documents:
+        return "Error: OpenTimelineIO adapter returned no timelines"
+    imported = accepted = 0
     entries = []
-    for document in documents:
-        entry = document["summary"]
-        if "error" in document:
-            entry["error"] = document["error"]
+    failed = None
+    for index, document in enumerate(documents):
+        document = document if isinstance(document, dict) else {}
+        entry = dict(document.get("summary") or {})
+        if failed is not None:
+            entry["status"] = "skipped"
         else:
-            reply = bridge.call("fcpxml.import", xml=document["xml"], internal=True)
-            if _err(reply):
-                entry["error"] = reply["error"]
-            else:
-                imported += 1
-                entry["status"] = "ok"
+            try:
+                if document.get("error"):
+                    raise ValueError(document["error"])
+                reply = _insert_xml(document.get("xml"), require_project=True)
+                entry.update(reply)
+                imported += reply["status"] == "imported"
+                accepted += reply["status"] == "accepted"
+            except (BridgeError, ValueError, OSError) as exc:
+                failed = index
+                entry.update(status="error", error=str(exc))
         entries.append(entry)
-    status = "ok" if imported == len(entries) else "partial" if imported else "error"
-    report = _fmt({**summary, "status": status, "timelines_imported": imported,
+    status = "accepted" if accepted else "imported"
+    if failed is not None:
+        status = "partial" if failed else "error"
+        summary.update(failedIndex=failed, skippedIndices=list(range(failed + 1, len(entries))))
+    report = _fmt({**summary, "status": status, "timelines_imported": imported, "timelines_accepted": accepted,
                    "timelines_total": len(entries), "details": entries})
-    return report if status == "ok" else FailedResult(report)
+    return report if failed is None else FailedResult(report)
 
 
 # ============================================================

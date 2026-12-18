@@ -41,7 +41,7 @@ class BridgeTests(unittest.TestCase):
             b'{"id":1}\n{"id":2,"result":{"status":"failed","message":"Failed to open file"}}\n'
         )
         self.assertIn("error", self.bridge.call("system.version"))
-        self.assertEqual(self.server.import_fcpxml("<fcpxml/>", internal=False), "Error: Failed to open file")
+        self.assertEqual(self.server.import_fcpxml("<fcpxml><asset-clip/></fcpxml>", internal=False), "Error: Failed to open file")
 
     def test_lost_reply_closes_connection_without_replaying_edit(self):
         self.bridge.sock = self.sock

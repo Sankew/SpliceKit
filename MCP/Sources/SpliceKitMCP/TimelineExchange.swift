@@ -25,6 +25,9 @@ struct TimelineExchange {
     }
 
     func run(_ name: String, _ a: Arguments) async throws -> String {
+        if name == "import_fcpxml" {
+            return try await insert(a["xml"].text, internalImport: a["internal"] == true).json()
+        }
         let path = a["path"].text
         let url = URL(fileURLWithPath: path)
         let ext = url.pathExtension.lowercased()
@@ -53,28 +56,23 @@ struct TimelineExchange {
         if nativeXML {
             let data = try Data(contentsOf: xmlURL)
             guard let xml = String(data: data, encoding: .utf8) else { throw ToolFailure("FCPXML must be UTF-8.") }
-            _ = try await insert(xml)
-            let details = (try? metadata(data)) ?? []
-            return try Value.object(["status": "ok", "format": .string(ext), "timelines_total": .int(details.count), "details": .array(details)]).json()
+            let reply = try await insert(xml)
+            return try report(reply, data: data, format: ext)
         }
         if ext == "otio" || path.isEmpty {
             var input: [String: Value] = ["path": path.isEmpty ? "/dev/null" : .string(url.path)]
             if path.isEmpty { input["otio_json"] = a["otio_json"] }
             // Only the conversion is retriable. Never import a timeline twice after an ambiguous reply.
-            if let converted = try? await bridge.call(BridgeRequest("otio.toFCPXML", input)),
-               let xml = converted["fcpxml"].stringValue, !xml.isEmpty {
-                let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
-                let details = (try? metadata(Data(xml.utf8))) ?? []
-                for node in try document.nodes(forXPath: "/fcpxml/library/event/asset-clip | /fcpxml/event/asset-clip") { node.detach() }
-                if let library = try document.nodes(forXPath: "/fcpxml/library").first, let root = document.rootElement() {
-                    for node in library.children ?? [] { node.detach(); root.addChild(node) }
-                    library.detach()
-                }
-                _ = try await insert(document.xmlString)
-                return try Value.object(["status": "ok", "format": .string(path.isEmpty ? "otio_json" : ext),
-                                         "converter": "native", "timelines_total": .int(details.count), "details": .array(details)]).json()
+            let request = BridgeRequest("otio.toFCPXML", input)
+            if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV2"]),
+               converted["status"] == "ok", let xml = converted["fcpxml"].stringValue,
+               let prepared = try? prepareProject(xml) {
+                let reply = try await insert(prepared, requireProject: true)
+                return try report(reply, data: Data(prepared.utf8), format: path.isEmpty ? "otio_json" : ext,
+                                  converter: "native")
             }
         }
+        try Task.checkCancellation()
         let documents = try await convert(["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]])
         return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext)
     }
@@ -85,32 +83,103 @@ struct TimelineExchange {
         }
         var entries: [Value] = []
         var imported = 0
-        for doc in documents.list {
+        var accepted = 0
+        var failed: Int?
+        for (index, doc) in documents.list.enumerated() {
             try Task.checkCancellation()
             var summary = doc["summary"].fields
-            if let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull {
-                summary["converter"] = summary["converter"] ?? "external_adapter"
-                do {
-                    _ = try await insert(xml)
-                    imported += 1
-                    summary["status"] = "ok"
-                } catch is CancellationError { throw CancellationError() }
-                catch { summary["error"] = .string(error.localizedDescription) }
+            if failed != nil {
+                summary["status"] = "skipped"
             } else {
-                summary["error"] = .string(doc["error"].stringValue ?? "Missing FCPXML from adapter.")
+                do {
+                    guard let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull else {
+                        throw ToolFailure(doc["error"].stringValue ?? "Missing FCPXML from adapter.")
+                    }
+                    summary["converter"] = summary["converter"] ?? "external_adapter"
+                    let reply = try await insert(xml, requireProject: true)
+                    summary.merge(reply.fields) { _, new in new }
+                    if reply["status"] == "imported" { imported += 1 } else { accepted += 1 }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    failed = index
+                    summary["status"] = "error"
+                    summary["error"] = .string(error.localizedDescription)
+                }
             }
             entries.append(.object(summary))
         }
-        let status: Value = imported == entries.count ? "ok" : imported == 0 ? "error" : "partial"
-        let report = try Value.object(["status": status, "format": .string(format),
-                                       "timelines_imported": .int(imported), "timelines_total": .int(entries.count),
-                                       "details": .array(entries)]).json()
-        guard imported == entries.count else { throw ToolFailure(report) }
-        return report
+        var report: [String: Value] = ["status": accepted > 0 ? "accepted" : "imported", "format": .string(format),
+                                       "timelines_imported": .int(imported), "timelines_accepted": .int(accepted),
+                                       "timelines_total": .int(entries.count), "details": .array(entries)]
+        if let failed {
+            report["status"] = failed == 0 ? "error" : "partial"
+            report["failedIndex"] = .int(failed)
+            report["skippedIndices"] = .array(((failed + 1)..<entries.count).map(Value.int))
+            throw ToolFailure(try Value.object(report).json())
+        }
+        return try Value.object(report).json()
     }
 
-    private func insert(_ xml: String) async throws -> Value {
-        try await bridge.call(BridgeRequest("fcpxml.import", ["xml": .string(xml), "internal": true]))
+    private func prepareProject(_ xml: String) throws -> String {
+        let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
+        guard try Self.kind(document) == "project" else { throw ToolFailure("Expected a converted project.") }
+        for node in try document.nodes(forXPath: "/fcpxml/library/event/asset-clip | /fcpxml/event/asset-clip") { node.detach() }
+        if let root = document.rootElement() {
+            for library in try document.nodes(forXPath: "/fcpxml/library") {
+                for node in library.children ?? [] { node.detach(); root.addChild(node) }
+                library.detach()
+            }
+        }
+        return document.xmlString
+    }
+
+    static func kind(_ document: XMLDocument) throws -> String {
+        guard document.rootElement()?.name == "fcpxml" else { throw ToolFailure("Expected FCPXML.") }
+        let projects = try document.nodes(forXPath: "//project")
+        if !projects.isEmpty {
+            for project in projects {
+                guard try !project.nodes(forXPath: "sequence/spine").isEmpty else {
+                    throw ToolFailure("Each FCPXML project requires a sequence and spine.")
+                }
+            }
+            return "project"
+        }
+        let clips: Set<String> = ["asset-clip", "clip", "ref-clip", "sync-clip", "mc-clip", "audition",
+                                  "video", "audio", "title", "gap", "generator", "caption", "storyline"]
+        let items = try document.nodes(forXPath: "/fcpxml/* | //event/* | /fcpxml/library/*")
+        guard items.contains(where: { clips.contains($0.name ?? "") }) else {
+            throw ToolFailure("FCPXML has no project or browser items.")
+        }
+        return "clips"
+    }
+
+    private func insert(_ xml: String, internalImport: Bool = true, requireProject: Bool = false) async throws -> Value {
+        let kind = try Self.kind(XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever]))
+        guard !requireProject || kind == "project" else { throw ToolFailure("Expected a converted project.") }
+        let request = BridgeRequest("fcpxml.import", ["xml": .string(xml), "internal": .bool(internalImport)])
+        let result: Value
+        if internalImport && kind == "project" {
+            result = try await bridge.guardedCall(request, requiring: ["fcpxmlImportAcknowledgement"])
+        } else {
+            result = try await bridge.call(request)
+        }
+        guard result["importOK"] == true, result["importKind"] == .string(kind),
+              result["status"] == "accepted" || (internalImport && result["status"] == "imported") else {
+            throw ToolFailure("Unconfirmed \(kind) import. Check Final Cut Pro before retrying: \(try result.json())")
+        }
+        return result
+    }
+
+    private func report(_ reply: Value, data: Data, format: String, converter: Value? = nil) throws -> String {
+        let details = (try? metadata(data)) ?? []
+        var summary = reply.fields
+        summary["format"] = .string(format)
+        if let converter { summary["converter"] = converter }
+        summary["timelines_total"] = .int(details.count)
+        summary["timelines_imported"] = .int(reply["status"] == "imported" ? details.count : 0)
+        summary["timelines_accepted"] = .int(reply["status"] == "accepted" ? details.count : 0)
+        summary["details"] = .array(details)
+        return try Value.object(summary).json()
     }
 
     private func metadata(_ data: Data) throws -> [Value] {

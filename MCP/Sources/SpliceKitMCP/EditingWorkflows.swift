@@ -18,14 +18,10 @@ struct EditingWorkflows {
             guard a["property"] == "volume", numeric(a["value"]), a["value"].number >= 0 else {
                 throw ToolFailure("Timed volume writes require non-negative linear gain.")
             }
-            let version = try await rpc("system.version")
-            guard version["capabilities"]["volumeAtPlayhead"] == true,
-                  version["capabilities"]["volumeKeyframeVerified"] == true else {
-                throw ToolFailure("This bridge does not support timed volume writes.")
-            }
             var params: [String: Value] = ["property": "volume", "value": a["value"], "atPlayhead": true]
             if a["clip_handle"].truthy { params["clipHandle"] = a["clip_handle"] }
-            let result = try await rpc("inspector.set", params)
+            let result = try await bridge.guardedCall(BridgeRequest("inspector.set", params),
+                                                       requiring: ["volumeAtPlayhead", "volumeKeyframeVerified"])
             guard result["status"] == "ok", result["atPlayhead"] == true,
                   result["keyframeVerified"] == true, result["clipHandle"].stringValue?.isEmpty == false,
                   !a["clip_handle"].truthy || result["clipHandle"] == a["clip_handle"],
@@ -63,7 +59,7 @@ struct EditingWorkflows {
             default: throw ToolFailure("Expected list, inspect, release, or release_all.")
             }
         case "generate_fcpxml": return try TimelineXML.generate(a)
-        case "export_otio", "import_otio": return try await TimelineExchange(bridge: bridge).run(name, a)
+        case "import_fcpxml", "export_otio", "import_otio": return try await TimelineExchange(bridge: bridge).run(name, a)
         case "batch_timeline_actions": return try await batchActions(a)
         case "batch_apply_effect", "batch_color_correct": return try await batchEffects(name, a)
         case "trim_clips_to_beats", "sync_clips_to_song_beats", "build_song_cut", "assemble_random_clips_to_song_beats":

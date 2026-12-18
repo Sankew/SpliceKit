@@ -53,6 +53,16 @@ actor Bridge {
         }
     }
 
+    // No suspension between the probe and the request. A disconnected bridge
+    // cannot carry capabilities or a pending mutation over to a new connection.
+    func guardedCall(_ request: BridgeRequest, requiring keys: [String]) throws -> Value {
+        let version = try call(BridgeRequest("system.version"))
+        guard keys.allSatisfy({ version["capabilities"][$0] == true }) else {
+            throw ToolFailure("Update the SpliceKit bridge before \(request.method). Requires \(keys.joined(separator: ", ")).")
+        }
+        return try call(request)
+    }
+
     func call(_ request: BridgeRequest) throws -> Value {
         // A cancelled workflow may have been queued behind another request.
         try Task.checkCancellation()

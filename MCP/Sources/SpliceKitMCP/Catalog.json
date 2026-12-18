@@ -1114,7 +1114,7 @@
     },
     {
       "name": "import_fcpxml",
-      "description": "Import FCPXML into FCP. If internal=True, uses PEAppController's import method\n(imports into the running instance without restart). If internal=False, opens via NSWorkspace.\nProvide valid FCPXML as a string.\n",
+      "description": "Import FCPXML into FCP. If internal=True, uses PEAppController's import method\n(imports into the running instance without restart). If internal=False, opens via NSWorkspace.\nProvide valid FCPXML as a string. Internal project imports require capabilities.fcpxmlImportAcknowledgement. An accepted handoff does not prove completion.\n",
       "inputSchema": {
         "properties": {
           "xml": {
@@ -4415,7 +4415,7 @@
     },
     {
       "name": "import_otio",
-      "description": "Import a timeline into Final Cut Pro. FCPXML and single-timeline OTIO JSON import natively. Other formats and OTIO collections require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported input formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)\n  .otioz  — OpenTimelineIO bundle (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (sent directly to FCP's native importer\n            for full fidelity — effects, transitions, titles all preserved)\n  .fcpxmld — Final Cut Pro XML package (loads `Info.fcpxml` for native import)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path:      Path to the file to import. Extension determines format.\n    otio_json: Alternatively, pass raw OTIO JSON string directly.\n               If both path and otio_json are provided, path takes priority.\n    rate:      Frame rate for EDL import (e.g. 23.98, 24, 29.97, 30).\n               Required for .edl files with drop-frame timecodes. If 0, defaults to 24.\n\nReturns:\n    JSON with import status, timeline name, track/clip counts.\n",
+      "description": "Import a timeline into Final Cut Pro. Project imports require capabilities.fcpxmlImportAcknowledgement. Accepted means handoff only. Single-timeline OTIO JSON uses native conversion only with capabilities.otioTimelineConversionV2. Other formats and OTIO collections require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported input formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)\n  .otioz  — OpenTimelineIO bundle (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (sent directly to FCP's native importer\n            for full fidelity — effects, transitions, titles all preserved)\n  .fcpxmld — Final Cut Pro XML package (loads `Info.fcpxml` for native import)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path:      Path to the file to import. Extension determines format.\n    otio_json: Alternatively, pass raw OTIO JSON string directly.\n               If both path and otio_json are provided, path takes priority.\n    rate:      Frame rate for EDL import (e.g. 23.98, 24, 29.97, 30).\n               Required for .edl files with drop-frame timecodes. If 0, defaults to 24.\n\nReturns:\n    JSON with import status, timeline name, track/clip counts.\n",
       "inputSchema": {
         "properties": {
           "path": {
