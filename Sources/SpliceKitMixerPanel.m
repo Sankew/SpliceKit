@@ -174,6 +174,7 @@ static const CGFloat kSpliceKitMixerFaderWidth = 92.0;
 @property (nonatomic, copy) void (^onToggleMute)(void);
 @property (nonatomic, copy) void (^onShowEffects)(void);
 - (void)updateFromState;
+- (void)finishSliderTracking;
 @end
 
 // dB <-> slider position (0..100) with perceptual curve.
@@ -395,9 +396,23 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 @end
 
 @interface SpliceKitInputSlider : NSSlider
+@property (nonatomic) BOOL trackingPointer;
 @end
 
 @implementation SpliceKitInputSlider
+
+- (void)mouseDown:(NSEvent *)event {
+    // NSSlider can finish tracking without sending a final value change.
+    // Close the edit when AppKit returns from the actual user's drag.
+    self.trackingPointer = YES;
+    @try {
+        [super mouseDown:event];
+    } @finally {
+        self.trackingPointer = NO;
+        if ([self.target isKindOfClass:SpliceKitFaderView.class])
+            [(SpliceKitFaderView *)self.target finishSliderTracking];
+    }
+}
 
 - (BOOL)acceptsFirstResponder {
     return NO;
@@ -746,8 +761,8 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     self.nameLabel.frame = NSInsetRect(self.clipTagView.bounds, 4.0, 3.0);
 }
 
-- (void)sliderChanged:(NSSlider *)sender {
-    NSEvent *event = [NSApp currentEvent];
+- (void)sliderChanged:(SpliceKitInputSlider *)sender {
+    if (_tracking && !_state.isDragging) return;
     BOOL starting = !_tracking;
     _tracking = YES;
 
@@ -760,12 +775,14 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     if (starting && self.onDragStart) self.onDragStart();
     if (_state.isDragging && self.onDragChange) self.onDragChange(db);
 
-    // Detect mouse-up (end of drag)
-    if (event.type == NSEventTypeLeftMouseUp) {
-        _tracking = NO;
-        _state.isDragging = NO;
-        if (self.onDragEnd) self.onDragEnd();
-    }
+    if (!sender.trackingPointer) [self finishSliderTracking];
+}
+
+- (void)finishSliderTracking {
+    if (!_tracking) return;
+    _tracking = NO;
+    if (self.onDragEnd) self.onDragEnd();
+    _state.isDragging = NO;
 }
 
 - (void)updateFromState {
@@ -773,7 +790,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     BOOL playing = _state.isPlaying;
     BOOL outputMuted = !_state.isMaster && (_state.isMuted || _state.isSoloMuted);
     BOOL signalEnabled = active && !outputMuted;
-    _slider.enabled = active;
+    _slider.enabled = active && (_state.isMaster || _state.volumeChannelHandle.length > 0);
     NSColor *accentColor = SKMixerAccentForState(_state);
     NSColor *displayTextColor = active ? accentColor : [[NSColor whiteColor] colorWithAlphaComponent:0.24];
     NSColor *secondaryColor = active ? [accentColor colorWithAlphaComponent:0.88]

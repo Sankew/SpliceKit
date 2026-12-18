@@ -14758,22 +14758,6 @@ double SpliceKit_channelValue(id channel) {
     return 0;
 }
 
-// Read channel value at a specific time (for keyframed parameters)
-static double SpliceKit_channelValueAtTime(id channel, SpliceKit_CMTime time) {
-    if (!channel) return 0;
-    @try {
-        SEL sel = NSSelectorFromString(@"curveDoubleValueAtTime:");
-        if ([channel respondsToSelector:sel]) {
-            return ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, sel, time);
-        }
-        sel = NSSelectorFromString(@"doubleValueAtTime:");
-        if ([channel respondsToSelector:sel]) {
-            return ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, sel, time);
-        }
-    } @catch (NSException *e) {}
-    return 0;
-}
-
 // Some editor versions expose a Boolean result, others a void setter.
 // A reported refusal takes precedence even when the old value matches.
 static BOOL SpliceKit_returnsBool(id target, SEL selector) {
@@ -14840,8 +14824,13 @@ static id SpliceKit_subChannel(id parentChannel, NSString *axis) {
     return nil;
 }
 
-static id SpliceKit_inspectorVolumeStack(id clip, id fallback) {
-    id audio = SpliceKit_getClipAudioEffectStack(clip);
+static double SpliceKit_checkedGain(id channel, SpliceKit_CMTime time);
+static const SpliceKit_CMTime SKGainConstantTime = {0, 0, 17, 0};
+
+static id SpliceKit_gainStack(id clip, id fallback) {
+    SEL selector = NSSelectorFromString(@"audioEffectsForIdentifier:");
+    id audio = [clip respondsToSelector:selector]
+        ? ((id (*)(id, SEL, unsigned long long))objc_msgSend)(clip, selector, 0ULL) : nil;
     SEL level = NSSelectorFromString(@"audioLevelChannel");
     return [audio respondsToSelector:level] && ((id (*)(id, SEL))objc_msgSend)(audio, level) ? audio : fallback;
 }
@@ -14859,7 +14848,7 @@ static NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
             id effectStack = SpliceKit_getSelectedClipEffectStack(timeline, &clip);
             if (!clip) { result = @{@"error": @"No clips selected"}; return; }
             if (!effectStack && [property isEqualToString:@"audio"])
-                effectStack = SpliceKit_inspectorVolumeStack(clip, nil);
+                effectStack = SpliceKit_gainStack(clip, nil);
 
             NSMutableDictionary *props = [NSMutableDictionary dictionary];
 
@@ -14955,12 +14944,17 @@ static NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
                 NSMutableDictionary *audio = [NSMutableDictionary dictionary];
                 @try {
                     SEL volSel = NSSelectorFromString(@"audioLevelChannel");
-                    id stack = SpliceKit_inspectorVolumeStack(clip, effectStack);
+                    id stack = SpliceKit_gainStack(clip, effectStack);
                     id volChan = [stack respondsToSelector:volSel]
                         ? ((id (*)(id, SEL))objc_msgSend)(stack, volSel) : nil;
                     if (volChan) {
-                        audio[@"volume"] = @(SpliceKit_channelValue(volChan));
-                        audio[@"volumeHandle"] = SpliceKit_storeHandle(volChan);
+                        double value = SpliceKit_checkedGain(volChan, SKGainConstantTime);
+                        if (isfinite(value) && value >= 0) {
+                            audio[@"volume"] = @(value);
+                            audio[@"volumeHandle"] = SpliceKit_storeHandle(volChan);
+                        } else {
+                            audio[@"error"] = @"Cannot read the selected clip's gain";
+                        }
                     }
                 } @catch (NSException *e) { audio[@"error"] = e.reason; }
                 props[@"audio"] = audio;
@@ -15500,7 +15494,9 @@ static NSArray<NSDictionary *> *SpliceKit_gainKeys(id channel) {
 }
 
 static BOOL SpliceKit_gainEquals(double actual, double requested) {
-    return isfinite(actual) && isfinite(requested) && fabs(actual - requested) <= 0.000001;
+    return isfinite(actual) && isfinite(requested) &&
+        (actual == requested || (actual > 0 && requested > 0 &&
+                                 fabs(actual - requested) <= fmin(1.0, requested) * 0.000001));
 }
 
 static BOOL SpliceKit_hasGainKey(id channel, SpliceKit_CMTime local, double requested) {
@@ -15512,7 +15508,7 @@ static BOOL SpliceKit_hasGainKey(id channel, SpliceKit_CMTime local, double requ
     return NO;
 }
 
-// Unlike display reads, a missing or throwing getter must never become zero.
+// A missing or throwing getter must never become zero.
 static double SpliceKit_checkedGain(id channel, SpliceKit_CMTime time) {
     SEL read = NSSelectorFromString(@"curveDoubleValueAtTime:");
     if (![channel respondsToSelector:read]) read = NSSelectorFromString(@"doubleValueAtTime:");
@@ -15530,9 +15526,9 @@ static BOOL SpliceKit_gainOperationBoundary(id channel, SEL selector) {
 static BOOL SpliceKit_gainOperation(id channel, BOOL (^edit)(void)) {
     SEL begin = NSSelectorFromString(@"operationBegin");
     SEL end = NSSelectorFromString(@"operationEnd");
-    BOOL bracket = [channel respondsToSelector:begin];
-    if (bracket != [channel respondsToSelector:end]) return NO;
     @try {
+        BOOL bracket = [channel respondsToSelector:begin];
+        if (bracket != [channel respondsToSelector:end]) return NO;
         if (bracket && !SpliceKit_gainOperationBoundary(channel, begin)) return NO;
         BOOL ok = NO;
         @try {
@@ -15546,11 +15542,9 @@ static BOOL SpliceKit_gainOperation(id channel, BOOL (^edit)(void)) {
     }
 }
 
-static const SpliceKit_CMTime SKGainConstantTime = {0, 0, 17, 0};
-
 static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time, BOOL timed, BOOL replace) {
-    if (timed && !SpliceKit_canInspectGainKeys(channel)) return NO;
     @try {
+        if (timed && !SpliceKit_canInspectGainKeys(channel)) return NO;
         BOOL wrote = SpliceKit_gainOperation(channel, ^BOOL{
             // FCP's slider touches the value inside operationBegin/End.
             if (!isfinite(SpliceKit_checkedGain(channel, time))) return NO;
@@ -15675,8 +15669,6 @@ static BOOL SpliceKit_rangeContainsPlayhead(SpliceKit_CMTimeRange range, SpliceK
     return CMTimeRangeContainsTime(CMTimeRangeMake(start, duration), CMTimeMake(playhead.value, playhead.timescale));
 }
 
-static NSArray *SpliceKit_mixerArrayFromContainer(id value);
-
 static BOOL SpliceKit_gainClipInProject(id root, id clip) {
     if (!root || !clip) return NO;
     NSMutableArray *pending = [NSMutableArray arrayWithObject:root];
@@ -15710,7 +15702,7 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double g
     id root = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
     if (sMixerGesture || !SpliceKit_gainClipInProject(root, clip))
         return @{@"error": @"Finish the mixer drag and select a clip in the active project"};
-    id stack = SpliceKit_inspectorVolumeStack(clip, fallback);
+    id stack = SpliceKit_gainStack(clip, fallback);
     SEL level = NSSelectorFromString(@"audioLevelChannel");
     id channel = [stack respondsToSelector:level] ? ((id (*)(id, SEL))objc_msgSend)(stack, level) : nil;
     NSDictionary *before = SpliceKit_captureGain(channel);
@@ -15756,8 +15748,7 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
     SpliceKit_CMTimeRange range;
     if (!SpliceKit_tryReadTimelineRange(primary, clip, &range) || !SpliceKit_rangeContainsPlayhead(range, playhead))
         return @{@"error": @"Cannot confirm the playhead is within the selected clip"};
-    // playback.seek returns the requested CMTime. Check the host's actual position
-    // in this same main-thread operation before touching the automation curve.
+    // Recheck the actual position in the same main-thread operation as the write.
     if (expectedSeconds && fabs(SpliceKit_secondsFromTime(playhead) - expectedSeconds.doubleValue) > 0.000001)
         return @{@"error": @"The playhead is no longer at the requested automation point"};
     SEL convert = NSSelectorFromString(@"containerToLocalTime:container:");
@@ -15766,7 +15757,7 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
         clip, convert, playhead, primary);
     if (!SpliceKit_isNumericTime(local)) return @{@"error": @"Invalid clip-local playhead time"};
 
-    id stack = SpliceKit_getClipAudioEffectStack(clip);
+    id stack = SpliceKit_gainStack(clip, nil);
     if (!stack && [clip respondsToSelector:@selector(effectStack)])
         stack = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effectStack));
     SEL volume = NSSelectorFromString(@"audioLevelChannel");
@@ -15776,12 +15767,12 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
     if (![channel respondsToSelector:read] ||
         ![channel respondsToSelector:NSSelectorFromString(@"setCurveDoubleValue:atTime:options:")])
         return @{@"error": @"Selected clip does not support timed volume"};
-    if (!SpliceKit_canInspectGainKeys(channel))
+    if (!SpliceKit_canInspectGainKeys(channel) || !SpliceKit_gainKeys(channel))
         return @{@"error": @"Cannot verify stored keyframes on this volume channel. No point written."};
     if (!SpliceKit_writeGain(channel, gain, local, YES, NO))
         return @{@"error": @"Timed volume write unconfirmed. Inspect the curve before retrying."};
     double actual = ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, local);
-    if (!isfinite(actual) || fabs(actual - gain) > 0.000001)
+    if (!SpliceKit_gainEquals(actual, gain))
         return @{@"error": @"Timed volume readback did not match the requested gain"};
     return @{@"status": @"ok", @"property": @"volume", @"value": @(actual), @"atPlayhead": @YES,
              @"keyframeVerified": @YES,
@@ -15803,50 +15794,22 @@ static IMP sOrigFFPlayerEndSkimming = NULL;
 static IMP sOrigTimelineHandlerDidUpdateSkimming = NULL;
 
 static void SpliceKit_readVolume(id clip, id effectStack, NSMutableDictionary *out) {
-    if (!clip && !effectStack) return;
-
-    // Strategy 1: Use audioEffectsForIdentifier: on the clip (correct FCP pattern)
-    if (clip) {
-        @try {
-            SEL aeSel = NSSelectorFromString(@"audioEffectsForIdentifier:");
-            if ([clip respondsToSelector:aeSel]) {
-                id audioES = ((id (*)(id, SEL, unsigned long long))objc_msgSend)(clip, aeSel, 0ULL);
-                if (audioES) {
-                    SEL volSel = NSSelectorFromString(@"audioLevelChannel");
-                    if ([audioES respondsToSelector:volSel]) {
-                        id volChan = ((id (*)(id, SEL))objc_msgSend)(audioES, volSel);
-                        if (volChan) {
-                            out[@"audioEffectStackHandle"] = SpliceKit_storeHandle(audioES);
-                            out[@"volumeChannelHandle"] = SpliceKit_storeHandle(volChan);
-                            // Convert playhead time to clip-local time for keyframe reads
-                            SpliceKit_CMTime localTime = SpliceKit_clipLocalTime(clip, sMixerPlayheadTime, sMixerContainer);
-                            double linear = SpliceKit_channelValueAtTime(volChan, localTime);
-                            out[@"volumeLinear"] = @(linear);
-                            out[@"volumeDB"] = SpliceKit_mixerJSONDBNumberFromLinear(linear, -96.0);
-                            return;
-                        }
-                    }
-                }
-            }
-        } @catch (NSException *e) {}
-    }
-
-    // Strategy 2: Fallback to effectStack.audioLevelChannel (for clips where the above doesn't work)
-    if (effectStack) {
-        @try {
-            SEL volSel = NSSelectorFromString(@"audioLevelChannel");
-            if ([effectStack respondsToSelector:volSel]) {
-                id volChan = ((id (*)(id, SEL))objc_msgSend)(effectStack, volSel);
-                if (volChan) {
-                    SpliceKit_CMTime localTime = SpliceKit_clipLocalTime(clip, sMixerPlayheadTime, sMixerContainer);
-                    double linear = SpliceKit_channelValueAtTime(volChan, localTime);
-                    out[@"volumeLinear"] = @(linear);
-                    out[@"volumeDB"] = SpliceKit_mixerJSONDBNumberFromLinear(linear, -96.0);
-                    out[@"volumeChannelHandle"] = SpliceKit_storeHandle(volChan);
-                    return;
-                }
-            }
-        } @catch (NSException *e) {}
+    @try {
+        id audio = SpliceKit_gainStack(clip, nil);
+        id stack = audio ?: effectStack;
+        SEL level = NSSelectorFromString(@"audioLevelChannel");
+        if (![stack respondsToSelector:level]) return;
+        id channel = ((id (*)(id, SEL))objc_msgSend)(stack, level);
+        SpliceKit_CMTime local = SpliceKit_clipLocalTime(clip, sMixerPlayheadTime, sMixerContainer);
+        double linear = SpliceKit_checkedGain(channel, local);
+        if (!isfinite(linear) || linear < 0) return;
+        if (audio) out[@"audioEffectStackHandle"] = SpliceKit_storeHandle(audio);
+        out[@"volumeChannelHandle"] = SpliceKit_storeHandle(channel);
+        out[@"volumeLinear"] = @(linear);
+        out[@"volumeDB"] = SpliceKit_mixerJSONDBNumberFromLinear(linear, -96.0);
+    } @catch (NSException *e) {
+        // Leave this role visible without a writable channel. A failed read
+        // must not turn into a zero-valued fader on a different stack.
     }
 }
 
@@ -17413,11 +17376,14 @@ static NSDictionary *SpliceKit_finishMixerGesture(BOOL save) {
     sMixerGesture = nil;
     SKGainTarget *target = gesture.target;
     BOOL commit = save && target.after != nil;
+    BOOL displaced = commit && !SpliceKit_gainMatchesSnapshot(target.channel, target.after);
     BOOL ended = SpliceKit_endGainAction(target.stack, commit);
     // A dropped Begin, refused preflight or click without movement never
     // owned a curve change. Do not overwrite an intervening editor change.
     if (!gesture.attempted)
         return ended ? @{@"ok": @YES} : SpliceKit_gainError(@"Could not close unused volume action", NO);
+    if (displaced)
+        return SpliceKit_gainError(@"Gain changed or became unreadable during this gesture. Inspect the curve.", YES);
     if (!ended || (commit && !SpliceKit_gainMatchesSnapshot(target.channel, target.after))) {
         BOOL restored = SpliceKit_restoreGain(target.channel, target.before);
         return SpliceKit_gainError(restored ? @"Volume action could not be confirmed. Original gain restored."
@@ -17429,19 +17395,22 @@ static NSDictionary *SpliceKit_finishMixerGesture(BOOL save) {
     return @{@"ok": @YES};
 }
 
+static BOOL SpliceKit_expireMixerGestureIfIdle(SKMixerGesture *gesture, NSTimeInterval now) {
+    if (!gesture || gesture != sMixerGesture) return YES;
+    if (now - gesture.lastActivity < 30) return NO;
+    gesture.session.faders = nil;
+    NSDictionary *result = SpliceKit_finishMixerGesture(YES);
+    if (result[@"error"]) SpliceKit_log(@"[Mixer] Expired gesture: %@", result[@"error"]);
+    return YES;
+}
+
 static void SpliceKit_expireMixerGesture(SKMixerGesture *gesture) {
     // A dropped End on an otherwise live connection must not strand undo.
     __weak SKMixerGesture *pending = gesture;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         SKMixerGesture *current = pending;
-        if (!current || current != sMixerGesture) return;
-        if (NSProcessInfo.processInfo.systemUptime - current.lastActivity < 30) {
+        if (!SpliceKit_expireMixerGestureIfIdle(current, NSProcessInfo.processInfo.systemUptime))
             SpliceKit_expireMixerGesture(current);
-            return;
-        }
-        current.session.faders = nil;
-        NSDictionary *result = SpliceKit_finishMixerGesture(YES);
-        if (result[@"error"]) SpliceKit_log(@"[Mixer] Expired gesture: %@", result[@"error"]);
     });
 }
 
@@ -17497,6 +17466,22 @@ static BOOL SpliceKit_mixerFaderIsLive(NSDictionary *fader, NSArray *clips, NSOr
     return NO;
 }
 
+// Even an actionBegin callback can replace a clip's stack while the old
+// handles still resolve. Recheck the links immediately before each setter.
+static BOOL SpliceKit_gainTargetAttached(SKGainTarget *target) {
+    NSDictionary *fader = target.fader;
+    if (!target.clip || !target.stack || !target.channel ||
+        SpliceKit_resolveHandle(fader[@"clipHandle"]) != target.clip ||
+        SpliceKit_resolveHandle(fader[@"volumeChannelHandle"]) != target.channel ||
+        SpliceKit_resolveHandle(fader[@"audioEffectStackHandle"] ?: fader[@"effectStackHandle"]) != target.stack)
+        return NO;
+    id generic = SpliceKit_getClipEffectStack(target.clip);
+    if (fader[@"effectStackHandle"] && SpliceKit_resolveHandle(fader[@"effectStackHandle"]) != generic) return NO;
+    SEL level = NSSelectorFromString(@"audioLevelChannel");
+    return SpliceKit_gainStack(target.clip, generic) == target.stack && [target.stack respondsToSelector:level] &&
+           ((id (*)(id, SEL))objc_msgSend)(target.stack, level) == target.channel;
+}
+
 static SKGainTarget *SpliceKit_resolveGainTarget(SKMixerSession *session, NSDictionary *params,
                                                   NSArray *clips, NSOrderedSet *roles) {
     NSDictionary *match = nil;
@@ -17506,23 +17491,16 @@ static SKGainTarget *SpliceKit_resolveGainTarget(SKMixerSession *session, NSDict
         match = fader;
     }
     if (!match || !SpliceKit_mixerFaderIsLive(match, clips, roles)) return nil;
-    id clip = SpliceKit_resolveHandle(match[@"clipHandle"]);
-    id stack = SpliceKit_resolveHandle(match[@"audioEffectStackHandle"] ?: match[@"effectStackHandle"]);
-    id channel = SpliceKit_resolveHandle(match[@"volumeChannelHandle"]);
-    if (!channel || !stack) return nil;
-    id generic = SpliceKit_getClipEffectStack(clip);
-    if (match[@"effectStackHandle"] && SpliceKit_resolveHandle(match[@"effectStackHandle"]) != generic) return nil;
-    SEL level = NSSelectorFromString(@"audioLevelChannel");
-    id liveStack = SpliceKit_getClipAudioEffectStack(clip);
-    if (![liveStack respondsToSelector:level] || !((id (*)(id, SEL))objc_msgSend)(liveStack, level)) liveStack = generic;
-    if (liveStack != stack || ![stack respondsToSelector:level] ||
-        ((id (*)(id, SEL))objc_msgSend)(stack, level) != channel) return nil;
     SKGainTarget *target = [SKGainTarget new];
-    target.channel = channel;
-    target.clip = clip;
-    target.stack = stack;
+    target.clip = SpliceKit_resolveHandle(match[@"clipHandle"]);
+    target.stack = SpliceKit_resolveHandle(match[@"audioEffectStackHandle"] ?: match[@"effectStackHandle"]);
+    target.channel = SpliceKit_resolveHandle(match[@"volumeChannelHandle"]);
     target.fader = match;
-    return target;
+    @try {
+        return SpliceKit_gainTargetAttached(target) ? target : nil;
+    } @catch (NSException *e) {
+        return nil;
+    }
 }
 
 // Explicit role commands without a strip index retain the legacy direct API.
@@ -18233,7 +18211,11 @@ static NSDictionary *SpliceKit_gainFailure(NSArray *entries, NSString *reason, N
                                        i == failedIndex ? reason : state}];
     }
     BOOL partial = unrestored.count > 0;
-    if (partial) reason = [reason stringByAppendingString:@" Rollback incomplete. Inspect the affected curves."];
+    if (partial) {
+        NSArray *indices = [unrestored.allObjects sortedArrayUsingSelector:@selector(compare:)];
+        reason = [reason stringByAppendingFormat:@" Rollback incomplete. Inspect volume indices %@.",
+                  [indices componentsJoinedByString:@", "]];
+    }
     NSMutableDictionary *error = [SpliceKit_gainError(reason, partial) mutableCopy];
     error[@"results"] = results;
     error[@"completedIndices"] = @[];
@@ -18296,6 +18278,8 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
         target.before = SpliceKit_captureGain(target.channel);
         if (!target.before)
             return SpliceKit_gainFailure(entries, @"Cannot safely read, replace and restore this gain curve", index, 0, nil);
+        if (gesture && !SpliceKit_gainMatchesSnapshot(target.channel, gesture.target.after ?: gesture.target.before))
+            return SpliceKit_gainFailure(entries, @"Gain changed during this gesture. Refresh the mixer.", index, 0, nil);
         [targets addObject:target];
     }
 
@@ -18321,9 +18305,7 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
             failedIndex = attempted;
             if (!SpliceKit_gainProjectIsActive(sequence, root) ||
                 !SpliceKit_mixerScopeMatches(session, params, sequence, root) ||
-                SpliceKit_resolveHandle(target.fader[@"clipHandle"]) != target.clip ||
-                SpliceKit_resolveHandle(target.fader[@"volumeChannelHandle"]) != target.channel ||
-                SpliceKit_resolveHandle(target.fader[@"audioEffectStackHandle"] ?: target.fader[@"effectStackHandle"]) != target.stack ||
+                !SpliceKit_gainTargetAttached(target) ||
                 !SpliceKit_gainMatchesSnapshot(target.channel, target.before)) {
                 error = @"Mixer target changed before the write";
                 break;
@@ -18400,7 +18382,7 @@ static NSDictionary *SpliceKit_mixerSetGain(SKMixerSession *session, NSDictionar
         } @catch (NSException *e) {
             result = SpliceKit_gainError(e.reason ?: @"Volume edit failed", NO);
         } @finally {
-            if (result[@"error"] && SpliceKit_gestureMatches(session, params)) {
+            if (!batch && result[@"error"] && SpliceKit_gestureMatches(session, params)) {
                 NSDictionary *end = SpliceKit_finishMixerGesture(YES);
                 if (end[@"error"]) result = end;
             }

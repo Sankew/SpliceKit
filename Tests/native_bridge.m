@@ -387,6 +387,11 @@ static void checkGain(void) {
     CHECK(b.staticWrites == 9 && !b.points.count);
     puts("PASS invalid gain and ambiguous timed requests fail before writing");
     NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"});
+    for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified",
+                             @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement"]) {
+        id capability = version[@"result"][@"capabilities"][name];
+        CHECK(capability && CFGetTypeID((__bridge CFTypeRef)capability) == CFBooleanGetTypeID());
+    }
     CHECK([version[@"result"][@"capabilities"][@"volumeAtPlayhead"] isEqual:@YES]);
     CHECK([version[@"result"][@"capabilities"][@"volumeKeyframeVerified"] isEqual:@YES]);
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2

@@ -42,7 +42,7 @@
 @property (copy) NSString *audioRoleIdentifier;
 @property (strong) GainClip *audio;
 @property NSUInteger begins, ends, saves, removals;
-@property BOOL rejectAction, rejectCommit, rejectRestore, rejectRemoval, missingState;
+@property BOOL rejectAction, rejectCommit, rejectRestore, rejectRemoval, missingState, replaceStackOnBegin;
 @property (copy) NSString *interpolation;
 @end
 @implementation GainClip
@@ -51,6 +51,7 @@
     if (self.rejectAction) [NSException raise:@"fixture" format:@"action rejected"];
     CHECK(self.begins == self.ends);
     self.begins++;
+    if (self.replaceStackOnBegin) self.audio = [GainClip new];
 }
 - (BOOL)actionEnd:(NSString *)name save:(BOOL)save error:(NSError **)error {
     self.ends++;
@@ -95,6 +96,7 @@
 @end
 
 static void checkGainKeys(GainClip *clip, NSDictionary *point) {
+    CHECK(!SpliceKit_gainEquals(0, 0.0000001) && !SpliceKit_gainEquals(0.0000001, 0));
     NSMutableDictionary *request = [point mutableCopy];
     [clip.points removeAllObjects];
     clip.ignoreWrite = YES;
@@ -177,6 +179,11 @@ static void checkMixerGain(void) {
     CHECK(!a.removals && !a.staticWrites && !project.begins && [a.channelState isEqual:beforeA]);
     puts("PASS static batch resolves stale, duplicate and unsupported targets before touching a keyed channel");
 
+    a.replaceStackOnBegin = YES;
+    CHECK(SpliceKit_handleMixerSetVolume(first)[@"error"]);
+    CHECK(a.audio && !a.audio.staticWrites && !a.staticWrites && !a.removals && a.begins == a.ends);
+    a.audio = nil;
+    a.replaceStackOnBegin = NO;
     for (NSString *fault in @[@"refuseRead", @"refuseBegin", @"refuseWrite", @"ignoreWrite",
                               @"rejectAction", @"rejectRemoval", @"rejectCommit", @"brokenWalk"]) {
         [a setValue:@YES forKey:fault];
@@ -218,6 +225,14 @@ static void checkMixerSessions(void) {
     clip.audio = audio;
     GainTimeline *project = gainProject(@[clip]);
     SKMixerSession *a = [SKMixerSession new], *b = [SKMixerSession new];
+    audio.refuseRead = YES;
+    NSDictionary *unavailable = SpliceKit_mixerGetState(a, @{})[@"faders"][0];
+    CHECK([unavailable[@"volumeAvailable"] isEqual:@NO] && !unavailable[@"volumeChannelHandle"]);
+    CHECK(!unavailable[@"volumeLinear"] && !clip.staticWrites && !audio.staticWrites);
+    project.selectedItems = @[clip];
+    NSDictionary *read = SpliceKit_handleInspectorGet(@{@"property":@"audio"})[@"properties"][@"audio"];
+    CHECK(read[@"error"] && !read[@"volume"] && !read[@"volumeHandle"]);
+    audio.refuseRead = NO;
     NSDictionary *state = SpliceKit_mixerGetState(a, @{});
     NSMutableDictionary *drag = gainGesture(state);
     NSDictionary *legacy = @{@"effectStackHandle":state[@"faders"][0][@"effectStackHandle"]};
@@ -228,6 +243,7 @@ static void checkMixerSessions(void) {
     CHECK(SpliceKit_mixerVolumeGesture(b, drag, YES)[@"error"]);
     CHECK([SpliceKit_mixerVolumeGesture(a, legacy, YES)[@"ok"] boolValue]);
     CHECK(audio.begins == 1 && !clip.begins);
+    CHECK(SpliceKit_mixerSetGain(a, @{@"volumes":@[write]}, YES, NO)[@"error"] && sMixerGesture);
     CHECK(SpliceKit_mixerVolumeGesture(a, legacy, YES)[@"error"]);
     CHECK(SpliceKit_mixerVolumeGesture(b, legacy, NO)[@"error"]);
     CHECK(SpliceKit_mixerSetGain(b, write, NO, NO)[@"error"]);
@@ -281,6 +297,23 @@ static void checkMixerSessions(void) {
     audio.gain = 0.6; // unrelated editor change after a dropped Begin reply
     SpliceKit_closeMixerSession(dropped);
     CHECK(!sMixerGesture && audio.gain == 0.6 && audio.ends == audio.begins);
+    SKMixerSession *idle = [SKMixerSession new];
+    drag = gainGesture(SpliceKit_mixerGetState(idle, @{}));
+    CHECK([SpliceKit_mixerVolumeGesture(idle, drag, YES)[@"ok"] boolValue]);
+    CHECK([SpliceKit_mixerSetGain(idle, drag, NO, NO)[@"ok"] boolValue]);
+    CHECK(!SpliceKit_expireMixerGestureIfIdle(sMixerGesture, sMixerGesture.lastActivity + 1));
+    CHECK(SpliceKit_expireMixerGestureIfIdle(sMixerGesture, sMixerGesture.lastActivity + 31));
+    CHECK(!sMixerGesture && audio.gain == 0.125 && audio.ends == audio.begins);
+    CHECK(SpliceKit_mixerSetGain(idle, drag, NO, NO)[@"error"]);
+    CHECK(SpliceKit_mixerVolumeGesture(idle, drag, NO)[@"error"]);
+    drag = gainGesture(SpliceKit_mixerGetState(idle, @{}));
+    CHECK([SpliceKit_mixerVolumeGesture(idle, drag, YES)[@"ok"] boolValue]);
+    CHECK([SpliceKit_mixerSetGain(idle, drag, NO, NO)[@"ok"] boolValue]);
+    audio.gain = 0.6;
+    CHECK([SpliceKit_mixerSetGain(idle, drag, NO, NO)[@"partial"] boolValue]);
+    CHECK(!sMixerGesture && audio.gain == 0.6 && audio.ends == audio.begins);
+    SpliceKit_closeMixerSession(idle);
+    puts("PASS lost End expires on a live connection and a later editor change survives a stale drag");
     project.selectedItems = @[clip];
     audio.ignoreWrite = YES;
     NSDictionary *constant = @{@"property":@"volume", @"value":@1};
@@ -312,12 +345,32 @@ static void checkPanelGain(void) {
     }
     NSMutableDictionary *drag = gainGesture(SpliceKit_handleMixerGetState(@{}));
     CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    clip.invalidTime = YES;
+    CHECK(SpliceKit_mixerRecordGain(drag)[@"error"] && !sMixerGesture);
+    CHECK([clip.channelState isEqual:original] && clip.begins == clip.ends);
+    clip.invalidTime = NO;
+    drag = gainGesture(SpliceKit_handleMixerGetState(@{}));
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
     CHECK([SpliceKit_mixerRecordGain(drag)[@"keyframeVerified"] boolValue]);
     CHECK([clip.points isEqual:@{@6:@0.125}]);
+    timeline.playhead = (SpliceKit_CMTime){2, 1, 1, 0};
+    clip.refuseWrite = YES;
+    CHECK(SpliceKit_mixerRecordGain(drag)[@"error"] && !sMixerGesture);
+    CHECK([clip.channelState isEqual:original] && clip.begins == clip.ends);
+    clip.refuseWrite = NO;
+    timeline.playhead = (SpliceKit_CMTime){1, 1, 1, 0};
+    drag = gainGesture(SpliceKit_handleMixerGetState(@{}));
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    CHECK([SpliceKit_mixerRecordGain(drag)[@"keyframeVerified"] boolValue]);
     timeline.playhead = (SpliceKit_CMTime){2, 1, 1, 0};
     drag[@"volumeLinear"] = @0.5;
     CHECK([SpliceKit_mixerRecordGain(drag)[@"keyframeVerified"] boolValue]);
     CHECK([SpliceKit_handleMixerVolumeEnd(drag)[@"ok"] boolValue]);
     CHECK([clip.points isEqual:@{@6:@0.125,@7:@0.5}] && clip.begins == clip.ends);
+    drag = gainGesture(SpliceKit_handleMixerGetState(@{}));
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    CHECK([SpliceKit_handleMixerSetVolume(drag)[@"ok"] boolValue]);
+    CHECK([SpliceKit_handleMixerVolumeEnd(drag)[@"ok"] boolValue]);
+    CHECK(!clip.points.count && clip.gain == 0.125 && clip.begins == clip.ends && !clip.operationDepth);
     puts("PASS panel static and first armed write preserve automation on refusal, successful pass retains later points");
 }
