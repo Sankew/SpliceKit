@@ -66,7 +66,7 @@ struct WelcomePanel: View {
             }
 
             // Error display
-            if let err = model.errorMessage {
+            if let err = model.selectionIssue ?? model.errorMessage {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -88,7 +88,7 @@ struct WelcomePanel: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(!model.fcpFound)
+                .disabled(!model.fcpFound || model.selectionIssue != nil)
             }
         }
         .padding(24)

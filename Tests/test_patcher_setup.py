@@ -153,6 +153,53 @@ class PatcherSetupTests(unittest.TestCase):
             self.invoke(operation, "ok", success=False)
             self.assertEqual((self.destination / "personal").read_text(), "keep")
 
+    def change_plist(self, app, **changes):
+        path = app / "Contents/Info.plist"
+        info = plistlib.loads(path.read_bytes())
+        info.update(changes)
+        path.write_bytes(plistlib.dumps(info))
+
+    def check_edition_collision(self, original_id, other_id):
+        self.fixture()
+        self.change_plist(self.original, CFBundleIdentifier=original_id)
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("selection"), original_id)
+        previous = self.destination.stat().st_ino
+        for version in ("13.0", "14.0"):
+            self.change_plist(self.original, CFBundleIdentifier=other_id, CFBundleShortVersionString=version)
+            for action in ("selection", "update", "rebuild"):
+                with self.subTest(version=version, action=action):
+                    self.assertIn("different Final Cut Pro edition", self.invoke(action, "ok", success=False))
+                    self.assertEqual(self.destination.stat().st_ino, previous)
+        self.original.rename(self.root / "Offline.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.invoke("update", "ok")
+        self.assertEqual(self.invoke("selection"), original_id)
+
+    def test_creator_original_cannot_replace_or_select_standard_copy(self):
+        self.check_edition_collision("com.apple.FinalCut", "com.apple.FinalCutApp")
+
+    def test_standard_original_cannot_replace_or_select_creator_copy(self):
+        self.check_edition_collision("com.apple.FinalCutApp", "com.apple.FinalCut")
+
+    def test_same_edition_replaced_after_confirmation_is_preserved(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.assertIn("copy changed", self.invoke("changed-after-confirmation", success=False))
+        self.assertTrue(self.destination.is_dir())
+        self.assertTrue((self.root / "Prior.app").is_dir())
+
+    def test_destination_exchanged_during_publication_rolls_back_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("old")
+        self.assertIn("copy changed", self.invoke("update", "changed-before-app", success=False))
+        self.assertEqual(tool.read_text(), "old")
+        self.assertTrue(self.destination.is_dir())
+        self.assertTrue((self.root / "Prior.app").is_dir())
+        self.assertEqual(self.invoke("pending"), "false")
+
     def test_too_new_source_stops_before_copy(self):
         self.fixture()
         plist = self.original / "Contents/Info.plist"

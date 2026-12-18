@@ -61,6 +61,9 @@ private func patcherLogWrite(_ text: String) {
 class PatcherModel: ObservableObject {
     @Published var status: InstallState = .unknown
     @Published private(set) var needsRepair = false
+    @Published private(set) var selectionIssue: String?
+    private(set) var installedCopy: ManagedCopy?
+    private var selectedEdition: String?
     @Published var currentStep: PatchStep?
     @Published var completedSteps: Set<PatchStep> = []
     @Published var log: String = ""
@@ -129,6 +132,7 @@ class PatcherModel: ObservableObject {
     func switchEdition(to path: String) {
         guard !isPatching, !isLaunchInProgress else { return }
         sourceApp = path
+        selectedEdition = FinalCutBundle.identifier(of: URL(fileURLWithPath: path))
         bridgeConnected = false
         errorMessage = nil
         checkStatus()
@@ -263,11 +267,23 @@ class PatcherModel: ObservableObject {
         defer { syncModdedFCPRunningState() }
 
         let app = URL(fileURLWithPath: moddedApp)
+        let source = URL(fileURLWithPath: sourceApp)
+        if selectedEdition == nil { selectedEdition = FinalCutBundle.identifier(of: source) }
         needsRepair = PatchTransaction.needsRepair(in: app.deletingLastPathComponent())
         let installedFramework = app.appendingPathComponent(FinalCutBundle.framework).path
         stockFcpVersion = readBundleVersion(sourceApp)
         fcpVersion = stockFcpVersion
-        guard PatchInstallation.isManagedCopy(app) else {
+        installedCopy = nil
+        selectionIssue = nil
+        if fileType(app) != nil {
+            do {
+                installedCopy = try ManagedCopy.selected(at: app, source: source, edition: selectedEdition)
+                selectedEdition = installedCopy?.edition
+            } catch {
+                selectionIssue = error.localizedDescription
+            }
+        }
+        guard installedCopy != nil else {
             status = .notInstalled
             bridgeConnected = false
             if currentPanel == .complete { currentPanel = .welcome }
@@ -490,6 +506,7 @@ class PatcherModel: ObservableObject {
 
     func start(_ operation: PatchOperation) {
         guard !isPatching, !isRequestingTools else { return }
+        guard selectionIssue == nil, operation == .install || installedCopy != nil else { return }
         self.operation = operation
         isPatching = true
         toolsIssue = nil
@@ -502,7 +519,8 @@ class PatcherModel: ObservableObject {
             operation: operation, source: URL(fileURLWithPath: sourceApp),
             home: FileManager.default.homeDirectoryForCurrentUser,
             resources: URL(fileURLWithPath: repoDir),
-            version: currentSpliceKitVersion(), build: currentBuild
+            version: currentSpliceKitVersion(), build: currentBuild,
+            selectedEdition: selectedEdition, selectedCopy: installedCopy
         )
         patchTask = Task {
             defer {
@@ -545,12 +563,12 @@ class PatcherModel: ObservableObject {
     }
 
     func launch() {
-        guard canLaunchFCP else { return }
+        guard canLaunchFCP, let selected = installedCopy else { return }
 
         let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
 
         checkStatus()
-        guard canLaunchFCP else {
+        guard canLaunchFCP, installedCopy == selected else {
             errorMessage = "The Final Cut Pro copy changed. Check your installation before launching."
             return
         }
@@ -652,14 +670,13 @@ class PatcherModel: ObservableObject {
         }
     }
 
-    func uninstall() {
+    func uninstall(_ confirmed: ManagedCopy) {
         guard !isPatching else { return }
         do {
             try requireClosedCopies()
             let selected = URL(fileURLWithPath: moddedApp)
-            guard PatchInstallation.isManagedCopy(selected) else {
-                throw PatchError.msg("The selected copy changed. Refresh and check the installation.")
-            }
+            _ = try ManagedCopy.selected(at: selected, source: URL(fileURLWithPath: sourceApp),
+                                         edition: selectedEdition, matching: confirmed)
             try FileManager.default.trashItem(at: selected, resultingItemURL: nil)
             appendLog("Moved \(selected.path) to the Trash.")
             errorMessage = nil

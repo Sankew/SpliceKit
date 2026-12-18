@@ -14,8 +14,42 @@ enum PatchStep: String, CaseIterable {
     case done = "Done"
 }
 
-private func fileType(_ url: URL) -> FileAttributeType? {
+func fileType(_ url: URL) -> FileAttributeType? {
     (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
+}
+
+/// Bind a choice to the actual edition and directory, even when a second
+/// original or a different enhanced copy has the same filename.
+struct ManagedCopy: Equatable, Sendable {
+    let edition: String
+    let device: dev_t
+    let inode: ino_t
+
+    init?(_ app: URL) {
+        var info = stat()
+        guard lstat(app.path, &info) == 0,
+              fileType(app) == .typeDirectory, fileType(app.deletingLastPathComponent()) == .typeDirectory,
+              let edition = FinalCutBundle.identifier(of: app),
+              FinalCutBundle.linkage(of: app) == .installed else { return nil }
+        self.edition = edition
+        device = info.st_dev
+        inode = info.st_ino
+    }
+
+    static func selected(at app: URL, source: URL, edition: String?, matching prior: Self? = nil) throws -> Self {
+        guard let copy = Self(app) else {
+            throw PatchError.msg("The installed copy changed or is incomplete. Check \(app.path) in Finder before trying again.")
+        }
+        // A disconnected original is fine. If present, it must be the same edition.
+        guard edition == nil || edition == copy.edition,
+              fileType(source) == nil || FinalCutBundle.identifier(of: source) == copy.edition else {
+            throw PatchError.msg("A different Final Cut Pro edition already uses \(app.path). Choose the matching app or an original with a different filename.")
+        }
+        guard prior == nil || prior == copy else {
+            throw PatchError.msg("The selected Final Cut Pro copy changed. Refresh and check the installation.")
+        }
+        return copy
+    }
 }
 
 /// Keep old files intact until all copies and signature checks have succeeded.
@@ -109,7 +143,7 @@ struct PatchTransaction {
         return nil
     }
 
-    mutating func publish(using move: Move = PatchTransaction.move) throws {
+    mutating func publish(using move: Move = PatchTransaction.move, beforeLast: () throws -> Void = {}) throws {
         let parent = directory.deletingLastPathComponent()
         let pending = parent.appendingPathComponent(Self.marker)
         let repairing = Self.needsRepair(in: parent)
@@ -145,9 +179,14 @@ struct PatchTransaction {
         }
 
         for (index, change) in changes.enumerated() {
-            if let code = transfer(change.source, to: change.target, replacing: change.replacing,
-                                   stagingDirectory: change.source.deletingLastPathComponent(), using: move) {
-                let reason = String(cString: strerror(code))
+            do {
+                if index == changes.count - 1 { try beforeLast() }
+                if let code = transfer(change.source, to: change.target, replacing: change.replacing,
+                                       stagingDirectory: change.source.deletingLastPathComponent(), using: move) {
+                    throw PatchError.msg(String(cString: strerror(code)))
+                }
+            } catch {
+                let reason = error.localizedDescription
                 for previous in changes.prefix(index).reversed() {
                     if transfer(previous.target, to: previous.source, replacing: previous.replacing,
                                 stagingDirectory: previous.source.deletingLastPathComponent(), using: move) != nil {
@@ -182,6 +221,8 @@ struct PatchInstallation: Sendable {
     let resources: URL
     let version: String
     let build: String
+    var selectedEdition: String?
+    var selectedCopy: ManagedCopy?
     var run: CommandRunner = runCommand
     var signingIdentity: @Sendable () -> String? = preferredSigningIdentity
     var locateTool: @Sendable (String) -> String? = resolveExecutable(named:)
@@ -192,23 +233,17 @@ struct PatchInstallation: Sendable {
     var destination: URL { folder.appendingPathComponent(source.lastPathComponent) }
     private var input: URL { operation == .update ? destination : source }
 
-    static func isManagedCopy(_ app: URL) -> Bool {
-        fileType(app) == .typeDirectory &&
-            fileType(app.deletingLastPathComponent()) == .typeDirectory &&
-            FinalCutBundle.isFinalCut(app) && FinalCutBundle.linkage(of: app) == .installed
-    }
-
-    private func checkDestination() throws {
+    private func checkDestination(matching expected: ManagedCopy?) throws -> ManagedCopy? {
         if operation == .install {
             guard fileType(destination) == nil else {
-                throw PatchError.msg("Something already exists at \(destination.path). Move it aside in Finder and click Retry. SpliceKit won’t overwrite it.")
+                throw PatchError.msg("Something already exists at \(destination.path). Choose a different filename. SpliceKit won’t overwrite it.")
             }
-        } else if !Self.isManagedCopy(destination) {
-            throw PatchError.msg("The installed copy changed or is incomplete. Check \(destination.path) in Finder before trying again.")
+            return nil
         }
+        return try ManagedCopy.selected(at: destination, source: source, edition: selectedEdition, matching: expected)
     }
 
-    private func validate() throws {
+    private func validate() throws -> (copy: ManagedCopy?, edition: String) {
         guard !version.isEmpty, !build.isEmpty,
               fileType(resources.appendingPathComponent("SpliceKit")) == .typeRegular,
               macho_best_slice(resources.appendingPathComponent("SpliceKit").path, nil) == 0,
@@ -218,8 +253,11 @@ struct PatchInstallation: Sendable {
         if let type = fileType(folder), type != .typeDirectory {
             throw PatchError.msg("Please check the SpliceKit folder at \(folder.path).")
         }
-        try checkDestination()
-        guard FinalCutBundle.isFinalCut(input), input.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
+        let copy = try checkDestination(matching: selectedCopy)
+        guard let edition = FinalCutBundle.identifier(of: input),
+              selectedEdition == nil || selectedEdition == edition,
+              copy == nil || copy?.edition == edition,
+              input.pathExtension.caseInsensitiveCompare("app") == .orderedSame,
               macho_best_slice(input.appendingPathComponent(FinalCutBundle.executable).path, nil) == 0 else {
             throw PatchError.msg("Choose a Final Cut Pro application compatible with this Mac.")
         }
@@ -237,6 +275,7 @@ struct PatchInstallation: Sendable {
                 throw PatchError.msg("Choose the original Final Cut Pro app outside ~/Applications/SpliceKit.")
             }
         }
+        return (copy, edition)
     }
 
     func install(step: @MainActor (PatchStep) -> Void,
@@ -245,7 +284,7 @@ struct PatchInstallation: Sendable {
         let files = FileManager.default
         await step(.checkPrereqs)
         try await checkRunning()
-        try validate()
+        let selection = try validate()
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         var transaction = try PatchTransaction(in: folder, volume: volume)
         defer {
@@ -285,7 +324,8 @@ struct PatchInstallation: Sendable {
             let result = run(helper.path, ["--inplace", "--all-yes", FinalCutBundle.dependency, binary.path])
             guard result.status == 0 else { throw PatchError.msg("Setup helper failed.\n\(result.output)") }
         }
-        guard FinalCutBundle.linkage(of: app) == .installed else {
+        guard FinalCutBundle.identifier(of: app) == selection.edition,
+              FinalCutBundle.linkage(of: app) == .installed else {
             throw PatchError.msg("SpliceKit is missing from one or more architectures of the Final Cut Pro copy.")
         }
         try Task.checkCancellation()
@@ -299,12 +339,14 @@ struct PatchInstallation: Sendable {
         await step(.installTools)
         try stageCompanions(in: &transaction)
         try await checkRunning()
-        try checkDestination()
+        _ = try checkDestination(matching: selection.copy)
         try Task.checkCancellation()
         await step(.publish)
         try Task.checkCancellation()
         transaction.add(app, to: destination, replacing: operation != .install)
-        try transaction.publish(using: move)
+        try transaction.publish(using: move) {
+            _ = try checkDestination(matching: selection.copy)
+        }
         await log("Installed SpliceKit \(version) (build \(build)) for Final Cut Pro \(readBundleVersion(destination.path)).")
         await step(.done)
     }

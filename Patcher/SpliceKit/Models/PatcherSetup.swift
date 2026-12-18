@@ -81,10 +81,18 @@ enum FinalCutBundle {
     static let framework = "Contents/Frameworks/SpliceKit.framework"
     static let dependency = "@rpath/SpliceKit.framework/Versions/A/SpliceKit"
 
+    static func identifier(of app: URL) -> String? {
+        let id = readBundleIdentifier(app.path)
+        guard identifiers.contains(id),
+              readBundleValue("CFBundleExecutable", bundlePath: app.path) == "Final Cut Pro",
+              FileManager.default.isExecutableFile(atPath: app.appendingPathComponent(executable).path) else {
+            return nil
+        }
+        return id
+    }
+
     static func isFinalCut(_ app: URL) -> Bool {
-        identifiers.contains(readBundleIdentifier(app.path)) &&
-            readBundleValue("CFBundleExecutable", bundlePath: app.path) == "Final Cut Pro" &&
-            FileManager.default.isExecutableFile(atPath: app.appendingPathComponent(executable).path)
+        identifier(of: app) != nil
     }
 
     // Do not run the /usr/bin/otool launcher on startup, during an update, or

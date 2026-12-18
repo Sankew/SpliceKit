@@ -3,6 +3,7 @@ import SwiftUI
 struct StatusPanel: View {
     @ObservedObject var model: PatcherModel
     @State private var confirmUninstall = false
+    @State private var copyForRemoval: ManagedCopy?
     @State private var confirmShare = false
 
     var body: some View {
@@ -91,12 +92,15 @@ struct StatusPanel: View {
             // Action buttons
             HStack(spacing: 12) {
                 Button(role: .destructive) {
+                    copyForRemoval = model.installedCopy
                     confirmUninstall = true
                 } label: {
                     Label("Uninstall", systemImage: "trash")
                 }
                 .alert("Move this copy to the Trash?", isPresented: $confirmUninstall) {
-                    Button("Move to Trash", role: .destructive, action: model.uninstall)
+                    Button("Move to Trash", role: .destructive) {
+                        if let copyForRemoval { model.uninstall(copyForRemoval) }
+                    }
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("Only \(model.moddedApp) will be removed. Your original Final Cut Pro, other copies, shared tools, scripts and libraries will stay in place.")

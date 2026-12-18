@@ -7,12 +7,25 @@ struct PatcherSetupProbe {
     static func main() async {
         let args = CommandLine.arguments
         let root = URL(fileURLWithPath: args[2])
+        let sourceApp = root.appendingPathComponent("Original/FCP.app")
+        let destination = root.appendingPathComponent("Applications/SpliceKit/FCP.app")
         do {
             switch args[1] {
             case "inspect":
                 print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
             case "pending":
                 print(PatchTransaction.needsRepair(in: root.appendingPathComponent("Applications/SpliceKit")))
+            case "selection", "changed-after-confirmation":
+                let edition = FinalCutBundle.identifier(of: sourceApp)
+                let copy = try ManagedCopy.selected(at: destination, source: sourceApp, edition: edition)
+                if args[1] == "changed-after-confirmation" {
+                    let prior = root.appendingPathComponent("Prior.app")
+                    try FileManager.default.moveItem(at: destination, to: prior)
+                    try FileManager.default.copyItem(at: prior, to: destination)
+                    // Same gate used immediately before moving an app to Trash.
+                    _ = try ManagedCopy.selected(at: destination, source: sourceApp, edition: edition, matching: copy)
+                }
+                print(copy.edition)
             case "rollback":
                 var transaction = try PatchTransaction(in: root)
                 defer { try? transaction.cleanUp() }
@@ -29,7 +42,7 @@ struct PatcherSetupProbe {
                 let payload = root.appendingPathComponent("payload")
                 let library = root.appendingPathComponent("Library").path + "/"
                 let installation = PatchInstallation(
-                    operation: operation, source: root.appendingPathComponent("Original/FCP.app"),
+                    operation: operation, source: sourceApp,
                     home: root, resources: payload, version: "1.2.3", build: "7",
                     run: { program, arguments in
                         if program == "/bin/bash" && scenario == "missing" { return ("no tools", 1) }
@@ -84,6 +97,14 @@ struct PatcherSetupProbe {
                             return -1
                         }
                         let status = PatchTransaction.move(source, target, flags)
+                        if status == 0 && scenario == "changed-before-app" && !inStaging &&
+                            target.lastPathComponent == "silence-detector" {
+                            let prior = root.appendingPathComponent("Prior.app")
+                            if !FileManager.default.fileExists(atPath: prior.path) {
+                                try! FileManager.default.moveItem(at: destination, to: prior)
+                                try! FileManager.default.copyItem(at: prior, to: destination)
+                            }
+                        }
                         if inStaging && status == 0 && scenario == "interrupt-fallback-" + target.lastPathComponent {
                             _exit(86) // Old item is in staging and the new item is still pending.
                         }
