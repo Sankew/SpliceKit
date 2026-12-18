@@ -207,6 +207,15 @@ static void checkTranscriptEdits(void) {
     CHECK(![move editFrom:2 to:3 moveTo:@8] && host.deletions.count == 1);
     CHECK([[move rowAt:7][@"source"][@"trim"] isEqual:@2] && [(FixtureAnchoredClip *)host.clips.lastObject left] == 12);
     puts("PASS original descending intervals, protected dialogue, selection, source, partial ripple and move checks");
+    host = editFixture();
+    NSMutableArray *longStory = [NSMutableArray array];
+    for (NSUInteger i = 0; i < 501; i++) [longStory addObject:piece(i, 1, 0)];
+    host.clips = longStory;
+    FixtureEdit *longEdit = [FixtureEdit capture];
+    CHECK(longEdit.rows.count == 501 && [longEdit matches]);
+    [longStory.lastObject setFileURL:nil];
+    CHECK(![longEdit matches] && ![[FixtureEdit capture].rows.lastObject[@"source"][@"linear"] boolValue]);
+    puts("PASS analysis and revision check include item 501 and offline media");
 }
 
 static void checkTimedEdits(void) {

@@ -16,6 +16,7 @@
 #import "SpliceKit.h"
 #import "SpliceKitURLImport.h"
 #import "SpliceKitSilenceDetector.h"
+#import "SpliceKitTimelineEdits.h"
 #import "SpliceKitTaskOutput.h"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -3730,6 +3731,8 @@ static NSString *FCPStripStopWords(NSString *query) {
 }
 
 - (void)performRemoveSilencesWithThreshold:(NSString *)threshold minDuration:(double)minDuration padding:(double)padding {
+    SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+    NSArray *revision = edit.sourceRevision;
     NSPanel *hud = [self showProcessingHUD:@"Analyzing audio for silences..."];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
@@ -3746,147 +3749,66 @@ static NSString *FCPStripStopWords(NSString *query) {
                 return;
             }
 
-            __block NSArray *items = nil;
-            __block double fps = 0;
-            SpliceKit_executeOnMainThread(^{
-                NSDictionary *s = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @500});
-                if (s[@"error"]) return;
-                items = s[@"items"];
-                if (s[@"frameRate"]) fps = [s[@"frameRate"] doubleValue];
-            });
-
-            if (!items.count) {
-                [self dismissProcessingHUD:hud];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    NSAlert *a = [[NSAlert alloc] init];
-                    a.messageText = @"No Clips in Timeline";
-                    [a runModal];
-                });
-                return;
-            }
-
             NSString *minDurStr = [NSString stringWithFormat:@"%.2f", minDuration];
             NSString *padStr = [NSString stringWithFormat:@"%.2f", padding];
-
-            NSMutableArray *silRanges = [NSMutableArray array];
-            NSInteger analyzed = 0;
-            NSInteger failed = 0;
-
-            for (NSDictionary *item in items) {
-                NSString *cls = item[@"class"] ?: @"";
-                double dur = [item[@"duration"][@"seconds"] doubleValue];
-                long long lane = [item[@"lane"] longLongValue];
-                if (lane != 0 || [cls containsString:@"Transition"]) continue;
-                NSNumber *position = item[@"startTime"][@"seconds"];
-                if (!position || !isfinite(fps) || fps <= 0 || dur <= 0) {
-                    failed++;
-                    continue;
-                }
-                double tlOff = position.doubleValue;
-                __block NSString *mp = nil;
-                NSString *handle = item[@"handle"];
-                double trim = [item[@"trimmedOffset"][@"seconds"] doubleValue];
-                SpliceKit_executeOnMainThread(^{
-                    id obj = SpliceKit_resolveHandle(handle);
-                    if (obj) {
-                        @try {
-                            id mediaObj = obj;
-                            if ([cls containsString:@"Collection"]) {
-                                id contained = [obj valueForKey:@"containedItems"];
-                                if ([contained isKindOfClass:[NSArray class]] && [(NSArray *)contained count] > 0)
-                                    mediaObj = [(NSArray *)contained objectAtIndex:0];
-                            }
-                            id media = [mediaObj valueForKey:@"media"];
-                            if (media) {
-                                id rep = [media valueForKey:@"originalMediaRep"];
-                                if (rep) {
-                                    id url = [rep valueForKey:@"fileURL"];
-                                    if (url && [url respondsToSelector:@selector(path)])
-                                        mp = ((id (*)(id, SEL))objc_msgSend)(url, @selector(path));
-                                }
-                            }
-                        } @catch (NSException *e) {}
+            NSMutableArray *proposals = [NSMutableArray array];
+            NSUInteger analyzed = 0, skipped = 0;
+            for (NSDictionary *row in edit.rows) {
+                @autoreleasepool {
+                    NSDictionary *source = row[@"source"];
+                    NSString *path = source[@"path"];
+                    double trim = [source[@"trim"] doubleValue];
+                    double duration = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
+                    if (!path || ![NSFileManager.defaultManager isReadableFileAtPath:path] ||
+                        ![edit hasSingleAudioSource:row]) {
+                        ++skipped;
+                        continue;
                     }
-                });
-                if (!mp || ![[NSFileManager defaultManager] fileExistsAtPath:mp]) continue;
-
-                NSTask *t = [[NSTask alloc] init];
-                t.executableURL = [NSURL fileURLWithPath:detector];
-                t.arguments = @[mp, @"--threshold", threshold, @"--min-duration", minDurStr,
-                                @"--padding", padStr,
-                                @"--start", [NSString stringWithFormat:@"%.4f", trim],
-                                @"--end", [NSString stringWithFormat:@"%.4f", trim + dur]];
-                NSArray *ranges = SpliceKit_detectSilentRanges(t);
-                if (ranges) {
+                    NSTask *task = [NSTask new];
+                    task.executableURL = [NSURL fileURLWithPath:detector];
+                    task.arguments = @[path, @"--threshold", threshold, @"--min-duration", minDurStr,
+                                       @"--padding", padStr, @"--start", [NSString stringWithFormat:@"%.12f", trim],
+                                       @"--end", [NSString stringWithFormat:@"%.12f", trim + duration]];
+                    NSArray *ranges = SpliceKit_detectSilentRanges(task, path, trim, duration,
+                                                                   [source[@"mediaDuration"] doubleValue]);
+                    if (!ranges) { ++skipped; continue; }
+                    NSMutableArray *mapped = [NSMutableArray array];
                     for (NSDictionary *rng in ranges) {
-                        double ss = [rng[@"start"] doubleValue], se = [rng[@"end"] doubleValue];
-                        double ts = MAX(tlOff + (ss - trim), tlOff);
-                        double te = MIN(tlOff + (se - trim), tlOff + dur);
-                        if (te > ts) [silRanges addObject:@{@"start": @(ts), @"end": @(te)}];
+                        double a = MAX(trim, [rng[@"start"] doubleValue]);
+                        double b = MIN(trim + duration, [rng[@"end"] doubleValue]);
+                        double start = [edit timelineTimeForFileTime:a inRow:row];
+                        double end = [edit timelineTimeForFileTime:b inRow:row];
+                        if (!isfinite(start) || !isfinite(end) || end <= start) break;
+                        [mapped addObject:@{@"start":@(start), @"end":@(end)}];
                     }
-                    analyzed++;
-                } else {
-                    failed++;
+                    if (mapped.count != ranges.count) { ++skipped; continue; }
+                    [proposals addObjectsFromArray:mapped];
+                    ++analyzed;
                 }
             }
-
-            if (!silRanges.count) {
-                [self dismissProcessingHUD:hud];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    NSAlert *a = [[NSAlert alloc] init];
-                    a.messageText = failed ? @"Silence Analysis Incomplete" : @"No Silences Found";
-                    a.informativeText = failed ? [NSString stringWithFormat:
-                        @"Analysis failed for %ld clip%@. No cuts were made.", (long)failed,
-                        failed == 1 ? @"" : @"s"] : [NSString stringWithFormat:
-                        @"Analyzed %ld clip%@. No silent segments detected.\nThreshold: %@, Min: %@s",
-                        (long)analyzed, analyzed==1?@"":@"s", threshold, minDurStr];
-                    [a runModal];
-                });
-                return;
-            }
-
-            [silRanges sortUsingComparator:^(NSDictionary *a, NSDictionary *b) {
-                return [b[@"start"] compare:a[@"start"]];
-            }];
-
-            __block NSInteger done = 0;
-            __block double totSil = 0;
-            NSInteger total = silRanges.count;
+            __block NSDictionary *outcome = nil;
             SpliceKit_executeOnMainThread(^{
-                // Analysis runs in the background. An editor can switch
-                // projects or trim a clip while the detector is running.
-                NSDictionary *current = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @500});
-                if (![items isEqual:current[@"items"]]) return;
-                for (NSDictionary *rng in silRanges) {
-                    double silEnd = round([rng[@"end"] doubleValue] * fps) / fps;
-                    double silStart = round([rng[@"start"] doubleValue] * fps) / fps;
-                    if (silEnd <= silStart) continue;
-                    if (![SpliceKit_handlePlaybackSeek(@{@"seconds": @(silEnd)})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handleTimelineAction(@{@"action": @"blade"})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handlePlaybackSeek(@{@"seconds": @(silStart)})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handleTimelineAction(@{@"action": @"blade"})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handleTimelineAction(@{@"action": @"selectClipAtPlayhead"})[@"status"] isEqual:@"ok"])
-                        break;
-                    NSDictionary *selected = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @502});
-                    if (!SpliceKit_silenceSelectionMatches(selected, silStart, silEnd, fps)) break;
-                    if (![SpliceKit_handleTimelineAction(@{@"action": @"delete"})[@"status"] isEqual:@"ok"]) break;
-                    done++;
-                    totSil += silEnd - silStart;
+                if (![edit matches] || ![revision isEqual:edit.sourceRevision]) {
+                    outcome = @{@"error":@"Cannot verify the original project, media and complete timeline. No cuts made."};
+                } else {
+                    outcome = [edit removePauses:proposals];
                 }
             });
-
             [self dismissProcessingHUD:hud];
             dispatch_async(dispatch_get_main_queue(), ^{
-                NSAlert *a = [[NSAlert alloc] init];
-                a.messageText = done < total ? @"Silence Removal Incomplete" :
-                    (failed ? @"Silences Removed From Analyzed Clips" : @"Silences Removed");
-                a.informativeText = [NSString stringWithFormat:
-                    @"Removed %ld of %ld silent segment%@ (%.1fs total).\nThreshold: %@, Min: %@s, Pad: %@s%@\n\nUse Cmd+Z to undo.",
-                    (long)done, (long)total, total==1?@"":@"s", totSil, threshold, minDurStr, padStr,
-                    failed ? [NSString stringWithFormat:@"\nAnalysis failed for %ld clip%@.",
-                              (long)failed, failed == 1 ? @"" : @"s"] : @""];
-                a.alertStyle = NSAlertStyleInformational;
-                [a runModal];
+                NSAlert *alert = [NSAlert new];
+                NSString *error = outcome ? (outcome[@"error"] ?: outcome[@"lastError"]) :
+                    @"Operation unconfirmed. Inspect the timeline before trying again.";
+                NSUInteger done = [outcome[@"deletedCount"] unsignedIntegerValue];
+                alert.messageText = error || skipped ? @"Silence Removal Incomplete" :
+                    (done ? @"Silences Removed" : @"No Silences Found");
+                alert.informativeText = [NSString stringWithFormat:
+                    @"Analyzed %lu of %lu items. Skipped %lu offline, unsupported or unreadable items.\n"
+                     "Confirmed %lu removals (%.2fs). Threshold %@, minimum %@s, padding %@s.%@",
+                    (unsigned long)analyzed, (unsigned long)edit.rows.count, (unsigned long)skipped,
+                    (unsigned long)done, [outcome[@"timeRemoved"] doubleValue], threshold, minDurStr, padStr,
+                    error ? [@"\n" stringByAppendingString:error] : @""];
+                [alert runModal];
             });
         }
     });

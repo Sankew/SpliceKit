@@ -50,6 +50,35 @@ class AudioCLITests(unittest.TestCase):
                 self.assertEqual(len(info["silentRanges"]), 1)
                 self.assertAlmostEqual(info["silentRanges"][0]["end"], 1.25, places=4)
 
+    def test_silent_first_track_cannot_hide_a_second_track(self):
+        path = self.folder / "two-tracks.mov"
+        subprocess.run(["xcrun", "swift", "-module-cache-path", self.folder / "modules",
+                        ROOT / "Tests/fixtures/two_audio_tracks.swift", self.silent, self.music, path],
+                       check=True, timeout=120)
+        result = self.invoke("silence-detector", path, "--threshold", "-35", "--padding", "0")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("one audio track", result.stderr)
+        self.assertFalse(result.stdout)
+
+    def test_stereo_dialogue_is_not_cancelled_by_downmix(self):
+        path = self.folder / "opposite-polarity.wav"
+        frames = array("h")
+        for sample in range(44100 * 2):
+            value = int(16000 * math.sin(sample * 0.2))
+            frames.extend([value, -value])
+        with wave.open(str(path), "wb") as stream:
+            stream.setnchannels(2)
+            stream.setsampwidth(2)
+            stream.setframerate(44100)
+            stream.writeframes(frames.tobytes())
+        result = self.invoke("silence-detector", path, "--threshold", "-35",
+                             "--start", "0.25", "--end", "1.75", "--padding", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        info = json.loads(result.stdout)
+        self.assertEqual(info["audioTrackCount"], 1)
+        self.assertEqual(info["silentRanges"], [])
+        self.assertAlmostEqual(info["analysisRange"]["start"], 0.25)
+
     def test_short_voiced_interval_is_not_wholly_silent(self):
         result = self.invoke("silence-detector", self.music, "--start", "0", "--end", "0.65", "--padding", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
