@@ -22,6 +22,21 @@ private func fileType(_ url: URL) -> FileAttributeType? {
 /// Atomic swaps leave the originals in staging until the last swap succeeds.
 struct PatchTransaction {
     let directory: URL
+    typealias Move = @Sendable (URL, URL, UInt32) -> Int32
+
+    static func move(_ source: URL, _ target: URL, _ flags: UInt32) -> Int32 {
+        renamex_np(source.path, target.path, flags)
+    }
+
+    // All editions share the tools directory. A single marker gates launch
+    // across editions without replaying old paths or deleting recovery folders.
+    private static let marker = ".SpliceKit-install-pending"
+    private static let markerData = Data("SpliceKit installation pending v1\n".utf8)
+
+    static func needsRepair(in parent: URL) -> Bool {
+        fileType(parent.appendingPathComponent(marker)) != nil
+    }
+
     private var changes: [(source: URL, target: URL, replacing: Bool)] = []
     private(set) var needsRecovery = false
 
@@ -35,23 +50,59 @@ struct PatchTransaction {
         changes.append((source, target, replacing))
     }
 
-    mutating func publish() throws {
+    mutating func publish(using move: Move = PatchTransaction.move) throws {
+        let parent = directory.deletingLastPathComponent()
+        let pending = parent.appendingPathComponent(Self.marker)
+        let repairing = Self.needsRepair(in: parent)
+        if !repairing {
+            let staged = directory.appendingPathComponent(Self.marker)
+            try Self.markerData.write(to: staged)
+            guard Self.move(staged, pending, UInt32(RENAME_EXCL)) == 0 else {
+                throw PatchError.msg("Couldn’t start saving the installation. Check \(parent.path) and retry.")
+            }
+        }
+        // Lock only for the short publication phase. A crash releases the lock
+        // but leaves the marker, including during a failed repair attempt.
+        guard fileType(pending) == .typeRegular else {
+            throw PatchError.msg("Unexpected item at \(pending.path). Move it aside in Finder and retry.")
+        }
+        let lock = open(pending.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK | O_CLOEXEC)
+        guard lock >= 0 else {
+            throw PatchError.msg("Can’t lock \(pending.path). Close any other patchers and retry.")
+        }
+        defer { close(lock) }
+        var original = stat()
+        let handle = FileHandle(fileDescriptor: lock, closeOnDealloc: false)
+        guard fstat(lock, &original) == 0, original.st_size == Self.markerData.count,
+              try handle.read(upToCount: Self.markerData.count) == Self.markerData else {
+            throw PatchError.msg("Unexpected item at \(pending.path). Move it aside in Finder and retry.")
+        }
+        func clearMarker() throws {
+            var current = stat()
+            guard lstat(pending.path, &current) == 0, current.st_ino == original.st_ino,
+                  current.st_dev == original.st_dev, unlink(pending.path) == 0 else {
+                throw PatchError.msg("Couldn’t clear \(pending.path). Go back and repair the installation.")
+            }
+        }
+
         for (index, change) in changes.enumerated() {
             let flags = change.replacing ? RENAME_SWAP : RENAME_EXCL
-            guard renamex_np(change.source.path, change.target.path, UInt32(flags)) == 0 else {
+            guard move(change.source, change.target, UInt32(flags)) == 0 else {
                 let reason = String(cString: strerror(errno))
                 for previous in changes.prefix(index).reversed() {
                     let flags = previous.replacing ? RENAME_SWAP : RENAME_EXCL
-                    if renamex_np(previous.target.path, previous.source.path, UInt32(flags)) != 0 {
+                    if move(previous.target, previous.source, UInt32(flags)) != 0 {
                         needsRecovery = true
                     }
                 }
                 if needsRecovery {
                     throw PatchError.msg("Couldn’t restore every file. Keep the recovery folder at \(directory.path) and contact support.\n\(reason)")
                 }
-                throw PatchError.msg("Couldn’t save \(change.target.path). The previous installation was preserved.\n\(reason)")
+                if !repairing { try clearMarker() }
+                throw PatchError.msg("Couldn’t save \(change.target.path). The previous files were preserved.\n\(reason)")
             }
         }
+        try clearMarker()
     }
 
     func cleanUp() throws {
@@ -69,6 +120,7 @@ struct PatchInstallation: Sendable {
     var run: CommandRunner = runCommand
     var signingIdentity: @Sendable () -> String? = preferredSigningIdentity
     var locateTool: @Sendable (String) -> String? = resolveExecutable(named:)
+    var move: PatchTransaction.Move = PatchTransaction.move
 
     private var folder: URL { home.appendingPathComponent("Applications/SpliceKit") }
     var destination: URL { folder.appendingPathComponent(source.lastPathComponent) }
@@ -186,7 +238,7 @@ struct PatchInstallation: Sendable {
         await step(.publish)
         try Task.checkCancellation()
         transaction.add(app, to: destination, replacing: operation != .install)
-        try transaction.publish()
+        try transaction.publish(using: move)
         await log("Installed SpliceKit \(version) (build \(build)) for Final Cut Pro \(readBundleVersion(destination.path)).")
         await step(.done)
     }

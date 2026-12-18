@@ -49,6 +49,12 @@ class PatcherSetupTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return result.stdout.strip()
 
+    def interrupt(self, operation, target):
+        result = subprocess.run([self.probe, operation, self.root, "interrupt-" + target],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
+        self.assertEqual(self.invoke("pending"), "true")
+
     def bundle(self, binary, identifier="com.apple.FinalCut"):
         executable = self.root / "Contents/MacOS/Final Cut Pro"
         executable.parent.mkdir(parents=True, exist_ok=True)
@@ -159,6 +165,58 @@ class PatcherSetupTests(unittest.TestCase):
         (self.root / "old").write_text("old")
         self.assertIn("preserved", self.invoke("rollback", success=False))
         self.assertEqual((self.root / "old").read_text(), "old")
+
+    def test_interrupted_first_install_resumes_and_preserves_custom_script(self):
+        self.fixture()
+        self.interrupt("install", "example.lua")
+        self.assertFalse(self.destination.exists())
+        script = self.root / "Library/Application Support/SpliceKit/lua/example.lua"
+        script.write_text("my changes")
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(script.read_text(), "my changes")
+
+    def test_detect_each_interrupted_swap_even_with_current_app_version(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tools = self.destination.parent / "tools"
+        (tools / "personal").write_text("keep")
+        (self.payload / "tools/Tokenizer.bundle").mkdir()
+        (self.payload / "tools/insert_dylib").unlink()
+        self.original.rename(self.root / "Moved.app")
+        for name in ("silence-detector", "structure-analyzer", "beat-detector", "SpliceKitMixer",
+                     "parakeet-transcriber", "whisper-transcriber", "Tokenizer.bundle", "FCP.app"):
+            with self.subTest(after=name):
+                (tools / "beat-detector").write_text("old")
+                self.interrupt("update", name)
+                self.invoke("update", "ok")
+                self.assertEqual(self.invoke("pending"), "false")
+                self.assertEqual((tools / "beat-detector").read_bytes(), self.stock.read_bytes())
+                self.assertEqual((tools / "personal").read_text(), "keep")
+
+    def test_failed_rollback_preserves_data_until_and_after_repair(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous version")
+        self.assertIn("recovery folder", self.invoke("rebuild", "failed-rollback", success=False))
+        self.assertEqual(self.invoke("pending"), "true")
+        backup, = self.destination.parent.glob(".SpliceKit-*/silence-detector")
+        self.assertEqual(backup.read_text(), "previous version")
+        self.invoke("update", "rollback", success=False)
+        self.assertEqual(self.invoke("pending"), "true")
+        self.invoke("update", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+        self.assertEqual(backup.read_text(), "previous version")
+
+    def test_unrecognized_pending_file_is_never_overwritten(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        marker = self.destination.parent / ".SpliceKit-install-pending"
+        marker.write_text("personal")
+        self.invoke("update", "ok", success=False)
+        self.assertEqual(marker.read_text(), "personal")
 
     def test_both_editions_and_lookalike(self):
         self.bundle(self.stock)

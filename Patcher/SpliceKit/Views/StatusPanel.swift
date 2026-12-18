@@ -142,7 +142,7 @@ struct StatusPanel: View {
                     Button {
                         model.start(.update)
                     } label: {
-                        Label("Update SpliceKit", systemImage: "arrow.up.circle.fill")
+                        Label(model.needsRepair ? "Repair SpliceKit" : "Update SpliceKit", systemImage: "arrow.up.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
@@ -203,7 +203,7 @@ struct StatusPanel: View {
 
     private var headerTitle: String {
         switch model.status {
-        case .updateAvailable: return "SpliceKit Update Available"
+        case .updateAvailable: return model.needsRepair ? "Setup Interrupted" : "SpliceKit Update Available"
         case .fcpUpdateAvailable: return "Final Cut Pro Updated"
         default: return "SpliceKit Installed"
         }
@@ -212,6 +212,9 @@ struct StatusPanel: View {
     private var headerSubtitle: String {
         switch model.status {
         case .updateAvailable:
+            if model.needsRepair {
+                return "Choose Repair SpliceKit to finish installing the shared tools before launching Final Cut Pro."
+            }
             return "Install this patcher’s version of SpliceKit in your Final Cut Pro copy."
         case .fcpUpdateAvailable:
             return "Final Cut Pro has been updated. Rebuild the modded copy to use the latest version."

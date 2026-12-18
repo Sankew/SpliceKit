@@ -60,6 +60,7 @@ private func patcherLogWrite(_ text: String) {
 @MainActor
 class PatcherModel: ObservableObject {
     @Published var status: InstallState = .unknown
+    @Published private(set) var needsRepair = false
     @Published var currentStep: PatchStep?
     @Published var completedSteps: Set<PatchStep> = []
     @Published var log: String = ""
@@ -262,6 +263,7 @@ class PatcherModel: ObservableObject {
         defer { syncModdedFCPRunningState() }
 
         let app = URL(fileURLWithPath: moddedApp)
+        needsRepair = PatchTransaction.needsRepair(in: app.deletingLastPathComponent())
         let installedFramework = app.appendingPathComponent(FinalCutBundle.framework).path
         stockFcpVersion = readBundleVersion(sourceApp)
         fcpVersion = stockFcpVersion
@@ -275,6 +277,13 @@ class PatcherModel: ObservableObject {
         // Read modded FCP version
         let moddedVer = readBundleVersion(moddedApp)
         if !moddedVer.isEmpty { fcpVersion = moddedVer }
+
+        // Even an app whose own version is current can have mixed companion
+        // versions. Repair the shared files before offering launch or rebuild.
+        if needsRepair {
+            status = .updateAvailable
+            return
+        }
 
         // Q2a: Has stock FCP been updated since the modded copy was made?
         if !stockFcpVersion.isEmpty && !moddedVer.isEmpty &&

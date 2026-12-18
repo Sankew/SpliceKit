@@ -166,6 +166,8 @@ If the installer is already open, finish it first. If no window appears or macOS
 
 Quit the enhanced Final Cut Pro copies. Choose **SpliceKit → View Releases on GitHub**, download the new app, quit the patcher and replace `SpliceKit.app` in Applications. Open it and click **Update SpliceKit** if offered. After updating Final Cut Pro, choose **Rebuild** to make a fresh copy from the original. Allow room for a temporary copy during either operation. If setup stops, resolve the reported issue and click **Retry**.
 
+If setup was interrupted, reopen SpliceKit before launching the enhanced copy. Choose **Repair SpliceKit** to finish updating the shared tools or **Continue** if the first installation didn’t finish. Keep any recovery folder shown in an error message.
+
 **Uninstall** moves only the selected enhanced Final Cut Pro copy to the Trash. Your original app, other editions, libraries, scripts and shared tools stay in place.
 
 ---

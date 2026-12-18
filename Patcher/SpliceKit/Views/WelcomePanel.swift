@@ -8,7 +8,9 @@ struct WelcomePanel: View {
             Text("Welcome to SpliceKit")
                 .font(.title.bold())
 
-            Text("To get started, please select the version of Final Cut Pro you would like to enhance.")
+            Text(model.needsRepair
+                 ? "Setup was interrupted. Select the original Final Cut Pro app and click Continue to finish installation."
+                 : "To get started, please select the version of Final Cut Pro you would like to enhance.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 

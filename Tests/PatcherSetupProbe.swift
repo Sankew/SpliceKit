@@ -1,4 +1,5 @@
 // Compiled in a disposable directory by test_patcher_setup.py.
+import Darwin
 import Foundation
 
 @main
@@ -10,6 +11,8 @@ struct PatcherSetupProbe {
             switch args[1] {
             case "inspect":
                 print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
+            case "pending":
+                print(PatchTransaction.needsRepair(in: root.appendingPathComponent("Applications/SpliceKit")))
             case "rollback":
                 var transaction = try PatchTransaction(in: root)
                 defer { try? transaction.cleanUp() }
@@ -52,7 +55,21 @@ struct PatcherSetupProbe {
                         }
                         return runCommand(program, arguments)
                     },
-                    signingIdentity: { nil }, locateTool: { _ in nil })
+                    signingIdentity: { nil }, locateTool: { _ in nil },
+                    move: { source, target, flags in
+                        // Fail the second tool and optionally the reverse move of the first.
+                        let rollback = target.path.contains("/.SpliceKit-")
+                        if (scenario == "rollback" || scenario == "failed-rollback") &&
+                            (target.lastPathComponent == "structure-analyzer" || (rollback && scenario == "failed-rollback")) {
+                            errno = EIO
+                            return -1
+                        }
+                        let status = PatchTransaction.move(source, target, flags)
+                        if status == 0 && scenario == "interrupt-" + target.lastPathComponent {
+                            _exit(86) // Simulate process death without running any cleanup.
+                        }
+                        return status
+                    })
                 try await installation.install(step: { step in
                     if scenario == "cancel", step == .verifyApp {
                         withUnsafeCurrentTask { $0?.cancel() }
