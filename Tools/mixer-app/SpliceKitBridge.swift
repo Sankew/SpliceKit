@@ -55,7 +55,8 @@ final class SpliceKitBridge: ObservableObject {
     private let makeConnection: @MainActor () -> any MixerConnection
     private let schedule: Schedule
     private var connection: (any MixerConnection)?
-    private var session: UUID?
+    private(set) var session: UUID?
+    var onDisconnect: (@MainActor () -> Void)?
     private var cancelConnectTimeout: Timeout?
     private var requestID = 0
     private var pending: [Int: PendingCall] = [:]
@@ -123,6 +124,7 @@ final class SpliceKitBridge: ObservableObject {
             finish(id, .failure(BridgeError.disconnected))
         }
         isConnected = false
+        onDisconnect?()
         old?.cancel()
     }
 
