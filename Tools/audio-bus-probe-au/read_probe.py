@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -11,6 +12,13 @@ DEFAULT_GLOB = "/tmp/splicekit-audio-bus-probe-*.json"
 
 def load_status(path):
     payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("expected a JSON object")
+    # Validate before ranking so one incomplete instance cannot hide the others.
+    for field in ("renderCount", "nonSilentRenderCount", "peak"):
+        value = payload.get(field, 0)
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"invalid {field}")
     payload["_statusPath"] = str(path)
     payload["_mtimeNs"] = path.stat().st_mtime_ns
     return payload
@@ -23,7 +31,7 @@ def load_default_statuses():
             continue
         try:
             statuses.append(load_status(path))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError, OverflowError):
             continue
     if statuses:
         return statuses
@@ -76,17 +84,14 @@ def main():
     parser.add_argument("--all", action="store_true", help="Print all probe instance summaries.")
     args = parser.parse_args()
 
-    if args.status_path:
-        try:
-            statuses = [load_status(Path(args.status_path))]
-        except FileNotFoundError:
-            print(f"No probe status found at {args.status_path}")
-            return 1
-    else:
-        statuses = load_default_statuses()
+    try:
+        statuses = [load_status(Path(args.status_path))] if args.status_path else load_default_statuses()
+    except (OSError, ValueError, OverflowError) as exc:
+        print(f"Cannot read probe status at {args.status_path or DEFAULT_STATUS}: {exc}", file=sys.stderr)
+        return 1
 
     if not statuses:
-        print(f"No probe status found at {DEFAULT_STATUS} or {DEFAULT_GLOB}")
+        print(f"No probe status found at {DEFAULT_STATUS} or {DEFAULT_GLOB}", file=sys.stderr)
         return 1
 
     if args.all:
