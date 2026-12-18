@@ -52,6 +52,8 @@ cd Plugins/EditorToolkit
 
 Restart Final Cut Pro afterwards. Plugins are built from source, ad-hoc signed, and copied to `~/Library/Application Support/SpliceKit/plugins/<name>/` (each with its `plugin.json`).
 
+If installation fails, fix the error and rerun the same command. Each plug-in installs separately. If you see a recovery folder path, quit Final Cut Pro and keep that folder. In Finder, press Shift-Command-G and paste the path. The file named `previous` is the previous plug-in binary. Keep a copy before asking for help or retrying.
+
 
 ## Tested on
 

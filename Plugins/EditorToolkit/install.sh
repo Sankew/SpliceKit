@@ -63,13 +63,54 @@ build_one() {
   cp "$dir/plugin.json" "$BUILD/$p/"
 }
 
-install_one() {
-  local p="$1"; build_one "$p"
-  source "$ROOT/plugins/$p/build.env"
-  local t="$DEST/$p"; mkdir -p "$t/data" "$LOGS"
-  cp "$BUILD/$p/$PRODUCT" "$t/.$PRODUCT.tmp" && mv -f "$t/.$PRODUCT.tmp" "$t/$PRODUCT"   # atomic swap, safe while FCP runs
-  cp "$BUILD/$p/plugin.json" "$t/plugin.json"
+publish_one() (
+  # Keep the live data folder and any extra files. Stage the entire pair on
+  # the destination volume before replacing either file.
+  t="$DEST/$1"
+  for file in "$t/$PRODUCT" "$t/plugin.json"; do
+    if [[ -L "$t" || -L "$file" || ( -e "$file" && ! -f "$file" ) ]]; then
+      echo "Unexpected item at $file. Check the plug-in folder and retry." >&2
+      exit 1
+    fi
+  done
+  mkdir -p "$t/data" "$LOGS" || exit 1
+  stage=$(mktemp -d "$t/.install.XXXXXXXX") || exit 1
+  publishing=no
+  cleanup() {
+    # A rename consumes its source. If only the binary moved, restore it
+    # before discarding the staging directory, including on a caught signal.
+    if [[ "$publishing" == yes && ! -e "$stage/$PRODUCT" && -e "$stage/plugin.json" ]]; then
+      if [[ -e "$stage/previous" ]]; then
+        mv -f "$stage/previous" "$t/$PRODUCT" || {
+          echo "Could not restore $PRODUCT. Keep the recovery folder at $stage." >&2
+          return 1
+        }
+      else
+        rm -f "$t/$PRODUCT" || {
+          echo "Could not remove the incomplete installation. Check $t before retrying." >&2
+          return 1
+        }
+      fi
+    fi
+    rm -rf -- "$stage"
+  }
+  trap cleanup EXIT
+  trap 'exit 1' HUP INT TERM
+  cp "$BUILD/$1/$PRODUCT" "$stage/$PRODUCT" || exit 1
+  cp "$BUILD/$1/plugin.json" "$stage/plugin.json" || exit 1
+  if [[ -f "$t/$PRODUCT" ]]; then
+    cp -p "$t/$PRODUCT" "$stage/previous" || exit 1
+  fi
+  publishing=yes
+  mv -f "$stage/$PRODUCT" "$t/$PRODUCT" || exit 1
+  mv -f "$stage/plugin.json" "$t/plugin.json" || exit 1
   echo "  installed -> $t"
+)
+
+install_one() {
+  local p="$1"
+  build_one "$p"
+  publish_one "$p" || exit 1
 }
 
 uninstall_one() {
