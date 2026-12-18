@@ -188,9 +188,12 @@ If you can’t locate the original or verify a saved copy, keep the hidden `.Spl
 
 ### Updating Lua examples
 
-**Do not run a preserved 4.0.1 `audio_ducking.lua`.** It can set a whole clip to silence. Updates keep custom files under `~/Library/Application Support/SpliceKit/lua/`. Use the new [examples/audio_ducking_4_1.lua](Lua%20Scripts/examples/audio_ducking_4_1.lua) and [lib/skducking_4_1.lua](Lua%20Scripts/lib/skducking_4_1.lua) together. They work independently of a preserved `skutil.lua`.
+**Before reopening the enhanced editor, check for the 4.0.1 `audio_ducking.lua` example. It can silence the entire clip.** Its 0 dB setting becomes a constant linear gain of zero. Updates preserve existing scripts, including customized copies. Installing only a new `skutil.lua` cannot fix that old example.
 
-Quit the enhanced editor and back up the Lua folder outside that directory. Compare the installed files with `/Applications/SpliceKit.app/Contents/Resources/Scripts/lua/` and merge your dB and lane settings into the new example. If keeping the unversioned entry point, merge both [examples/audio_ducking.lua](Lua%20Scripts/examples/audio_ducking.lua) and [lib/skutil.lua](Lua%20Scripts/lib/skutil.lua) with the bundled versions and keep the new versioned helper. Reopen the enhanced editor to reload modules.
+1. Quit the enhanced editor. Back up `~/Library/Application Support/SpliceKit/lua/` outside the scripts folder and any watched directories. Move old ducking scripts out of `auto/` before launch. Scripts there can run at startup or when saved.
+2. Check renamed copies in `menu/`, plug-in scripts, REPL history, Run File, MCP and bridge commands, and scripts that call `dofile`, `loadfile` or `require`. The 4.1 bridge recognizes the old example’s call pattern, but a modified or compiled copy can escape detection. Update each shortcut or caller.
+3. Use [examples/audio_ducking_4_1.lua](Lua%20Scripts/examples/audio_ducking_4_1.lua) with [lib/skducking_4_1.lua](Lua%20Scripts/lib/skducking_4_1.lua). Check both files against `/Applications/SpliceKit.app/Contents/Resources/Scripts/lua/` or the matching source checkout. Merge your lane, dB and fade settings into the new example. It works independently of an older `skutil.lua`.
+4. If you must keep the unversioned entry point, merge both [examples/audio_ducking.lua](Lua%20Scripts/examples/audio_ducking.lua) and [lib/skutil.lua](Lua%20Scripts/lib/skutil.lua) with their updated versions and keep the versioned helper. Reopen the enhanced editor to reload modules.
 
 Try this on a disposable project first. Set `MUSIC_LANE` (default `1`), pause over the connected music clip and run `lua_execute_file("examples/audio_ducking_4_1.lua")` in the Python developer server. It treats every primary-storyline clip except gaps and transitions as dialogue. It converts dB settings to linear gain and stops if a seek or keyframe cannot be verified. Check any points already written before retrying.
 

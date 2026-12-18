@@ -1084,6 +1084,12 @@ sk.eval("NSApp.delegate.className") -- ObjC runtime bridge
 
 The bundled examples are in [Lua Scripts/examples](Lua%20Scripts/examples).
 
+**Do not run the old 4.0.1 ducking example.** It can silence an entire clip.
+Check startup and watched `auto/` folders, menu copies, the REPL, plug-ins and
+indirect script calls before launching the enhanced editor. Preserve custom
+scripts and [migrate the example and helper together](README.md#updating-lua-examples).
+Use `examples/audio_ducking_4_1.lua` with `lib/skducking_4_1.lua`.
+
 ## Developer tools
 
 - `Tools/reverse-engineering/fcp_runtime_export.py` — Export runtime metadata for IDA Pro (usage: `--help`)
