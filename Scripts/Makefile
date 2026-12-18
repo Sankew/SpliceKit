@@ -21,14 +21,21 @@ CPP_LIBS = -lc++
 INSTALL_NAME = -install_name @rpath/SpliceKit.framework/Versions/A/SpliceKit
 CONFIGURATION ?= Release
 VERSION_FILE = $(BUILD_DIR)/SpliceKit.version
+FRAMEWORK_INFO = $(BUILD_DIR)/SpliceKit-Info.plist
 VERSION_DEFINE = "-DSPLICEKIT_VERSION=\"$$(cat "$(VERSION_FILE)")\""
-# Xcode supplies its resolved value in the build phase. A standalone make asks the same target.
+# Xcode supplies resolved settings in the build phase. Standalone make asks the same target.
+READ_BUILD_SETTING = xcodebuild -project Patcher/SpliceKit.xcodeproj -target SpliceKit \
+	-configuration "$(CONFIGURATION)" -showBuildSettings -json \
+	| plutil -extract 0.buildSettings.$(1) raw -o - -
 ifdef MARKETING_VERSION
 READ_MARKETING_VERSION = printf '%s\n' "$$MARKETING_VERSION"
 else
-READ_MARKETING_VERSION = xcodebuild -project Patcher/SpliceKit.xcodeproj -target SpliceKit \
-	-configuration "$(CONFIGURATION)" -showBuildSettings -json \
-	| plutil -extract 0.buildSettings.MARKETING_VERSION raw -o - -
+READ_MARKETING_VERSION = $(call READ_BUILD_SETTING,MARKETING_VERSION)
+endif
+ifneq ($(origin CURRENT_PROJECT_VERSION),undefined)
+READ_PROJECT_VERSION = printf '%s\n' "$$CURRENT_PROJECT_VERSION"
+else
+READ_PROJECT_VERSION = $(call READ_BUILD_SETTING,CURRENT_PROJECT_VERSION)
 endif
 DSYM = $(OUTPUT).dSYM
 
@@ -352,7 +359,21 @@ $(MKV_IMPORT_EXEC): $(MKV_IMPORT_SOURCES) $(MKV_IMPORT_INFO) | $(BUILD_DIR)
 mkv-prototype: $(MKV_IMPORT_EXEC)
 	@echo "Staged: $(MKV_BUILD_DIR)"
 
-deploy: $(OUTPUT) $(LUA_LICENSE) tools vp9-prototype mkv-prototype
+# Resolve both fields before modifying the installed copy. The patcher checks both.
+$(FRAMEWORK_INFO): $(VERSION_FILE) FORCE
+	@set -eu; build=$$($(READ_PROJECT_VERSION)); \
+		case "$$build" in ''|*[!0-9]*) echo "Invalid Xcode CURRENT_PROJECT_VERSION" >&2; exit 1 ;; esac; \
+		dir=$$(mktemp -d "$@.XXXXXX"); trap 'rm -rf "$$dir"' EXIT; tmp="$$dir/Info.plist"; \
+		plutil -create xml1 "$$tmp"; \
+		plutil -insert CFBundleIdentifier -string com.splicekit.SpliceKit "$$tmp"; \
+		plutil -insert CFBundleName -string SpliceKit "$$tmp"; \
+		plutil -insert CFBundleShortVersionString -string "$$(cat "$(VERSION_FILE)")" "$$tmp"; \
+		plutil -insert CFBundleVersion -string "$$build" "$$tmp"; \
+		plutil -insert CFBundlePackageType -string FMWK "$$tmp"; \
+		plutil -insert CFBundleExecutable -string SpliceKit "$$tmp"; \
+		mv "$$tmp" "$@"
+
+deploy: $(OUTPUT) $(LUA_LICENSE) $(FRAMEWORK_INFO) tools vp9-prototype mkv-prototype
 	@test ! -L "$(MODDED_APP)" && test -x "$(MODDED_APP)/Contents/MacOS/Final Cut Pro" || \
 		{ echo "No patched Final Cut Pro installation at $(MODDED_APP). Run the patcher first." >&2; exit 1; }
 	@echo "=== Deploying SpliceKit to modded FCP ==="
@@ -365,11 +386,7 @@ deploy: $(OUTPUT) $(LUA_LICENSE) tools vp9-prototype mkv-prototype
 		@cd "$(FW_DIR)/Versions" && ln -sfn A Current
 		@cd "$(FW_DIR)" && ln -sfn Versions/Current/SpliceKit SpliceKit
 		@cd "$(FW_DIR)" && ln -sfn Versions/Current/Resources Resources
-	@# Create Info.plist if missing
-	@test -f "$(FW_DIR)/Versions/A/Resources/Info.plist" || \
-		printf '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>com.splicekit.SpliceKit</string><key>CFBundleName</key><string>SpliceKit</string><key>CFBundleShortVersionString</key><string>%s</string><key>CFBundleVersion</key><string>%s</string><key>CFBundlePackageType</key><string>FMWK</string><key>CFBundleExecutable</key><string>SpliceKit</string></dict></plist>' \
-		"$$(cat "$(VERSION_FILE)")" "$$(cat "$(VERSION_FILE)")" \
-		> "$(FW_DIR)/Versions/A/Resources/Info.plist"
+	@cp "$(FRAMEWORK_INFO)" "$(FW_DIR)/Versions/A/Resources/Info.plist"
 	@# Add privacy usage descriptions for transcript, LiveCam, and palette voice dictation.
 	@/usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true
 	@/usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'SpliceKit LiveCam uses the camera for native webcam recording inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'SpliceKit LiveCam uses the camera for native webcam recording inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true

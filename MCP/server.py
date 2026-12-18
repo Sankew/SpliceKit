@@ -4387,16 +4387,6 @@ def deploy_and_restart(skip_build: bool = False) -> str:
             if running != {version.get("pid")}:
                 return "Error: cannot verify the running patched copy. Quit it before deploying."
 
-        if not skip_build:
-            proc = subprocess.run(
-                ["make", "-f", "Scripts/Makefile", "deploy"], cwd=Path(__file__).resolve().parents[1],
-                capture_output=True, text=True, timeout=120
-            )
-            if proc.returncode != 0:
-                return f"Error: build failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
-            results.append("Build + deploy: OK")
-
-        if running:
             # The editor can close the socket before acknowledging terminate:.
             # Check the exact process, without retrying or forcing a quit.
             bridge.call("system.callMethodWithArgs", target="NSApplication", classMethod=False,
@@ -4409,6 +4399,16 @@ def deploy_and_restart(skip_build: bool = False) -> str:
             results.append("Patched Final Cut Pro quit")
 
         bridge.close()
+        if not skip_build:
+            # Do not replace a loaded framework or reselect a different edition after quitting.
+            proc = subprocess.run(
+                ["make", "-f", "Scripts/Makefile", "deploy", f"MODDED_APP={app}"],
+                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=120
+            )
+            if proc.returncode != 0:
+                return f"Error: build failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+            results.append("Build + deploy: OK")
+
         launch = subprocess.run(["/usr/bin/open", str(app)], capture_output=True, text=True, timeout=10)
         if launch.returncode:
             return f"Error: launch failed (exit {launch.returncode}): {launch.stderr.strip()}"

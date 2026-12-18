@@ -76,3 +76,23 @@ class DeployTests(unittest.TestCase):
             with self.subTest(skip_build=skip_build):
                 self.assertIn("fixture failed", self.server.deploy_and_restart(skip_build=skip_build))
                 self.rpc.assert_not_called()
+
+    def test_deploy_waits_for_exit_and_keeps_the_verified_edition(self):
+        self.install_fixture()
+        self.run_process.side_effect = [self.processes(202), self.processes(202), self.processes(),
+                                        subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0),
+                                        self.processes(404)]
+        self.rpc.side_effect = [{"pid": 202}, {}, {"pid": 404}]
+        self.assertIn("Bridge connected", self.server.deploy_and_restart())
+        commands = [call.args[0] for call in self.run_process.call_args_list]
+        self.assertEqual([command[0] for command in commands],
+                         ["/bin/ps", "/bin/ps", "/bin/ps", "make", "/usr/bin/open", "/bin/ps"])
+        self.assertIn(f"MODDED_APP={self.app}", commands[3])
+
+    def test_pending_save_dialog_prevents_deployment(self):
+        self.install_fixture()
+        self.run_process.return_value = self.processes(202)
+        self.rpc.side_effect = [{"pid": 202}, {}]
+        with patch("time.monotonic", side_effect=[0, 11]):
+            self.assertIn("did not quit", self.server.deploy_and_restart())
+        self.assertEqual([call.args[0][0] for call in self.run_process.call_args_list], ["/bin/ps", "/bin/ps"])
