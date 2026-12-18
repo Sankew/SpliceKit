@@ -142,6 +142,7 @@ static void rb_restoreIfFlagged(id root) {
     }
     if (!file || [file[@"native"] boolValue] || (pending && ![pending isKindOfClass:[NSArray class]])) return;
     if (![msg0(root, "containedItems") count] || ![msg0(msg0(activeSequence(), "library"), "mainRoles") count]) return;
+    if (!rbs_sync(key, activeSequence())) return;
     NSDictionary *saved = savedBusses(seqKeyOf(root), seqNameOf(root));
     if (!saved.count) return;
     for (NSString *uid in pending) if (!saved[uid][@"stack"]) return;

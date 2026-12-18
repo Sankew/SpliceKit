@@ -304,23 +304,11 @@ static NSString *libPathOfSeq(id seq) {
 }
 static void rbs_fixPresets(id stack);
 static NSMutableDictionary *gStartRec;          // v162: store key -> NSNumber start TC (s) recorded in the file, NSNull = legacy file
-static void rbs_sync(NSString *key, id seq);
-static NSString *seqKeyOf(id obj) {
-    id seq = msg0(obj, "sequence");
-    NSString *sid = str(msg0(seq, "mediaIdentifier"));
-    if (!sid.length) return nil;
-    NSString *lib = libPathOfSeq(seq);
-    if (!lib) {                                   // e.g. an export copy without a library: use the open project if it is the same one
-        id act = activeSequence();
-        if ([str(msg0(act, "mediaIdentifier")) isEqual:sid]) lib = libPathOfSeq(act);
-        rb_log(@"sequence %@ has no library; using open project's library: %@", sid, lib);
-    }
-    if (!lib) return nil;
-    NSString *safe = [[sid stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@":" withString:@"_"];
-    NSString *key = [[[lib stringByAppendingPathComponent:@"__RoleBus"] stringByAppendingPathComponent:safe] stringByAppendingPathExtension:@"plist"];
-    rbs_sync(key, seq);
-    return key;
-}
+static BOOL rbs_sync(NSString *key, id seq);
+static NSString *rbdup_storeFile(id seq);
+// Pure lookup. A detached export can have the same ID as an unrelated
+// active project. It may use its own clips but cannot borrow another store.
+static NSString *seqKeyOf(id obj) { return rbdup_storeFile(msg0(obj, "sequence")); }
 static NSString *storePath(NSString *key) { return key; }
 static id unarchive(NSData *d) {
     if (!d) return nil;
@@ -451,7 +439,7 @@ static NSMutableDictionary *rb_storeForUpdate(NSString *key, NSString *name) {
     return [@{ @"project": name ?: @"", @"id": key, @"busses": @{}, @"version": @2 } mutableCopy];
 }
 static NSString *const kOffRecovery = @"offRecovery";
-static BOOL rb_writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys) {
+static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys, CMTime start) {
     if (rbIsNative(seqID)) { rb_log(@"NOT saved: '%@' is a Native Mix project (its mix is in compound clips)", seqName); return NO; }
     // v14: never save outside an existing library (e.g. right after the library was renamed, or no library known)
     NSString *libDir = [[seqID stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
@@ -485,10 +473,25 @@ static BOOL rb_writeStore(NSString *seqID, NSString *seqName, NSDictionary *entr
         for (NSString *uid in keys) if (!b[uid]) return NO;
         outFile[kOffRecovery] = keys.array;
     }
-    { NSNumber *st; @synchronized (gStartRec) { st = gStartRec[seqID]; } if ([st isKindOfClass:[NSNumber class]]) outFile[@"startTC"] = st; }   // v162: keys are stored for this project start
+    if (CMTIME_IS_NUMERIC(start)) {
+        outFile[@"startTC"] = @(CMTimeGetSeconds(start));
+        outFile[@"startTime"] = CFBridgingRelease(CMTimeCopyAsDictionary(start, kCFAllocatorDefault));
+    }
     BOOL ok = [outFile writeToFile:storePath(seqID) atomically:YES];
     rb_log(@"saved %lu busses for '%@' ok=%d", (unsigned long)b.count, seqName, ok);
     return ok;
+}
+static BOOL rb_writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys) {
+    id seq = activeSequence();
+    CMTime start = kCMTimeInvalid;
+    if ([NSThread isMainThread] && [seqID isEqual:rbdup_storeFile(seq)] && bool0(seq, "isProject")) {
+        NSDictionary *time = msg0(seq, "startTimeDict");
+        if ([time isKindOfClass:[NSDictionary class]]) start = CMTimeMakeFromDictionary((__bridge CFDictionaryRef)time);
+        NSNumber *record = gStartRec[seqID];
+        if (!CMTIME_IS_NUMERIC(start) || ![record isKindOfClass:[NSNumber class]] ||
+            fabs(CMTimeGetSeconds(start) - record.doubleValue) > 1e-9) return NO;
+    }
+    return rb_writeStoreAt(seqID, seqName, entries, offKeys, start);
 }
 static BOOL writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries) {
     return rb_writeStore(seqID, seqName, entries, nil);
@@ -1609,6 +1612,7 @@ static NSString *doShowCore(void) {
     NSDictionary *shownNow = rb_liveByKey(scanBusClips(root));
     if (!shownNow) return @"mix clips unavailable";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
+    if (!rbs_sync(seqID, seq)) return @"Could not verify project start time. Kept the saved mix.";
     NSDictionary *saved = savedBusses(seqID, seqName);
     if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
     // one bus per main audio role used in the project, plus any saved bus whose role is no longer used
@@ -1750,6 +1754,7 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
     if (!clips.count) return @"no busses shown";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
     if (!seqID || msg0(root, "sequence") != seq || rbIsNative(seqID)) return @"project unavailable";
+    if (!rbs_sync(seqID, seq)) return @"Could not verify project start time. Nothing was hidden.";
     NSDictionary *requested = rb_liveByKey(clips);
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
     if (!requested || !live || rb_showBlocked(root)) return @"Missing, unreadable or unconfirmed mix. Kept the saved settings.";
@@ -2182,7 +2187,7 @@ static void rb_startWantPoll(void) {
             BOOL want = gEnabled && ([[RBMixerCtl shared] mixerOn] || (rbRowFaderOn() && [[RBRoleCtl shared] all].count > 0) || [RBLane shownRoles].count > 0);
             if (want != gWantMeters) { gWantMeters = want; rb_log(@"wantMeters=%d", want); if (rbm_root()) rbm_rebuild(); }
             static BOOL idleWas; BOOL idle = gEnabled && rb_idleHere(); if (idle != idleWas) { idleWas = idle; rb_log(@"poll: %@", idle ? @"idle (Native Mix project or inside a compound clip)" : @"active again"); }
-            if (gEnabled && !idle) { id r0 = rbm_root(); if (r0) (void)seqKeyOf(r0); rbRefreshLiveMix();
+            if (gEnabled && !idle) { id r0 = rbm_root(); if (r0) (void)rbs_sync(seqKeyOf(r0), activeSequence()); rbRefreshLiveMix();
 #define RBT(call) { double t0_ = CACurrentMediaTime(); call; if (gPollLog) { double d_ = (CACurrentMediaTime() - t0_) * 1000; gPollAcc[gPollIdx] += d_; if (d_ > gPollMax[gPollIdx]) gPollMax[gPollIdx] = d_; } gPollIdx++; }
                 gPollIdx = 0; rbdup_poll(); RBT(rbrg_healIfNeeded()) RBT(rb_restoreOnOpen()) RBT(rbo_subLanePoll()) RBT(rbrm_reconcile()) RBT(rbsm_reconcile()) RBT(rbg_pollMixes()) RBT(rbl_poll()) RBT(rbc_paintCurves()) RBT(rbst_poll()) rbsw_poll(); gPollN++; } else if (!gEnabled) rb_sweepWhileOff(); rbmn_syncButton(); rbg_lateInstall();   // v162: notices a changed start timecode
         } @catch (id e) {}

@@ -9,6 +9,63 @@ static void render(RBMeterSlot *slot, float *samples, UInt32 count, UInt32 chann
 }
 static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", NO, NULL); }
 static void audioTests(void) {
+    test("detached and inactive same-ID copies cannot read or retime the active library", ^BOOL{
+        FixtureProject *a = project(YES); toggle();
+        gEnabled = YES;
+        NSString *key = storeFile();
+        FixtureProject *b = project(YES); b.start = CMTimeMake(30, 1);
+        rbRefreshLiveMix();
+        if (rbs_sync(key, a)) return NO;
+        a.URL = nil; a.start = kCMTimeInvalid;
+        if (seqKeyOf(a.primaryObject) || rbEngineClips(a.primaryObject).count || rbs_sync(storeFile(), a)) return NO;
+        return !file() && [gStartRec[key] doubleValue] == 0;
+    });
+    test("failed timecode persistence never publishes the shifted cache", ^BOOL{
+        project(YES); [dialogue().points addObject:@[@0,@24,@1]];
+        doHideUser();
+        NSString *key = storeFile(), *backup = [key stringByAppendingString:@".before"];
+        FixtureStack *old = dialogue(); host.start = CMTimeMake(1,24);
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm moveItemAtPath:key toPath:backup error:nil] ||
+            ![fm createDirectoryAtPath:key withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
+        if (rbs_sync(key, host) || old != dialogue() || [gStartRec[key] doubleValue] != 0) return NO;
+        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return NO;
+        return rbs_sync(key, host) && [dialogue().points.firstObject[0] intValue] == 1;
+    });
+    test("a rational one-frame start change keeps all 2001 keys and survives cache eviction", ^BOOL{
+        project(YES);
+        for (int i = 0; i <= 2000; i++) [dialogue().points addObject:@[@(i), @24, @(i * 0.001)]];
+        doHideUser();
+        FixtureStack *old = dialogue();
+        host.start = CMTimeMake(1, 24);
+        if (!rbs_sync(storeFile(), host) || dialogue() == old || [old.points.firstObject[0] intValue]) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        NSArray *points = rbm_points(dialogue());
+        if (points.count != 2001) return NO;
+        for (int i = 0; i <= 2000; i++) if (CMTimeCompare(rbm_pointTime(points[i]), CMTimeMake(i+1,24)) ||
+            [points[i][@"linear"] doubleValue] != i * 0.001) return NO;
+        return CMTimeCompare(rbs_time(file()[@"startTime"]), host.start) == 0;
+    });
+    test("a missing start, refused removal, lost insert or throwing pan keeps both originals", ^BOOL{
+        project(YES);
+        FixtureStack *source = dialogue();
+        source.points = [@[@[@1,@24,@0.5], @[@2,@24,@0.8]] mutableCopy];
+        source.surroundPannerEffect = [FixtureStack new];
+        source.surroundPannerEffect.points = [source.points mutableCopy];
+        doHideUser();
+        FixtureStack *old = dialogue(); NSDictionary *before = file();
+        host.start = kCMTimeInvalid;
+        if (rbs_sync(storeFile(), host)) return NO;
+        host.start = CMTimeMake(1,24); old.refuseRemoval = YES;
+        if (rbs_sync(storeFile(), host)) return NO;
+        old.refuseRemoval = NO; old.dropInsert = 2;
+        if (rbs_sync(storeFile(), host)) return NO;
+        old.dropInsert = 0; old.surroundPannerEffect.throwOnInsert = YES;
+        if (rbs_sync(storeFile(), host) || ![file() isEqual:before] || dialogue() != old ||
+            !rbm_channelsMatch(old, source) || [gStartRec[storeFile()] doubleValue] != 0) return NO;
+        old.surroundPannerEffect.throwOnInsert = NO;
+        return rbs_sync(storeFile(), host) && [dialogue().points.firstObject[0] intValue] == 2;
+    });
     test("a zero-frame render never changes spare buffer capacity", ^BOOL{
         RBMeterSlot slot = {0}; slot.trimGen = 1;
         float data[] = {1, -1};

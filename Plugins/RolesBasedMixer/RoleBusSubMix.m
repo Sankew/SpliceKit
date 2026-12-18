@@ -80,6 +80,7 @@ static void rbsm_setLane(id s, SEL c, int l) { gSMLane = l; }
 static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {role, name, main}}
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !want.count) return @"";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
+    if (!rbs_sync(seqID, seq)) return @"Cannot confirm project start time.";
     NSDictionary *saved = savedBusses(seqID, seqName);
     if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];

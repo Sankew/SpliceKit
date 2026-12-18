@@ -201,6 +201,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSDictionary<NSString *, FixtureRole *> *roleMap;
 @property NSUndoManager *undoManager;
 @property NSArray *selectedItems;
+@property CMTime start;
 @property BOOL isProject, allAudioLanes, expanded, throwOnRemove, isPlaying;
 @property NSInteger removalLimit, editsWithUndo, selectionDeletes, openEdits, focus, removeCalls;
 @property NSString *rejectAnchor, *rejectRole;
@@ -210,6 +211,9 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 static FixtureProject *host;
 id SpliceKit_getActiveTimelineModule(void) { return host; }
 @implementation FixtureProject
+- (NSDictionary *)startTimeDict {
+    return CMTIME_IS_NUMERIC(self.start) ? CFBridgingRelease(CMTimeCopyAsDictionary(self.start, kCFAllocatorDefault)) : nil;
+}
 - (id)sequence { return self; }
 - (id)undoHandler { return self; }
 - (id)library { return self; }
@@ -309,6 +313,7 @@ static FixtureProject *project(BOOL shown) {
     host.URL = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:
         [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpbundle"]]];
     [NSFileManager.defaultManager createDirectoryAtURL:host.URL withIntermediateDirectories:YES attributes:nil error:nil];
+    host.start = CMTimeMake(0, 24);
     host.mediaIdentifier = @"same-id"; host.isProject = YES;
     host.removalLimit = NSIntegerMax; host.undoManager = [NSUndoManager new];
     host.selectedItems = @[];
