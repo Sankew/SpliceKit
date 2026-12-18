@@ -24,9 +24,23 @@ On first launch the plugin writes a 2-hour silent audio file (~3 MB) to `~/Libra
 - Saved busses live inside each library: `<Library>.fcpbundle/__RoleBus/`. Silent media: `~/Library/Application Support/RoleBus/`.
 - Log: `~/Library/Logs/RolesBasedMixer/rb.log`.
 
-## Switch it off (without deleting anything)
-- Untick **Splices > Roles Based Mixer > Roles Based Mixer Enabled** (or click the toolbar button). Playback and export are then dry, the Role Mix clips stay as they are, and all edit guards are off. The choice persists (NSUserDefaults key `RBEnabled`); tick it again to switch back on.
-- Or stop SpliceKit loading the plugin at all: quit Final Cut Pro and move the folder to `~/Library/Application Support/SpliceKit/plugins-disabled/` (move it back to re-enable). Takes effect at the next launch.
+## Switch it off
+
+Click the sliders button or untick **Splices > Roles Based Mixer > Roles Based Mixer Enabled**. The switch stays off across launches. Playback and export bypass the mixer, and the mixer closes.
+
+For each project you open while the switch is off, the plugin saves any visible mix components in that library before removing them from the timeline. It restores the lane layout and focus recorded before Show. Automatic cleanup and restore run without adding an undo step. If the project is still loading, the library cannot be written or Final Cut only completes part of the change, the plugin retries while that project is open. Leave any remaining mix components in place and check that the library is writable.
+
+Switch on to bring back the mixes in each affected project as you open it. Existing components keep your edits. Projects where you already used **Hide Role Mixes** stay hidden. With the switch on, **Hide Role Mixes** keeps the saved mix active during playback and export.
+
+To stop loading the plugin entirely, quit Final Cut Pro and move the plugin folder to `~/Library/Application Support/SpliceKit/plugins-disabled/`. Move it back to re-enable it at the next launch.
+
+## Convert to Native Mix
+
+Open the source project and choose **Splices > Roles Based Mixer > Convert to Native Mix…**. The plugin works on a duplicate, putting subrole busses on the inner compound’s subrole components and role busses on the outer compound’s role components. The Master bus goes on the outer clip. Read the conversion report and audition the copy before sharing it. The edit comparison cannot verify the sound. If Final Cut cannot complete conversion, keep the original and treat the copy as incomplete.
+
+## Test the mixer locally
+
+Run `bash tests/run.sh` in this directory on an Apple silicon Mac. It compiles the plugin source into a temporary executable and uses in-memory Final Cut stand-ins, disposable library files and audio buffers. It does not install the plugin or open Final Cut. Use `python3 manual/build.py` to regenerate the manual.
 
 ## Uninstall
 Quit Final Cut Pro, then delete this folder: `rm -rf ~/Library/Application\ Support/SpliceKit/plugins/com.innerparakeet.rolebus`. Saved busses inside libraries stay (harmless); Role Mix clips already in a project then show as ordinary silent clips.

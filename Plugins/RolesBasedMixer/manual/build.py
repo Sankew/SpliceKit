@@ -130,7 +130,7 @@ BODY = f"""
 <tr><td>Mixing Style</td><td>Parakeet Mode or Marcus Mode, see <a href="#styles">Mixing styles</a>.</td></tr>
 <tr><td>Show Clips with Role Mixes</td><td>On: Show Role Mixes keeps your clips visible. Off: it shows only the mixes.</td></tr>
 <tr><td>Roles Based Mixer Enabled</td><td>Turns the plugin on or off (same as the toolbar button).</td></tr>
-<tr><td>Convert to Native Mix…</td><td>Makes a copy that plays the same mix in Final Cut without the plugin: it builds the compound clips for you and puts the busses on their audio role components.</td></tr>
+<tr><td>Convert to Native Mix…</td><td>Copies your project and transfers the mix to native compound clip components for playback without the plugin.</td></tr>
 <tr><td>Roles Based Mixer Help</td><td>Opens this manual.</td></tr>
 </table>
 
@@ -255,11 +255,15 @@ BODY = f"""
 </ul>
 
 <h2 id="native">Convert to Native Mix</h2>
-<p><b>Splices &gt; Roles Based Mixer &gt; Convert to Native Mix…</b> makes a new project called "<i>name</i> Native Mix" that plays the same mix in Final Cut <b>without the plugin</b>: the edit goes inside compound clips, subrole busses on the inner compound's subrole components, role busses on the outer compound's role components, and the Master bus on the outer clip. Your open project is not changed. Afterwards the copy's edit is checked against the original and you get a report. Levels and effects come out the same; dynamics effects can differ by a hair right at edit points.</p>
+<p>Open the source project and choose <b>Splices &gt; Roles Based Mixer &gt; Convert to Native Mix…</b>. The plugin duplicates the project as "<i>name</i> Native Mix" and works on that copy. It puts subrole busses on the inner compound’s subrole components, role busses on the outer compound’s role components and the Master bus on the outer clip.</p>
+<p>Read the conversion report and audition the copy before sharing it. The edit comparison cannot verify the sound. Listen especially around cuts and check muted roles and effects. If Final Cut cannot finish the conversion, keep the original and treat the copy as incomplete.</p>
 
 <h2 id="off">Switching it off</h2>
 <ul>
-<li>Click the toolbar button, or untick <b>Roles Based Mixer Enabled</b>. Playback and export are dry, the mix components stay in place, all edit guards are off, and the mixer closes. Turn it back on to resume.</li>
+<li>Click the sliders button or untick <b>Roles Based Mixer Enabled</b>. The mixer closes and playback and export bypass the mixer. The switch stays off across launches.</li>
+<li>Each time you open a project while the switch is off, the plugin saves any shown mix components in the library before removing them from the timeline. It restores the lane layout and focus recorded before Show. Automatic cleanup and restore do not add an undo step.</li>
+<li>If the project is still loading, the library cannot be written or Final Cut only completes part of a change, the plugin retries while the project is open. Leave any remaining mix components in place and check that the library is writable.</li>
+<li>Switch on to restore the mixes as you open each affected project. Existing components keep your edits. Projects where you already chose <b>Hide Role Mixes</b> stay hidden. With the switch on, hidden mixes still affect playback and export.</li>
 <li>To stop it loading at all: quit Final Cut Pro and move the plugin folder to <code>~/Library/Application Support/SpliceKit/plugins-disabled/</code>.</li>
 <li>To uninstall: quit Final Cut Pro and delete the plugin folder. Settings stored in libraries are harmless.</li>
 </ul>

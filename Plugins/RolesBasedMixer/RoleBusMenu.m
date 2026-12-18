@@ -194,6 +194,7 @@ static void menuMixer(id self, SEL _cmd, id sender) {
     if (!gEnabled) return;
     [[RBMixerCtl shared] setMixerOn:![[RBMixerCtl shared] mixerOn] && ![[RBMixerCtl shared] wanted]];
 }
+static NSString *const kRBTBTip = @"Turn off to bypass the mixer and save and hide shown mixes. Turn on to restore them as projects open.";
 static void rb_buildMenu(NSMenu *host) {
     static id target; static Class tc;
     if (!tc) { NSString *cn = rb_uniq(@"RBMenuTarget");
@@ -221,8 +222,8 @@ static void rb_buildMenu(NSMenu *host) {
     if (rbExtrasOn()) { [sub addItem:[NSMenuItem separatorItem]];
     NSMenuItem *p1 = [[NSMenuItem alloc] initWithTitle:@"Show Clips with Role Mixes" action:SEL_("rbShowClipsPref:") keyEquivalent:@""]; p1.target = target; p1.toolTip = @"On: Show Role Mixes keeps the clips in the timeline. Off: it shows the mixes only."; [sub addItem:p1]; }
     [sub addItem:[NSMenuItem separatorItem]];
-    NSMenuItem *i3 = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer Enabled" action:SEL_("rbEnable:") keyEquivalent:@""]; i3.target = target; [sub addItem:i3];
-    { NSMenuItem *nv = [[NSMenuItem alloc] initWithTitle:@"Convert to Native Mix…" action:SEL_("rbNative:") keyEquivalent:@""]; nv.target = target; nv.toolTip = @"Makes a new project that plays this role mix in Final Cut without the plugin: the edit inside compound clips, the busses on their audio components. The open project is not changed; the edit of the copy is checked against it."; [sub addItem:[NSMenuItem separatorItem]]; [sub addItem:nv]; }
+    NSMenuItem *i3 = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer Enabled" action:SEL_("rbEnable:") keyEquivalent:@""]; i3.target = target; i3.toolTip = kRBTBTip; [sub addItem:i3];
+    { NSMenuItem *nv = [[NSMenuItem alloc] initWithTitle:@"Convert to Native Mix…" action:SEL_("rbNative:") keyEquivalent:@""]; nv.target = target; nv.toolTip = @"Transfers the mix to compound clip components in a duplicate project. Check the conversion report and listen to the copy before sharing."; [sub addItem:[NSMenuItem separatorItem]]; [sub addItem:nv]; }
     [sub addItem:[NSMenuItem separatorItem]];
     NSMenuItem *ih = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer Help" action:SEL_("rbHelp:") keyEquivalent:@""]; ih.target = target; ih.toolTip = @"Opens the Roles Based Mixer manual."; [sub addItem:ih];
     NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer" action:nil keyEquivalent:@""]; top.submenu = sub; top.tag = 0x52427573;
@@ -232,7 +233,6 @@ static void rb_buildMenu(NSMenu *host) {
 // 2026-11-22 (Brian): button in FCP's window toolbar, right after SpliceKit's Transcript button. Since 2026-12-12 it is the plugin's on/off switch (same as the menu's Roles Based Mixer Enabled, lit = on); the mixer pane keeps Command-8 and its menu item.
 // Same mechanism as SpliceKit: chain the toolbar delegate's itemForItemIdentifier: for our id. NSUserDefaults RBMixerToolbarButton = NO turns it off.
 static NSString * const kRBMixerToolbarID = @"RoleBusMixerItemID";
-static NSString * const kRBTBTip = @"Turn Roles Based Mixer on or off";
 static IMP gRBTBPrev; static id gRBTBTarget; static __weak NSButton *gRBTBButton;
 static void rbtb_wire(NSButton *b) {
     if (!gRBTBTarget) { NSString *cn = rb_uniq(@"RBToolbarTarget"); Class tc = objc_allocateClassPair([NSObject class], cn.UTF8String, 0);
