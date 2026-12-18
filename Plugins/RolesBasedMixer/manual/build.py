@@ -114,7 +114,9 @@ BODY = f"""
 
 <h2 id="start">Getting started</h2>
 <ol>
-<li>Install SpliceKit, then put the plugin folder <code>com.innerparakeet.rolebus</code> in <code>~/Library/Application Support/SpliceKit/plugins/</code> and start Final Cut Pro.</li>
+<li>Install SpliceKit on an Apple silicon Mac running macOS 14 or later. Quit Final Cut Pro.</li>
+<li>Roles Based Mixer is an optional plugin. Download and unzip the full SpliceKit source. In Terminal, go to <code>Plugins/RolesBasedMixer</code> and run <code>tools/install.sh</code>. See the <a href="../README.md">installation instructions</a> if you need Apple’s developer tools.</li>
+<li>Once the script reports that the plugin is installed, open the SpliceKit copy of Final Cut Pro. Try the mixer on a disposable project first.</li>
 <li>Check the toolbar button is lit. Click it to turn the plugin on or off.</li>
 <li>Open <b>Timeline Index &gt; Roles</b> (Shift-Command-2, then Roles) and click <b>Show Role Mixes</b>.</li>
 <li>Press <b>Command-8</b> to open the Role Mixer.</li>
