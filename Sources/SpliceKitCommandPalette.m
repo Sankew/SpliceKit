@@ -15,6 +15,7 @@
 #import "SpliceKitCommandPalette.h"
 #import "SpliceKit.h"
 #import "SpliceKitURLImport.h"
+#import "SpliceKitSilenceDetector.h"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -3768,6 +3769,7 @@ static NSString *FCPStripStopWords(NSString *query) {
             NSMutableArray *silRanges = [NSMutableArray array];
             double tlOff = 0;
             NSInteger analyzed = 0;
+            NSInteger failed = 0;
 
             for (NSDictionary *item in items) {
                 NSString *cls = item[@"class"] ?: @"";
@@ -3813,24 +3815,17 @@ static NSString *FCPStripStopWords(NSString *query) {
                                 @"--padding", padStr,
                                 @"--start", [NSString stringWithFormat:@"%.4f", trim],
                                 @"--end", [NSString stringWithFormat:@"%.4f", trim + dur]];
-                NSPipe *op = [NSPipe pipe];
-                t.standardOutput = op;
-                t.standardError = [NSPipe pipe];
-                NSError *e = nil;
-                [t launchAndReturnError:&e];
-                if (e) { tlOff += dur; continue; }
-                [t waitUntilExit];
-
-                if (t.terminationStatus == 0) {
-                    NSData *d = [op.fileHandleForReading readDataToEndOfFile];
-                    NSDictionary *r = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
-                    for (NSDictionary *rng in r[@"silentRanges"]) {
+                NSArray *ranges = SpliceKit_detectSilentRanges(t);
+                if (ranges) {
+                    for (NSDictionary *rng in ranges) {
                         double ss = [rng[@"start"] doubleValue], se = [rng[@"end"] doubleValue];
                         double ts = MAX(tlOff + (ss - trim), tlOff);
                         double te = MIN(tlOff + (se - trim), tlOff + dur);
                         if (te > ts) [silRanges addObject:@{@"start": @(ts), @"end": @(te)}];
                     }
                     analyzed++;
+                } else {
+                    failed++;
                 }
                 tlOff += dur;
             }
@@ -3839,8 +3834,10 @@ static NSString *FCPStripStopWords(NSString *query) {
                 [self dismissProcessingHUD:hud];
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NSAlert *a = [[NSAlert alloc] init];
-                    a.messageText = @"No Silences Found";
-                    a.informativeText = [NSString stringWithFormat:
+                    a.messageText = failed ? @"Silence Analysis Incomplete" : @"No Silences Found";
+                    a.informativeText = failed ? [NSString stringWithFormat:
+                        @"Analysis failed for %ld clip%@. No cuts were made.", (long)failed,
+                        failed == 1 ? @"" : @"s"] : [NSString stringWithFormat:
                         @"Analyzed %ld clip%@. No silent segments detected.\nThreshold: %@, Min: %@s",
                         (long)analyzed, analyzed==1?@"":@"s", threshold, minDurStr];
                     [a runModal];
@@ -3881,10 +3878,12 @@ static NSString *FCPStripStopWords(NSString *query) {
             for (NSDictionary *r in silRanges) totSil += [r[@"end"] doubleValue] - [r[@"start"] doubleValue];
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSAlert *a = [[NSAlert alloc] init];
-                a.messageText = @"Silences Removed";
+                a.messageText = failed ? @"Silences Removed From Analyzed Clips" : @"Silences Removed";
                 a.informativeText = [NSString stringWithFormat:
-                    @"Removed %ld of %ld silent segment%@ (%.1fs total).\nThreshold: %@, Min: %@s, Pad: %@s\n\nUse Cmd+Z to undo.",
-                    (long)done, (long)total, total==1?@"":@"s", totSil, threshold, minDurStr, padStr];
+                    @"Removed %ld of %ld silent segment%@ (%.1fs total).\nThreshold: %@, Min: %@s, Pad: %@s%@\n\nUse Cmd+Z to undo.",
+                    (long)done, (long)total, total==1?@"":@"s", totSil, threshold, minDurStr, padStr,
+                    failed ? [NSString stringWithFormat:@"\nAnalysis failed for %ld clip%@.",
+                              (long)failed, failed == 1 ? @"" : @"s"] : @""];
                 a.alertStyle = NSAlertStyleInformational;
                 [a runModal];
             });
