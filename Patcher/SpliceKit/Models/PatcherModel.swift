@@ -8,14 +8,6 @@ import UniformTypeIdentifiers
 
 // MARK: - Types
 
-enum InstallState: Equatable {
-    case notInstalled       // No modded FCP found
-    case current            // Installed, framework version matches patcher's build
-    case updateAvailable    // SpliceKit framework version differs from patcher's build
-    case fcpUpdateAvailable // Stock FCP version changed since modded copy was made
-    case unknown
-}
-
 /// The three panels of the wizard-style patcher UI.
 enum WizardPanel: Int {
     case welcome
@@ -59,10 +51,11 @@ private func patcherLogWrite(_ text: String) {
 
 @MainActor
 class PatcherModel: ObservableObject {
-    @Published var status: InstallState = .unknown
-    @Published private(set) var needsRepair = false
-    @Published private(set) var selectionIssue: String?
-    private(set) var installedCopy: ManagedCopy?
+    @Published private(set) var inspection = PatchStatus()
+    var status: InstallState { inspection.state }
+    var needsRepair: Bool { inspection.needsRepair }
+    var selectionIssue: String? { inspection.selectionIssue }
+    var installedCopy: ManagedCopy? { inspection.copy }
     private var selectedEdition: String?
     @Published var currentStep: PatchStep?
     @Published var completedSteps: Set<PatchStep> = []
@@ -73,8 +66,8 @@ class PatcherModel: ObservableObject {
     @Published private(set) var toolsIssue: DeveloperToolsIssue?
     @Published private(set) var isRequestingTools = false
     @Published var errorMessage: String?
-    @Published var fcpVersion: String = ""
-    @Published var stockFcpVersion: String = ""
+    var fcpVersion: String { inspection.fcpVersion }
+    var stockFcpVersion: String { inspection.stockVersion }
     @Published var bridgeConnected = false
     @Published private(set) var operation: PatchOperation = .install
     var isUpdateMode: Bool { operation == .update }
@@ -122,7 +115,7 @@ class PatcherModel: ObservableObject {
     var fcpFound: Bool { FinalCutBundle.isFinalCut(URL(fileURLWithPath: sourceApp)) }
 
     var canLaunchFCP: Bool {
-        guard status == .current || status == .fcpUpdateAvailable else { return false }
+        guard inspection.canLaunch else { return false }
         guard !isPatching else { return false }
         guard !isLaunchInProgress else { return false }
         guard !isModdedFCPRunning else { return false }
@@ -269,61 +262,14 @@ class PatcherModel: ObservableObject {
         let app = URL(fileURLWithPath: moddedApp)
         let source = URL(fileURLWithPath: sourceApp)
         if selectedEdition == nil { selectedEdition = FinalCutBundle.identifier(of: source) }
-        needsRepair = PatchTransaction.needsRepair(in: app.deletingLastPathComponent())
-        let installedFramework = app.appendingPathComponent(FinalCutBundle.framework).path
-        stockFcpVersion = readBundleVersion(sourceApp)
-        fcpVersion = stockFcpVersion
-        installedCopy = nil
-        selectionIssue = nil
-        if fileType(app) != nil {
-            do {
-                installedCopy = try ManagedCopy.selected(at: app, source: source, edition: selectedEdition)
-                selectedEdition = installedCopy?.edition
-            } catch {
-                selectionIssue = error.localizedDescription
-            }
-        }
-        guard installedCopy != nil else {
-            status = .notInstalled
+        inspection = PatchStatus.inspect(source: source, app: app, edition: selectedEdition,
+                                         version: currentSpliceKitVersion(), build: currentBuild)
+        if let installedCopy {
+            selectedEdition = installedCopy.edition
+        } else {
             bridgeConnected = false
             if currentPanel == .complete { currentPanel = .welcome }
-            return
         }
-
-        // Read modded FCP version
-        let moddedVer = readBundleVersion(moddedApp)
-        if !moddedVer.isEmpty { fcpVersion = moddedVer }
-
-        // Even an app whose own version is current can have mixed companion
-        // versions. Repair the shared files before offering launch or rebuild.
-        if needsRepair {
-            status = .updateAvailable
-            return
-        }
-
-        // Q2a: Has stock FCP been updated since the modded copy was made?
-        if !stockFcpVersion.isEmpty && !moddedVer.isEmpty &&
-            (stockFcpVersion != moddedVer ||
-             readBundleValue("CFBundleVersion", bundlePath: sourceApp) != readBundleValue("CFBundleVersion", bundlePath: moddedApp)) {
-            status = .fcpUpdateAvailable
-            return
-        }
-
-        // Q2b: Does the installed SpliceKit framework version match this patcher build?
-        // Compare metadata instead of the binary bytes: the installed framework is re-signed
-        // during patch/update, which changes its on-disk hash even when the code is current.
-        let installedFrameworkVersion = readBundleVersion(installedFramework)
-        let patcherVersion = currentSpliceKitVersion()
-        if !patcherVersion.isEmpty {
-            if installedFrameworkVersion.isEmpty || installedFrameworkVersion != patcherVersion ||
-                readBundleValue("CFBundleVersion", bundlePath: installedFramework) != currentBuild ||
-                macho_best_slice(installedFramework + "/Versions/A/SpliceKit", nil) != 0 {
-                status = .updateAvailable
-                return
-            }
-        }
-
-        status = .current
     }
 
     /// Lightweight poll of the bridge connection state. Runs the `lsof` probe

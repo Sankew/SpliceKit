@@ -167,6 +167,7 @@ class PatcherSetupTests(unittest.TestCase):
         previous = self.destination.stat().st_ino
         for version in ("13.0", "14.0"):
             self.change_plist(self.original, CFBundleIdentifier=other_id, CFBundleShortVersionString=version)
+            self.assertEqual(self.invoke("status"), "notInstalled false false false")
             for action in ("selection", "update", "rebuild"):
                 with self.subTest(version=version, action=action):
                     self.assertIn("different Final Cut Pro edition", self.invoke(action, "ok", success=False))
@@ -181,6 +182,40 @@ class PatcherSetupTests(unittest.TestCase):
 
     def test_standard_original_cannot_replace_or_select_creator_copy(self):
         self.check_edition_collision("com.apple.FinalCutApp", "com.apple.FinalCut")
+
+    def test_newer_original_leaves_existing_editor_update_available_without_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.change_plist(self.original, CFBundleVersion="2")
+        self.assertEqual(self.invoke("status"), "fcpUpdateAvailable true true false")
+        framework = self.destination / "Contents/Frameworks/SpliceKit.framework"
+        info = framework / "Versions/A/Resources/Info.plist"
+        values = plistlib.loads(info.read_bytes())
+        values["CFBundleVersion"] = "6"
+        info.write_bytes(plistlib.dumps(values))
+        self.assertEqual(self.invoke("status"), "updateAvailable false true false")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.invoke("update", "missing")
+        self.assertEqual(self.invoke("status"), "fcpUpdateAvailable true true false")
+        self.assertNotIn("CFBundleVersion", plistlib.loads((self.destination / "Contents/Info.plist").read_bytes()))
+
+    def test_missing_or_thin_framework_blocks_launch_even_with_new_stock(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.change_plist(self.original, CFBundleShortVersionString="14.0")
+        (self.payload / "tools/insert_dylib").unlink()
+        binary = self.destination / "Contents/Frameworks/SpliceKit.framework/Versions/A/SpliceKit"
+        binary.unlink()
+        self.assertEqual(self.invoke("status"), "updateAvailable false true true")
+        for arch in ("arm64", "x86_64"):
+            binary.unlink(missing_ok=True)
+            subprocess.run(["xcrun", "lipo", self.library, "-thin", arch, "-output", binary], check=True)
+            self.assertEqual(self.invoke("status"), "updateAvailable false true true")
+        self.invoke("update", "missing")
+        self.assertEqual(self.invoke("status"), "fcpUpdateAvailable true true false")
+        info = plistlib.loads((self.destination / "Contents/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleShortVersionString"], "13.0")
 
     def test_same_edition_replaced_after_confirmation_is_preserved(self):
         self.fixture()

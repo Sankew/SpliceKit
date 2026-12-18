@@ -15,6 +15,11 @@ struct PatcherSetupProbe {
                 print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
             case "pending":
                 print(PatchTransaction.needsRepair(in: root.appendingPathComponent("Applications/SpliceKit")))
+            case "status":
+                let result = PatchStatus.inspect(source: sourceApp, app: destination,
+                                                 edition: FinalCutBundle.identifier(of: sourceApp),
+                                                 version: "1.2.3", build: "7")
+                print(result.state, result.canLaunch, result.stockChanged, result.needsRepair)
             case "selection", "changed-after-confirmation":
                 let edition = FinalCutBundle.identifier(of: sourceApp)
                 let copy = try ManagedCopy.selected(at: destination, source: sourceApp, edition: edition)

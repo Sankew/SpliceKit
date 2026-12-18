@@ -325,7 +325,8 @@ struct PatchInstallation: Sendable {
             guard result.status == 0 else { throw PatchError.msg("Setup helper failed.\n\(result.output)") }
         }
         guard FinalCutBundle.identifier(of: app) == selection.edition,
-              FinalCutBundle.linkage(of: app) == .installed else {
+              FinalCutBundle.linkage(of: app) == .installed,
+              FinalCutBundle.hasCompatibleFramework(in: app) else {
             throw PatchError.msg("SpliceKit is missing from one or more architectures of the Final Cut Pro copy.")
         }
         try Task.checkCancellation()

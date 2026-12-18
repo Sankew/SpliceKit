@@ -28,13 +28,21 @@ struct StatusPanel: View {
             VStack(alignment: .leading, spacing: 10) {
                 if !model.fcpVersion.isEmpty {
                     Label {
-                        if model.status == .fcpUpdateAvailable {
-                            Text("Modded copy v\(model.fcpVersion) \u{2192} Stock v\(model.stockFcpVersion)")
+                        if model.inspection.stockChanged {
+                            Text("Enhanced copy v\(model.fcpVersion) • Original v\(model.stockFcpVersion)")
                         } else {
                             Text("\((model.sourceApp as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")) v\(model.fcpVersion)")
                         }
                     } icon: {
                         Image(systemName: "film.stack")
+                    }
+                    .font(.subheadline)
+                }
+
+                if model.inspection.stockChanged && model.status == .updateAvailable {
+                    HStack {
+                        Text("To use the changed original instead, rebuild the copy.")
+                        Button("Rebuild") { model.start(.rebuild) }
                     }
                     .font(.subheadline)
                 }
@@ -207,7 +215,7 @@ struct StatusPanel: View {
 
     private var headerTitle: String {
         switch model.status {
-        case .updateAvailable: return model.needsRepair ? "Setup Interrupted" : "SpliceKit Update Available"
+        case .updateAvailable: return model.needsRepair ? "SpliceKit Repair Needed" : "SpliceKit Update Available"
         case .fcpUpdateAvailable: return "Final Cut Pro Updated"
         default: return "SpliceKit Installed"
         }
@@ -217,11 +225,11 @@ struct StatusPanel: View {
         switch model.status {
         case .updateAvailable:
             if model.needsRepair {
-                return "Choose Repair SpliceKit to finish installing the shared tools before launching Final Cut Pro."
+                return "Choose Repair SpliceKit to restore the framework and shared tools in your existing copy before launching."
             }
             return "Install this patcher’s version of SpliceKit in your Final Cut Pro copy."
         case .fcpUpdateAvailable:
-            return "Final Cut Pro has been updated. Rebuild the modded copy to use the latest version."
+            return "The original has changed. Rebuild to use it or launch your current copy."
         default:
             return "Final Cut Pro is ready to launch with enhanced features."
         }
