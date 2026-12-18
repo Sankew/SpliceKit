@@ -705,6 +705,8 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
         @"capabilities": @{
             @"volumeAtPlayhead": @YES,
             @"volumeKeyframeVerified": @YES,
+            // The protected flexmusic.renderToFile publisher is part of this server.
+            @"flexMusicSafePublication": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
 #else
@@ -19893,7 +19895,8 @@ static BOOL SpliceKit_validOutputPath(NSString *path) {
 }
 
 static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
-                                          NSTimeInterval deadline, NSString *(^writeFile)(NSString *),
+                                          NSTimeInterval deadline, NSString *(^checkExisting)(const struct stat *),
+                                          NSString *(^writeFile)(NSString *),
                                           NSString *(^validate)(NSString *)) {
     if (!SpliceKit_validOutputPath(path))
         return @{@"error": @"A valid output filename is required"};
@@ -19906,6 +19909,16 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         return @{@"error": @"Destination must be a regular file, not a folder, link or device"};
     if (exists && ![replaceExisting boolValue])
         return @{@"error": @"Destination exists. Choose a new filename or explicitly allow replacement."};
+    // Check the same file identity that publication will revalidate, before
+    // creating a staging directory or asking an exporter to write anything.
+    if (exists && checkExisting) {
+        @try {
+            NSString *failure = checkExisting(&before);
+            if (failure) return @{@"error": failure};
+        } @catch (NSException *exception) {
+            return @{@"error": exception.reason ?: @"Cannot verify export sources"};
+        }
+    }
 
     NSString *parent = destination.stringByDeletingLastPathComponent;
     NSString *folder = [parent stringByAppendingPathComponent:
@@ -19970,7 +19983,7 @@ static NSDictionary *SpliceKit_exportXMLFile(NSString *path, id replaceExisting,
             return @{@"error": @"FCPXML package must be a directory"};
     }
     return SpliceKit_exportFile(path, @"fcpxml", replaceExisting, NSProcessInfo.processInfo.systemUptime + 20,
-        writeFile, ^NSString *(NSString *stage) {
+        nil, writeFile, ^NSString *(NSString *stage) {
             NSString *xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
             if (![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
                 return @"Exported file is not a complete FCPXML project with a sequence and spine";
@@ -23642,24 +23655,29 @@ static NSDictionary *SpliceKit_handleFlexMusicGetTiming(NSDictionary *params) {
 
 // ---------- 4. flexmusic.renderToFile ----------
 
-static BOOL SpliceKit_musicSourceMatches(NSURL *url, const struct stat *destination) {
+static NSString *SpliceKit_checkMusicSource(NSURL *url, const struct stat *destination) {
+    if (!url.isFileURL) return nil;
     struct stat media;
-    return url.isFileURL && stat(url.fileSystemRepresentation, &media) == 0 &&
-        media.st_dev == destination->st_dev && media.st_ino == destination->st_ino;
+    if (!url.fileSystemRepresentation || stat(url.fileSystemRepresentation, &media))
+        return @"Cannot verify source media. Choose a new filename.";
+    if (media.st_dev == destination->st_dev && media.st_ino == destination->st_ino)
+        return @"Cannot render over source media. Choose a different filename.";
+    return nil;
 }
 
-static BOOL SpliceKit_musicUsesDestination(AVAsset *asset, NSString *path) {
-    struct stat destination;
-    if (stat(path.fileSystemRepresentation, &destination)) return NO;
-    if ([asset isKindOfClass:AVURLAsset.class] &&
-        SpliceKit_musicSourceMatches(((AVURLAsset *)asset).URL, &destination)) return YES;
+static NSString *SpliceKit_checkMusicDestination(AVAsset *asset, const struct stat *destination) {
+    if ([asset isKindOfClass:AVURLAsset.class]) {
+        NSString *failure = SpliceKit_checkMusicSource(((AVURLAsset *)asset).URL, destination);
+        if (failure) return failure;
+    }
     for (AVAssetTrack *track in asset.tracks) {
         for (AVCompositionTrackSegment *segment in track.segments) {
-            if ([segment respondsToSelector:@selector(sourceURL)] &&
-                SpliceKit_musicSourceMatches(segment.sourceURL, &destination)) return YES;
+            if (![segment respondsToSelector:@selector(sourceURL)]) continue;
+            NSString *failure = SpliceKit_checkMusicSource(segment.sourceURL, destination);
+            if (failure) return failure;
         }
     }
-    return NO;
+    return nil;
 }
 
 static NSString *SpliceKit_checkRenderedMusic(NSString *stage, double compositionSeconds) {
@@ -23801,9 +23819,9 @@ static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportCla
     // to validation and publication. A late callback only signals its semaphore.
     __block double fitted = 0;
     NSDictionary *published = SpliceKit_exportFile(outputPath, format, params[@"replaceExisting"] ?: @NO,
-        deadline, ^NSString *(NSString *stage) {
-            if (SpliceKit_musicUsesDestination(asset, outputPath))
-                return @"Cannot render over source media. Choose a different filename.";
+        deadline, ^NSString *(const struct stat *destination) {
+            return SpliceKit_checkMusicDestination(asset, destination);
+        }, ^NSString *(NSString *stage) {
             fitted = CMTimeGetSeconds(asset.duration);
             if (!isfinite(fitted) || fitted <= 0) return @"Invalid FlexMusic composition duration";
 

@@ -460,7 +460,7 @@ static void checkGain(void) {
     // This combined fixture links the real conversion and import paths. An
     // absent feature marker must fail even if the server's gate defaults to NO.
     for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified",
-                             @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement"]) {
+                             @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"flexMusicSafePublication"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);
     }
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};

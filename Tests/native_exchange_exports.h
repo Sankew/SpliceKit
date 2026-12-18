@@ -116,24 +116,37 @@ static void checkXMLExports(void) {
 
 @interface TestMusicSource : NSObject
 @property (strong) NSURL *sourceURL;
+@property BOOL directAsset;
 @end
 @implementation TestMusicSource
 - (id)renditionForDuration:(SpliceKit_CMTime)time { return self; }
-- (id)avComposition { return self; }
+- (id)avComposition {
+    if (self.directAsset) return [AVURLAsset URLAssetWithURL:self.sourceURL options:nil];
+    return self;
+}
 - (CMTime)duration { return CMTimeMake(1, 1); }
 - (NSArray *)tracks { return @[self]; }
-- (NSArray *)segments { return @[self]; }
+- (NSArray *)segments {
+    if (self.sourceURL) {
+        NSString *parent = self.sourceURL.path.stringByDeletingLastPathComponent;
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:parent error:nil])
+            CHECK(![name hasPrefix:@".splicekit-"]);
+    }
+    return @[self];
+}
 @end
 
 static NSString *musicMode;
 static dispatch_block_t lateCompletion;
 static BOOL cancelledMusic;
+static NSUInteger musicSessions;
 @interface TestMusicSession : NSObject
 @property (copy) NSURL *outputURL;
 @property (copy) AVFileType outputFileType;
 @end
 @implementation TestMusicSession
 + (instancetype)exportSessionWithAsset:(AVAsset *)asset presetName:(NSString *)preset {
+    musicSessions++;
     return [musicMode isEqual:@"no session"] ? nil : [self new];
 }
 - (NSArray *)supportedFileTypes { return @[AVFileTypeWAVE]; }
@@ -173,16 +186,27 @@ static void checkMusicExports(void) {
     CHECK([@"old" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
     musicMode = @"valid";
     CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
-    params[@"replaceExisting"] = @"true";
-    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    for (id flag in @[@"true", @1, @NO]) {
+        params[@"replaceExisting"] = flag;
+        CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    }
     params[@"replaceExisting"] = @YES;
     params[@"outputPath"] = folder;
     CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
     params[@"outputPath"] = path;
     song.sourceURL = [NSURL fileURLWithPath:path];
-    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    for (NSNumber *direct in @[@YES, @NO]) {
+        song.directAsset = direct.boolValue;
+        CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"over source media"]);
+    }
+    NSString *alias = [folder stringByAppendingPathComponent:@"source.wav"];
+    CHECK([files linkItemAtPath:path toPath:alias error:nil]);
+    song.sourceURL = [NSURL fileURLWithPath:alias];
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"over source media"]);
+    CHECK([files removeItemAtPath:alias error:nil]);
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"verify source media"]);
     song.sourceURL = nil;
-    CHECK([readExport(path) isEqual:@"old"]);
+    CHECK(!musicSessions && [readExport(path) isEqual:@"old"]);
     for (NSString *mode in @[@"no session", @"failed", @"missing", @"invalid", @"late"]) {
         musicMode = mode;
         CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 0.25)[@"error"]);
