@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import plistlib
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -122,6 +123,19 @@ class AudioBusProbeAUTests(unittest.TestCase):
         self.assertIn("statusPath:", result.stdout)
         self.assertIn("instance: unit-test", result.stdout)
         self.assertIn("renderCount: 12", result.stdout)
+
+    def test_reader_reports_invalid_status_without_traceback_or_partial_output(self):
+        with tempfile.TemporaryDirectory(prefix="Probe 音 ") as tmp:
+            status = Path(tmp) / "status 1.json"
+            for payload in (b"{", b"[]", b'{"peak":null}', b'{"renderCount":"bad"}', b"\xff"):
+                with self.subTest(payload=payload):
+                    status.write_bytes(payload)
+                    result = subprocess.run([sys.executable, READER, status], text=True,
+                                            capture_output=True, timeout=10)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(status.name, result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
 
     def test_reader_can_list_all_instances(self):
         reader = source(READER)

@@ -43,7 +43,11 @@ struct TimelineExchange {
             let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("fcpxml")
             defer { try? FileManager.default.removeItem(at: source) }
             _ = try await bridge.call(BridgeRequest("fcpxml.export", ["path": .string(source.path)]))
-            return try await convert(["operation": "export", "source": .string(source.path), "path": a["path"], "rate": a["rate"]]).json()
+            let result = try await convert(["operation": "export", "source": .string(source.path), "path": a["path"], "rate": a["rate"]])
+            guard result["status"] == "ok" else {
+                throw ToolFailure(result["error"].stringValue ?? "Invalid export response from OpenTimelineIO adapter.")
+            }
+            return try result.json()
         }
         guard !path.isEmpty || a["otio_json"].truthy else { throw ToolFailure("Provide a path or raw otio_json.") }
         if nativeXML {
@@ -54,7 +58,7 @@ struct TimelineExchange {
             return try Value.object(["status": "ok", "format": .string(ext), "timelines_total": .int(details.count), "details": .array(details)]).json()
         }
         if ext == "otio" || path.isEmpty {
-            var input: [String: Value] = ["path": path.isEmpty ? "/dev/null" : a["path"]]
+            var input: [String: Value] = ["path": path.isEmpty ? "/dev/null" : .string(url.path)]
             if path.isEmpty { input["otio_json"] = a["otio_json"] }
             // Only the conversion is retriable. Never import a timeline twice after an ambiguous reply.
             if let converted = try? await bridge.call(BridgeRequest("otio.toFCPXML", input)),
@@ -72,22 +76,37 @@ struct TimelineExchange {
             }
         }
         let documents = try await convert(["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]])
+        return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext)
+    }
+
+    func importDocuments(_ documents: Value, format: String) async throws -> String {
+        guard !documents.list.isEmpty else {
+            throw ToolFailure(documents["error"].stringValue ?? "OpenTimelineIO adapter returned no timelines.")
+        }
         var entries: [Value] = []
         var imported = 0
         for doc in documents.list {
+            try Task.checkCancellation()
             var summary = doc["summary"].fields
-            if let xml = doc["xml"].stringValue {
+            if let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull {
                 summary["converter"] = summary["converter"] ?? "external_adapter"
                 do {
                     _ = try await insert(xml)
                     imported += 1
                     summary["status"] = "ok"
-                } catch { summary["error"] = .string(error.localizedDescription) }
-            } else { summary["error"] = doc["error"] }
+                } catch is CancellationError { throw CancellationError() }
+                catch { summary["error"] = .string(error.localizedDescription) }
+            } else {
+                summary["error"] = .string(doc["error"].stringValue ?? "Missing FCPXML from adapter.")
+            }
             entries.append(.object(summary))
         }
-        return try Value.object(["status": imported > 0 ? "ok" : "error", "format": .string(path.isEmpty ? "otio_json" : ext),
-                                 "timelines_imported": .int(imported), "timelines_total": .int(entries.count), "details": .array(entries)]).json()
+        let status: Value = imported == entries.count ? "ok" : imported == 0 ? "error" : "partial"
+        let report = try Value.object(["status": status, "format": .string(format),
+                                       "timelines_imported": .int(imported), "timelines_total": .int(entries.count),
+                                       "details": .array(entries)]).json()
+        guard imported == entries.count else { throw ToolFailure(report) }
+        return report
     }
 
     private func insert(_ xml: String) async throws -> Value {

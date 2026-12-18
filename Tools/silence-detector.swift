@@ -91,7 +91,7 @@ func readRMSValues(
     startTime: Double?,
     endTime: Double?,
     chunkSize: Int = 4096
-) async -> (rmsValues: [(time: Double, rms: Float)], totalDuration: Double)? {
+) async -> (rmsValues: [(time: Double, rms: Float)], totalDuration: Double, audioEnd: Double)? {
     let url = URL(fileURLWithPath: filePath)
     let asset = AVURLAsset(url: url)
 
@@ -100,7 +100,7 @@ func readRMSValues(
         return nil
     }
 
-    guard let totalDuration = try? await asset.load(.duration).seconds else {
+    guard let totalDuration = try? await asset.load(.duration).seconds, totalDuration.isFinite else {
         fputs("Error: Could not determine audio duration\n", stderr)
         return nil
     }
@@ -114,8 +114,13 @@ func readRMSValues(
     }
 
     // Optionally restrict analysis to a subrange of the file
-    if let start = startTime {
-        let end = endTime ?? totalDuration
+    let start = startTime ?? 0
+    let end = min(endTime ?? totalDuration, totalDuration)
+    guard start >= 0, end > start else {
+        fputs("Error: Invalid analysis time range\n", stderr)
+        return nil
+    }
+    if startTime != nil || endTime != nil {
         reader.timeRange = CMTimeRange(
             start: CMTimeMakeWithSeconds(start, preferredTimescale: 44100),
             end: CMTimeMakeWithSeconds(end, preferredTimescale: 44100)
@@ -156,14 +161,15 @@ func readRMSValues(
         let floatCount = length / MemoryLayout<Float>.size
         guard floatCount > 0 else { continue }
 
-        var dataPointer: UnsafeMutablePointer<Int8>?
-        var lengthAtOffset: Int = 0
-        let status = CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: &lengthAtOffset, totalLengthOut: nil, dataPointerOut: &dataPointer)
-        guard status == kCMBlockBufferNoErr, let rawPtr = dataPointer else { continue }
-
-        rawPtr.withMemoryRebound(to: Float.self, capacity: floatCount) { floatPtr in
-            accumulator.append(contentsOf: UnsafeBufferPointer(start: floatPtr, count: floatCount))
+        var samples = [Float](repeating: 0, count: floatCount)
+        let status = samples.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: bytes.count, destination: bytes.baseAddress!)
         }
+        guard status == kCMBlockBufferNoErr else {
+            fputs("Error: Could not copy audio samples\n", stderr)
+            return nil
+        }
+        accumulator.append(contentsOf: samples)
 
         // Process complete chunks from accumulator
         while accumulator.count >= chunkSize {
@@ -178,7 +184,17 @@ func readRMSValues(
         }
     }
 
-    return (rmsValues, totalDuration)
+    guard reader.status == .completed else {
+        fputs("Error reading audio: \(reader.error?.localizedDescription ?? "incomplete audio")\n", stderr)
+        return nil
+    }
+    if !accumulator.isEmpty {
+        var rms: Float = 0
+        vDSP_rmsqv(accumulator, 1, &rms, vDSP_Length(accumulator.count))
+        rmsValues.append((start + Double(totalSamplesProcessed) / sampleRate, rms))
+        totalSamplesProcessed += accumulator.count
+    }
+    return (rmsValues, totalDuration, min(end, start + Double(totalSamplesProcessed) / sampleRate))
 }
 
 // MARK: - Adaptive threshold using energy variance
@@ -193,7 +209,9 @@ func classifySpeechSilence(
     windowChunks: Int = 8  // ~0.75s window at 4096/44100
 ) -> (isSpeech: [Bool], noiseFloorDB: Double, speechDB: Double) {
     let count = rmsValues.count
-    guard count > windowChunks else { return (Array(repeating: false, count: count), -96, -96) }
+    // A short voiced selection has too little context to estimate a noise
+    // floor. Only classify digital silence for removal in that case.
+    guard count > windowChunks else { return (rmsValues.map { $0.rms > 0 }, -96, -96) }
 
     // Convert to dB for perceptually meaningful variance calculation
     let dbValues = rmsValues.map { $0.rms > 0 ? 20.0 * log10(Double($0.rms)) : -96.0 }
@@ -256,8 +274,7 @@ func findSilentRanges(
     thresholdLinear: Float,
     minSilenceDuration: Double,
     padding: Double,
-    totalDuration: Double,
-    startTime: Double?
+    audioEnd: Double
 ) -> [SilentRange] {
     var silentRanges: [SilentRange] = []
     var currentSilenceStart: Double? = nil
@@ -288,11 +305,10 @@ func findSilentRanges(
 
     // Handle trailing silence (file ends during a silent period)
     if let silStart = currentSilenceStart {
-        let endSeconds = rmsValues.last?.time ?? (startTime ?? 0.0)
-        let silDuration = endSeconds - silStart
+        let silDuration = audioEnd - silStart
         if silDuration >= minSilenceDuration {
             let paddedStart = silStart + padding
-            let paddedEnd = endSeconds - padding
+            let paddedEnd = audioEnd - padding
             if paddedEnd > paddedStart {
                 silentRanges.append(SilentRange(
                     start: paddedStart, end: paddedEnd,
@@ -316,7 +332,7 @@ func analyzeAudio(
     startTime: Double?,
     endTime: Double?
 ) async -> AnalysisResult? {
-    guard let (rmsValues, totalDuration) = await readRMSValues(
+    guard let (rmsValues, totalDuration, audioEnd) = await readRMSValues(
         filePath: filePath, startTime: startTime, endTime: endTime
     ) else { return nil }
 
@@ -344,8 +360,7 @@ func analyzeAudio(
             thresholdLinear: thresholdLinear,
             minSilenceDuration: minSilenceDuration,
             padding: padding,
-            totalDuration: totalDuration,
-            startTime: startTime
+            audioEnd: audioEnd
         )
     } else {
         // Adaptive mode: use energy variance to classify speech vs silence
@@ -377,11 +392,11 @@ func analyzeAudio(
             }
         }
         // Trailing silence
-        if let start = silenceStart, let lastTime = rmsValues.last?.time {
-            let dur = lastTime - start
+        if let start = silenceStart {
+            let dur = audioEnd - start
             if dur >= minSilenceDuration {
                 let ps = start + padding
-                let pe = lastTime - padding
+                let pe = audioEnd - padding
                 if pe > ps { ranges.append(SilentRange(start: ps, end: pe, duration: pe - ps)) }
             }
         }
@@ -389,8 +404,8 @@ func analyzeAudio(
     }
 
     var analysisRange: AnalysisResult.AnalysisRange? = nil
-    if let start = startTime {
-        analysisRange = .init(start: start, end: endTime ?? totalDuration)
+    if startTime != nil || endTime != nil {
+        analysisRange = .init(start: startTime ?? 0, end: audioEnd)
     }
 
     return AnalysisResult(
@@ -424,27 +439,24 @@ let cliArgs = CommandLine.arguments
 while i < cliArgs.count {
     let arg = cliArgs[i]
     switch arg {
-    case "--threshold":
+    case "--threshold", "--min-duration", "--padding", "--start", "--end":
         i += 1
-        if i < cliArgs.count {
-            if cliArgs[i] == "auto" {
-                thresholdDB = nil
-            } else {
-                thresholdDB = Double(cliArgs[i])
-            }
+        if arg == "--threshold", i < cliArgs.count, cliArgs[i] == "auto" {
+            thresholdDB = nil
+            break
         }
-    case "--min-duration":
-        i += 1
-        if i < cliArgs.count { minSilenceDuration = Double(cliArgs[i]) ?? 0.5 }
-    case "--padding":
-        i += 1
-        if i < cliArgs.count { padding = Double(cliArgs[i]) ?? 0.08 }
-    case "--start":
-        i += 1
-        if i < cliArgs.count { startTime = Double(cliArgs[i]) }
-    case "--end":
-        i += 1
-        if i < cliArgs.count { endTime = Double(cliArgs[i]) }
+        guard i < cliArgs.count, let value = Double(cliArgs[i]), value.isFinite,
+              arg == "--threshold" || value >= 0 else {
+            fputs("Invalid or missing value for \(arg)\n", stderr)
+            exit(1)
+        }
+        switch arg {
+        case "--threshold": thresholdDB = value
+        case "--min-duration": minSilenceDuration = value
+        case "--padding": padding = value
+        case "--start": startTime = value
+        default: endTime = value
+        }
     case "--help", "-h":
         print("""
         Usage: silence-detector <file> [options]

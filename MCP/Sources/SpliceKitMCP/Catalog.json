@@ -1292,7 +1292,7 @@
     },
     {
       "name": "generate_fcpxml",
-      "description": "Generate FCPXML directly from the supplied timeline items in the Swift server.\n\nitems: JSON array of timeline items. Each item:\n  {\"type\": \"gap\", \"duration\": 5.0}\n  {\"type\": \"gap\", \"duration\": 5.0, \"name\": \"My Gap\"}\n  {\"type\": \"title\", \"text\": \"Hello World\", \"duration\": 5.0}\n  {\"type\": \"title\", \"text\": \"Lower Third\", \"duration\": 3.0, \"position\": \"lower-third\"}\n  {\"type\": \"marker\", \"time\": 2.5, \"name\": \"Review Here\", \"kind\": \"standard\"}\n  {\"type\": \"marker\", \"time\": 5.0, \"name\": \"Chapter 1\", \"kind\": \"chapter\"}\n  {\"type\": \"transition\", \"duration\": 1.0}\n\nReturns the FCPXML string. Pass it to import_fcpxml() to load it into Final Cut Pro.\n\nExample:\n  xml = generate_fcpxml(project_name=\"Test\", items='[\n    {\"type\":\"gap\",\"duration\":5},\n    {\"type\":\"transition\",\"duration\":1},\n    {\"type\":\"title\",\"text\":\"Hello\",\"duration\":3},\n    {\"type\":\"gap\",\"duration\":5},\n    {\"type\":\"marker\",\"time\":2,\"name\":\"Start\",\"kind\":\"chapter\"}\n  ]')\n  import_fcpxml(xml, internal=True)\n",
+      "description": "Generate FCPXML directly from the supplied timeline items in the Swift server. Durations and marker times are seconds. A dissolve overlaps the edit between its neighbours without adding time to the sequence.\n\nitems: JSON array of timeline items. Each item:\n  {\"type\": \"gap\", \"duration\": 5.0}\n  {\"type\": \"gap\", \"duration\": 5.0, \"name\": \"My Gap\"}\n  {\"type\": \"title\", \"text\": \"Hello World\", \"duration\": 5.0}\n  {\"type\": \"title\", \"text\": \"Lower Third\", \"duration\": 3.0, \"position\": \"lower-third\"}\n  {\"type\": \"marker\", \"time\": 2.5, \"name\": \"Review Here\", \"kind\": \"standard\"}\n  {\"type\": \"marker\", \"time\": 5.0, \"name\": \"Chapter 1\", \"kind\": \"chapter\"}\n  {\"type\": \"transition\", \"duration\": 1.0}\n\nReturns the FCPXML string. Pass it to import_fcpxml() to load it into Final Cut Pro.\n\nExample:\n  xml = generate_fcpxml(project_name=\"Test\", items='[\n    {\"type\":\"gap\",\"duration\":5},\n    {\"type\":\"transition\",\"duration\":1},\n    {\"type\":\"title\",\"text\":\"Hello\",\"duration\":3},\n    {\"type\":\"gap\",\"duration\":5},\n    {\"type\":\"marker\",\"time\":2,\"name\":\"Start\",\"kind\":\"chapter\"}\n  ]')\n  import_fcpxml(xml, internal=True)\n",
       "inputSchema": {
         "properties": {
           "event_name": {
@@ -2962,7 +2962,7 @@
     },
     {
       "name": "set_inspector_property",
-      "description": "Set a property on the selected clip's effect parameters.\n\nArgs:\n    property: Property name to set:\n              \"opacity\" - 0.0 to 1.0 (0% to 100%)\n              \"positionX\" - horizontal position in pixels (0 = center)\n              \"positionY\" - vertical position in pixels (0 = center)\n              \"positionZ\" - Z depth\n              \"rotation\" - rotation in degrees\n              \"scaleX\" - horizontal scale (100 = 100%)\n              \"scaleY\" - vertical scale (100 = 100%)\n              \"anchorX\" - anchor point X\n              \"anchorY\" - anchor point Y\n              \"volume\" - audio volume (linear gain, 1.0 = 0dB)\n              \"handle:<handle_id>\" - set any channel directly by handle\n    value: New numeric value to set\n\nChanges are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.\nRequires a clip to be selected first.\n",
+      "description": "Set a property on the selected clip's effect parameters.\n\nArgs:\n    property: Property name to set:\n              \"opacity\" - 0.0 to 1.0 (0% to 100%)\n              \"positionX\" - horizontal position in pixels (0 = center)\n              \"positionY\" - vertical position in pixels (0 = center)\n              \"positionZ\" - Z depth\n              \"rotation\" - rotation in degrees\n              \"scaleX\" - horizontal scale (100 = 100%)\n              \"scaleY\" - vertical scale (100 = 100%)\n              \"anchorX\" - anchor point X\n              \"anchorY\" - anchor point Y\n              \"volume\" - audio volume (linear gain, 1.0 = 0dB)\n              \"handle:<handle_id>\" - set any channel directly by handle\n    value: New numeric value to set\n    at_playhead: For volume only, write one keyframe at the playhead using non-negative linear gain. Requires capabilities.volumeAtPlayhead. The default is a constant write.\n    clip_handle: Optional selected clip handle to verify for a timed write.\n\nChanges are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.\nRequires a clip to be selected first.\n",
       "inputSchema": {
         "properties": {
           "property": {
@@ -2982,6 +2982,16 @@
               }
             ],
             "title": "Value"
+          },
+          "at_playhead": {
+            "default": false,
+            "title": "At Playhead",
+            "type": "boolean"
+          },
+          "clip_handle": {
+            "default": "",
+            "title": "Clip Handle",
+            "type": "string"
           }
         },
         "required": [

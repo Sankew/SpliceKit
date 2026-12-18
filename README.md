@@ -140,7 +140,7 @@ The SpliceKit patcher requires a paid LateNite app, such as BRAW Toolbox or Mark
 [![Installation Guide](https://img.youtube.com/vi/NxbInKlXQVs/maxresdefault.jpg)](https://www.youtube.com/watch?v=NxbInKlXQVs)
 
 1. Download **SpliceKit** from the [latest release](https://github.com/latenitefilms/SpliceKit/releases/latest)
-2. Open the DMG, drag **SpliceKit** to **Applications**, and open the app
+2. Open the downloaded archive, drag **SpliceKit** to **Applications**, and open the app
 3. Select your Final Cut Pro installation and click **Continue**
 
 The patcher copies Final Cut Pro to `~/Applications/SpliceKit/` and installs SpliceKit in that copy. The MCP server ships inside the patcher app.
@@ -149,7 +149,7 @@ Once done, click **Launch FCP** in the patcher, or open the new copy from `~/App
 
 From a source checkout, open `Patcher/SpliceKit.xcodeproj` and run the **SpliceKit** scheme. The same Swift app handles installation, updates, rebuilds, and removal.
 
-**Updating SpliceKit.** Choose **SpliceKit → View Releases on GitHub** to find new versions. Download the new DMG, quit the patcher and replace `SpliceKit.app` in Applications. Open the new patcher and choose **Update SpliceKit** if it offers to update your Final Cut Pro copy. [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases)
+**Updating SpliceKit.** Choose **SpliceKit → View Releases on GitHub** to find new versions. Download and open the new archive, quit the patcher and replace `SpliceKit.app` in Applications. Open the new patcher and choose **Update SpliceKit** if it offers to update your Final Cut Pro copy. [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases)
 
 ---
 
@@ -173,7 +173,7 @@ In the patcher, choose **Set Up MCP for a Project…** to create a `.mcp.json` p
 
 **Optional Gemma engine.** Start a compatible local Gemma model server at `http://localhost:8080` before selecting Gemma in the command palette. SpliceKit connects over HTTP.
 
-**Developer tools.** The checkout retains the 220-tool Python MCP entry point, including 31 additional developer commands. To use it, install `MCP/requirements.txt` in a virtual environment, launch that interpreter as the MCP command, and pass the absolute path to `MCP/server.py` as its argument. The Swift editing tools accept the same arguments. Some return their results as JSON instead of formatted text.
+**Developer tools.** The checkout retains the 220-tool Python MCP entry point, including 31 additional developer commands. To use it, install `MCP/requirements.txt` in a Python 3.10 or later virtual environment, launch that interpreter as the MCP command, and pass the absolute path to `MCP/server.py` as its argument. The Swift editing tools accept the same arguments. Some return their results as JSON instead of formatted text.
 
 ---
 
@@ -261,11 +261,13 @@ open Patcher/SpliceKit.xcodeproj
 
 The first build resolves the Swift packages and downloads Lua 5.4.9. It verifies the Lua archive’s SHA-256 and links Lua into the universal SpliceKit dylib. Subsequent builds reuse the copy under `build/`. To build offline, cache the resolved Swift packages and supply a local Lua archive with the Xcode build setting `LUA_URL=file:///absolute/path/to/lua-5.4.9.tar.gz`.
 
-Build the **SpliceKit** scheme in Xcode. Both Debug and Release build without Python. Release builds the MCP server and the transcription helpers for Apple silicon and Intel. Xcode invokes `Scripts/Makefile` for the bridge and companion executables. Run the native server tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. The programs in `Tests/live/` exercise a running Final Cut Pro.
+Build the **SpliceKit** scheme in Xcode. Both Debug and Release build without Python. Release builds the MCP server and the transcription helpers for Apple silicon and Intel. Xcode invokes `Scripts/Makefile` for the bridge and companion executables. Run the native server tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` from the checkout root with Lua 5.4 to check the example against a mock bridge.
+
+The programs in `Tests/live/` require a running Final Cut Pro and can change projects and settings. Use a disposable setup. The AI suite requests action plans from the standard engine. A single query using `--engine agentic` or `--engine gemma` requires `--execute` because those engines can perform edits.
 
 Set **Version** and **Build** under the SpliceKit target’s **General → Identity** settings in Xcode. The app and native bridge use Version. Increase Build for each release.
 
-For a public release, choose **Product → Archive** in Xcode and export the app through Organizer. Publish the signed, notarized DMG on GitHub Releases with the version’s notes from the [changelog](CHANGELOG.md).
+For a public release, choose **Product → Archive** in Xcode and export the app through Organizer. Publish the signed, notarized app in a ZIP archive on GitHub Releases with the version’s notes from the [changelog](CHANGELOG.md).
 
 ---
 

@@ -11,11 +11,14 @@ The tools are intentionally verbose in their docstrings because that's what the
 AI model sees when deciding which tool to use and how to call it.
 """
 
+from __future__ import annotations
+
 import socket
 import json
 import sys
 import time
 import functools
+import threading
 from pathlib import Path
 import shlex
 
@@ -39,7 +42,34 @@ except ModuleNotFoundError as exc:
 SPLICEKIT_HOST = "127.0.0.1"
 SPLICEKIT_PORT = 9876
 
-mcp = FastMCP(
+class FailedResult(str):
+    """A failure report that can include counts and details of partial edits."""
+
+
+class SpliceKitMCP(FastMCP):
+    def tool(self, *args, **kwargs):
+        """Preserve Python callers' text results and signal failures to MCP clients."""
+        register = super().tool(*args, **kwargs)
+
+        def decorator(fn):
+            @functools.wraps(fn)
+            def checked(*args, **kwargs):
+                result = fn(*args, **kwargs)
+                # The SDK turns exceptions into CallToolResult(isError=True).
+                # These prefixes are the developer server's existing error responses.
+                if isinstance(result, FailedResult) or (
+                        isinstance(result, str) and result.startswith(
+                            ("Error:", "Invalid JSON:", "Invalid JSON params:", "SpliceKit NOT connected:"))):
+                    raise BridgeError(result)
+                return result
+
+            register(checked)
+            return fn
+
+        return decorator
+
+
+mcp = SpliceKitMCP(
     "splicekit",
     instructions="""Direct in-process control of Final Cut Pro via injected SpliceKit dylib.
 Connects to a JSON-RPC server running INSIDE the FCP process with access to 78,000+ ObjC classes.
@@ -86,8 +116,7 @@ Use playback_action() to navigate before performing edits:
   - goToStart, goToEnd -- jump to boundaries
   - nextFrame, prevFrame -- single frame steps (1/24s at 24fps)
   - nextFrame10, prevFrame10 -- 10-frame jumps
-  - For precise positioning, use batch: nextFrame with repeat count
-    e.g., batch_timeline_actions('[{"type":"playback","action":"nextFrame","repeat":72}]')
+  - For precise positioning, use seek_to_time(seconds). Repeated frame moves use a single seek.
     (72 frames = 3 seconds at 24fps)
 
 ## Timeline Actions (timeline_action)
@@ -654,18 +683,26 @@ class BridgeConnection:
     """
 
     def __init__(self):
+        self._lock = threading.RLock()
         self.sock = None
         self._buf = b""  # leftover bytes from previous recv (newline-delimited protocol)
         self._id = 0     # monotonically increasing JSON-RPC request ID
 
     def ensure_connected(self):
         if self.sock is None:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(30)
-            self.sock.connect((SPLICEKIT_HOST, SPLICEKIT_PORT))
+            # Publish only connected sockets. A failed startup probe must not
+            # leave the first real tool call writing to an unconnected socket.
+            self.sock = socket.create_connection((SPLICEKIT_HOST, SPLICEKIT_PORT), timeout=30)
             self._buf = b""
 
-    def call(self, method: str, params_dict=None, **params) -> dict:
+    def close(self):
+        with self._lock:
+            sock, self.sock = self.sock, None
+            self._buf = b""
+            if sock is not None:
+                sock.close()
+
+    def call(self, method: str, params_dict=None, /, **params) -> dict:
         """Send a JSON-RPC request and wait for the response.
 
         Accepts params as keyword args OR as a single dict positional arg:
@@ -675,11 +712,14 @@ class BridgeConnection:
         Returns the result dict on success, or {"error": "..."} on failure.
         Handles connection errors gracefully — the next call will auto-reconnect.
         """
-        # Merge positional dict and kwargs so callers can use either style
-        if params_dict is not None:
-            if isinstance(params_dict, dict):
-                params = {**params_dict, **params}
-            # else ignore non-dict positional (shouldn't happen)
+        if params_dict is not None and not isinstance(params_dict, dict):
+            return {"error": "Expected a JSON object for bridge parameters"}
+        # The persistent connection owns one receive buffer. Serialize the
+        # entire exchange so two callers cannot discard one another's replies.
+        with self._lock:
+            return self._exchange(method, {**(params_dict or {}), **params})
+
+    def _exchange(self, method, params):
         try:
             self.ensure_connected()
         except (ConnectionRefusedError, OSError) as e:
@@ -700,7 +740,7 @@ class BridgeConnection:
                 while b"\n" not in self._buf:
                     chunk = self.sock.recv(16777216)  # 16MB — FCPXML responses can be large
                     if not chunk:
-                        self.sock = None  # server closed the connection, force reconnect next call
+                        self.close()
                         return {"error": "Connection closed by SpliceKit"}
                     self._buf += chunk
                 line, self._buf = self._buf.split(b"\n", 1)
@@ -708,11 +748,11 @@ class BridgeConnection:
                     continue
                 try:
                     resp = json.loads(line)
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     # Corrupt frame — skip it and keep reading
                     continue
                 # Skip notifications (no id, or has a method field)
-                if "method" in resp or "id" not in resp:
+                if not isinstance(resp, dict) or "method" in resp or "id" not in resp:
                     continue
                 # Skip responses whose id doesn't match (stale from a prior
                 # call that timed out or got interrupted)
@@ -720,9 +760,15 @@ class BridgeConnection:
                     continue
                 if "error" in resp:
                     return {"error": resp["error"]}
-                return resp.get("result", {})
+                if "result" not in resp:
+                    return {"error": "Missing bridge result"}
+                result = resp["result"]
+                if isinstance(result, dict) and result.get("status") == "failed" and "error" not in result:
+                    return {**result, "error": result.get("message") or "Bridge request failed"}
+                return result
         except Exception as e:
-            self.sock = None  # toss the broken socket so the next call reconnects
+            # Never retry here. An edit may already have taken effect.
+            self.close()
             return {"error": f"Bridge communication error: {e}"}
 
 
@@ -741,7 +787,7 @@ def _fmt(r):
     return json.dumps(r, indent=2, default=str)
 
 
-def _call_or_error(method: str, **params) -> str:
+def _call_or_error(method: str, /, **params) -> str:
     """Call the bridge and return formatted JSON, or an error string.
 
     This is the common pattern used by most tools — call the bridge,
@@ -759,7 +805,7 @@ class BridgeError(Exception):
     pass
 
 
-def _call(method: str, **params) -> dict:
+def _call(method: str, /, **params) -> dict:
     """Call the bridge and return the result dict. Raises BridgeError on failure."""
     r = bridge.call(method, **params)
     if _err(r):
@@ -1537,12 +1583,10 @@ def cancel_import_url(job_id: str) -> str:
 def generate_fcpxml(event_name: str = "SpliceKit Event", project_name: str = "SpliceKit Project",
                     frame_rate: str = "24", width: int = 1920, height: int = 1080,
                     items: str = "[]") -> str:
-    """Generate valid FCPXML for import using OpenTimelineIO.
+    """Generate FCPXML 1.14 from gaps, titles, transitions and markers.
 
-    Builds an OTIO Timeline from the provided items, then serializes to FCPXML
-    via the otio-fcpx-xml-adapter. Title and transition items (which OTIO doesn't
-    model natively) are injected as FCPXML-specific post-processing.
-
+    Durations and marker times are seconds. A dissolve overlaps the edit
+    between its neighbours without adding time to the sequence.
     items: JSON array of timeline items. Each item:
       {"type": "gap", "duration": 5.0}
       {"type": "gap", "duration": 5.0, "name": "My Gap"}
@@ -1552,7 +1596,7 @@ def generate_fcpxml(event_name: str = "SpliceKit Event", project_name: str = "Sp
       {"type": "marker", "time": 5.0, "name": "Chapter 1", "kind": "chapter"}
       {"type": "transition", "duration": 1.0}
 
-    Returns the FCPXML string. Pass to import_fcpxml() or import_otio() to load into FCP.
+    Pass the returned XML string to import_fcpxml() to load it into FCP.
 
     Example:
       xml = generate_fcpxml(project_name="Test", items='[
@@ -1564,169 +1608,106 @@ def generate_fcpxml(event_name: str = "SpliceKit Event", project_name: str = "Sp
       ]')
       import_fcpxml(xml, internal=True)
     """
-    try:
-        item_list = json.loads(items)
-    except json.JSONDecodeError:
-        item_list = []
+    import math
+    import xml.etree.ElementTree as ET
 
-    # Frame rate string → numeric fps for OTIO RationalTime
-    fps_map = {
-        "23.976": 23.98, "24": 24, "25": 25, "29.97": 29.97,
-        "30": 30, "48": 48, "50": 50, "59.94": 59.94, "60": 60,
-    }
-    fps = fps_map.get(frame_rate, 24)
-
-    # Separate spine items, markers, titles, and transitions
-    spine_items = [i for i in item_list if i.get("type") in ("gap", "title", "transition", None)]
-    markers = [i for i in item_list if i.get("type") == "marker"]
-
-    if not spine_items:
-        spine_items = [{"type": "gap", "duration": 10.0}]
-
-    # Keep the direct builder for title/transition synthesis. The custom `items`
-    # input schema is intentionally tiny and relies on FCP-specific defaults.
-    has_fcpxml_only_items = any(i.get("type") in ("title", "transition") for i in spine_items)
-
-    if has_fcpxml_only_items:
-        # Fall back to direct FCPXML construction for full feature support
-        return _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers)
-
-    # Build OTIO Timeline from items
-    try:
-        import opentimelineio as otio
-        from opentimelineio import opentime
-    except ImportError:
-        return _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers)
-
-    timeline = otio.schema.Timeline(name=project_name)
-    track = otio.schema.Track(name="V1", kind=otio.schema.TrackKind.Video)
-
-    for item in spine_items:
-        itype = item.get("type", "gap")
-        idur = item.get("duration", 5.0)
-        frames = round(idur * fps)
-
-        if itype == "gap":
-            gap = otio.schema.Gap(
-                source_range=opentime.TimeRange(
-                    start_time=opentime.RationalTime(0, fps),
-                    duration=opentime.RationalTime(frames, fps)
-                )
-            )
-            track.append(gap)
-
-    timeline.tracks.append(track)
-
-    # Add markers to the first gap/clip (OTIO attaches markers to items, not the sequence)
-    marker_color_map = {
-        "standard": otio.schema.MarkerColor.PURPLE,
-        "todo": otio.schema.MarkerColor.RED,
-        "chapter": otio.schema.MarkerColor.GREEN,
-    }
-    if markers and len(track) > 0:
-        for m in markers:
-            mt = m.get("time", 0)
-            mname = m.get("name", "Marker")
-            mkind = m.get("kind", "standard")
-            mdur = m.get("duration", 1.0 / fps)
-            marker = otio.schema.Marker(
-                name=mname,
-                marked_range=opentime.TimeRange(
-                    start_time=opentime.RationalTime(round(mt * fps), fps),
-                    duration=opentime.RationalTime(max(1, round(mdur * fps)), fps)
-                ),
-                color=marker_color_map.get(mkind, otio.schema.MarkerColor.PURPLE)
-            )
-            track[0].markers.append(marker)
-
-    # Serialize to FCPXML via the adapter
-    try:
-        xml = otio_adapter._otio_write_fcpx_string(timeline)
-    except Exception as e:
-        # Fall back to direct construction on adapter failure
-        return _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers)
-
-    return xml
-
-
-def _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers):
-    """Direct FCPXML string construction for items that OTIO can't model (titles, transitions)."""
-    fr_map = {
+    rates = {
         "23.976": (1001, 24000), "24": (100, 2400), "25": (100, 2500),
         "29.97": (1001, 30000), "30": (100, 3000), "48": (100, 4800),
         "50": (100, 5000), "59.94": (1001, 60000), "60": (100, 6000),
     }
-    fd_num, fd_den = fr_map.get(frame_rate, (100, 2400))
-    fd_str = f"{fd_num}/{fd_den}s"
+    if frame_rate not in rates or width <= 0 or height <= 0:
+        raise ValueError("Unsupported frame rate or dimensions")
+    num, scale = rates[frame_rate]
 
-    def dur_rational(seconds):
-        frames = round(seconds * fd_den / fd_num)
-        return f"{frames * fd_num}/{fd_den}s"
+    def frames(seconds):
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Times must be finite non-negative numbers")
+        count = round(seconds * scale / num)
+        if count * num + 3600 * scale >= 2 ** 63:
+            raise ValueError("Time is outside the supported FCPXML range")
+        return count
 
-    spine_xml = ""
-    offset_seconds = 0.0
-    total_seconds = 0.0
-    ts_counter = 1
+    def time(count, origin=0):
+        return f"{count * num + origin * scale}/{scale}s"
 
-    for item in spine_items:
-        itype = item.get("type", "gap")
-        idur = item.get("duration", 5.0)
-        iname = item.get("name", "")
-        dur_str = dur_rational(idur)
-        off_str = dur_rational(offset_seconds)
+    parsed = json.loads(items)
+    if not isinstance(parsed, list) or any(
+        not isinstance(item, dict) or item.get("type", "gap") not in ("gap", "title", "transition", "marker")
+        for item in parsed
+    ):
+        raise ValueError("Expected an array of gaps, titles, transitions or markers")
+    content = [item for item in parsed if item.get("type") != "marker"] or [{"duration": 10}]
+    root = ET.Element("fcpxml", version="1.14")
+    resources = ET.SubElement(root, "resources")
+    ET.SubElement(resources, "format", id="r1", name=f"FFVideoFormat{width}x{height}p{frame_rate}",
+                  frameDuration=time(1), width=str(width), height=str(height))
+    if any(item.get("type") == "title" for item in content):
+        ET.SubElement(resources, "effect", id="title", name="Basic Title",
+                      uid=".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti")
+    if any(item.get("type") == "transition" for item in content):
+        ET.SubElement(resources, "effect", id="dissolve", name="Cross Dissolve",
+                      uid="FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265")
+    event = ET.SubElement(ET.SubElement(root, "library"), "event", name=event_name)
+    project = ET.SubElement(event, "project", name=project_name)
+    sequence = ET.SubElement(project, "sequence", format="r1", tcStart="0s", tcFormat="NDF")
+    spine = ET.SubElement(sequence, "spine")
+    anchors = []
+    offset = 0
+    seconds = 0
+    transition_end = 0
+    for index, item in enumerate(content):
+        kind = item.get("type", "gap")
+        duration = item.get("duration", 5)
+        length = frames(duration)
+        if length == 0:
+            raise ValueError("Items must last at least one frame")
+        if kind == "transition":
+            start = offset - length // 2
+            if (not anchors or index == len(content) - 1 or content[index + 1].get("type") == "transition"
+                    or start < max(anchors[-1][0], transition_end)):
+                raise ValueError("A dissolve must fit between two clips or gaps")
+            transition_end = start + length
+            transition = ET.SubElement(spine, "transition", name="Cross Dissolve", offset=time(start), duration=time(length))
+            ET.SubElement(transition, "filter-video", ref="dissolve")
+            continue
 
-        if itype == "gap":
-            gap_name = iname or "Gap"
-            spine_xml += f'            <gap name="{gap_name}" offset="{off_str}" duration="{dur_str}" start="3600s"/>\n'
-        elif itype == "title":
+        # Quantize cumulative boundaries once so adjacent items always meet.
+        seconds += duration
+        end = frames(seconds)
+        if end <= offset or end < transition_end:
+            raise ValueError("Item is too short for the edit")
+        attrs = {"offset": time(offset), "duration": time(end - offset), "start": "3600s"}
+        if kind == "title":
             text = item.get("text", "Title")
-            title_name = iname or text
-            font_size = "63" if item.get("position") != "lower-third" else "42"
-            ts_id = f"ts{ts_counter}"
-            ts_counter += 1
-            spine_xml += f'''            <title name="{title_name}" offset="{off_str}" duration="{dur_str}" start="3600s">
-                <text><text-style ref="{ts_id}">{text}</text-style></text>
-                <text-style-def id="{ts_id}"><text-style font="Helvetica" fontSize="{font_size}" fontColor="1 1 1 1"/></text-style-def>
-            </title>\n'''
-        elif itype == "transition":
-            spine_xml += f'            <transition name="Cross Dissolve" offset="{off_str}" duration="{dur_str}"/>\n'
-
-        offset_seconds += idur
-        total_seconds += idur
-
-    total_dur_str = dur_rational(total_seconds)
-
-    markers_xml = ""
-    for m in markers:
-        mt = m.get("time", 0)
-        mname = m.get("name", "Marker")
-        mkind = m.get("kind", "standard")
-        moff = dur_rational(mt)
-        mdur = dur_rational(m.get("duration", 0) if m.get("duration") else fd_num / fd_den)
-        if mkind == "chapter":
-            markers_xml += f'            <chapter-marker start="{moff}" duration="{mdur}" value="{mname}" posterOffset="0s"/>\n'
-        elif mkind == "todo":
-            markers_xml += f'            <marker start="{moff}" duration="{mdur}" value="{mname}" completed="0"/>\n'
+            node = ET.SubElement(spine, "title", attrs, name=item.get("name", text), ref="title")
+            style_id = f"ts{index + 1}"
+            ET.SubElement(ET.SubElement(node, "text"), "text-style", ref=style_id).text = text
+            style = ET.SubElement(node, "text-style-def", id=style_id)
+            ET.SubElement(style, "text-style", font="Helvetica", fontColor="1 1 1 1",
+                          fontSize="42" if item.get("position") == "lower-third" else "63")
         else:
-            markers_xml += f'            <marker start="{moff}" duration="{mdur}" value="{mname}"/>\n'
+            node = ET.SubElement(spine, "gap", attrs, name=item.get("name", "Gap"))
+        anchors.append((offset, end, node))
+        offset = end
+    sequence.set("duration", time(offset))
 
-    return f'''<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE fcpxml>
-<fcpxml version="1.14">
-    <resources>
-        <format id="r1" name="FFVideoFormat{width}x{height}p{frame_rate}" frameDuration="{fd_str}" width="{width}" height="{height}"/>
-    </resources>
-    <library>
-        <event name="{event_name}">
-            <project name="{project_name}">
-                <sequence format="r1" duration="{total_dur_str}" tcStart="0s" tcFormat="NDF">
-                    <spine>
-{spine_xml}                    </spine>
-{markers_xml}                </sequence>
-            </project>
-        </event>
-    </library>
-</fcpxml>'''
+    for marker in (item for item in parsed if item.get("type") == "marker"):
+        start = frames(marker.get("time", 0))
+        anchor = next((entry for entry in anchors if entry[0] <= start < entry[1]), None)
+        if not anchor:
+            raise ValueError("Marker is outside a clip or gap")
+        chapter = marker.get("kind") == "chapter"
+        attrs = {"start": time(start - anchor[0], origin=3600),
+                 "duration": time(max(1, frames(marker.get("duration", 0)))),
+                 "value": marker.get("name", "Marker")}
+        if chapter:
+            attrs["posterOffset"] = "0s"
+        elif marker.get("kind") == "todo":
+            attrs["completed"] = "0"
+        ET.SubElement(anchor[2], "chapter-marker" if chapter else "marker", attrs)
+
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + ET.tostring(root, encoding="unicode")
 
 
 # ============================================================
@@ -1764,6 +1745,26 @@ def get_clip_effects(handle: str = "") -> str:
 # Lets the AI chain many small edits in one round-trip instead
 # of making a separate tool call for each step.
 
+def _perform_action(action_type, action, repeat):
+    if type(repeat) is not int or repeat < 0:
+        raise BridgeError("Expected a non-negative integer repeat count")
+    steps = {"nextFrame": 1, "prevFrame": -1, "nextFrame10": 10, "prevFrame10": -10}
+    if action_type == "playback" and repeat > 1 and action in steps:
+        position = _call("playback.getPosition")
+        rate = position.get("frameRate", 0)
+        if not rate or rate <= 0 or position.get("seconds") is None:
+            raise BridgeError("Cannot seek without the timeline position and frame rate")
+        target = max(0, position["seconds"] + repeat * steps[action] / rate)
+        duration = (position.get("duration") or {}).get("seconds", 0)
+        if duration > 0:
+            target = min(duration, target)
+        _call("playback.seekToTime", seconds=target)
+        return
+
+    for _ in range(repeat):
+        _call(f"{action_type}.action", action=action)
+
+
 @mcp.tool(annotations=_tool_annotations("batch_timeline_actions"))
 def batch_timeline_actions(actions: str) -> str:
     """Execute multiple timeline/playback actions in sequence.
@@ -1793,26 +1794,14 @@ def batch_timeline_actions(actions: str) -> str:
             secs = act.get("seconds", 0.5)
             time.sleep(secs)
             results.append(f"[{i}] wait {secs}s -> OK")
-        elif act_type == "playback":
-            r = None
-            for _ in range(repeat):
-                r = bridge.call("playback.action", action=action_name)
-            label = f"[{i}] playback.{action_name}" + (f" x{repeat}" if repeat > 1 else "")
-            if r and _err(r):
+        elif act_type in ("playback", "timeline"):
+            label = f"[{i}] {act_type}.{action_name}"
+            try:
+                _perform_action(act_type, action_name, repeat)
+                results.append(label + (f" x{repeat}" if repeat > 1 else "") + " -> OK")
+            except BridgeError as exc:
                 errors += 1
-                results.append(f"{label} -> FAILED: {r.get('error', '?')}")
-            else:
-                results.append(f"{label} -> OK")
-        elif act_type == "timeline":
-            r = None
-            for _ in range(repeat):
-                r = bridge.call("timeline.action", action=action_name)
-            label = f"[{i}] timeline.{action_name}" + (f" x{repeat}" if repeat > 1 else "")
-            if r and _err(r):
-                errors += 1
-                results.append(f"{label} -> FAILED: {r.get('error', '?')}")
-            else:
-                results.append(f"{label} -> OK")
+                results.append(f"{label} -> FAILED: {exc}")
         else:
             errors += 1
             results.append(f"[{i}] unknown type: {act_type} -> SKIPPED")
@@ -1820,7 +1809,8 @@ def batch_timeline_actions(actions: str) -> str:
     summary = f"Executed {len(action_list)} actions"
     if errors:
         summary += f" ({errors} failed)"
-    return summary + ":\n" + "\n".join(results)
+    report = summary + ":\n" + "\n".join(results)
+    return FailedResult(report) if errors else report
 
 
 # ============================================================
@@ -2630,7 +2620,9 @@ def raw_call(method: str, params: str = "{}") -> str:
         p = json.loads(params)
     except json.JSONDecodeError as e:
         return f"Invalid JSON params: {e}"
-    r = bridge.call(method, **p)
+    if not isinstance(p, dict):
+        return "Error: params must be a JSON object"
+    r = bridge.call(method, p)
     return _fmt(r)
 
 
@@ -3184,7 +3176,9 @@ def ai_command(query: str) -> str:
         if act_type == "effect":
             eff_name = act.get("name", "")
             # Auto-select clip at playhead first
-            bridge.call("timeline.action", action="selectClipAtPlayhead")
+            selection = bridge.call("timeline.action", action="selectClipAtPlayhead")
+            if _err(selection):
+                return f"Error selecting clip: {selection['error']}"
             er = bridge.call("effects.apply", name=eff_name)
             if _err(er):
                 return f"Error on effect '{eff_name}': {er.get('error', er)}"
@@ -3219,10 +3213,10 @@ def ai_command(query: str) -> str:
             return f"scene_markers -> {er.get('count', 0)} markers"
 
         # timeline, playback, or any other type with an action field
-        for _ in range(repeat):
-            er = bridge.call(f"{act_type}.action", action=action_name)
-            if _err(er):
-                return f"Error on {act_type}.{action_name}: {er.get('error', er)}"
+        try:
+            _perform_action(act_type, action_name, repeat)
+        except BridgeError as exc:
+            return f"Error on {act_type}.{action_name}: {exc}"
         return f"{act_type}.{action_name}" + (f" x{repeat}" if repeat > 1 else "") + " -> ok"
 
     # Apple Intelligence returns a list of FCP actions — execute them in order
@@ -3329,7 +3323,8 @@ def get_inspector_properties(property: str = "all") -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("set_inspector_property"))
-def set_inspector_property(property: str, value: float | str | bool) -> str:
+def set_inspector_property(property: str, value: float | str | bool,
+                           at_playhead: bool = False, clip_handle: str = "") -> str:
     """Set a property on the selected clip's effect parameters.
 
     Args:
@@ -3346,13 +3341,42 @@ def set_inspector_property(property: str, value: float | str | bool) -> str:
                   "volume" - audio volume (linear gain, 1.0 = 0dB)
                   "handle:<handle_id>" - set any channel directly by handle
         value: New numeric value to set
+        at_playhead: For volume only, write one keyframe at the playhead using
+            non-negative linear gain. Requires capabilities.volumeAtPlayhead.
+            The default is a constant write.
+        clip_handle: Optional selected clip handle to verify for a timed write.
 
     Changes are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.
     Requires a clip to be selected first.
     """
-    r = bridge.call("inspector.set", property=property, value=value)
+    import math
+    params = {"property": property, "value": value}
+    if clip_handle and not at_playhead:
+        return "Error: clip_handle requires at_playhead=True"
+    if at_playhead:
+        if property != "volume" or type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+            return "Error: timed volume writes require non-negative linear gain"
+        version = bridge.call("system.version")
+        if _err(version):
+            return f"Error: {version['error']}"
+        capabilities = version.get("capabilities")
+        if not isinstance(capabilities, dict) or capabilities.get("volumeAtPlayhead") is not True:
+            return "Error: this bridge does not support timed volume writes"
+        params["atPlayhead"] = True
+        if clip_handle:
+            params["clipHandle"] = clip_handle
+    r = bridge.call("inspector.set", **params)
     if _err(r):
         return f"Error: {r.get('error', r)}"
+    if at_playhead:
+        values = [r.get("value")]
+        for key in ("playheadTime", "localTime"):
+            values.append(r[key].get("seconds") if isinstance(r.get(key), dict) else None)
+        if (r.get("status") != "ok" or r.get("atPlayhead") is not True
+                or (clip_handle and r.get("clipHandle") != clip_handle)
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in values)
+                or not math.isclose(values[0], value, abs_tol=1e-6)):
+            return "Error: timed gain write unconfirmed. Verify the edit before retrying."
     return _fmt(r)
 
 
@@ -4182,8 +4206,7 @@ def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> st
       .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)
       .otioz  — OpenTimelineIO bundled with media references (zipped)
       .otiod  — OpenTimelineIO directory bundle
-      .fcpxml — Final Cut Pro XML (uses FCP's native exporter for full fidelity,
-                then round-trips through OTIO for normalization)
+      .fcpxml — Final Cut Pro XML (uses FCP's native exporter for full fidelity)
       .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)
       .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)
       .aaf    — Advanced Authoring Format (Avid Media Composer)
@@ -4192,87 +4215,46 @@ def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> st
         path: Output file path. Extension determines format.
               Default: /tmp/splicekit_export.otio
         rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).
-              Required for .edl, ignored for other formats. If 0, auto-detected
-              from timeline.
+              A value of 0 uses the timeline's frame rate.
 
     Returns:
         JSON with status, output path, timeline name, track/clip counts, and duration.
     """
+    import tempfile
+
+    if not path:
+        return "Error: an output path is required"
+    ext = Path(path).suffix.lower()
     try:
-        import opentimelineio as otio
-    except ImportError:
-        return "Error: opentimelineio not installed. Run: pip install opentimelineio otio-fcpxml-adapter (or legacy otio-fcpx-xml-adapter)"
-
-    import tempfile, os
-
-    # For .fcpxml/.fcpxmld output, use FCP's native exporter directly for maximum fidelity.
-    if path.lower().endswith((".fcpxml", ".fcpxmld")):
-        export_path = path
-        if path.lower().endswith(".fcpxmld"):
-            os.makedirs(path, exist_ok=True)
-            export_path = os.path.join(path, "Info.fcpxml")
-
-        r = bridge.call("fcpxml.export", path=export_path)
-        if _err(r):
-            return f"Error exporting FCPXML: {r.get('error', r)}"
-        # Also parse through OTIO for summary info
-        try:
-            with open(export_path, "r") as f:
-                fcpxml_str = f.read()
-            result = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-            timeline = otio_adapter._otio_first_timeline(result)
-            summary = otio_adapter._otio_timeline_summary(timeline)
-        except Exception:
+        if ext in (".fcpxml", ".fcpxmld"):
+            destination = Path(path).absolute()
+            if ext == ".fcpxmld":
+                destination.mkdir(parents=True, exist_ok=True)
+                destination /= "Info.fcpxml"
+            _call("fcpxml.export", path=str(destination))
             summary = {}
-        summary.update({
-            "status": "ok",
-            "path": path,
-            "bytes": os.path.getsize(export_path),
-            "format": "fcpxmld" if path.lower().endswith(".fcpxmld") else "fcpxml",
-        })
-        return _fmt(summary)
+            try:
+                result = otio_adapter._otio_read_fcpx_string(destination.read_text(encoding="utf-8"))
+                summary = otio_adapter._otio_timeline_summary(otio_adapter._otio_first_timeline(result))
+            except Exception:
+                pass  # Native exchange works even without the optional metadata reader.
+            return _fmt({**summary, "status": "ok", "path": path, "bytes": destination.stat().st_size,
+                         "format": ext[1:]})
 
-    # For OTIO formats: export FCPXML from FCP, convert via adapter, write target format
-    fcpxml_path = os.path.join(tempfile.gettempdir(), "splicekit_otio_export.fcpxml")
-    r = bridge.call("fcpxml.export", path=fcpxml_path)
-    if _err(r):
-        return f"Error exporting FCPXML: {r.get('error', r)}"
-
-    try:
-        with open(fcpxml_path, "r") as f:
-            fcpxml_str = f.read()
-        result = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-    except Exception as e:
-        return f"Error reading FCPXML into OTIO: {e}"
-
-    timeline = otio_adapter._otio_first_timeline(result)
-
-    # Format-specific write options
-    ext = path.rsplit(".", 1)[-1].lower()
-    try:
-        if ext == "edl":
-            # EDL needs a rate; auto-detect from timeline or use provided rate
-            edl_rate = otio_adapter._otio_normalize_rate(rate) if rate > 0 else otio_adapter._otio_detect_rate(timeline)
-            otio.adapters.write_to_file(timeline, path, rate=edl_rate)
-        else:
-            otio.adapters.write_to_file(timeline, path)
-    except Exception as e:
+        # Each request owns its intermediate export, including on adapter failure.
+        with tempfile.TemporaryDirectory(prefix="splicekit-otio-") as folder:
+            source = str(Path(folder) / "timeline.fcpxml")
+            _call("fcpxml.export", path=source)
+            return _fmt(otio_adapter.convert({"operation": "export", "source": source, "path": path, "rate": rate}))
+    except ImportError as exc:
+        return f"Error: install opentimelineio and the required format adapters: {exc}"
+    except Exception as exc:
         hint = ""
-        if ext == "aaf" and "mob" in str(e).lower():
+        if ext == ".aaf" and "mob" in str(exc).lower():
             hint = " (AAF requires Avid-specific metadata on clips — try .edl or .otio instead)"
-        elif ext == "otioz" and ("NotAFileOnDisk" in type(e).__name__ or "not" in str(e).lower()):
-            hint = " (.otioz bundles media files — referenced files must exist on disk)"
-        return f"Error writing {ext.upper()} file: {e}{hint}"
-
-    summary = otio_adapter._otio_timeline_summary(timeline)
-    summary.update({"status": "ok", "path": path, "bytes": os.path.getsize(path), "format": ext})
-
-    try:
-        os.unlink(fcpxml_path)
-    except OSError:
-        pass
-
-    return _fmt(summary)
+        elif ext in (".otioz", ".otiod") and "NotAFileOnDisk" in type(exc).__name__:
+            hint = " (bundle media files must exist on disk)"
+        return f"Error: export failed: {exc}{hint}"
 
 
 @mcp.tool(annotations=_tool_annotations("import_otio"))
@@ -4303,219 +4285,146 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     Returns:
         JSON with import status, timeline name, track/clip counts.
     """
-    try:
-        import opentimelineio as otio
-    except ImportError:
-        return "Error: opentimelineio not installed. Run: pip install opentimelineio otio-fcpxml-adapter (or legacy otio-fcpx-xml-adapter)"
-
-    # For .fcpxml/.fcpxmld input, send directly to FCP's native importer for full fidelity.
-    if path and path.lower().endswith((".fcpxml", ".fcpxmld")):
+    if not path and not otio_json:
+        return "Error: provide either 'path' (file path) or 'otio_json' (raw OTIO JSON string)"
+    ext = Path(path).suffix.lower()
+    xml = None
+    summary = {"format": ext[1:] if path else "otio_json"}
+    if ext in (".fcpxml", ".fcpxmld"):
         try:
-            fcpxml_str = otio_adapter._otio_read_fcpx_document(path)
-        except Exception as e:
-            return f"Error reading file: {e}"
+            xml = otio_adapter._otio_read_fcpx_document(path)
+        except OSError as exc:
+            return f"Error: reading file: {exc}"
+    elif ext == ".otio" or not path:
+        # Only conversion can fall back to the adapter. Never replay an import
+        # after a lost reply, or after a failure in optional summary generation.
+        params = {"path": str(Path(path).absolute())} if path else {"path": "/dev/null", "otio_json": otio_json}
+        converted = bridge.call("otio.toFCPXML", **params)
+        if not _err(converted) and converted.get("fcpxml"):
+            xml = otio_adapter._otio_fcpxml_clean_for_paste(converted["fcpxml"])
+            summary["converter"] = "native"
 
-        r = bridge.call("fcpxml.import", xml=fcpxml_str, internal=True)
-
-        # Also parse through OTIO for summary info
-        summary = {"format": path.rsplit(".", 1)[-1].lower()}
+    if xml is not None:
+        reply = bridge.call("fcpxml.import", xml=xml, internal=True)
+        if _err(reply):
+            return FailedResult(_fmt({**summary, "status": "error", "error": reply["error"]}))
         try:
-            result = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-            timelines = otio_adapter._otio_all_timelines(result)
+            timelines = otio_adapter._otio_all_timelines(otio_adapter._otio_read_fcpx_string(xml))
             summary["timelines_total"] = len(timelines)
             summary["details"] = [otio_adapter._otio_timeline_summary(tl) for tl in timelines]
         except Exception:
-            pass
+            pass  # The import succeeded. Optional metadata is best effort.
+        return _fmt({**summary, "status": "ok"})
 
-        if _err(r):
-            summary["status"] = "error"
-            summary["error"] = r.get("error", str(r))
-        else:
-            summary["status"] = "ok"
-        return _fmt(summary)
-
-    # For .otio files: prefer the native ObjC converter (correct transitions,
-    # titles, connected clips, exact frame-rate math) over the Python adapter.
-    ext = path.rsplit(".", 1)[-1].lower() if path else ""
-    if ext == "otio" or (not path and otio_json):
-        native_ok = False
-        try:
-            if path and ext == "otio":
-                r = bridge.call("otio.toFCPXML", path=path)
-            elif otio_json:
-                r = bridge.call("otio.toFCPXML", path="/dev/null", otio_json=otio_json)
-            else:
-                r = {"error": "no input"}
-
-            if not _err(r) and r.get("fcpxml"):
-                fcpxml_str = r["fcpxml"]
-                fcpxml_str = otio_adapter._otio_fcpxml_clean_for_paste(fcpxml_str)
-                ir = bridge.call("fcpxml.import", xml=fcpxml_str, internal=True)
-                # Parse through OTIO for summary
-                summary = {"format": ext or "otio_json", "converter": "native"}
-                try:
-                    parsed = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-                    timelines = otio_adapter._otio_all_timelines(parsed)
-                    summary["timelines_total"] = len(timelines)
-                    summary["details"] = [otio_adapter._otio_timeline_summary(tl) for tl in timelines]
-                except Exception:
-                    pass
-                if _err(ir):
-                    summary["status"] = "error"
-                    summary["error"] = ir.get("error", str(ir))
-                else:
-                    summary["status"] = "ok"
-                return _fmt(summary)
-        except Exception:
-            pass  # Fall through to Python adapter path
-
-    # Fallback: read via Python OTIO adapter, convert to FCPXML, import into FCP
     try:
-        if path:
-            if ext == "edl":
-                edl_rate = otio_adapter._otio_normalize_rate(rate) if rate > 0 else 24
-                result = otio.adapters.read_from_file(path, rate=edl_rate)
+        documents = otio_adapter.convert({"operation": "import", "path": path, "otio_json": otio_json, "rate": rate})
+    except ImportError as exc:
+        return f"Error: install opentimelineio and the required format adapters: {exc}"
+    except Exception as exc:
+        hint = " (try setting rate=29.97 for drop-frame EDLs)" if ext == ".edl" and "drop frame" in str(exc).lower() else ""
+        return f"Error: reading file: {exc}{hint}"
+
+    imported = 0
+    entries = []
+    for document in documents:
+        entry = document["summary"]
+        if "error" in document:
+            entry["error"] = document["error"]
+        else:
+            reply = bridge.call("fcpxml.import", xml=document["xml"], internal=True)
+            if _err(reply):
+                entry["error"] = reply["error"]
             else:
-                result = otio.adapters.read_from_file(path)
-        elif otio_json:
-            result = otio.adapters.read_from_string(otio_json, "otio_json")
-        else:
-            return "Error: provide either 'path' (file path) or 'otio_json' (raw OTIO JSON string)"
-    except Exception as e:
-        hint = ""
-        if path and path.lower().endswith(".edl") and "drop frame" in str(e).lower():
-            hint = " (try setting rate=29.97 for drop-frame EDLs)"
-        return f"Error reading file: {e}{hint}"
-
-    timelines = otio_adapter._otio_all_timelines(result)
-    if not timelines:
-        return "Error: no timelines found in OTIO file"
-
-    imported = []
-    for tl in timelines:
-        otio_adapter._otio_prepare_for_fcp(tl)
-        try:
-            fcpxml_str = otio_adapter._otio_write_fcpx_string(tl)
-            fcpxml_str = otio_adapter._otio_fcpxml_clean_for_paste(fcpxml_str)
-        except Exception as e:
-            err_msg = f"FCPXML conversion failed: {e}"
-            if "kind" in str(e):
-                err_msg += " (nested compound clips may not convert — try flattening first)"
-            elif "start_time" in str(e) or "NoneType" in str(e):
-                err_msg += " (clip has missing source range — may need media references)"
-            imported.append({"name": getattr(tl, "name", "unknown"), "error": err_msg})
-            continue
-
-        r = bridge.call("fcpxml.import", xml=fcpxml_str, internal=True)
-        entry = otio_adapter._otio_timeline_summary(tl)
-        entry["converter"] = "python_adapter"
-        if _err(r):
-            entry["error"] = r.get("error", str(r))
-        else:
-            entry["status"] = "ok"
-        imported.append(entry)
-
-    summary = {
-        "status": "ok" if any(i.get("status") == "ok" for i in imported) else "error",
-        "format": path.rsplit(".", 1)[-1] if path else "otio_json",
-        "timelines_imported": len([i for i in imported if i.get("status") == "ok"]),
-        "timelines_total": len(imported),
-        "details": imported,
-    }
-    return _fmt(summary)
+                imported += 1
+                entry["status"] = "ok"
+        entries.append(entry)
+    status = "ok" if imported == len(entries) else "partial" if imported else "error"
+    report = _fmt({**summary, "status": status, "timelines_imported": imported,
+                   "timelines_total": len(entries), "details": entries})
+    return report if status == "ok" else FailedResult(report)
 
 
 # ============================================================
 # Deploy & Restart FCP
 # ============================================================
-# One-shot command to build, deploy, re-sign, kill FCP, relaunch,
-# and wait for the bridge to come back online.
+def _patched_pids(app):
+    """Identify just the selected patched executable, including spaces in its path."""
+    import subprocess
+    binary = app / "Contents/MacOS/Final Cut Pro"
+    processes = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,comm="],
+                               capture_output=True, text=True, check=True, timeout=5)
+    pids = set()
+    for line in processes.stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2 and fields[0].isdigit() and Path(fields[1]) == binary:
+            pids.add(int(fields[0]))
+    return pids
+
 
 @mcp.tool(annotations=_tool_annotations("deploy_and_restart"))
 def deploy_and_restart(skip_build: bool = False) -> str:
-    """Build SpliceKit, deploy to the modded FCP app, and restart FCP.
+    """Deploy to and restart the selected patched copy of Final Cut Pro.
 
-    This automates the entire deploy cycle:
-    1. Run `make -f Scripts/Makefile deploy` (builds dylib + copies to framework path + re-signs)
-    2. Kill any running FCP process
-    3. Relaunch the modded FCP
-    4. Wait for the SpliceKit bridge to come online (up to 30 seconds)
-
-    Args:
-        skip_build: If True, skip `make -f Scripts/Makefile deploy` and just restart FCP.
-                    Useful when you've already built and just need to relaunch.
-
-    Returns success/failure status and bridge connection state.
+    Save edits first. A running patched copy must have a responsive bridge
+    so it can be asked to quit normally. Set skip_build to relaunch without
+    rebuilding. Returns the deployment, launch and bridge status.
     """
-    import subprocess, os, time as _time
+    import subprocess
 
-    project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    directory = Path.home() / "Applications/SpliceKit"
+    app = directory / "Final Cut Pro.app"
+    if not app.is_dir():
+        app = directory / "Final Cut Pro Creator Studio.app"
+    if app.is_symlink() or not (app / "Contents/MacOS/Final Cut Pro").is_file():
+        return f"Error: no patched Final Cut Pro installation found in {directory}"
+
     results = []
+    try:
+        running = _patched_pids(app)
+        if running:
+            bridge.close()
+            version = bridge.call("system.version")
+            if running != {version.get("pid")}:
+                return "Error: cannot verify the running patched copy. Quit it before deploying."
 
-    # Step 1: Build and deploy
-    if not skip_build:
-        try:
+        if not skip_build:
             proc = subprocess.run(
-                ["make", "-f", "Scripts/Makefile", "deploy"],
-                cwd=project_dir, capture_output=True, text=True, timeout=120
+                ["make", "-f", "Scripts/Makefile", "deploy"], cwd=Path(__file__).resolve().parents[1],
+                capture_output=True, text=True, timeout=120
             )
             if proc.returncode != 0:
-                return f"Build failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+                return f"Error: build failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
             results.append("Build + deploy: OK")
-        except subprocess.TimeoutExpired:
-            return "Error: build timed out after 120s"
-        except Exception as e:
-            return f"Error running make -f Scripts/Makefile deploy: {e}"
 
-    # Step 2: Kill FCP
-    try:
-        subprocess.run(["pkill", "-x", "Final Cut Pro"], capture_output=True, timeout=5)
-        results.append("Killed FCP")
-        _time.sleep(2)  # wait for process to fully exit
-    except Exception:
-        results.append("FCP was not running")
+        if running:
+            # The editor can close the socket before acknowledging terminate:.
+            # Check the exact process, without retrying or forcing a quit.
+            bridge.call("system.callMethodWithArgs", target="NSApplication", classMethod=False,
+                        selector="terminate:", args=[{"type": "nil"}])
+            deadline = time.monotonic() + 10
+            while _patched_pids(app):
+                if time.monotonic() >= deadline:
+                    return "Error: patched Final Cut Pro did not quit. Check for a save dialog."
+                time.sleep(0.25)
+            results.append("Patched Final Cut Pro quit")
 
-    # Step 3: Relaunch
-    # Find the modded app
-    modded_standard = os.path.expanduser("~/Applications/SpliceKit/Final Cut Pro.app")
-    modded_creator = os.path.expanduser("~/Applications/SpliceKit/Final Cut Pro Creator Studio.app")
-    modded_app = modded_standard if os.path.isdir(modded_standard) else modded_creator
+        bridge.close()
+        launch = subprocess.run(["/usr/bin/open", str(app)], capture_output=True, text=True, timeout=10)
+        if launch.returncode:
+            return f"Error: launch failed (exit {launch.returncode}): {launch.stderr.strip()}"
+        results.append(f"Launched: {app.name}")
 
-    if not os.path.isdir(modded_app):
-        return f"Error: modded FCP not found at {modded_standard} or {modded_creator}"
-
-    try:
-        subprocess.Popen(["open", modded_app])
-        results.append(f"Launched: {os.path.basename(modded_app)}")
-    except Exception as e:
-        return f"Error launching FCP: {e}"
-
-    # Step 4: Wait for bridge
-    # Drop the existing connection so we don't use a stale socket
-    bridge.sock = None
-    bridge._buf = b""
-
-    max_wait = 30
-    start = _time.time()
-    connected = False
-    while _time.time() - start < max_wait:
-        _time.sleep(2)
-        try:
-            r = bridge.call("system.version")
-            if not _err(r):
-                connected = True
-                break
-        except Exception:
-            pass
-        bridge.sock = None  # reset on failure
-        bridge._buf = b""
-
-    if connected:
-        results.append(f"Bridge connected ({_time.time() - start:.1f}s)")
-        return "\n".join(results)
-    else:
-        results.append(f"Bridge NOT connected after {max_wait}s — FCP may still be loading")
-        return "\n".join(results)
+        start = time.monotonic()
+        while time.monotonic() - start < 30:
+            time.sleep(2)
+            version = bridge.call("system.version")
+            if not _err(version) and version.get("pid") in _patched_pids(app):
+                results.append(f"Bridge connected ({time.monotonic() - start:.1f}s)")
+                return "\n".join(results)
+            bridge.close()
+        return "Error: could not confirm the patched Final Cut Pro bridge after launch"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"Error: deploy and restart failed: {exc}"
 
 
 # ============================================================
@@ -4777,6 +4686,16 @@ def _find_audio_analysis_tool(name):
     return None
 
 
+def _audio_tool_failure(tool, result):
+    try:
+        output = json.loads(result.stdout)
+    except ValueError:
+        output = {}
+    message = output.get("error") if isinstance(output, dict) else None
+    detail = message or result.stderr.strip() or f"exit status {result.returncode}"
+    return f"{tool} failed: {detail}"
+
+
 @mcp.tool(annotations=_tool_annotations("detect_beats"))
 def detect_beats(file_path: str, sensitivity: float = 0.5, min_bpm: float = 60.0, max_bpm: float = 200.0) -> str:
     """Detect beats, bars, and sections in any audio file (MP3, WAV, M4A, etc.).
@@ -4806,7 +4725,7 @@ def detect_beats(file_path: str, sensitivity: float = 0.5, min_bpm: float = 60.0
             capture_output=True, text=True, timeout=60
         )
         if result.returncode != 0:
-            return f"Error: beat-detector failed: {result.stderr}"
+            return "Error: " + _audio_tool_failure("beat-detector", result)
         return result.stdout.strip()
     except subprocess.TimeoutExpired:
         return "Error: beat-detector timed out"
@@ -4834,7 +4753,7 @@ def _run_structure_analyzer(file_path: str, sensitivity: float = 0.5,
             capture_output=True, text=True, timeout=60
         )
         if result.returncode != 0:
-            return {"error": f"structure-analyzer failed: {result.stderr}"}
+            return {"error": _audio_tool_failure("structure-analyzer", result)}
         return json.loads(result.stdout)
     except subprocess.TimeoutExpired:
         return {"error": "structure-analyzer timed out"}
@@ -4956,21 +4875,17 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
     if not times:
         return f"Error: no {level_desc} timestamps found in audio analysis"
 
-    # Apply time range filter
-    if range_start >= 0:
-        times = [t for t in times if t >= range_start]
-    if range_end >= 0:
-        times = [t for t in times if t <= range_end]
-
-    # Apply frame offset (convert frames to seconds using common frame rates)
-    if offset_frames != 0:
-        # Estimate frame rate from beat interval: use 24fps as default
-        # (FCP projects are typically 23.976, 24, 25, 29.97, or 30 fps)
-        frame_duration = 1.0 / 24.0  # ~0.0417s per frame
-        offset_seconds = offset_frames * frame_duration
-        times = [t + offset_seconds for t in times]
-        # Remove any that went negative
-        times = [t for t in times if t > 0]
+    # Apply the range to the actual edit positions after shifting by frames.
+    if offset_frames:
+        position = bridge.call("playback.getPosition")
+        if _err(position):
+            return f"Error: {position['error']}"
+        rate = position.get("frameRate", 0)
+        if not rate or rate <= 0:
+            return "Error: cannot shift cuts without the timeline's frame rate"
+        times = [t + offset_frames / rate for t in times]
+    times = [t for t in times if t > 0.05 and (range_start < 0 or t >= range_start)
+             and (range_end < 0 or t <= range_end)]
 
     # Apply minimum clip duration filter
     if min_clip_duration > 0 and len(times) > 1:
@@ -4979,9 +4894,6 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
             if (t - filtered[-1]) >= min_clip_duration:
                 filtered.append(t)
         times = filtered
-
-    # Skip the first timestamp if it's at 0.0 (nothing to blade there)
-    times = [t for t in times if t > 0.05]
 
     if not times:
         return "No cut points remain after filtering"
@@ -6808,7 +6720,7 @@ def plugin_list_methods() -> str:
 def _register_plugin_tools():
     """Query SpliceKit for registered plugin methods and create MCP tools dynamically.
 
-    Called at module load time. If FCP isn't running yet, this silently skips —
+    Called at server startup. If FCP isn't running yet, this silently skips —
     plugin methods can still be called through the raw_call tool. Use
     reload_plugin_tools() to refresh after FCP launches or plugins change.
     """
@@ -6836,7 +6748,9 @@ def _register_plugin_tools():
                         p = json.loads(params)
                     except json.JSONDecodeError as e:
                         return f"Invalid JSON params: {e}"
-                    r = bridge.call(mn, **p)
+                    if not isinstance(p, dict):
+                        return "Error: params must be a JSON object"
+                    r = bridge.call(mn, p)
                     if _err(r):
                         return f"Error: {r.get('error', r)}"
                     return _fmt(r)
@@ -6852,10 +6766,6 @@ def _register_plugin_tools():
         return count
     except Exception:
         return 0  # FCP not running yet — no plugin tools to register
-
-
-# Register plugin tools at startup (best-effort)
-_plugin_tool_count = _register_plugin_tools()
 
 
 @mcp.tool(annotations=_tool_annotations("reload_plugin_tools"))
@@ -7663,4 +7573,6 @@ def visionpro_set_max_clients(max: int) -> str:
 
 # MCP servers communicate over stdio -- the AI tool framework handles the transport
 if __name__ == "__main__":
+    # Importing the module for tests or inspecting its catalog must be offline.
+    _register_plugin_tools()
     mcp.run(transport="stdio")

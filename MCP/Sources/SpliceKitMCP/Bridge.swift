@@ -54,6 +54,8 @@ actor Bridge {
     }
 
     func call(_ request: BridgeRequest) throws -> Value {
+        // A cancelled workflow may have been queued behind another request.
+        try Task.checkCancellation()
         do {
             try connect()
             sequence += 1
@@ -84,6 +86,9 @@ actor Bridge {
                     }
                     guard let result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
                     if let error = result.objectValue?["error"]?.stringValue { throw RPCFailure(message: error) }
+                    if result["status"] == "failed" {
+                        throw RPCFailure(message: result["message"].stringValue ?? "Bridge request failed.")
+                    }
                     return result
                 }
                 searchStart = buffered.endIndex

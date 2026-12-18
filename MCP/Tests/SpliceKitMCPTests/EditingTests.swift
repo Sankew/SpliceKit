@@ -59,6 +59,56 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(throws: ToolFailure.self) { try editingRequest("timeline_navigation_action", edit) }
 }
 
+@Test func timedVolumeRequiresSupportAndAConfirmedWriteWithoutFallback() async throws {
+    let name = "set_inspector_property"
+    let args = try arguments(name, ["property": "volume", "value": 0.5, "at_playhead": true, "clip_handle": "obj_1"])
+    let ready = reply(1, ["capabilities": ["volumeAtPlayhead": true]])
+    let confirmed: Value = ["status": "ok", "atPlayhead": true, "value": 0.5, "clipHandle": "obj_1",
+                            "playheadTime": ["seconds": 5], "localTime": ["seconds": 2]]
+    let requests = try await recordedRequests(replies: [ready, reply(2, confirmed)]) { bridge in
+        let text = try await EditingWorkflows(bridge: bridge).call(name, args)
+        #expect(try Value.string(text).decodedJSON() == confirmed)
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "inspector.set"])
+    #expect(requests.last?["params"] == ["property": "volume", "value": 0.5, "atPlayhead": true, "clipHandle": "obj_1"])
+    for replies in [[reply(1, [:])], [reply(1, ["capabilities": ["volumeAtPlayhead": 1]])],
+                    [ready, reply(2, ["status": "ok"])], [ready, reply(2, ["error": "lost reply"])]] {
+        let failed = try await recordedRequests(replies: replies) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+        }
+        #expect(failed.count == replies.count)
+        #expect(failed.first?["method"] == "system.version")
+    }
+}
+
+@Test func untimedVolumeKeepsExistingRequestAndInvalidTimedWritesStopLocally() async throws {
+    let name = "set_inspector_property"
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"])]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        for value: Value in [-6, true, "0.5"] {
+            let args = try arguments(name, ["property": "volume", "value": value, "at_playhead": true])
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, args) }
+        }
+        _ = try await flow.call(name, arguments(name, ["property": "volume", "value": 0.5]))
+    }
+    #expect(requests.count == 1)
+    #expect(requests.first?["params"] == ["property": "volume", "value": 0.5])
+}
+
+@Test func failedBatchReportsCompletedEditsAndDoesNotReplayTheFailedAction() async throws {
+    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2}]"#])
+    let requests = try await recordedRequests(replies: [reply(1, [:]), reply(2, ["error": "Rejected"])]) { bridge in
+        do {
+            _ = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
+            Issue.record("Expected a partial failure")
+        } catch let failure as ToolFailure {
+            #expect(failure.message.contains("blade -> OK"))
+            #expect(failure.message.contains("FAILED: Rejected"))
+        }
+    }
+    #expect(requests.count == 2)
+}
+
 @Test func generatedXMLPreservesProjectNamesAndClipRelativeMarkerTimes() throws {
     let items: Value = [["type": "gap", "duration": 3], ["type": "title", "duration": 5, "text": "A < B"],
                         ["type": "marker", "time": 5, "kind": "chapter", "name": "Act & Two"]]
@@ -69,6 +119,26 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(try xml.nodes(forXPath: "//title/chapter-marker/@value").first?.stringValue == "Act & Two")
     #expect(try xml.nodes(forXPath: "//title/chapter-marker/@start").first?.stringValue == "8644800/2400s")
     #expect(try xml.nodes(forXPath: "//sequence/@duration").first?.stringValue == "19200/2400s")
+}
+
+@Test func fractionalFrameBoundariesMeetAndDissolvesOverlapTheEdit() throws {
+    let items: Value = [["type": "gap", "duration": 0.15], ["type": "transition", "duration": 0.1],
+                        ["type": "title", "duration": 0.15], ["type": "marker", "time": 0.2, "kind": "todo"]]
+    let args = try arguments("generate_fcpxml", ["frame_rate": "29.97", "items": .string(try items.json())])
+    let xml = try XMLDocument(xmlString: TimelineXML.generate(args), options: [.nodeLoadExternalEntitiesNever])
+    #expect(try xml.nodes(forXPath: "//gap/@duration").first?.stringValue == "4004/30000s")
+    #expect(try xml.nodes(forXPath: "//transition/@offset").first?.stringValue == "3003/30000s")
+    #expect(try xml.nodes(forXPath: "//title/@offset").first?.stringValue == "4004/30000s")
+    #expect(try xml.nodes(forXPath: "//title/@duration").first?.stringValue == "5005/30000s")
+    #expect(try xml.nodes(forXPath: "//title/marker/@start").first?.stringValue == "108002002/30000s")
+    #expect(try xml.nodes(forXPath: "//sequence/@duration").first?.stringValue == "9009/30000s")
+}
+
+@Test func invalidItemsDoNotGenerateAReplacementTimeline() throws {
+    for items in [#"[{"type":"unknown"}]"#, #"[{"duration":-0.001}]"#, #"[{"type":"transition"}]"#] {
+        let args = try arguments("generate_fcpxml", ["items": .string(items)])
+        #expect(throws: ToolFailure.self) { try TimelineXML.generate(args) }
+    }
 }
 
 @Test func subtitlesKeepMultilineTextAndFractionalSeconds() {
@@ -100,6 +170,18 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.count == 1)
 }
 
+@Test func failedFileImportIsAnErrorEvenWithoutAnErrorField() async throws {
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "failed", "message": "Failed to open file"])]) { bridge in
+        do {
+            _ = try await bridge.call(BridgeRequest("fcpxml.import"))
+            Issue.record("A failed import was reported as successful")
+        } catch let failure as ToolFailure {
+            #expect(failure.message == "Failed to open file")
+        }
+    }
+    #expect(requests.count == 1)
+}
+
 @Test func fcpxmlPackageImportsAllProjectsWithoutAnAdapter() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fcpxmld")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -124,6 +206,25 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     }
     #expect(requests.map { $0["method"].text } == ["fcpxml.import"])
     #expect(requests.first?["params"]["xml"].stringValue == xml)
+}
+
+@Test func partialAdapterImportReportsBothProjectsWithoutRetrying() async throws {
+    let documents: Value = [["summary": ["name": "First"], "xml": "<fcpxml/>"],
+                            ["summary": ["name": "Second"], "error": "Conversion failed"]]
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"])]) { bridge in
+        let exchange = TimelineExchange(bridge: bridge)
+        await #expect(throws: ToolFailure.self) { try await exchange.importDocuments([], format: "otio") }
+        do {
+            _ = try await exchange.importDocuments(documents, format: "otio")
+            Issue.record("A partial import was reported as successful")
+        } catch let failure as ToolFailure {
+            let report = try Value.string(failure.message).decodedJSON()
+            #expect(report["status"] == "partial")
+            #expect(report["timelines_imported"] == 1)
+            #expect(report["details"].list.last?["name"] == "Second")
+        }
+    }
+    #expect(requests.map { $0["method"].text } == ["fcpxml.import"])
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SPLICEKIT_OTIO_PYTHON"] != nil))
@@ -164,6 +265,40 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     #expect(requests.map { $0["method"].text } == ["playback.getPosition", "playback.seekToTime", "playback.getPosition", "playback.seekToTime"])
     #expect(abs(requests[1]["params"]["seconds"].number - 5.001) < 0.000001)
     #expect(requests[3]["params"]["seconds"].number == 0)
+}
+
+@Test func shiftedBeatsRespectProjectRateAndRequestedRange() async throws {
+    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50]), reply(2, ["applied": 1])]) { bridge in
+        let args = try arguments("beat_sync_blade", ["file_path": "音楽.wav", "offset_frames": 5, "range_end": 2])
+        _ = try await AudioWorkflows(bridge: bridge).blade(args, ["bars": [1, 2]], "音楽")
+    }
+    #expect(requests.map { $0["method"].text } == ["playback.getPosition", "timeline.bladeAtTimes"])
+    #expect(requests.last?["params"]["times"] == [1.1])
+}
+
+@Test func subprocessFailuresPreserveDiagnosticsAndStatus() async throws {
+    let shell = URL(fileURLWithPath: "/bin/sh")
+    for (command, expected) in [(#"echo '{"error":"No audio tracks"}'; exit 1"#, "No audio tracks"),
+                                ("echo 'decoder failed' >&2; exit 1", "decoder failed"),
+                                ("exit 7", "exit status 7")] {
+        do {
+            _ = try await CompanionTools.run(shell, arguments: ["-c", command])
+            Issue.record("Unexpected subprocess success")
+        } catch let error as ToolFailure {
+            #expect(error.message.contains(expected))
+        }
+    }
+}
+
+@Test func subprocessTimeoutAndCancellationAreDistinct() async throws {
+    let sleep = URL(fileURLWithPath: "/bin/sleep")
+    await #expect(throws: ToolFailure.self) {
+        try await CompanionTools.run(sleep, arguments: ["3"], timeout: 0.05)
+    }
+    let task = Task { try await CompanionTools.run(sleep, arguments: ["3"], timeout: 1) }
+    try await Task.sleep(for: .milliseconds(100))
+    task.cancel()
+    await #expect(throws: CancellationError.self) { try await task.value }
 }
 
 @Test func dynamicToolsBelongToRegisteredPluginNamespaces() async throws {

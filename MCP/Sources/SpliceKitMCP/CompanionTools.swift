@@ -31,14 +31,25 @@ enum CompanionTools {
 
     /// Files keep large adapter output independent of the pipe buffer size.
     static func run(_ executable: URL, arguments: [String], input: Data? = nil, timeout: TimeInterval = 60) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(with: Result { try runBlocking(executable, arguments: arguments, input: input, timeout: timeout) })
+        let wake = DispatchSemaphore(value: 0)
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let data: Data = try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result {
+                        try runBlocking(executable, arguments: arguments, input: input, timeout: timeout, wake: wake)
+                    })
+                }
             }
+            try Task.checkCancellation()
+            return data
+        } onCancel: {
+            wake.signal()
         }
     }
 
-    private static func runBlocking(_ executable: URL, arguments: [String], input: Data?, timeout: TimeInterval) throws -> Data {
+    private static func runBlocking(_ executable: URL, arguments: [String], input: Data?,
+                                    timeout: TimeInterval, wake: DispatchSemaphore) throws -> Data {
         let files = FileManager.default
         let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -61,20 +72,29 @@ enum CompanionTools {
         } else { stdin = FileHandle.nullDevice }
         defer { if input != nil { try? stdin.close() } }
         process.standardInput = stdin
-        let finished = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in finished.signal() }
+        process.terminationHandler = { _ in wake.signal() }
+        if wake.wait(timeout: .now()) == .success { throw CancellationError() }
         try process.run()
-        if finished.wait(timeout: .now() + timeout) == .timedOut {
+        let timedOut = wake.wait(timeout: .now() + timeout) == .timedOut
+        // Only the process exit handler and task cancellation can wake us.
+        if timedOut || process.isRunning {
             if process.isRunning { process.terminate() }
-            if finished.wait(timeout: .now() + 1) == .timedOut, process.isRunning {
+            _ = wake.wait(timeout: .now() + 1)
+            if process.isRunning {
                 Darwin.kill(process.processIdentifier, SIGKILL)
-                process.waitUntilExit()
             }
+            process.waitUntilExit()
+            if !timedOut { throw CancellationError() }
             throw ToolFailure("\(executable.lastPathComponent) timed out.")
         }
         guard process.terminationStatus == 0 else {
-            let detail = (try? String(contentsOf: errors, encoding: .utf8)) ?? ""
-            throw ToolFailure("\(executable.lastPathComponent): \(detail.trimmingCharacters(in: .whitespacesAndNewlines))")
+            // The audio helpers emit a JSON error on stdout even for exit 1.
+            let json = try? JSONDecoder().decode(Value.self, from: Data(contentsOf: output))
+            let stderrText = (try? String(contentsOf: errors, encoding: .utf8)) ?? ""
+            let detail = (json?["error"].stringValue ?? stderrText).trimmingCharacters(in: .whitespacesAndNewlines)
+            let reason = process.terminationReason == .uncaughtSignal ? "signal" : "exit status"
+            let message = detail.isEmpty ? "\(reason) \(process.terminationStatus)" : detail
+            throw ToolFailure("\(executable.lastPathComponent): \(message)")
         }
         return try Data(contentsOf: output)
     }
@@ -113,7 +133,7 @@ struct AudioWorkflows {
         return lines.joined(separator: "\n")
     }
 
-    private func blade(_ a: Arguments, _ analysis: Value, _ song: String) async throws -> String {
+    func blade(_ a: Arguments, _ analysis: Value, _ song: String) async throws -> String {
         let level = a["cut_on"].text
         var beats: [Value]
         switch level {
@@ -125,16 +145,21 @@ struct AudioWorkflows {
         default: throw ToolFailure("Unknown cut_on value '\(level)'.")
         }
         guard !beats.isEmpty else { throw ToolFailure("No \(level) timestamps found in audio analysis.") }
-        let offset = a["offset_frames"].number / 24
+        var offset = 0.0
+        if a["offset_frames"].number != 0 {
+            let fps = try await bridge.call(BridgeRequest("playback.getPosition"))["frameRate"].number
+            guard fps > 0 else { throw ToolFailure("Cannot shift cuts without the timeline's frame rate.") }
+            offset = a["offset_frames"].number / fps
+        }
         var times: [Double] = []
         for beat in beats.map(\.number) {
-            if a["range_start"].number >= 0 && beat < a["range_start"].number { continue }
-            if a["range_end"].number >= 0 && beat > a["range_end"].number { continue }
             let time = beat + offset
+            if time <= 0.05 { continue }
+            if a["range_start"].number >= 0 && time < a["range_start"].number { continue }
+            if a["range_end"].number >= 0 && time > a["range_end"].number { continue }
             if let last = times.last, time - last < a["min_clip_duration"].number { continue }
             times.append(time)
         }
-        times.removeAll { $0 <= 0.05 }
         guard !times.isEmpty else { return "No cut points remain after filtering" }
         var lines = ["Beat Sync Blade: \(song)", "BPM: \(analysis["bpm"])  Cut on: \(level)  Cuts: \(times.count)"]
         if a["dry_run"].truthy {
