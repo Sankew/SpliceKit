@@ -5,7 +5,10 @@
 static NSUInteger generalReads, releases, imports;
 static BOOL acceptImport;
 static NSString *importedXML;
-@interface TestPasteboard : NSPasteboard @end
+@interface TestPasteboard : NSPasteboard
++ (instancetype)generalPasteboard;
++ (instancetype)pasteboardWithUniqueName;
+@end
 @interface TestBoardContents : NSObject
 @property (copy) NSData *data;
 @end
@@ -22,6 +25,18 @@ static NSString *importedXML;
 #define NSPasteboard TestPasteboard
 #import "../Sources/SpliceKitServer.m"
 #undef NSPasteboard
+
+// The dispatch table references UI types even for system.version. Satisfy
+// their class symbols without linking or initializing any editor panels.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wincomplete-implementation"
+#pragma clang diagnostic ignored "-Wprotocol"
+@implementation SpliceKitCaptionPanel @end
+@implementation SpliceKitCaptionStyle @end
+@implementation SpliceKitCommandPalette @end
+@implementation SpliceKitLogPanel @end
+@implementation SpliceKitTranscriptPanel @end
+#pragma clang diagnostic pop
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #__VA_ARGS__); exit(1); } } while (0)
 

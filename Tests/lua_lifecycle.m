@@ -29,13 +29,14 @@ int main(void) {
         NSDictionary *response = SpliceKitLua_execute(@"sk.rpc('inspector.set', {property='volume', "
             "atPlayhead=true, value=0.25, flag=false}).atPlayhead");
         CHECK([response[@"result"] isEqual:@"true"]);
-        CHECK(lastRequest[@"params"][@"atPlayhead"] == @YES && lastRequest[@"params"][@"flag"] == @NO);
+        CHECK((__bridge CFTypeRef)lastRequest[@"params"][@"atPlayhead"] == kCFBooleanTrue &&
+              (__bridge CFTypeRef)lastRequest[@"params"][@"flag"] == kCFBooleanFalse);
         CHECK([lastRequest[@"params"][@"value"] isEqual:@0.25]);
         puts("PASS Lua RPC preserves Boolean flags and linear gain");
 
         CHECK([SpliceKitLua_execute(@"sk.register('gain', function(p) return p.value end)")[@"ok"] boolValue]);
         SpliceKitMethodHandler handler = methods[@"gain"];
-        CHECK(handler && handler(@{@"value": @YES})[@"result"] == @YES);
+        CHECK(handler && (__bridge CFTypeRef)handler(@{@"value": @YES})[@"result"] == kCFBooleanTrue);
         CHECK([handler(@{@"value": @0.25})[@"result"] isEqual:@0.25]);
         CHECK(lua_gethook(sLuaState) == SpliceKitLua_timeoutHook);
         dispatch_sync(sLuaQueue, ^{ CHECK(handler(@{})[@"error"]); });

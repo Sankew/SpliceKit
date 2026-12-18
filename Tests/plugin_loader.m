@@ -55,7 +55,9 @@ int main(int argc, const char **argv) {
         NSDictionary *result = probe(@{});
         CHECK(!result[@"error"]);
         CHECK([result[@"id"] isEqual:@"working-ü"] && [result[@"api"] isEqual:@1]);
-        CHECK([result[@"path"] isEqual:[folder stringByAppendingPathComponent:@"data"]]);
+        // Directory enumeration can return decomposed Unicode on macOS.
+        CHECK([[result[@"path"] precomposedStringWithCanonicalMapping]
+            isEqual:[[folder stringByAppendingPathComponent:@"data"] precomposedStringWithCanonicalMapping]]);
         CHECK([NSFileManager.defaultManager fileExistsAtPath:result[@"path"]]);
         puts("PASS native plugin API after init");
 
