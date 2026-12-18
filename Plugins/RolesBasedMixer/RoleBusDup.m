@@ -5,7 +5,7 @@
 // (the 6-arg variant forwards to it). With copy:YES the task maps each old object's persistentID to its new clip.
 // After FCP made the copy we copy the whole store file (every bus stack with its volume/pan keys and effects,
 // enabled state, lanes, focus, view settings) from the old project id to the new one. Existing files are never
-// overwritten. Included from RoleBus.m.
+// replaced wholesale. Only completed, mapped transfers qualify. Included from RoleBus.m.
 
 static id (*gRBDupOrig)(id, SEL, id, id, id, BOOL, BOOL, BOOL, id *);
 
@@ -14,7 +14,8 @@ static id rbdup_seqOf(id o) {
     if (!o) return nil;
     Class sc = objc_getClass("FFAnchoredSequence");
     @try {
-        if (sc && [o isKindOfClass:sc]) return o;
+        if ((sc && [o isKindOfClass:sc]) || ([o respondsToSelector:SEL_("primaryObject")] &&
+            [o respondsToSelector:SEL_("mediaIdentifier")] && bool0(o, "isProject"))) return o;
         static const char *sels[] = { "sequence", "project", "media", "targetSequenceRecord" };
         for (int i = 0; i < 4; i++) { const char *s = sels[i];
             if (![o respondsToSelector:SEL_(s)]) continue;
@@ -67,10 +68,25 @@ static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOO
     NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:src] mutableCopy];
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
     d[@"id"] = dst;
-    if (!move) [d removeObjectForKey:kOffRecovery]; // only the original project's off/on transaction
+    if (![d[@"busses"] isKindOfClass:NSDictionary.class]) return @"source has no mixer settings";
+    if (!move) [d removeObjectForKey:kOffRecovery];
+    NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:dst];
+    if (existing) {
+        if ((existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
+            [existing[@"busses"] count] || existing[kOffRecovery] || [existing[@"native"] boolValue]) return @"target occupied, kept";
+        // Keep the copy's own view preferences. The stack timebase must
+        // travel with the stacks, even when the destination has been opened.
+        for (NSString *field in existing) {
+            if (![@[@"busses", @"startTime", @"startTC", @"id", @"project", @"version", @"native"] containsObject:field])
+                d[field] = existing[field];
+        }
+    }
     NSString *nm = str(msg0(newSeq, "displayName")); if (nm.length) d[@"project"] = nm;
     d[@"copiedFrom"] = src;
-    [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    if (![rbdup_storeFile(newSeq) isEqual:dst] ||
+        ![fm fileExistsAtPath:libPathOfSeq(newSeq)] ||
+        ![fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:NO attributes:nil error:nil])
+        return @"destination unavailable";
     BOOL ok = [d writeToFile:dst atomically:YES];
     if (ok) {
         if (copied) *copied = YES;
@@ -85,183 +101,140 @@ static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOO
 static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq) {
     return rbdup_transferFile(src, dst, newSeq, NO, NULL);
 }
-// 2026-11-30: the copy starts with the ORIGINAL's project id and gets its own later, always through
-// -[FFAnchoredSequence resetMediaIdentifier:] (Duplicate, Duplicate As, Snapshot, copy to another library). That moment is the trigger.
-static void (*gRBResetOrig)(id, SEL, id);
-static NSString *rbdup_path(NSString *lib, NSString *sid) {
-    if (!lib.length || !sid.length) return nil;
-    NSString *safe = [[sid stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@":" withString:@"_"];
-    return [[[lib stringByAppendingPathComponent:@"__RoleBus"] stringByAppendingPathComponent:safe] stringByAppendingPathExtension:@"plist"];
-}
-static BOOL rbdup_isTmp(NSString *path) { return [path.lastPathComponent hasPrefix:@"com.apple.flexo-tmp"]; }      // FCP copies through a temporary library
-// A copied library can have identical project IDs with different mixes.
-// Resolve an ID reset only in its own library. Cross-library transfers have
-// explicit source and destination paths captured by prepareMove below.
-static NSString *rbdup_findSrc(NSString *lib, NSString *oldID) {
-    if (!lib.length || rbdup_isTmp(lib)) return nil;
-    NSString *sid = oldID;
-    for (int i = 0; i < 4 && sid; i++) {
-        NSString *path = rbdup_path(lib, sid);
-        if (path && [[NSFileManager defaultManager] fileExistsAtPath:path]) return path;
-        @synchronized (gDupOrigin) { sid = gDupOrigin[sid]; }
+// Capture the destination BEFORE invoking the host. Neither an ID reset,
+// an elapsed delay nor a matching display name proves a completed transfer.
+static id rbdup_library(id dest) {
+    for (int i = 0; dest && i < 3; i++) {
+        id lib = msg0(dest, "library") ?: dest;
+        if ([lib respondsToSelector:SEL_("events")] && [msg0(lib, "URL") isFileURL]) return lib;
+        NSURL *url = [lib isKindOfClass:NSURL.class] ? lib : msg0(lib, "URL");
+        if ([url isKindOfClass:NSURL.class] && url.isFileURL) {
+            id found = nil;
+            for (id doc in msg0(objc_getClass("FFLibraryDocument"), "copyActiveLibraries")) {
+                id candidate = msg0(doc, "library") ?: doc;
+                if (![url isEqual:msg0(candidate, "URL")]) continue;
+                if (found) return nil;
+                found = candidate;
+            }
+            return found;
+        }
+        dest = msg0(dest, "libraryItem");
     }
     return nil;
 }
-static void rbdup_process(id seq, NSString *oldID, int tries) {
-    static const double waits[] = { 0.3, 1.0, 2.0, 5.0, 10.0 };
+static NSDictionary *rbdup_projects(id lib) {
+    id events = msg0(lib, "events");
+    if (!events) return nil;
+    NSMutableDictionary *projects = [NSMutableDictionary dictionary];
+    for (id ev in events) {
+        id items = msg0(ev, "projects");
+        if (!items) return nil;
+        for (id pr in items) {
+            id seq = msg0(pr, "sequence");
+            NSString *path = rbdup_storeFile(seq);
+            if (!path || projects[path] || !bool0(seq, "isProject") ||
+                ![libPathOfSeq(seq) isEqual:[msg0(lib, "URL") path]]) return nil;
+            projects[path] = pr;
+        }
+    }
+    return [projects copy];
+}
+static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
+    id lib = rbdup_library(to);
+    NSString *path = [msg0(lib, "URL") path];
+    if (![path hasSuffix:@".fcpbundle"] || [path.lastPathComponent hasPrefix:@"com.apple.flexo-tmp"]) return nil;
+    NSDictionary *before = rbdup_projects(lib);
+    if (!before) return nil;
+    NSMutableArray *old = [NSMutableArray array], *seqs = [NSMutableArray array];
+    for (id pr in before.allValues) [seqs addObject:msg0(pr, "sequence")];
+    rbdup_collect(move, old, 0);
+    NSMutableDictionary *sources = [NSMutableDictionary dictionary], *pids = [NSMutableDictionary dictionary];
+    for (id item in old) {
+        id seq = rbdup_seqOf(item);
+        if (!bool0(seq, "isProject")) continue;
+        NSString *src = rbdup_storeFile(seq);
+        if (!src || [libPathOfSeq(seq).lastPathComponent hasPrefix:@"com.apple.flexo-tmp"] ||
+            (sources[src] && sources[src] != seq)) return nil;
+        sources[src] = seq;
+        for (id obj in @[item,seq]) {
+            id pid = msg0(obj, "persistentID");
+            if (!pid || ![pid conformsToProtocol:@protocol(NSCopying)]) continue;
+            if (pids[pid] && ![pids[pid] isEqual:src]) return nil;
+            pids[pid] = src;
+        }
+    }
+    if (!pids.count || !sources.count) return nil;
+    return @{@"lib":lib, @"path":path, @"before":before, @"seqs":seqs, @"sources":sources, @"pids":pids, @"copy":@(copy)};
+}
+// Map a request to actual newly resident project objects. The task map may
+// contain unrelated media. Every project being transferred must match exactly.
+static NSDictionary *rbdup_completed(NSDictionary *ticket) {
+    id task = ticket[@"task"], lib = ticket[@"lib"];
+    if (!bool0(task, "isFinished") || ![task respondsToSelector:SEL_("isCancelled")] ||
+        bool0(task, "isCancelled") || msg0(task, "error") ||
+        ![ticket[@"path"] isEqual:[msg0(lib, "URL") path]]) return nil;
+    id map = msg0(task, "oldMediaPersistentIDToNewClipMap");
+    if (![map isKindOfClass:NSMapTable.class] && ![map isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *projects = rbdup_projects(lib);
+    if (!projects) return nil;
+    NSMutableDictionary *result = [NSMutableDictionary dictionary], *used = [NSMutableDictionary dictionary];
+    for (id pid in ticket[@"pids"]) {
+        id item = [map objectForKey:pid];
+        if (!item) continue;
+        NSString *src = ticket[@"pids"][pid];
+        id seq = rbdup_seqOf(item);
+        NSString *dst = rbdup_storeFile(seq);
+        if (!dst || !projects[dst] || [dst isEqual:src] || ticket[@"before"][dst] || ticket[@"sources"][dst] ||
+            [ticket[@"seqs"] indexOfObjectIdenticalTo:seq] != NSNotFound ||
+            [[ticket[@"before"] allValues] indexOfObjectIdenticalTo:projects[dst]] != NSNotFound ||
+            msg0(projects[dst], "sequence") != seq ||
+            (used[dst] && ![used[dst] isEqual:src]) ||
+            (result[src] && result[src] != projects[dst])) return nil;
+        if ([ticket[@"copy"] boolValue] && (seq == ticket[@"sources"][src] ||
+            ![src isEqual:rbdup_storeFile(ticket[@"sources"][src])])) return nil;
+        used[dst] = src;
+        result[src] = projects[dst];
+    }
+    return result.count == [ticket[@"sources"] count] ? result : nil;
+}
+static void rbdup_finishTransfer(NSDictionary *ticket, NSUInteger attempt) {
     @try {
-        NSString *lib = libPathOfSeq(seq), *sid = str(msg0(seq, "mediaIdentifier"));
-        BOOL proj = [seq respondsToSelector:SEL_("isProject")] && bool0(seq, "isProject");
-        if (lib && sid && proj && ![sid isEqual:oldID]) {
-            NSString *real = lib;
-            NSString *src = rbdup_findSrc(lib, oldID), *dst = rbdup_path(real, sid);
-            rb_log(@"dup (new id): '%@' %@ -> %@ (library %@ -> %@): %@", str(msg0(seq, "displayName")), oldID, sid, lib.lastPathComponent, real.lastPathComponent, !src ? @"original has no saved busses" : !dst ? @"no library" : rbdup_copyFile(src, dst, seq));
+        NSDictionary *pairs = rbdup_completed(ticket);
+        id task = ticket[@"task"];
+        if (!pairs) {
+            static const int delays[] = {1, 2, 4, 8, 16, 32, 64};
+            if (attempt < sizeof delays / sizeof delays[0] && [task respondsToSelector:SEL_("isFinished")] &&
+                [task respondsToSelector:SEL_("isCancelled")] && !bool0(task, "isCancelled")) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays[attempt] * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                    rbdup_finishTransfer(ticket, attempt + 1);
+                });
+            } else rb_log(@"dup: no confirmed completed project mapping, stores untouched");
             return;
         }
-        if (tries < 5) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waits[tries] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbdup_process(seq, oldID, tries + 1); }); return; }
-        if (proj) rb_log(@"dup (new id): '%@' gave up (lib=%@ id=%@ old=%@)", str(msg0(seq, "displayName")), lib, sid, oldID);
-    } @catch (id e) { rb_log(@"dup: process exception %@", e); }
-}
-// poll: the open project is a copy made in this session whose file is not there yet (fallback for the eager copy above)
-static void rbdup_poll(void) {
-    static NSString *done;
-    @try {
-        id seq = activeSequence(); NSString *sid = str(msg0(seq, "mediaIdentifier"));
-        NSString *dst = rbdup_storeFile(seq);
-        if (!sid || !dst || [dst isEqual:done]) return;
-        NSString *old; @synchronized (gDupOrigin) { old = gDupOrigin[sid]; }
-        if (!old) return;
-        if (rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) { done = dst; return; }
-        NSString *src = rbdup_findSrc(libPathOfSeq(seq), old); if (!src) return;
-        NSString *res = rbdup_copyFile(src, dst, seq);
-        if ([res containsString:@"ok=1"] || rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) done = dst;
-        rb_log(@"dup (opened): '%@' %@ -> %@: %@", str(msg0(seq, "displayName")), old, sid, res);
-    } @catch (id e) { rb_log(@"dup: poll exception %@", e); }
-}
-// Same-ID cross-library transfers can finish well after the move dialog.
-static NSArray *rbdup_libObjs(void) {
-    NSMutableArray *a = [NSMutableArray array];
-    @try { for (id doc in ((id(*)(id,SEL))objc_msgSend)(objc_getClass("FFLibraryDocument"), SEL_("copyActiveLibraries"))) {
-        id lib = [doc respondsToSelector:SEL_("library")] ? msg0(doc, "library") : doc; id u = msg0(lib, "URL");
-        if ([u isKindOfClass:[NSURL class]] && !rbdup_isTmp([(NSURL *)u path])) [a addObject:lib]; } } @catch (id e) {}
-    return a;
-}
-static BOOL rbdup_libHasProject(NSString *libPath, NSString *sid) {
-    @try { for (id lib in rbdup_libObjs()) {
-        if (![[[(NSURL *)msg0(lib, "URL") path] stringByStandardizingPath] isEqual:[libPath stringByStandardizingPath]]) continue;
-        for (id ev in msg0(lib, "events")) for (id pr in msg0(ev, "projects")) if ([str(msg0(msg0(pr, "sequence"), "mediaIdentifier")) isEqual:sid]) return YES;
-        return NO; } } @catch (id e) {}
-    return YES;      // library not open or unreadable: assume it still has it (never retire on doubt)
-}
-static void rbdup_finishTransfer(NSString *target, NSDictionary *sources, BOOL move) {
-    @try {
-        for (id lib in rbdup_libObjs()) {
-            NSString *path = [[(NSURL *)msg0(lib, "URL") path] stringByStandardizingPath];
-            if (![path isEqual:target]) continue;
-            for (id ev in msg0(lib, "events")) for (id project in msg0(ev, "projects")) {
-                id seq = msg0(project, "sequence");
-                NSString *sid = str(msg0(seq, "mediaIdentifier"));
-                NSString *src = sid.length ? str(sources[sid]) : nil;
-                NSString *dst = rbdup_storeFile(seq);
-                if (!src || !dst || [src isEqual:dst]) continue;
-                BOOL copied = NO;
-                NSString *result = rbdup_transferFile(src, dst, seq, move, &copied);
-                rb_log(@"dup: transfer %@ -> %@ (%@)", src, dst, result);
-                NSString *from = src.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
-                if (move && copied && !rbdup_libHasProject(from, sid)) {
-                    NSString *bak = [src stringByAppendingFormat:@".moved-%ld", (long)time(NULL)];
-                    if ([[NSFileManager defaultManager] moveItemAtPath:src toPath:bak error:nil]) {
-                        @synchronized (gStore) { [gStore removeObjectForKey:src]; }
-                        rbNativeForget(src);
-                    }
-                }
-            }
+        for (NSString *src in pairs) {
+            id seq = msg0(pairs[src], "sequence");
+            if (rbdup_completed(ticket)[src] != pairs[src]) break;
+            rb_log(@"dup: %@", rbdup_transferFile(src, rbdup_storeFile(seq), seq, ![ticket[@"copy"] boolValue], NULL));
         }
-    } @catch (id e) { rb_log(@"dup: transfer exception %@", e); }
-}
-static void rbdup_reset(id self, SEL _cmd, id newID) {
-    NSString *oldID = nil;
-    @try { oldID = [str(msg0(self, "mediaIdentifier")) copy]; } @catch (id e) {}
-    gRBResetOrig(self, _cmd, newID);
-    @try {
-        NSString *nid = [str(msg0(self, "mediaIdentifier")) copy];
-        if (!oldID || !nid || [oldID isEqual:nid]) return;
-        @synchronized (gDupOrigin) { gDupOrigin[nid] = oldID; }
-        id seq = self; dispatch_async(dispatch_get_main_queue(), ^{ rbdup_process(seq, oldID, 0); });
-    } @catch (id e) { rb_log(@"dup: reset exception %@", e); }
+        // Keep the source file, including on moves. An incomplete event list
+        // cannot authorize retiring a project's only durable mix.
+    } @catch (id e) { rb_log(@"dup: could not confirm transfer %@", e); }
 }
 static id rbdup_prepareMove(id cls, SEL sel, id move, id to, id options, BOOL copy, BOOL isSnapshot, BOOL moveLibrary, id *err) {
-    NSMutableArray *olds = [NSMutableArray array]; NSMutableDictionary *byPID = [NSMutableDictionary dictionary];
-    NSMutableDictionary *sources = [NSMutableDictionary dictionary];
-    @try {
-        rbdup_collect(move, olds, 0);
-        for (id o in olds) {
-            id seq = rbdup_seqOf(o); if (!seq) continue;
-            NSString *sid = str(msg0(seq, "mediaIdentifier")), *src = rbdup_storeFile(seq);
-            if (sid.length && src && !rbdup_isTmp(libPathOfSeq(seq))) {
-                if (sources[sid] && ![sources[sid] isEqual:src]) sources[sid] = [NSNull null];
-                else sources[sid] = src;
-            }
-            id pid = [o respondsToSelector:SEL_("persistentID")] ? msg0(o, "persistentID") : nil;
-            if (pid) byPID[pid] = seq;
-            id spid = [seq respondsToSelector:SEL_("persistentID")] ? msg0(seq, "persistentID") : nil;
-            if (spid) byPID[spid] = seq;
-        }
-    } @catch (id e) { rb_log(@"dup: collect exception %@", e); }
+    NSDictionary *capture = nil;
+    BOOL native = tRBNCommand;
+    if (native) ++tRBNTaskCount;
+    @try { capture = rbdup_capture(move, to, copy); }
+    @catch (id e) { rb_log(@"dup: could not establish transfer identity %@", e); }
     id task = gRBDupOrig(cls, sel, move, to, options, copy, isSnapshot, moveLibrary, err);
-    @try {      // 2026-12-16: same-id copies/moves into another library: fill missing plugin files once the copy has landed (the copy runs after FCP's dialog)
-        id t = to; for (int i = 0; i < 2 && t && ![t respondsToSelector:SEL_("library")] && ![t respondsToSelector:SEL_("URL")]; i++) t = msg0(t, "libraryItem");
-        id u = t ? msg0([t respondsToSelector:SEL_("library")] ? msg0(t, "library") : t, "URL") : nil;
-        NSString *dl = [u isKindOfClass:[NSURL class]] ? [(NSURL *)u path] : nil;
-        if (!dl && [to isKindOfClass:[NSURL class]]) dl = [to path];
-        if (task && sources.count && [dl hasSuffix:@".fcpbundle"] && !rbdup_isTmp(dl)) {
-            NSString *dlc = dl.stringByStandardizingPath;
-            static const double waits[] = { 2, 6, 15, 40, 120 };
-            for (int i = 0; i < 5; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waits[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbdup_finishTransfer(dlc, sources, !copy); }); }
-    } @catch (id e) { rb_log(@"dup: sweep schedule exception %@", e); }
-    if (!copy || !task || !byPID.count) return task;
     @try {
-        // 2026-11-30: FCP's map is an NSMapTable, not an NSDictionary (the old class check made this hook do nothing)
-        id raw = [task respondsToSelector:SEL_("oldMediaPersistentIDToNewClipMap")] ? msg0(task, "oldMediaPersistentIDToNewClipMap") : nil;
-        NSMutableDictionary *map = [NSMutableDictionary dictionary]; NSMutableArray *vals = [NSMutableArray array];
-        if ([raw isKindOfClass:[NSMapTable class]]) { for (id k in [raw keyEnumerator]) { id v = [(NSMapTable *)raw objectForKey:k]; if (!v) continue; [vals addObject:v]; if ([k conformsToProtocol:@protocol(NSCopying)]) map[k] = v; } }
-        else if ([raw isKindOfClass:[NSDictionary class]]) { [map addEntriesFromDictionary:raw]; [vals addObjectsFromArray:[map allValues]]; }
-        else { rb_log(@"dup: no clip map (%@)", [raw class]); return task; }
-        NSMutableArray *pairs = [NSMutableArray array];
-        [byPID enumerateKeysAndObjectsUsingBlock:^(id pid, id oldSeq, BOOL *stop) {
-            id nc = map[pid]; if (!nc) return;
-            id ns = rbdup_seqOf(nc); if (!ns || ns == oldSeq) return;
-            for (NSArray *p in pairs) if (p[1] == ns) return;
-            [pairs addObject:@[oldSeq, ns]];
-        }];
-        if (!pairs.count) {      // keys did not match: pair by being the only project on both sides, else by the original's name
-            NSArray *oldSeqs = [[NSSet setWithArray:[byPID allValues]] allObjects]; NSMutableArray *news = [NSMutableArray array];
-            for (id v in vals) { id ns = rbdup_seqOf(v); if (ns && ![oldSeqs containsObject:ns] && ![news containsObject:ns] && [ns respondsToSelector:SEL_("isProject")] && bool0(ns, "isProject")) [news addObject:ns]; }
-            rb_log(@"dup: keys did not match (%lu old, %lu new project(s)); old keys %@, map keys %@", (unsigned long)oldSeqs.count, (unsigned long)news.count, [byPID allKeys], [map allKeys]);
-            if (oldSeqs.count == 1 && news.count == 1) [pairs addObject:@[oldSeqs[0], news[0]]];
-            else {
-                NSMutableDictionary *oldCounts = [NSMutableDictionary dictionary], *newCounts = [NSMutableDictionary dictionary];
-                for (id os in oldSeqs) { NSString *nm = str(msg0(os, "displayName")); if (nm.length) oldCounts[nm] = @([oldCounts[nm] intValue] + 1); }
-                for (id ns in news) { NSString *nm = str(msg0(ns, "displayName")); if (nm.length) newCounts[nm] = @([newCounts[nm] intValue] + 1); }
-                NSMutableSet *usedNews = [NSMutableSet set];
-                for (id os in oldSeqs) {
-                    NSString *nm = str(msg0(os, "displayName"));
-                    if (!nm.length || [oldCounts[nm] intValue] != 1 || [newCounts[nm] intValue] != 1) continue;
-                    for (id ns in news) if (![usedNews containsObject:ns] && [str(msg0(ns, "displayName")) isEqual:nm]) { [usedNews addObject:ns]; [pairs addObject:@[os, ns]]; break; }
-                }
-            }
-        }
-        if (!pairs.count) { rb_log(@"dup: %lu project(s) copied, no new sequence found in the map (%lu entries)", (unsigned long)byPID.count, (unsigned long)map.count); return task; }
-        // the new sequence may get its library/id set a moment later: copy on the main queue, retry once
-        void (^doCopy)(int) = ^(int attempt) {
-            for (NSArray *p in pairs) {
-                NSString *r = rbdup_copyStore(p[0], p[1]);
-                rb_log(@"dup (%@%@): '%@' -> '%@': %@", isSnapshot ? @"snapshot" : @"duplicate", attempt ? @", retry" : @"", str(msg0(p[0], "displayName")), str(msg0(p[1], "displayName")), r);
-            }
-        };
-        dispatch_async(dispatch_get_main_queue(), ^{ doCopy(0); });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ doCopy(1); });
-    } @catch (id e) { rb_log(@"dup: exception %@", e); }
+        if (!task || !capture) { rb_log(@"dup: no task or unambiguous source and destination"); return task; }
+        NSMutableDictionary *ticket = [capture mutableCopy]; ticket[@"task"] = task;
+        if (native) {
+            if (copy && !isSnapshot && !moveLibrary && tRBNTaskCount == 1 && [capture[@"sources"] count] == 1 &&
+                capture[@"sources"][rbdup_storeFile(gRBN2Orig)] == gRBN2Orig) gRBNTransfer = [ticket copy];
+        } else dispatch_async(dispatch_get_main_queue(), ^{ rbdup_finishTransfer(ticket, 0); });
+    } @catch (id e) { rb_log(@"dup: transfer skipped %@", e); }
     return task;
 }
 // bridge: copy the saved busses of project <from> to project <to> by display name (for duplicates made before this fix)
@@ -352,10 +325,6 @@ static void rbdup_install(Class meta) {
 #else
     (void)meta;
 #endif
-    gDupOrigin = [NSMutableDictionary dictionary];
-    Method rm = class_getInstanceMethod(objc_getClass("FFAnchoredSequence"), SEL_("resetMediaIdentifier:"));
-    if (rm) { gRBResetOrig = (void(*)(id,SEL,id))method_getImplementation(rm); method_setImplementation(rm, (IMP)rbdup_reset); }
-    rb_log(@"dup: new-id hook installed=%d", rm != NULL);
     Class c = objc_getClass("FFLibraryTask");
     Method m = c ? class_getClassMethod(c, SEL_("prepareMove:to:options:copy:isSnapshot:moveLibrary:error:")) : NULL;
     if (!m) { rb_log(@"dup: prepareMove hook NOT installed"); return; }

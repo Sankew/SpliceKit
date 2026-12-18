@@ -51,12 +51,89 @@ static BOOL apply(FixtureLayout *map, long long mode, NSString *uid, BOOL mute) 
 
 @interface FixtureLibrary : NSObject
 @property NSArray *projects;
+@property NSURL *URL;
 @end
 @implementation FixtureLibrary
 - (NSArray *)events { return @[self]; }
 @end
 
+@interface FixtureCopyTask : NSObject
+@property BOOL isFinished, isCancelled;
+@property NSMapTable *oldMediaPersistentIDToNewClipMap;
+@end
+@implementation FixtureCopyTask
+@end
+static FixtureCopyTask *fixtureTask;
+static id fixturePrepare(id cls, SEL sel, id move, id to, id options, BOOL copy, BOOL snap, BOOL ml, id *err) {
+    return fixtureTask;
+}
 static void nativeTests(void) {
+    test("a finished copy fills only its new mapped project and keeps destination settings", ^BOOL{
+        FixtureProject *src = project(YES); toggle();
+        NSDictionary *saved = file()[@"busses"];
+        FixtureProject *existing = project(NO);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = existing.URL; lib.projects = @[existing];
+        NSString *existingKey = storeFile();
+        NSDictionary *view = @{@"focus":@"mine", @"busses":@{}};
+        [NSFileManager.defaultManager createDirectoryAtPath:existingKey.stringByDeletingLastPathComponent
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        [view writeToFile:existingKey atomically:YES];
+        NSMutableDictionary *ticket = [rbdup_capture(src, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        [task.oldMediaPersistentIDToNewClipMap setObject:existing forKey:src.persistentID];
+        task.isFinished = YES;
+        if (!ticket || rbdup_completed(ticket)) return NO;
+        FixtureProject *copy = project(NO); copy.URL = lib.URL; copy.mediaIdentifier = @"new-id";
+        [view writeToFile:storeFile() atomically:YES];
+        lib.projects = @[existing,copy];
+        [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:src.persistentID];
+        task.isFinished = NO;
+        if (rbdup_completed(ticket)) return NO;
+        task.isFinished = YES; task.isCancelled = YES;
+        rbdup_finishTransfer(ticket, 7);
+        if (![view isEqual:file()]) return NO;
+        task.isCancelled = NO; rbdup_finishTransfer(ticket, 7);
+        return saved.count == 3 && [saved isEqual:file()[@"busses"]] && [file()[@"focus"] isEqual:@"mine"] &&
+            [view isEqual:[NSDictionary dictionaryWithContentsOfFile:existingKey]];
+    });
+    test("a same-ID move requires a new project in the destination and keeps its source", ^BOOL{
+        FixtureProject *src = project(YES); toggle();
+        NSString *sourceKey = storeFile(); NSDictionary *saved = file();
+        FixtureProject *copy = project(NO);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = copy.URL; lib.projects = @[];
+        NSMutableDictionary *ticket = [rbdup_capture(src, lib, NO) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:src.persistentID];
+        task.isFinished = YES; lib.projects = nil;
+        if (rbdup_completed(ticket)) return NO;
+        lib.projects = @[copy]; rbdup_finishTransfer(ticket, 7);
+        return [saved isEqual:[NSDictionary dictionaryWithContentsOfFile:sourceKey]] &&
+            [saved[@"busses"] isEqual:file()[@"busses"]] && file()[kOffRecovery];
+    });
+    test("a second duplicate of the very same original cannot stand in for the cancelled command", ^BOOL{
+        FixtureProject *orig = project(YES);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = orig.URL; lib.projects = @[orig];
+        NSSet *before = rbn2_projectSet(lib);
+        gRBN2Orig = orig; tRBNTaskCount = 0; tRBNCommand = YES;
+        gRBDupOrig = fixturePrepare; fixtureTask = [FixtureCopyTask new];
+        fixtureTask.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        rbdup_prepareMove(nil, NULL, orig, lib, nil, YES, NO, NO, NULL);
+        tRBNCommand = NO;
+        FixtureProject *backup = project(YES); backup.URL = orig.URL; backup.mediaIdentifier = @"backup";
+        FixtureProject *copy = project(YES); copy.URL = orig.URL; copy.mediaIdentifier = @"requested";
+        host = orig; lib.projects = @[orig,backup];
+        [fixtureTask.oldMediaPersistentIDToNewClipMap setObject:copy forKey:orig.persistentID];
+        fixtureTask.isFinished = YES; fixtureTask.isCancelled = YES;
+        BOOL safe = !rbn2_copyCandidate(lib, before, orig);
+        fixtureTask.isCancelled = NO;
+        safe = safe && !rbn2_copyCandidate(lib, before, orig);
+        lib.projects = @[orig,backup,copy];
+        safe = safe && rbn2_copyCandidate(lib, before, orig) == copy;
+        gRBNTransfer = nil; gRBN2Orig = nil; fixtureTask = nil;
+        return safe && !backup.removeCalls && !copy.removeCalls;
+    });
     test("Native Mix requests subroles inside and roles outside by named flags", ^BOOL{
         FixtureLayout *inner = layout(@"alice"), *outer = layout(@"dialogue");
         if (!apply(inner, 1, @"alice", NO) || !apply(outer, 2, @"dialogue", NO)) return NO;
@@ -111,7 +188,7 @@ static void nativeTests(void) {
         NSSet *before = rbn2_projectSet(lib);
         FixtureProject *other = project(NO); other.mediaIdentifier = @"unrelated";
         host = orig; lib.projects = @[orig, other];
-        gDupOrigin = [NSMutableDictionary dictionary];
+        gRBNTransfer = nil;
         gRBN2Orig = orig; gRBNBusy = YES; gRBNPlugOff = YES; gEnabled = NO;
         rbn2_waitCopy(lib, before, @"original", @"copy", @{}, @{}, nil, NO, NO, 120);
         return !gRBNBusy && gEnabled && !other.removeCalls && !orig.removeCalls;

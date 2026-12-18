@@ -353,13 +353,17 @@ static BOOL gRBNPlugOff;
 static NSString *gRBNConvertingFile;
 static NSMutableSet *gRBNNativeFiles;
 static id gRBN2Orig, gRBN2Event;
+static _Thread_local BOOL tRBNCommand;
+static _Thread_local int tRBNTaskCount;
+static NSDictionary *gRBNTransfer;
+static NSDictionary *rbdup_completed(NSDictionary *ticket);
 static void rbn_finish(NSString *text, BOOL alert) {
     if (gRBNConvertingFile) {
         [gRBNNativeFiles removeObject:gRBNConvertingFile];
         rbNativeForget(gRBNConvertingFile);
         gRBNConvertingFile = nil;
     }
-    gRBN2Orig = nil; gRBN2Event = nil;
+    gRBN2Orig = nil; gRBN2Event = nil; gRBNTransfer = nil;
     if (gRBNPlugOff) { gRBNPlugOff = NO; gEnabled = YES; gRBGen++; rb_log(@"native2: Role Bus back on"); }
     gRBNLast = text; gRBNBusy = NO; rb_log(@"native: %@", [text stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
     if (!alert) return;
@@ -702,7 +706,6 @@ static NSString *rbn2_check(id copySeq, NSString *innerName) {
     return [rbn_compare(gRBN2OrigSeq, gRBN2OrigSig, inner, rbn_idsig(res), &ok) stringByAppendingString:pad];
 }
 static id rbn2_editorContainer(void) { return msg0([NSApp delegate], "activeEditorContainer"); }
-static NSMutableDictionary *gDupOrigin; // populated by resetMediaIdentifier: (RoleBusDup.m)
 static NSSet *rbn2_projectSet(id lib) {
     NSMutableSet *ids = [NSMutableSet set];
     for (id ev in msg0(lib, "events")) for (id pr in msg0(ev, "projects")) {
@@ -712,24 +715,14 @@ static NSSet *rbn2_projectSet(id lib) {
     return ids;
 }
 static id rbn2_copyCandidate(id lib, NSSet *before, id original) {
-    NSString *source = str(msg0(original, "mediaIdentifier"));
-    if (!source.length || ![before containsObject:source]) return nil;
-    id found = nil;
-    for (id ev in msg0(lib, "events")) for (id pr in msg0(ev, "projects")) {
-        id seq = msg0(pr, "sequence");
-        NSString *uid = str(msg0(seq, "mediaIdentifier"));
-        if (!uid.length || [before containsObject:uid] || seq == original || !bool0(seq, "isProject")) continue;
-        // Project wrappers can be recreated while Duplicate is outstanding.
-        // A new pointer or display name is not evidence of a copy.
-        NSString *ancestor = uid;
-        @synchronized (gDupOrigin) {
-            for (int i = 0; i < 4 && ancestor && ![ancestor isEqual:source]; i++) ancestor = gDupOrigin[ancestor];
-        }
-        if (![ancestor isEqual:source]) continue;
-        if (found) return nil;
-        found = pr;
-    }
-    return found;
+    NSString *src = rbdup_storeFile(original);
+    if (!src || gRBNTransfer[@"lib"] != lib || gRBNTransfer[@"sources"][src] != original ||
+        ![before containsObject:msg0(original, "mediaIdentifier")]) return nil;
+    id pr = rbdup_completed(gRBNTransfer)[src];
+    id seq = msg0(pr, "sequence");
+    if (!seq || [before containsObject:msg0(seq, "mediaIdentifier")] ||
+        ![libPathOfSeq(original) isEqual:libPathOfSeq(seq)]) return nil;
+    return pr;
 }
 // 2026-12-05 (crash 11:15/11:28 in TLKReloadLayoutGraphOperation insertItemComponent: during the compound command): the timeline view still held the plugin's
 // filtered layout (hidden subrole mixes, Hide Clips). With gRBNBusy set every filter passes through; one synchronous full reload makes the view match the model again.
@@ -749,11 +742,12 @@ static void rbn2_waitCopy(id lib, NSSet *before, NSString *origName, NSString *n
             rbn_finish(@"Could not identify a unique duplicate within 30 seconds. Nothing was converted.", alert);
             return;
         }
-        NSString *key = rbdup_storeFile(msg0(found, "sequence"));
+        id mapped = msg0(found, "sequence");
+        NSString *key = rbdup_storeFile(mapped);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             @try {
                 id copy = rbn2_copyCandidate(lib, before, gRBN2Orig);
-                if (![key isEqual:rbdup_storeFile(msg0(copy, "sequence"))]) {
+                if (copy != found || msg0(copy, "sequence") != mapped || ![key isEqual:rbdup_storeFile(mapped)]) {
                     rbn_finish(@"The duplicate changed. Nothing was converted.", alert); return;
                 }
                 rbn2_convertCopy(copy, lib, origName, newName, roleB, subB, masterStack, masterSilent, alert);
@@ -768,7 +762,8 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     rb_log(@"native2: copy '%@' %@", str(msg0(seq, "displayName")), str(msg0(seq, "mediaIdentifier")));
     // 0. guard the copy's store path in memory while converting so RoleBusDup won't populate it; persist native=YES only after conversion succeeds
     NSString *sf = rbdup_storeFile(seq);
-    if (!sf || seq == gRBN2Orig || [sf isEqual:rbdup_storeFile(gRBN2Orig)] ||
+    if (!sf || [[NSFileManager defaultManager] fileExistsAtPath:sf] ||
+        seq == gRBN2Orig || [sf isEqual:rbdup_storeFile(gRBN2Orig)] ||
         ![libPathOfSeq(seq) isEqual:libPathOfSeq(gRBN2Orig)] ||
         (activeSequence() != gRBN2Orig && activeSequence() != seq)) {
         rbn_finish(@"The active project changed or the copy has no separate store. Nothing was converted.", alert);
@@ -789,7 +784,9 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     NSString *why = nil; id outer = nil, inner = nil; NSString *innerName = nil;
     BOOL begun = NO;
     if (activeSequence() != seq) { id ec0 = rbn2_editorContainer(); if ([ec0 respondsToSelector:SEL_("loadEditorForSequence:")]) ((void(*)(id,SEL,id))objc_msgSend)(ec0, SEL_("loadEditorForSequence:"), seq); }
-    if (activeSequence() != seq || msg0(seq, "primaryObject") != root) {
+    if (activeSequence() != seq || msg0(seq, "primaryObject") != root ||
+        rbdup_completed(gRBNTransfer)[rbdup_storeFile(gRBN2Orig)] != pr || msg0(pr, "sequence") != seq ||
+        ![sf isEqual:rbdup_storeFile(seq)]) {
         rbn_finish(@"Final Cut could not open the duplicate. Nothing was converted.", alert);
         return;
     }
@@ -929,11 +926,18 @@ static NSString *rbn2_run(BOOL alert) {
     }
     gRBN2Orig = seq;
     if (gEnabled) { gRBNPlugOff = YES; gEnabled = NO; gRBGen++; rb_log(@"native2: Role Bus off while converting"); }
+    tRBNTaskCount = 0; tRBNCommand = YES; gRBNTransfer = nil;
     @try {
         ((void(*)(id,SEL,id))objc_msgSend)(ec, SEL_("timelineHeaderMenuItemDuplicateProject:"), nil);
     } @catch (id ex) {
         rb_log(@"native2: duplicate threw %@", ex);
         rbn_finish([NSString stringWithFormat:@"Final Cut's Duplicate command failed (%@). Nothing was converted.", ex], alert);
+        return gRBNLast;
+    } @finally { tRBNCommand = NO; }
+    if (tRBNTaskCount != 1 || !gRBNTransfer || gRBNTransfer[@"lib"] != lib ||
+        ![gRBNTransfer[@"task"] respondsToSelector:SEL_("isFinished")] ||
+        ![gRBNTransfer[@"task"] respondsToSelector:SEL_("isCancelled")]) {
+        rbn_finish(@"Final Cut did not identify this Duplicate task and its completion. No project was converted. Check the browser for a copy.", alert);
         return gRBNLast;
     }
     gRBNLast = @"duplicating…";

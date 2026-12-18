@@ -197,6 +197,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @interface FixtureProject : NSObject
 @property NSURL *URL;
 @property NSString *mediaIdentifier;
+@property NSString *persistentID;
 @property FixtureRoot *primaryObject;
 @property NSDictionary<NSString *, FixtureRole *> *roleMap;
 @property NSUndoManager *undoManager;
@@ -318,7 +319,7 @@ static FixtureProject *project(BOOL shown) {
         [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpbundle"]]];
     [NSFileManager.defaultManager createDirectoryAtURL:host.URL withIntermediateDirectories:YES attributes:nil error:nil];
     host.start = CMTimeMake(0, 24);
-    host.mediaIdentifier = @"same-id"; host.isProject = YES;
+    host.persistentID = NSUUID.UUID.UUIDString; host.mediaIdentifier = @"same-id"; host.isProject = YES;
     host.removalLimit = NSIntegerMax; host.undoManager = [NSUndoManager new];
     host.selectedItems = @[];
     FixtureRole *main = role(@"dialogue", @"Dialogue", nil);

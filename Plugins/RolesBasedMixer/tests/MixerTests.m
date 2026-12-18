@@ -205,7 +205,7 @@ static void switchTests(void) {
         NSString *source = storeFile();
         NSDictionary *saved = file()[@"busses"];
         project(NO);
-        if (rbdup_findSrc(host.URL.path, host.mediaIdentifier)) return NO;
+        if (file()) return NO;
         rbdup_copyFile(source, storeFile(), host);
         return saved.count == 3 && [saved isEqual:file()[@"busses"]] && !file()[@"offRecovery"];
     });
