@@ -5,7 +5,7 @@ static void render(RBMeterSlot *slot, float *samples, UInt32 count, UInt32 chann
     AudioBufferList list = { .mNumberBuffers = 1, .mBuffers = {{channels, count * sizeof(float), samples}} };
     RBMeterRef ref = {slot, gen, 1};
     AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender | extra;
-    rbm_meterNotify(&ref, &flags, NULL, 0, frames, &list);
+    rbm_renderSamples(&ref, &flags, NULL, 0, frames, &list);
 }
 static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", NO, NULL); }
 @interface FixtureGraph : NSObject
@@ -133,6 +133,60 @@ static void audioTests(void) {
             !rbm_channelsMatch(old, source) || [gStartRec[storeFile()] doubleValue] != 0) return NO;
         old.surroundPannerEffect.throwOnInsert = NO;
         return rbs_sync(storeFile(), host) && [dialogue().points.firstObject[0] intValue] == 2;
+    });
+    test("paused and newly attached meters remain reserved through exhaustion and a draining render", ^BOOL{
+        uintptr_t handles[RB_SLOTS] = {0};
+        uintptr_t first = 0, second = 0;
+        BOOL draining = NO;
+        @try {
+            for (unsigned i = 0; i < RB_SLOTS; ++i) {
+                handles[i] = rbm_reserveMeter([NSString stringWithFormat:@"role-%u", i], gStreamEpoch);
+                if (!handles[i]) return NO;
+            }
+            if (rbm_reserveMeter(@"extra", gStreamEpoch)) return NO;
+            RBMeterRef *old = rbm_enterRender(handles[0]);
+            if (!old) return NO;
+            draining = YES;
+            RBMeterSlot *slot = old->sl; slot->stamp = CFAbsoluteTimeGetCurrent() - 10;
+            rbm_retire(handles[0]);
+            if (rbm_reserveMeter(@"while-draining", gStreamEpoch)) return NO;
+            rbm_retire(handles[1]); rbm_retire(handles[2]);
+            first = rbm_reserveMeter(@"first-new", gStreamEpoch);
+            second = rbm_reserveMeter(@"second-new", gStreamEpoch);
+            if (!first || !second || rbm_registration(first)->ref.sl == rbm_registration(second)->ref.sl ||
+                rbm_registration(first)->ref.sl == slot || rbm_registration(second)->ref.sl == slot) return NO;
+            slot->pkL = 1; slot->stamp = CFAbsoluteTimeGetCurrent();
+            rbm_registration(handles[0])->rendering = 0; draining = NO;
+            uintptr_t next = rbm_reserveMeter(@"recycled", gStreamEpoch);
+            BOOL ok = next && rbm_registration(next)->ref.sl == slot && slot->pkL == 0 && !slot->stamp;
+            float data = 1;
+            AudioBufferList list = {.mNumberBuffers = 1, .mBuffers = {{1, sizeof(float), &data}}};
+            AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
+            rbm_meterNotify((void *)handles[0], &flags, NULL, 0, 1, &list);
+            ok = ok && !slot->blocks && !slot->pkL;
+            rbm_meterNotify((void *)next, &flags, NULL, 0, 1, &list);
+            rbm_retire(next);
+            return ok && slot->blocks == 1 && slot->pkL == 1;
+        } @finally {
+            if (draining) rbm_registration(handles[0])->rendering = 0;
+            for (unsigned i = 0; i < RB_SLOTS; ++i) rbm_retire(handles[i]);
+            rbm_retire(first); rbm_retire(second);
+        }
+    });
+    test("stream teardown and failed attachment release reservations without freeing callback memory", ^BOOL{
+        static char tag;
+        for (int i = 0; i < RB_REGISTRATIONS + 1; ++i) {
+            uintptr_t cookie = rbm_reserveMeter(@"same-role", gStreamEpoch);
+            if (!cookie) return NO;
+            @autoreleasepool {
+                NSObject *stream = [NSObject new];
+                RBMeterLease *lease = [RBMeterLease new]; lease.cookie = cookie;
+                objc_setAssociatedObject(stream, &tag, lease, OBJC_ASSOCIATION_RETAIN);
+                if (i % 2) rbm_retire(cookie);
+            }
+            if (rbm_enterRender(cookie)) return NO;
+        }
+        return YES;
     });
     test("a zero-frame render never changes spare buffer capacity", ^BOOL{
         RBMeterSlot slot = {0}; slot.trimGen = 1;

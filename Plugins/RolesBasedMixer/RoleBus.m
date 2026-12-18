@@ -26,6 +26,7 @@
 #include <fcntl.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <stdatomic.h>
 #include <unistd.h>
 
 // 2026-12-17: class names get a suffix even when the build passes no -D renames (e.g. a plain clang build inside SpliceKit's
@@ -797,8 +798,8 @@ static void *rb_adjust(id self, SEL _cmd, id opts) {
 }
 
 static NSString *rbm_meterKey(id root, NSString *uuid);
-static void rbm_attachMeter(id child, NSString *uuid);     // RoleBusModel.m
-static void rbm_attachMeterAU(AudioUnit au, NSString *uuid);
+static void rbm_attachMeter(id child, NSString *uuid, unsigned long epoch);     // RoleBusModel.m
+static void rbm_attachMeterAU(AudioUnit au, NSString *uuid, id stream, unsigned long epoch);
 static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *roleCfg, unsigned long epoch);
 static void *rbConnectChildren(id src, SEL _cmd, void *ctx, id opts, NSArray *cfgs, NSString *tag, unsigned long epoch,
                                id mix, void *graph, void *mixNode, unsigned ch, double sr) {
@@ -834,7 +835,7 @@ static void *rbConnectChildren(id src, SEL _cmd, void *ctx, id opts, NSArray *cf
             int err = G_ConnectExt(graph, mixNode, ptr0(child, "graph"), ptr0(child, "pullNode"), idx,
                                ((unsigned(*)(id,SEL))objc_msgSend)(child, SEL_("pullElem")));
             if (err) { rb_log(@"child %u connect err=%d", idx, err); return NULL; }
-            if (cfg[@"meter"] && cfg[@"roles"]) rbm_attachMeter(child, rbm_meterKey(msg0(src, "anchoredObject"), cfg[@"uuid"] ?: mainUUIDOfRole([cfg[@"roles"] anyObject])));
+            if (cfg[@"meter"] && cfg[@"roles"]) rbm_attachMeter(child, rbm_meterKey(msg0(src, "anchoredObject"), cfg[@"uuid"] ?: mainUUIDOfRole([cfg[@"roles"] anyObject])), epoch);
             [children addObject:child]; idx++;
         }
         rb_log(@"  %@ %u ch %.0f Hz, %u children connected", tag, ch, sr, idx);
@@ -868,7 +869,7 @@ static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray
 #ifdef ROLEBUS_TEST_ACCESSORS
         AudioUnitAddRenderNotify(au, meterNotify, NULL);
 #endif
-        if (!tMasterOuter && !tNoMasterMeter) rbm_attachMeterAU(au, rbm_meterKey(msg0(src, "anchoredObject"), kMasterUID));        // no master bus: master meter = the mix itself
+        if (!tMasterOuter && !tNoMasterMeter) rbm_attachMeterAU(au, rbm_meterKey(msg0(src, "anchoredObject"), kMasterUID), mix, epoch);        // no master bus: master meter = the mix itself
     }
     G_BeginFmt(graph);
     for (unsigned i = 0; i < count; i++) G_ChangeInFmt(graph, mixNode, sr, ch, i);
@@ -1025,7 +1026,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                                 }
                             }
                             rb_log(@"master bus built: outer stream %p", r);
-                            if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rbm_meterKey(obj, kMasterUID)); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
+                            if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rbm_meterKey(obj, kMasterUID), os, epoch); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
                             return r;
                         } else {
                             tBuildDepth++; void *r = NULL; @try { r = buildMix(self, _cmd, ctx, opts, obj, busses, [plan[@"silent"] boolValue], epoch); } @finally { tBuildDepth--; }

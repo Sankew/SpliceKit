@@ -666,7 +666,7 @@ static NSString *rbm_meterKey(id root, NSString *uuid) {
     return [NSString stringWithFormat:@"%@|%@|%@", lib, sid, uuid];
 }
 typedef struct { void *sl; long gen; float cur; } RBMeterRef;
-#define RB_SLOTS 40
+#define RB_SLOTS 128
 static os_unfair_lock gSlotRolesLock = OS_UNFAIR_LOCK_INIT;
 static RBMeterSlot gSlots[RB_SLOTS]; static NSMutableArray *gSlotRoles; static _Atomic(BOOL) gBusMeter = YES;
 static inline void rbm_trimBuf(float *x, UInt32 m, UInt32 stride, float *cur, float tgt) {
@@ -674,7 +674,7 @@ static inline void rbm_trimBuf(float *x, UInt32 m, UInt32 stride, float *cur, fl
     for (UInt32 i = 0; i < m; i++) { if (i % stride == 0 && c != tgt) { c += (tgt - c) * k; if (fabsf(tgt - c) < 1e-5f) c = tgt; } x[i] *= c; }
     *cur = c;
 }
-static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
+static OSStatus rbm_renderSamples(void *refp, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
     if (!gEnabled || !n || !refp || !flags || !(*flags & kAudioUnitRenderAction_PostRender) ||
         (*flags & (kAudioUnitRenderAction_PostRenderError | kAudioUnitRenderAction_OutputIsSilence)) ||
         !io || !io->mNumberBuffers) return noErr;
@@ -712,37 +712,109 @@ static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, c
     sl->stamp = CFAbsoluteTimeGetCurrent(); sl->blocks++;
     return noErr;
 }
-static void rbm_attachMeterAU(AudioUnit au, NSString *uuid) {
-    if (!uuid) return;
-    RBMeterSlot *slot = NULL; long gen = 0;
+// AudioUnit may call back after the stream releases its last reference.
+// Pass only an opaque integer to the AU. All storage reachable from the
+// render thread has process lifetime. A late callback must match the exact
+// registration both before and after acquiring its single-render guard.
+#define RB_REGISTRATIONS 2048
+typedef struct {
+    _Atomic(uintptr_t) cookie;
+    _Atomic(unsigned) rendering;
+    unsigned long epoch;
+    RBMeterRef ref;
+} RBMeterRegistration;
+static RBMeterRegistration gRegistrations[RB_REGISTRATIONS];
+static unsigned gSlotUsers[RB_SLOTS]; // under gSlotRolesLock, includes draining callbacks
+static uintptr_t gNextRegistration;
+static RBMeterRegistration *rbm_registration(uintptr_t cookie) {
+    return &gRegistrations[cookie % RB_REGISTRATIONS];
+}
+static RBMeterRef *rbm_enterRender(uintptr_t cookie) {
+    RBMeterRegistration *r = rbm_registration(cookie);
+    if (!cookie || r->cookie != cookie || atomic_exchange(&r->rendering, 1)) return NULL;
+    if (r->cookie != cookie || !gEnabled || r->epoch != gStreamEpoch) {
+        r->rendering = 0;
+        return NULL;
+    }
+    return &r->ref;
+}
+static OSStatus rbm_meterNotify(void *opaque, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
+                                UInt32 bus, UInt32 n, AudioBufferList *io) {
+    uintptr_t cookie = (uintptr_t)opaque;
+    RBMeterRef *ref = rbm_enterRender(cookie);
+    if (!ref) return noErr;
+    OSStatus result = rbm_renderSamples(ref, flags, ts, bus, n, io);
+    rbm_registration(cookie)->rendering = 0;
+    return result;
+}
+static void rbm_retire(uintptr_t cookie) {
+    if (cookie) atomic_compare_exchange_strong(&rbm_registration(cookie)->cookie, &cookie, 0);
+}
+// A stream's destruction is a revocation point, not evidence that its
+// underlying AU is safe to message. Never dereference a stale unit here.
+#define RB_LEASE_CLASS_(x) x##MeterLease
+#define RB_LEASE_CLASS(x) RB_LEASE_CLASS_(x)
+#define RBMeterLease RB_LEASE_CLASS(RBBus)
+@interface RBMeterLease : NSObject
+@property (nonatomic) uintptr_t cookie;
+@end
+@implementation RBMeterLease
+- (void)dealloc { rbm_retire(_cookie); }
+@end
+static uintptr_t rbm_reserveMeter(NSString *uuid, unsigned long epoch) {
+    if (!uuid.length || !gEnabled || epoch != gStreamEpoch) return 0;
     os_unfair_lock_lock(&gSlotRolesLock);
-    if (!gSlotRoles) gSlotRoles = [NSMutableArray array];
-    NSUInteger i = [gSlotRoles indexOfObject:uuid];
-    if (i == NSNotFound) {
-        if (gSlotRoles.count < RB_SLOTS) { [gSlotRoles addObject:uuid]; i = gSlotRoles.count - 1; }
-        else {
-            // Recycle only idle slots. Old callbacks cannot take a new project's trim.
-            double oldest = CFAbsoluteTimeGetCurrent() - 2;
-            for (NSUInteger j = 0; j < RB_SLOTS; j++) {
-                double stamp = gSlots[j].stamp;
-                if (stamp < oldest) { oldest = stamp; i = j; }
+    @try {
+        RBMeterRegistration *freeEntry = NULL;
+        for (NSUInteger j = 0; j < RB_REGISTRATIONS; ++j) {
+            RBMeterRegistration *r = &gRegistrations[j];
+            if (r->cookie || r->rendering) continue;
+            if (r->ref.sl) {
+                --gSlotUsers[(RBMeterSlot *)r->ref.sl - gSlots];
+                r->ref.sl = NULL;
             }
-            if (i != NSNotFound) {
-                RBMeterSlot *sl = &gSlots[i];
-                sl->firstGen = sl->gen + 1; sl->trimGen = 0; sl->trim = 1;
-                sl->pkL = sl->pkR = sl->rmsL = sl->rmsR = 0;
-                sl->stamp = 0;
-                gSlotRoles[i] = uuid;
+            if (!freeEntry) freeEntry = r;
+        }
+        if (!freeEntry || gNextRegistration >= UINTPTR_MAX / RB_REGISTRATIONS) return 0;
+        if (!gSlotRoles) gSlotRoles = [NSMutableArray array];
+        NSUInteger i = [gSlotRoles indexOfObject:uuid];
+        if (i == NSNotFound) {
+            if (gSlotRoles.count < RB_SLOTS) {
+                i = gSlotRoles.count;
+                [gSlotRoles addObject:[uuid copy]];
+            } else {
+                for (i = 0; i < RB_SLOTS && gSlotUsers[i]; ++i) {}
+                if (i == RB_SLOTS) return 0;
+                gSlotRoles[i] = [uuid copy];
             }
         }
+        RBMeterSlot *slot = &gSlots[i];
+        if (!gSlotUsers[i]++) {
+            slot->firstGen = slot->gen + 1;
+            slot->trimGen = 0; slot->trim = 1;
+            slot->pkL = slot->pkR = slot->rmsL = slot->rmsR = 0;
+            slot->stamp = 0; slot->blocks = 0;
+        }
+        uintptr_t cookie = ++gNextRegistration * RB_REGISTRATIONS + (freeEntry - gRegistrations);
+        freeEntry->ref = (RBMeterRef){slot, ++slot->gen, 1.0f};
+        freeEntry->epoch = epoch;
+        freeEntry->cookie = cookie; // publish after initialization
+        return cookie;
+    } @finally { os_unfair_lock_unlock(&gSlotRolesLock); }
+}
+static void rbm_attachMeterAU(AudioUnit au, NSString *uuid, id stream, unsigned long epoch) {
+    static char leaseTag;
+    if (!au || !stream || !uuid) return;
+    RBMeterLease *lease = [RBMeterLease new];
+    lease.cookie = rbm_reserveMeter(uuid, epoch);
+    if (!lease.cookie) { rb_log(@"rbm: meter unavailable for %@", uuid); return; }
+    OSStatus error = AudioUnitAddRenderNotify(au, rbm_meterNotify, (void *)lease.cookie);
+    if (error) {
+        rbm_retire(lease.cookie);
+        rb_log(@"rbm: bus meter AddRenderNotify err=%d", (int)error);
+        return;
     }
-    if (i != NSNotFound) { slot = &gSlots[i]; gen = ++gSlots[i].gen; }
-    os_unfair_lock_unlock(&gSlotRolesLock);
-    if (!slot) return;
-    RBMeterRef *ref = calloc(1, sizeof(RBMeterRef)); if (!ref) return;      // one small ref per stream (never freed: the AU may render until it is torn down)
-    ref->sl = slot; ref->gen = gen; ref->cur = 1.0f;
-    OSStatus e = AudioUnitAddRenderNotify(au, rbm_meterNotify, ref);
-    if (e) { rb_log(@"rbm: bus meter AddRenderNotify err=%d", (int)e); free(ref); }
+    objc_setAssociatedObject(stream, &leaseTag, lease, OBJC_ASSOCIATION_RETAIN);
 }
 // live trim API (main thread). begin: streams alive now take the trim; set: linear ratio new/old; end: nothing to undo,
 // later-built streams ignore it, and the next begin resets it.
@@ -773,11 +845,11 @@ static void rbm_trimClear(NSString *uuid) {
     os_unfair_lock_unlock(&gSlotRolesLock);
 }
 // called from buildMix for each bus child
-static void rbm_attachMeter(id child, NSString *uuid) {
+static void rbm_attachMeter(id child, NSString *uuid, unsigned long epoch) {
     @try {
         AudioUnit au = G_GetAU(ptr0(child, "graph"), ptr0(child, "pullNode"));
         if (!au) { rb_log(@"rbm: no AudioUnit for bus child meter"); return; }
-        rbm_attachMeterAU(au, uuid);
+        rbm_attachMeterAU(au, uuid, child, epoch);
     } @catch (id e) { rb_log(@"rbm: attachMeter exception %@", e); }
 }
 static BOOL rbm_meterReadLR(NSString *uuid, double *rmsL, double *rmsR, double *pkL, double *pkR) {   // linear; 0 when no audio was rendered in the last 0.3 s
