@@ -44,6 +44,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @interface FixtureStack : NSObject <NSCoding>
 @property double gain;
 @property BOOL dirty;
+@property BOOL refuseGain;
 @property NSArray *effects;
 @end
 @implementation FixtureStack
@@ -55,7 +56,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (id)audioLevelChannel { return self; }
 - (double)curveDoubleValueAtTime:(CMTime)t { return self.gain; }
 - (id)channelState { return @(self.gain); }
-- (void)configureWithChannelState:(NSNumber *)n { self.gain = n.doubleValue; }
+- (void)configureWithChannelState:(NSNumber *)n { if (!self.refuseGain) self.gain = n.doubleValue; }
 - (BOOL)getFirstKeyframeTime:(CMTime *)t curveDoubleValue:(double *)v { return NO; }
 - (void)removeAllEffects { self.effects = @[]; }
 - (void)markAsDirty:(id)sender { self.dirty = YES; }
@@ -114,6 +115,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSInteger removalLimit, editsWithUndo, selectionDeletes, openEdits, focus, removeCalls;
 @property NSString *rejectAnchor, *rejectRole;
 @property BOOL sawSnapshot;
+@property BOOL rejectSave;
 @end
 static FixtureProject *host;
 id SpliceKit_getActiveTimelineModule(void) { return host; }
@@ -150,7 +152,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     return YES;
 }
 - (void)actionBegin:(id)title { self.openEdits++; }
-- (BOOL)actionEnd:(id)title save:(BOOL)save error:(NSError **)error { self.openEdits--; return YES; }
+- (BOOL)actionEnd:(id)title save:(BOOL)save error:(NSError **)error { self.openEdits--; return !self.rejectSave; }
 - (BOOL)actionAnchorItem:(FFAnchoredClip *)clip withAnchorInLocalTime:(CMTime)a atTime:(CMTime)b
              inContainer:(id)root inContainerAnchorLane:(long)lane error:(NSError **)err {
     [self recordEdit];

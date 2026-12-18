@@ -1520,6 +1520,9 @@ static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NS
     return NO;
 }
 static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRoleGuard.m
+// Failed actionEnd can leave the edit visible until Final Cut rolls it
+// back. Keep recovery until a successful edit or a fresh project load.
+static NSHashTable *gUnconfirmedShows;
 static NSString *doShowCore(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
     if (!root) return @"no open project";
@@ -1602,9 +1605,17 @@ static NSString *doShowCore(void) {
     if (activeSequence() == seq && (made || restored)) { @try { gRBLInGroup = YES; NSUInteger nfix = 0; @try { nfix = rbl_repair(root); } @finally { gRBLInGroup = NO; } if (nfix) rb_log(@"show (same edit): lane order repaired for %lu mix clip(s)", (unsigned long)nfix); } @catch (id e) { rb_log(@"show: order repair exception %@", e); } }      // 2026-11-22: re-anchoring the role mixes pushes subrole mixes down a lane (expanded roles); fixed in the same edit instead of 2 s later by the poll (Brian saw Interview A above its subrole mix, then a jump)
     } @finally {
         NSError *gerr = nil;
-        @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), actName, YES, &gerr); } @catch (id e) { rb_log(@"group end exception %@", e); }
-        if (gerr) rb_log(@"group end err=%@", gerr);
+        BOOL committed = NO;
+        @try { committed = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), actName, YES, &gerr); }
+        @catch (id e) { rb_log(@"group end exception %@", e); }
+        if (committed && !gerr) [gUnconfirmedShows removeObject:root];
+        else {
+            if (!gUnconfirmedShows) gUnconfirmedShows = [NSHashTable weakObjectsHashTable];
+            [gUnconfirmedShows addObject:root];
+            rb_log(@"show: Final Cut did not confirm the save (%@)", gerr);
+        }
     }
+    if ([gUnconfirmedShows containsObject:root]) return @"could not confirm the mix edit was saved";
     if (!made && !restored && !failed) return @"busses are already shown";
     return [NSString stringWithFormat:@"shown: %d restored, %d new, %d failed", restored, made, failed];
 }

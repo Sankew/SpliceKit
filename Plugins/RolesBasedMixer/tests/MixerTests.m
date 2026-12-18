@@ -115,6 +115,14 @@ static void switchTests(void) {
         host.rejectAnchor = nil; rb_restoreOnOpen(); rb_restoreOnOpen();
         return intact(0.5) && !rb_flagged(storeFile()) && !host.editsWithUndo;
     });
+    test("a refused restore save keeps recovery through a delayed rollback", ^BOOL{
+        project(YES); toggle(); host.rejectSave = YES; toggle();
+        rb_restoreOnOpen();
+        if (!rb_flagged(storeFile()) || !file()[@"offRecovery"] || host.openEdits) return NO;
+        [host.primaryObject.anchoredItems removeAllObjects]; gRBGen++; host.rejectSave = NO;
+        rb_restoreOnOpen();
+        return intact(0.5) && !rb_flagged(storeFile()) && !host.editsWithUndo;
+    });
     test("restore retries a missing subrole even when all mains succeeded", ^BOOL{
         project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
         if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;

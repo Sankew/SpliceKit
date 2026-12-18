@@ -468,6 +468,7 @@ static NSString *rbn2_copyStack(id dst, id src, BOOL *panned, BOOL *okOut) {
             ((void(*)(id,SEL,id))objc_msgSend)(df, SEL_("configureWithChannelState:"), cs);
             if (panned) *panned = YES;
         }
+        if (!rbm_channelsMatch(dst, src)) return @"Final Cut did not copy the level or pan";
         rbm_markDirty(dst);
         if (okOut) *okOut = YES;
         double g = stackVolume(dst); return [NSString stringWithFormat:@"%lu effect(s), level %+.1f dB%@", (unsigned long)n, g > 0 ? 20.0 * log10(g) : -INFINITY, sp ? @", pan" : @""];
@@ -820,7 +821,11 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
                 for (NSString *u in roleB) if (![done containsObject:u]) { NSString *nm = roleB[u][@"name"] ?: u; [notes addObject:[NSString stringWithFormat:@"%@: no role component found, NOT converted", nm]]; if (!why) why = [NSString stringWithFormat:@"role component \"%@\" was not found", nm]; }
                 if (!why && masterSilent) {
                     id ms = msg0(outer, "localAudioEffects"); id lc = rbm_levelCh(ms);
-                    if (lc) { ((void(*)(id,SEL,double))objc_msgSend)(lc, SEL_("setInitialCurveDoubleValue:"), 0.0); rbm_markDirty(ms); }
+                    if (lc) {
+                        ((void(*)(id,SEL,double))objc_msgSend)(lc, SEL_("setInitialCurveDoubleValue:"), 0.0);
+                        rbm_markDirty(ms);
+                        if (stackVolume(ms) != 0 || rbm_keyCount(ms)) why = @"could not confirm the Master bus was muted";
+                    }
                     else why = @"Master audio stack was not found";
                     [notes addObject:@"Master: silent (its mix was disabled)"];
                 } else if (!why && masterStack) {

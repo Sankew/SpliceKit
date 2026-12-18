@@ -195,6 +195,12 @@ static void rbm_syncPan(id dst, id src) {
         ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeSurroundPannerEffect"));
     }
 }
+// These host setters return void and can silently reject a channel state.
+static BOOL rbm_channelsMatch(id dst, id src) {
+    return rbm_levelCh(dst) && rbm_levelCh(src) &&
+        fabs(stackVolume(dst) - stackVolume(src)) < 1e-5 && rbm_keyCount(dst) == rbm_keyCount(src) &&
+        fabs(rbn_panOf(dst) - rbn_panOf(src)) < 1e-4 && rbn_panKeyCount(dst) == rbn_panKeyCount(src);
+}
 static BOOL rbm_syncStack(id dst, id src) {
     if (!rbm_levelCh(dst) || !rbm_levelCh(src)) return NO;
     if (dst == src) return YES;
@@ -211,13 +217,13 @@ static BOOL rbm_syncStack(id dst, id src) {
             }
             rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
             rb_sanitizeStack(dst, @"synced stack (in place)");
-            return YES;
+            return rbm_channelsMatch(dst, src);
         }
         ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
         for (id fx in [msg0(src, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
         rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
         rb_sanitizeStack(dst, @"synced stack");      // v470
-        return [msg0(dst, "effects") count] == se.count;
+        return [msg0(dst, "effects") count] == se.count && rbm_channelsMatch(dst, src);
     } @catch (id e) { rb_log(@"rbm: sync exception %@", e); return NO; }
 }
 // Put a snapshot back: plugin-owned stack -> replace or remove the stack entry; shown clip -> sync in place.

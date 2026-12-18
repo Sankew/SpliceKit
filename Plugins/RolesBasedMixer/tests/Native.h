@@ -82,6 +82,10 @@ static void nativeTests(void) {
         FixtureLayout *map = layout(@"alice"); map.refuseMute = YES;
         return !apply(map, 1, @"alice", YES);
     });
+    test("a refused level copy cannot report success", ^BOOL{
+        FixtureLayout *map = layout(@"alice"); map.effectStack.refuseGain = YES;
+        return !apply(map, 1, @"alice", NO) && map.effectStack.gain == 1;
+    });
     test("a partial UID cannot receive another role's effects", ^BOOL{
         FixtureLayout *map = layout(@"alice-two");
         return !apply(map, 1, @"alice", NO) && map.effectStack.gain == 1;

@@ -160,7 +160,8 @@ static void rb_restoreIfFlagged(id root) {
             }
             if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
             NSDictionary *after = rb_liveByKey(scanBusClips(root));
-            if (!after || ![expected isSubsetOfSet:[NSSet setWithArray:after.allKeys]]) return;
+            if (!after || [gUnconfirmedShows containsObject:root] ||
+                ![expected isSubsetOfSet:[NSSet setWithArray:after.allKeys]]) return;
             if (rb_clearRecovery(key)) { gRestoreKey = key; gRestoredRoot = root; }
         });
     } @finally { gSwitchBusy = NO; }
