@@ -1557,12 +1557,10 @@ def cancel_import_url(job_id: str) -> str:
 def generate_fcpxml(event_name: str = "SpliceKit Event", project_name: str = "SpliceKit Project",
                     frame_rate: str = "24", width: int = 1920, height: int = 1080,
                     items: str = "[]") -> str:
-    """Generate valid FCPXML for import using OpenTimelineIO.
+    """Generate FCPXML 1.14 from gaps, titles, transitions and markers.
 
-    Builds an OTIO Timeline from the provided items, then serializes to FCPXML
-    via the otio-fcpx-xml-adapter. Title and transition items (which OTIO doesn't
-    model natively) are injected as FCPXML-specific post-processing.
-
+    Durations and marker times are seconds. A dissolve overlaps the edit
+    between its neighbours without adding time to the sequence.
     items: JSON array of timeline items. Each item:
       {"type": "gap", "duration": 5.0}
       {"type": "gap", "duration": 5.0, "name": "My Gap"}
@@ -1572,7 +1570,7 @@ def generate_fcpxml(event_name: str = "SpliceKit Event", project_name: str = "Sp
       {"type": "marker", "time": 5.0, "name": "Chapter 1", "kind": "chapter"}
       {"type": "transition", "duration": 1.0}
 
-    Returns the FCPXML string. Pass to import_fcpxml() or import_otio() to load into FCP.
+    Pass the returned XML string to import_fcpxml() to load it into FCP.
 
     Example:
       xml = generate_fcpxml(project_name="Test", items='[
@@ -1584,169 +1582,106 @@ def generate_fcpxml(event_name: str = "SpliceKit Event", project_name: str = "Sp
       ]')
       import_fcpxml(xml, internal=True)
     """
-    try:
-        item_list = json.loads(items)
-    except json.JSONDecodeError:
-        item_list = []
+    import math
+    import xml.etree.ElementTree as ET
 
-    # Frame rate string → numeric fps for OTIO RationalTime
-    fps_map = {
-        "23.976": 23.98, "24": 24, "25": 25, "29.97": 29.97,
-        "30": 30, "48": 48, "50": 50, "59.94": 59.94, "60": 60,
-    }
-    fps = fps_map.get(frame_rate, 24)
-
-    # Separate spine items, markers, titles, and transitions
-    spine_items = [i for i in item_list if i.get("type") in ("gap", "title", "transition", None)]
-    markers = [i for i in item_list if i.get("type") == "marker"]
-
-    if not spine_items:
-        spine_items = [{"type": "gap", "duration": 10.0}]
-
-    # Keep the direct builder for title/transition synthesis. The custom `items`
-    # input schema is intentionally tiny and relies on FCP-specific defaults.
-    has_fcpxml_only_items = any(i.get("type") in ("title", "transition") for i in spine_items)
-
-    if has_fcpxml_only_items:
-        # Fall back to direct FCPXML construction for full feature support
-        return _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers)
-
-    # Build OTIO Timeline from items
-    try:
-        import opentimelineio as otio
-        from opentimelineio import opentime
-    except ImportError:
-        return _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers)
-
-    timeline = otio.schema.Timeline(name=project_name)
-    track = otio.schema.Track(name="V1", kind=otio.schema.TrackKind.Video)
-
-    for item in spine_items:
-        itype = item.get("type", "gap")
-        idur = item.get("duration", 5.0)
-        frames = round(idur * fps)
-
-        if itype == "gap":
-            gap = otio.schema.Gap(
-                source_range=opentime.TimeRange(
-                    start_time=opentime.RationalTime(0, fps),
-                    duration=opentime.RationalTime(frames, fps)
-                )
-            )
-            track.append(gap)
-
-    timeline.tracks.append(track)
-
-    # Add markers to the first gap/clip (OTIO attaches markers to items, not the sequence)
-    marker_color_map = {
-        "standard": otio.schema.MarkerColor.PURPLE,
-        "todo": otio.schema.MarkerColor.RED,
-        "chapter": otio.schema.MarkerColor.GREEN,
-    }
-    if markers and len(track) > 0:
-        for m in markers:
-            mt = m.get("time", 0)
-            mname = m.get("name", "Marker")
-            mkind = m.get("kind", "standard")
-            mdur = m.get("duration", 1.0 / fps)
-            marker = otio.schema.Marker(
-                name=mname,
-                marked_range=opentime.TimeRange(
-                    start_time=opentime.RationalTime(round(mt * fps), fps),
-                    duration=opentime.RationalTime(max(1, round(mdur * fps)), fps)
-                ),
-                color=marker_color_map.get(mkind, otio.schema.MarkerColor.PURPLE)
-            )
-            track[0].markers.append(marker)
-
-    # Serialize to FCPXML via the adapter
-    try:
-        xml = otio_adapter._otio_write_fcpx_string(timeline)
-    except Exception as e:
-        # Fall back to direct construction on adapter failure
-        return _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers)
-
-    return xml
-
-
-def _generate_fcpxml_direct(event_name, project_name, frame_rate, width, height, spine_items, markers):
-    """Direct FCPXML string construction for items that OTIO can't model (titles, transitions)."""
-    fr_map = {
+    rates = {
         "23.976": (1001, 24000), "24": (100, 2400), "25": (100, 2500),
         "29.97": (1001, 30000), "30": (100, 3000), "48": (100, 4800),
         "50": (100, 5000), "59.94": (1001, 60000), "60": (100, 6000),
     }
-    fd_num, fd_den = fr_map.get(frame_rate, (100, 2400))
-    fd_str = f"{fd_num}/{fd_den}s"
+    if frame_rate not in rates or width <= 0 or height <= 0:
+        raise ValueError("Unsupported frame rate or dimensions")
+    num, scale = rates[frame_rate]
 
-    def dur_rational(seconds):
-        frames = round(seconds * fd_den / fd_num)
-        return f"{frames * fd_num}/{fd_den}s"
+    def frames(seconds):
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Times must be finite non-negative numbers")
+        count = round(seconds * scale / num)
+        if count * num + 3600 * scale >= 2 ** 63:
+            raise ValueError("Time is outside the supported FCPXML range")
+        return count
 
-    spine_xml = ""
-    offset_seconds = 0.0
-    total_seconds = 0.0
-    ts_counter = 1
+    def time(count, origin=0):
+        return f"{count * num + origin * scale}/{scale}s"
 
-    for item in spine_items:
-        itype = item.get("type", "gap")
-        idur = item.get("duration", 5.0)
-        iname = item.get("name", "")
-        dur_str = dur_rational(idur)
-        off_str = dur_rational(offset_seconds)
+    parsed = json.loads(items)
+    if not isinstance(parsed, list) or any(
+        not isinstance(item, dict) or item.get("type", "gap") not in ("gap", "title", "transition", "marker")
+        for item in parsed
+    ):
+        raise ValueError("Expected an array of gaps, titles, transitions or markers")
+    content = [item for item in parsed if item.get("type") != "marker"] or [{"duration": 10}]
+    root = ET.Element("fcpxml", version="1.14")
+    resources = ET.SubElement(root, "resources")
+    ET.SubElement(resources, "format", id="r1", name=f"FFVideoFormat{width}x{height}p{frame_rate}",
+                  frameDuration=time(1), width=str(width), height=str(height))
+    if any(item.get("type") == "title" for item in content):
+        ET.SubElement(resources, "effect", id="title", name="Basic Title",
+                      uid=".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti")
+    if any(item.get("type") == "transition" for item in content):
+        ET.SubElement(resources, "effect", id="dissolve", name="Cross Dissolve",
+                      uid="FxPlug:4731E73A-8DAC-4113-9A30-AE85B1761265")
+    event = ET.SubElement(ET.SubElement(root, "library"), "event", name=event_name)
+    project = ET.SubElement(event, "project", name=project_name)
+    sequence = ET.SubElement(project, "sequence", format="r1", tcStart="0s", tcFormat="NDF")
+    spine = ET.SubElement(sequence, "spine")
+    anchors = []
+    offset = 0
+    seconds = 0
+    transition_end = 0
+    for index, item in enumerate(content):
+        kind = item.get("type", "gap")
+        duration = item.get("duration", 5)
+        length = frames(duration)
+        if length == 0:
+            raise ValueError("Items must last at least one frame")
+        if kind == "transition":
+            start = offset - length // 2
+            if (not anchors or index == len(content) - 1 or content[index + 1].get("type") == "transition"
+                    or start < max(anchors[-1][0], transition_end)):
+                raise ValueError("A dissolve must fit between two clips or gaps")
+            transition_end = start + length
+            transition = ET.SubElement(spine, "transition", name="Cross Dissolve", offset=time(start), duration=time(length))
+            ET.SubElement(transition, "filter-video", ref="dissolve")
+            continue
 
-        if itype == "gap":
-            gap_name = iname or "Gap"
-            spine_xml += f'            <gap name="{gap_name}" offset="{off_str}" duration="{dur_str}" start="3600s"/>\n'
-        elif itype == "title":
+        # Quantize cumulative boundaries once so adjacent items always meet.
+        seconds += duration
+        end = frames(seconds)
+        if end <= offset or end < transition_end:
+            raise ValueError("Item is too short for the edit")
+        attrs = {"offset": time(offset), "duration": time(end - offset), "start": "3600s"}
+        if kind == "title":
             text = item.get("text", "Title")
-            title_name = iname or text
-            font_size = "63" if item.get("position") != "lower-third" else "42"
-            ts_id = f"ts{ts_counter}"
-            ts_counter += 1
-            spine_xml += f'''            <title name="{title_name}" offset="{off_str}" duration="{dur_str}" start="3600s">
-                <text><text-style ref="{ts_id}">{text}</text-style></text>
-                <text-style-def id="{ts_id}"><text-style font="Helvetica" fontSize="{font_size}" fontColor="1 1 1 1"/></text-style-def>
-            </title>\n'''
-        elif itype == "transition":
-            spine_xml += f'            <transition name="Cross Dissolve" offset="{off_str}" duration="{dur_str}"/>\n'
-
-        offset_seconds += idur
-        total_seconds += idur
-
-    total_dur_str = dur_rational(total_seconds)
-
-    markers_xml = ""
-    for m in markers:
-        mt = m.get("time", 0)
-        mname = m.get("name", "Marker")
-        mkind = m.get("kind", "standard")
-        moff = dur_rational(mt)
-        mdur = dur_rational(m.get("duration", 0) if m.get("duration") else fd_num / fd_den)
-        if mkind == "chapter":
-            markers_xml += f'            <chapter-marker start="{moff}" duration="{mdur}" value="{mname}" posterOffset="0s"/>\n'
-        elif mkind == "todo":
-            markers_xml += f'            <marker start="{moff}" duration="{mdur}" value="{mname}" completed="0"/>\n'
+            node = ET.SubElement(spine, "title", attrs, name=item.get("name", text), ref="title")
+            style_id = f"ts{index + 1}"
+            ET.SubElement(ET.SubElement(node, "text"), "text-style", ref=style_id).text = text
+            style = ET.SubElement(node, "text-style-def", id=style_id)
+            ET.SubElement(style, "text-style", font="Helvetica", fontColor="1 1 1 1",
+                          fontSize="42" if item.get("position") == "lower-third" else "63")
         else:
-            markers_xml += f'            <marker start="{moff}" duration="{mdur}" value="{mname}"/>\n'
+            node = ET.SubElement(spine, "gap", attrs, name=item.get("name", "Gap"))
+        anchors.append((offset, end, node))
+        offset = end
+    sequence.set("duration", time(offset))
 
-    return f'''<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE fcpxml>
-<fcpxml version="1.14">
-    <resources>
-        <format id="r1" name="FFVideoFormat{width}x{height}p{frame_rate}" frameDuration="{fd_str}" width="{width}" height="{height}"/>
-    </resources>
-    <library>
-        <event name="{event_name}">
-            <project name="{project_name}">
-                <sequence format="r1" duration="{total_dur_str}" tcStart="0s" tcFormat="NDF">
-                    <spine>
-{spine_xml}                    </spine>
-{markers_xml}                </sequence>
-            </project>
-        </event>
-    </library>
-</fcpxml>'''
+    for marker in (item for item in parsed if item.get("type") == "marker"):
+        start = frames(marker.get("time", 0))
+        anchor = next((entry for entry in anchors if entry[0] <= start < entry[1]), None)
+        if not anchor:
+            raise ValueError("Marker is outside a clip or gap")
+        chapter = marker.get("kind") == "chapter"
+        attrs = {"start": time(start - anchor[0], origin=3600),
+                 "duration": time(max(1, frames(marker.get("duration", 0)))),
+                 "value": marker.get("name", "Marker")}
+        if chapter:
+            attrs["posterOffset"] = "0s"
+        elif marker.get("kind") == "todo":
+            attrs["completed"] = "0"
+        ET.SubElement(anchor[2], "chapter-marker" if chapter else "marker", attrs)
+
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + ET.tostring(root, encoding="unicode")
 
 
 # ============================================================

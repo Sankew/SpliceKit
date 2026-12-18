@@ -71,6 +71,26 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(try xml.nodes(forXPath: "//sequence/@duration").first?.stringValue == "19200/2400s")
 }
 
+@Test func fractionalFrameBoundariesMeetAndDissolvesOverlapTheEdit() throws {
+    let items: Value = [["type": "gap", "duration": 0.15], ["type": "transition", "duration": 0.1],
+                        ["type": "title", "duration": 0.15], ["type": "marker", "time": 0.2, "kind": "todo"]]
+    let args = try arguments("generate_fcpxml", ["frame_rate": "29.97", "items": .string(try items.json())])
+    let xml = try XMLDocument(xmlString: TimelineXML.generate(args), options: [.nodeLoadExternalEntitiesNever])
+    #expect(try xml.nodes(forXPath: "//gap/@duration").first?.stringValue == "4004/30000s")
+    #expect(try xml.nodes(forXPath: "//transition/@offset").first?.stringValue == "3003/30000s")
+    #expect(try xml.nodes(forXPath: "//title/@offset").first?.stringValue == "4004/30000s")
+    #expect(try xml.nodes(forXPath: "//title/@duration").first?.stringValue == "5005/30000s")
+    #expect(try xml.nodes(forXPath: "//title/marker/@start").first?.stringValue == "108002002/30000s")
+    #expect(try xml.nodes(forXPath: "//sequence/@duration").first?.stringValue == "9009/30000s")
+}
+
+@Test func invalidItemsDoNotGenerateAReplacementTimeline() throws {
+    for items in [#"[{"type":"unknown"}]"#, #"[{"duration":-0.001}]"#, #"[{"type":"transition"}]"#] {
+        let args = try arguments("generate_fcpxml", ["items": .string(items)])
+        #expect(throws: ToolFailure.self) { try TimelineXML.generate(args) }
+    }
+}
+
 @Test func subtitlesKeepMultilineTextAndFractionalSeconds() {
     let markers = TimelineXML.subtitleMarkers("1\r\n00:00:01,125 --> 00:00:03,000\r\nWord\r\nwrap\r\n\r\ninvalid")
     #expect(markers == [["time": 1.125, "kind": "standard", "name": "Word wrap"]])

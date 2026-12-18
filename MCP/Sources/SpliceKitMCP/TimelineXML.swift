@@ -6,13 +6,18 @@ enum TimelineXML {
         let rates = ["23.976": (1001, 24000), "24": (100, 2400), "25": (100, 2500),
                      "29.97": (1001, 30000), "30": (100, 3000), "48": (100, 4800),
                      "50": (100, 5000), "59.94": (1001, 60000), "60": (100, 6000)]
-        let (numerator, scale) = rates[a["frame_rate"].text] ?? (100, 2400)
-        func time(_ seconds: Double) throws -> String {
-            let frames = (seconds * Double(scale) / Double(numerator)).rounded(.toNearestOrEven)
-            guard frames.isFinite, frames >= 0, frames < Double(Int64.max / Int64(numerator)) else {
+        guard let (numerator, scale) = rates[a["frame_rate"].text], a["width"].number > 0, a["height"].number > 0 else {
+            throw ToolFailure("Unsupported frame rate or dimensions.")
+        }
+        func frames(_ seconds: Double) throws -> Int {
+            let count = (seconds * Double(scale) / Double(numerator)).rounded(.toNearestOrEven)
+            guard count.isFinite, seconds >= 0, count < Double((Int.max - 3600 * scale) / numerator) else {
                 throw ToolFailure("Time is outside the supported FCPXML range.")
             }
-            return "\(Int64(frames) * Int64(numerator))/\(scale)s"
+            return Int(count)
+        }
+        func time(_ count: Int, origin: Int = 0) -> String {
+            "\(count * numerator + origin * scale)/\(scale)s"
         }
         func element(_ name: String, _ attributes: [String: String] = [:], parent: XMLElement? = nil) -> XMLElement {
             let node = XMLElement(name: name)
@@ -23,6 +28,16 @@ enum TimelineXML {
             return node
         }
         guard let items = try a["items"].decodedJSON().arrayValue else { throw ToolFailure("Expected an array of timeline items.") }
+        for item in items {
+            guard let fields = item.objectValue, ["gap", "title", "transition", "marker"].contains(fields["type"]?.text ?? "gap") else {
+                throw ToolFailure("Expected a gap, title, transition or marker.")
+            }
+            for key in ["time", "duration"] {
+                if let value = fields[key], value.intValue == nil && value.doubleValue == nil {
+                    throw ToolFailure("Expected a number for \(key).")
+                }
+            }
+        }
         let root = element("fcpxml", ["version": "1.14"])
         let resources = element("resources", parent: root)
         let rate = a["frame_rate"].text, width = a["width"].description, height = a["height"].description
@@ -41,19 +56,34 @@ enum TimelineXML {
         let project = element("project", ["name": a["project_name"].text], parent: event)
         let sequence = element("sequence", ["format": "r1", "tcStart": "0s", "tcFormat": "NDF"], parent: project)
         let spine = element("spine", parent: sequence)
-        var content = items.filter { ["gap", "title", "transition"].contains($0["type"].stringValue ?? "gap") }
+        var content = items.filter { $0["type"].text != "marker" }
         if content.isEmpty { content = [["type": "gap", "duration": 10]] }
-        var offset = 0.0
-        var anchors: [(offset: Double, end: Double, node: XMLElement)] = []
+        var seconds = 0.0
+        var offset = 0
+        var transitionEnd = 0
+        var anchors: [(offset: Int, end: Int, node: XMLElement)] = []
         for (index, item) in content.enumerated() {
             let duration = item.fields["duration"]?.number ?? 5
-            var attrs = ["offset": try time(offset), "duration": try time(duration), "start": "3600s"]
-            switch item["type"].text {
-            case "transition":
-                attrs.removeValue(forKey: "start")
-                attrs["name"] = "Cross Dissolve"
-                let transition = element("transition", attrs, parent: spine)
+            let length = try frames(duration)
+            guard length > 0 else { throw ToolFailure("Items must last at least one frame.") }
+            if item["type"].text == "transition" {
+                let start = offset - length / 2
+                guard let previous = anchors.last, index + 1 < content.count, content[index + 1]["type"].text != "transition",
+                      start >= max(previous.offset, transitionEnd) else {
+                    throw ToolFailure("A dissolve must fit between two clips or gaps.")
+                }
+                transitionEnd = start + length
+                let transition = element("transition", ["name": "Cross Dissolve", "offset": time(start),
+                                                        "duration": time(length)], parent: spine)
                 _ = element("filter-video", ["ref": "dissolve"], parent: transition)
+                continue
+            }
+            // Round cumulative boundaries once to keep the storyline contiguous.
+            seconds += duration
+            let end = try frames(seconds)
+            guard end > offset, end >= transitionEnd else { throw ToolFailure("Item is too short for the edit.") }
+            var attrs = ["offset": time(offset), "duration": time(end - offset), "start": "3600s"]
+            switch item["type"].text {
             case "title":
                 let title = item["text"].stringValue ?? "Title"
                 attrs["name"] = item["name"].stringValue ?? title
@@ -65,21 +95,21 @@ enum TimelineXML {
                 let style = element("text-style-def", ["id": styleID], parent: node)
                 _ = element("text-style", ["font": "Helvetica", "fontColor": "1 1 1 1",
                                            "fontSize": item["position"].text == "lower-third" ? "42" : "63"], parent: style)
-                anchors.append((offset, offset + duration, node))
+                anchors.append((offset, end, node))
             default:
                 attrs["name"] = item["name"].stringValue ?? "Gap"
-                anchors.append((offset, offset + duration, element("gap", attrs, parent: spine)))
+                anchors.append((offset, end, element("gap", attrs, parent: spine)))
             }
-            offset += duration
+            offset = end
         }
-        sequence.addAttribute(XMLNode.attribute(withName: "duration", stringValue: try time(offset)) as! XMLNode)
+        sequence.addAttribute(XMLNode.attribute(withName: "duration", stringValue: time(offset)) as! XMLNode)
         for marker in items where marker["type"].text == "marker" {
-            let start = marker["time"].number
+            let start = try frames(marker["time"].number)
             guard let anchor = anchors.first(where: { $0.offset <= start && start < $0.end }) else {
-                throw ToolFailure("The marker at \(start)s is outside a clip or gap.")
+                throw ToolFailure("The marker at \(marker["time"].number)s is outside a clip or gap.")
             }
-            let duration = marker["duration"].number > 0 ? marker["duration"].number : Double(numerator) / Double(scale)
-            var attrs = ["start": try time(3600 + start - anchor.offset), "duration": try time(duration),
+            let duration = max(1, try frames(marker["duration"].number))
+            var attrs = ["start": time(start - anchor.offset, origin: 3600), "duration": time(duration),
                          "value": marker["name"].stringValue ?? "Marker"]
             if marker["kind"].text == "todo" { attrs["completed"] = "0" }
             let chapter = marker["kind"].text == "chapter"
