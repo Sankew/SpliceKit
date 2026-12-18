@@ -53,6 +53,9 @@ namespace Loupedeck.FCPHapticsPlugin
         private const Int32 SpliceKitPort = 9876;
         private const Int32 ReconnectDelayMs = 3000;
 
+        // Serialize publication of a new worker with the previous worker's
+        // last delivery. Unload needs only _lifecycle, even during RaiseEvent.
+        private readonly Object _delivery = new Object();
         private readonly Object _lifecycle = new Object();
         private readonly Func<TcpClient, CancellationToken, Stream> _connect;
         private CancellationTokenSource _cts;
@@ -69,6 +72,7 @@ namespace Loupedeck.FCPHapticsPlugin
 
         public override void Load()
         {
+            lock (this._delivery)
             lock (this._lifecycle)
             {
                 if (this._cts is { IsCancellationRequested: false }) return;
@@ -287,7 +291,18 @@ namespace Loupedeck.FCPHapticsPlugin
                 if (token.IsCancellationRequested) return;
                 try
                 {
-                    this.PluginEvents.RaiseEvent(name);
+                    // Resolving the vendor property can race a reload. Check
+                    // the generation after resolution, before committing to
+                    // the callback. Keep _lifecycle free during RaiseEvent.
+                    var events = this.PluginEvents;
+                    lock (this._delivery)
+                    {
+                        lock (this._lifecycle)
+                        {
+                            if (token.IsCancellationRequested || this._cts?.Token != token) return;
+                        }
+                        events.RaiseEvent(name);
+                    }
                 }
                 catch (Exception ex)
                 {
