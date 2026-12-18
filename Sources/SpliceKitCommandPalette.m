@@ -3135,6 +3135,12 @@ static NSString *FCPStripStopWords(NSString *query) {
     } else if ([type isEqualToString:@"batch_export"]) {
         extern NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params);
         result = SpliceKit_handleBatchExport(@{@"scope": @"all"});
+        if (![result[@"status"] isEqual:@"cancelled"]) {
+            NSString *detail = result[@"error"] ?: result[@"lastError"] ?:
+                @"Check Background Tasks for acceptance and completion.";
+            [self showSimpleAlertWithTitle:@"Batch Export" message:[NSString stringWithFormat:
+                @"Submitted %@ of %@ clips. %@", result[@"exported"] ?: @0, result[@"total"] ?: @"?", detail]];
+        }
     } else if ([type isEqualToString:@"bridge_options"]) {
         [self showBridgeOptionsPanel];
         result = @{@"action": action, @"status": @"ok"};
@@ -3244,7 +3250,7 @@ static NSString *FCPStripStopWords(NSString *query) {
     }
 
     SpliceKit_log(@"Command palette executed: %@ (%@) -> %@", action, type,
-                  result[@"error"] ?: @"ok");
+                  result[@"error"] ?: result[@"lastError"] ?: result[@"status"] ?: @"ok");
     return result;
 }
 
