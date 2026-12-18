@@ -115,7 +115,7 @@ test-lua: $(LUA_LIB)
 # Include the handlers without the dylib's launch constructor or UI modules.
 test-bridge: | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
-		Tests/native_bridge.m -o "$(BUILD_DIR)/test-bridge"
+		Tests/native_bridge.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-bridge"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-bridge"
 
 test-runtime: | $(BUILD_DIR)

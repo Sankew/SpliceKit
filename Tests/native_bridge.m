@@ -184,6 +184,40 @@ static void checkMenuDispatch(void) {
     puts("PASS menu validation, dry run and actual dispatch result");
 }
 
+@interface FFSequenceExporter : NSObject
+@property (strong) id action;
+@property BOOL reject;
+@end
+@implementation FFSequenceExporter
+- (void)showSharePanelWithSources:(id)sources destination:(id)dest destinationURL:(id)url parentWindow:(id)window {}
+- (void)_shareToDestination:(id)dest isDefault:(BOOL)isDefault {
+    CHECK(!self.action && isDefault);
+    if (self.reject) [NSException raise:@"fixture" format:@"share failed"];
+}
+@end
+
+static void checkExportCleanup(void) {
+    FFSequenceExporter *helper = [FFSequenceExporter new];
+    helper.action = @"original";
+    SEL panel = @selector(showSharePanelWithSources:destination:destinationURL:parentWindow:);
+    IMP original = [helper methodForSelector:panel];
+    NSURL *folder = [NSURL fileURLWithPath:NSTemporaryDirectory()];
+    SpliceKit_CMTime start = {0, 1, 1, 0}, end = {1, 1, 1, 0};
+    for (NSNumber *reject in @[@NO, @YES]) {
+        helper.reject = reject.boolValue;
+        @try {
+            CHECK(!SpliceKit_queueBatchShare(helper, helper, folder, @"name", start, end));
+            CHECK(!helper.reject);
+        } @catch (NSException *ex) {
+            CHECK(helper.reject && [ex.name isEqual:@"fixture"]);
+        }
+        CHECK([helper.action isEqual:@"original"] && [helper methodForSelector:panel] == original);
+        CHECK(!sBatchExportActive && !sBatchExportFileName && !sBatchExportFolderURL);
+    }
+    CHECK(SpliceKit_handleBatchExport(@{@"scope":@"unrecognized"})[@"error"]);
+    puts("PASS failed and unqueued shares preserve the destination action and panel method");
+}
+
 static void checkFraming(void) {
     NSString *xml = [@"<fcpxml>" stringByPaddingToLength:100000 withString:@"é" startingAtIndex:0];
     NSMutableData *lines = [[NSJSONSerialization dataWithJSONObject:
@@ -351,6 +385,7 @@ int main(void) {
     @autoreleasepool {
         checkImports();
         checkMenuDispatch();
+        checkExportCleanup();
         checkFraming();
         checkTimedEdits();
         checkGain();

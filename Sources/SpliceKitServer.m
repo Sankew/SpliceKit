@@ -6004,77 +6004,9 @@ static NSURL *sBatchExportFolderURL = nil;
 static NSString *sBatchExportFileName = nil;
 static BOOL sBatchExportActive = NO;
 static IMP sOrigShowSharePanel = NULL;
-static NSInteger sBatchExportPendingCount = 0; // tracks async exports still running
+static BOOL sBatchExportQueued = NO;
 static SpliceKit_CMTime sBatchExportClipStart;
 static SpliceKit_CMTime sBatchExportClipEnd;
-
-// Swizzle NSWorkspace openURL: to suppress auto-open of exported files
-static IMP sOrigOpenURL = NULL;
-static BOOL SpliceKit_swizzled_openURL(id self, SEL _cmd, id url) {
-    if (sBatchExportPendingCount > 0 && url && [url isKindOfClass:[NSURL class]]) {
-        // Suppress opening files from the batch export folder
-        NSString *path = [(NSURL *)url path];
-        NSString *folderPath = [sBatchExportFolderURL path];
-        if (folderPath && [path hasPrefix:folderPath]) {
-            SpliceKit_log(@"[BatchExport] Suppressed auto-open: %@", path);
-            sBatchExportPendingCount--;
-            return YES; // pretend we opened it
-        }
-    }
-    // Call original
-    return sOrigOpenURL ? ((BOOL (*)(id, SEL, id))sOrigOpenURL)(self, _cmd, url) : NO;
-}
-
-// Also suppress activateFileViewerSelectingURLs: (Reveal in Finder)
-static IMP sOrigRevealURLs = NULL;
-static void SpliceKit_swizzled_revealURLs(id self, SEL _cmd, id urls) {
-    if (sBatchExportPendingCount > 0 && urls) {
-        SpliceKit_log(@"[BatchExport] Suppressed reveal in Finder");
-        return;
-    }
-    if (sOrigRevealURLs) ((void (*)(id, SEL, id))sOrigRevealURLs)(self, _cmd, urls);
-}
-
-// Suppress openURL:configuration:completionHandler: (modern API)
-static IMP sOrigOpenURLConfig = NULL;
-static void SpliceKit_swizzled_openURLConfig(id self, SEL _cmd, id url, id config, id handler) {
-    if (sBatchExportPendingCount > 0 && url && [url isKindOfClass:[NSURL class]]) {
-        NSString *path = [(NSURL *)url path];
-        NSString *folderPath = [sBatchExportFolderURL path];
-        if (folderPath && [path hasPrefix:folderPath]) {
-            SpliceKit_log(@"[BatchExport] Suppressed openURL:config: %@", path);
-            sBatchExportPendingCount--;
-            if (handler) ((void (^)(id, id))handler)(nil, nil);
-            return;
-        }
-    }
-    if (sOrigOpenURLConfig) ((void (*)(id, SEL, id, id, id))sOrigOpenURLConfig)(self, _cmd, url, config, handler);
-}
-
-// Suppress openURLs:withApplicationAtURL:configuration:completionHandler:
-static IMP sOrigOpenURLs = NULL;
-static void SpliceKit_swizzled_openURLs(id self, SEL _cmd, id urls, id appURL, id config, id handler) {
-    if (sBatchExportPendingCount > 0 && urls) {
-        SpliceKit_log(@"[BatchExport] Suppressed openURLs: batch");
-        sBatchExportPendingCount--;
-        if (handler) ((void (^)(id, id))handler)(nil, nil);
-        return;
-    }
-    if (sOrigOpenURLs) ((void (*)(id, SEL, id, id, id, id))sOrigOpenURLs)(self, _cmd, urls, appURL, config, handler);
-}
-
-// Suppress openFile: (deprecated but still used)
-static IMP sOrigOpenFile = NULL;
-static BOOL SpliceKit_swizzled_openFile(id self, SEL _cmd, id path) {
-    if (sBatchExportPendingCount > 0 && path) {
-        NSString *folderPath = [sBatchExportFolderURL path];
-        if (folderPath && [(NSString *)path hasPrefix:folderPath]) {
-            sBatchExportPendingCount--;
-            return YES;
-        }
-    }
-    return sOrigOpenFile ? ((BOOL (*)(id, SEL, id))sOrigOpenFile)(self, _cmd, path) : NO;
-}
 
 // Replacement for -[FFSequenceExporter showSharePanelWithSources:destination:destinationURL:parentWindow:]
 // Called after shareToDestination:parentWindow: has already converted sources to CK format
@@ -6207,6 +6139,7 @@ static void SpliceKit_swizzled_showSharePanel(id self, SEL _cmd, id sources, id 
         if ([self respondsToSelector:queueSel]) {
             SpliceKit_log(@"[BatchExport] Queuing batches on %@", NSStringFromClass([self class]));
             ((void (*)(id, SEL, id, BOOL))objc_msgSend)(self, queueSel, batches, NO);
+            sBatchExportQueued = YES;
             SpliceKit_log(@"[BatchExport] Queued successfully!");
         } else {
             SpliceKit_log(@"[BatchExport] Exporter doesn't respond to queueShareOperationsForBatches:");
@@ -6340,12 +6273,51 @@ static NSString *SpliceKit_queueClipExport(id timeline, SpliceKit_CMTime startTi
     return @"queued";
 }
 
+// Limit interception and the temporary "Save only" action to a single
+// synchronous share. Never intercept unrelated NSWorkspace opens or reveals.
+static BOOL SpliceKit_queueBatchShare(id helper, id destination, NSURL *folder, NSString *filename,
+                                      SpliceKit_CMTime start, SpliceKit_CMTime end) {
+    Class exporter = objc_getClass("FFSequenceExporter");
+    SEL panel = NSSelectorFromString(@"showSharePanelWithSources:destination:destinationURL:parentWindow:");
+    SEL getAction = NSSelectorFromString(@"action");
+    SEL setAction = NSSelectorFromString(@"setAction:");
+    SEL share = NSSelectorFromString(@"_shareToDestination:isDefault:");
+    if (sBatchExportActive || ![helper respondsToSelector:share]) return NO;
+    BOOL canRestore = [destination respondsToSelector:getAction] && [destination respondsToSelector:setAction];
+    id action = canRestore ? ((id (*)(id, SEL))objc_msgSend)(destination, getAction) : nil;
+    sOrigShowSharePanel = SpliceKit_swizzleMethod(exporter, panel, (IMP)SpliceKit_swizzled_showSharePanel);
+    if (!sOrigShowSharePanel) return NO;
+    sBatchExportActive = YES;
+    sBatchExportQueued = NO;
+    sBatchExportFileName = filename;
+    sBatchExportFolderURL = folder;
+    sBatchExportClipStart = start;
+    sBatchExportClipEnd = end;
+    @try {
+        if (action) ((void (*)(id, SEL, id))objc_msgSend)(destination, setAction, nil);
+        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(helper, share, nil, YES);
+        return sBatchExportQueued;
+    } @finally {
+        sBatchExportActive = NO;
+        sBatchExportFileName = nil;
+        sBatchExportFolderURL = nil;
+        if (SpliceKit_unswizzleMethod(exporter, panel)) sOrigShowSharePanel = NULL;
+        if (action) ((void (*)(id, SEL, id))objc_msgSend)(destination, setAction, action);
+    }
+}
+
 NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
     NSString *scope = params[@"scope"] ?: @"all";
     NSString *folderPath = params[@"folder"];
+    if (![@[@"selected", @"all"] containsObject:scope]) return @{@"error": @"Invalid batch export scope"};
+    if (folderPath && (![folderPath isKindOfClass:NSString.class] || !folderPath.length))
+        return @{@"error": @"Invalid batch export folder"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
+        static BOOL exporting = NO;
+        if (exporting) { result = @{@"error": @"Batch export already in progress"}; return; }
+        exporting = YES;
         @try {
             id timeline = SpliceKit_getActiveTimelineModule();
             if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
@@ -6373,8 +6345,12 @@ NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
                 folderURL = openPanel.URL;
             }
             if (!folderURL) { result = @{@"error": @"No folder selected"}; return; }
-            [[NSFileManager defaultManager] createDirectoryAtURL:folderURL
-                                     withIntermediateDirectories:YES attributes:nil error:nil];
+            NSError *folderError = nil;
+            if (![NSFileManager.defaultManager createDirectoryAtURL:folderURL
+                      withIntermediateDirectories:YES attributes:nil error:&folderError]) {
+                result = @{@"error": folderError.localizedDescription ?: @"Cannot create export folder"};
+                return;
+            }
 
             // Get selected set if needed
             NSSet *selectedSet = nil;
@@ -6409,47 +6385,16 @@ NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
                 return;
             }
 
-            // Save original and install swizzle
-            sOrigShowSharePanel = method_getImplementation(origMethod);
-            method_setImplementation(origMethod, (IMP)SpliceKit_swizzled_showSharePanel);
-            sBatchExportActive = YES;
-            sBatchExportFolderURL = folderURL;
-            sBatchExportPendingCount = clips.count;
-
-            // Swizzle NSWorkspace methods to suppress auto-open of exported files
-            Class wsClass = [NSWorkspace class];
-            Method m;
-            m = class_getInstanceMethod(wsClass, @selector(openURL:));
-            if (m && !sOrigOpenURL) { sOrigOpenURL = method_getImplementation(m); method_setImplementation(m, (IMP)SpliceKit_swizzled_openURL); }
-
-            m = class_getInstanceMethod(wsClass, @selector(activateFileViewerSelectingURLs:));
-            if (m && !sOrigRevealURLs) { sOrigRevealURLs = method_getImplementation(m); method_setImplementation(m, (IMP)SpliceKit_swizzled_revealURLs); }
-
-            m = class_getInstanceMethod(wsClass, NSSelectorFromString(@"openURL:configuration:completionHandler:"));
-            if (m && !sOrigOpenURLConfig) { sOrigOpenURLConfig = method_getImplementation(m); method_setImplementation(m, (IMP)SpliceKit_swizzled_openURLConfig); }
-
-            m = class_getInstanceMethod(wsClass, NSSelectorFromString(@"openURLs:withApplicationAtURL:configuration:completionHandler:"));
-            if (m && !sOrigOpenURLs) { sOrigOpenURLs = method_getImplementation(m); method_setImplementation(m, (IMP)SpliceKit_swizzled_openURLs); }
-
-            m = class_getInstanceMethod(wsClass, @selector(openFile:));
-            if (m && !sOrigOpenFile) { sOrigOpenFile = method_getImplementation(m); method_setImplementation(m, (IMP)SpliceKit_swizzled_openFile); }
-
-            // Set destination action to "Save only" (no auto-open)
-            SEL actionSel = NSSelectorFromString(@"action");
-            SEL setActionSel = NSSelectorFromString(@"setAction:");
-            id origAction = nil;
-            if ([dest respondsToSelector:actionSel]) {
-                origAction = ((id (*)(id, SEL))objc_msgSend)(dest, actionSel);
-            }
-            if ([dest respondsToSelector:setActionSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(dest, setActionSel, nil); // nil = save only
-            }
-
             // Get share helper
             id shareHelper = ((id (*)(id, SEL))objc_msgSend)(timeline, NSSelectorFromString(@"shareHelper"));
             SEL shareSel = NSSelectorFromString(@"_shareToDestination:isDefault:");
+            if (![shareHelper respondsToSelector:shareSel]) {
+                result = @{@"error": @"No share helper"};
+                return;
+            }
 
             NSMutableArray *exportResults = [NSMutableArray array];
+            NSMutableSet *reserved = [NSMutableSet set];
             NSInteger exported = 0;
 
             for (NSUInteger i = 0; i < clips.count; i++) {
@@ -6462,33 +6407,28 @@ NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
                 NSString *safeName = [[clipName stringByReplacingOccurrencesOfString:@"/" withString:@"-"]
                                       stringByReplacingOccurrencesOfString:@":" withString:@"-"];
                 // Use clip name directly; append index only if duplicate
-                NSString *baseName = safeName;
+                NSString *baseName = !safeName.length || [safeName isEqual:@"."] || [safeName isEqual:@".."]
+                    ? @"Untitled" : safeName;
                 NSString *candidate = baseName;
                 NSUInteger dupIdx = 2;
-                while ([[NSFileManager defaultManager] fileExistsAtPath:
+                while ([reserved containsObject:candidate.lowercaseString] ||
+                       [[NSFileManager defaultManager] fileExistsAtPath:
                         [[folderURL URLByAppendingPathComponent:
                           [candidate stringByAppendingPathExtension:@"mov"]] path]]) {
                     candidate = [NSString stringWithFormat:@"%@ %lu", baseName, (unsigned long)dupIdx++];
                 }
-                sBatchExportFileName = candidate;
+                [reserved addObject:candidate.lowercaseString];
 
                 NSString *status = @"unknown";
                 @try {
-                    // Store clip range for the swizzled showSharePanel
-                    sBatchExportClipStart = startCMTime;
-                    sBatchExportClipEnd = endCMTime;
-
-                    // Set in/out range using simulated I/O key presses
-                    SpliceKit_seekAndMark(timeline, startCMTime, @"setRangeStart:");
-                    SpliceKit_seekAndMark(timeline, endCMTime, @"setRangeEnd:");
-
-                    // Trigger the normal share flow - our swizzle intercepts the dialog
-                    if (shareHelper && [shareHelper respondsToSelector:shareSel]) {
-                        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(shareHelper, shareSel, nil, YES);
+                    if (!SpliceKit_seekAndMark(timeline, startCMTime, @"setRangeStart:") ||
+                        !SpliceKit_seekAndMark(timeline, endCMTime, @"setRangeEnd:")) {
+                        status = @"could not set range";
+                    } else if (SpliceKit_queueBatchShare(shareHelper, dest, folderURL, candidate, startCMTime, endCMTime)) {
                         status = @"queued";
                         exported++;
                     } else {
-                        status = @"no share helper";
+                        status = @"share was not queued";
                     }
                 } @catch (NSException *e) {
                     status = [NSString stringWithFormat:@"error: %@", e.reason];
@@ -6503,20 +6443,6 @@ NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
                     @"endTime": clipInfo[@"endTime"],
                     @"status": status,
                 }];
-            }
-
-            // Restore showSharePanel swizzle
-            if (origMethod && sOrigShowSharePanel) {
-                method_setImplementation(origMethod, sOrigShowSharePanel);
-            }
-            sBatchExportActive = NO;
-            sBatchExportFileName = nil;
-            sBatchExportFolderURL = nil;
-            sOrigShowSharePanel = NULL;
-
-            // Restore original destination action
-            if ([dest respondsToSelector:setActionSel] && origAction) {
-                ((void (*)(id, SEL, id))objc_msgSend)(dest, setActionSel, origAction);
             }
 
             // Clear range
@@ -6535,6 +6461,8 @@ NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
             };
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+        } @finally {
+            exporting = NO;
         }
     });
     return result ?: @{@"error": @"Failed to batch export"};
