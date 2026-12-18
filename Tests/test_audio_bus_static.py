@@ -39,9 +39,13 @@ class AudioBusStaticTests(unittest.TestCase):
     def setUpClass(cls):
         cls.server = source(SERVER)
         cls.panel = source(MIXER_PANEL)
+        cls.get_state = function_body(cls.server, "SpliceKit_mixerGetState")
 
     def test_mixer_get_state_only_reconciles_managed_bus_effects_on_target_change(self):
-        body = function_body(self.server, "SpliceKit_handleMixerGetState")
+        local = function_body(self.server, "SpliceKit_handleMixerGetState")
+        self.assertIn("SpliceKit_mixerGetState(SpliceKit_localMixerSession(), params)", local)
+        self.assertIn("SpliceKit_mixerGetState(session, params)", self.server)
+        body = self.get_state
         self.assertNotIn("SpliceKit_mixerAdoptExistingBusEffectsForRole(", body)
         self.assertNotIn("SpliceKit_mixerSyncManagedBusEntryState(", body)
         self.assertNotIn("SpliceKit_mixerSetEffectEnabledInStack(", body)
@@ -62,12 +66,12 @@ class AudioBusStaticTests(unittest.TestCase):
     def test_managed_bus_entries_are_scoped_to_current_timeline(self):
         body = function_body(self.server, "SpliceKit_mixerNewManagedBusEntry")
         self.assertIn('@"scopeKey": scopeKey ?: @""', body)
-        get_state = function_body(self.server, "SpliceKit_handleMixerGetState")
+        get_state = self.get_state
         self.assertIn("SpliceKit_mixerManagedBusScopeKey(sequence, primaryObj)", get_state)
         self.assertIn("SpliceKit_mixerManagedBusEffectSummariesForRole(role, scopeKey)", get_state)
 
     def test_mixer_get_state_supports_twelve_role_stress_fixture(self):
-        get_state = function_body(self.server, "SpliceKit_handleMixerGetState")
+        get_state = self.get_state
         self.assertNotIn("faderIdx >= 10", get_state)
         self.assertIn("params[@\"maxFaders\"]", get_state)
         self.assertIn(": 12", get_state)
@@ -78,7 +82,7 @@ class AudioBusStaticTests(unittest.TestCase):
         self.assertNotIn("for (NSInteger i = 0; i < 10", self.panel)
 
     def test_managed_bus_roles_stay_visible_without_current_role_targets(self):
-        get_state = function_body(self.server, "SpliceKit_handleMixerGetState")
+        get_state = self.get_state
         self.assertIn("SpliceKit_mixerAddManagedBusRolesToRoleOrder(roleOrder, scopeKey)", get_state)
         managed_index = get_state.index("if (managedBusEffects.count > 0)")
         raw_index = get_state.index("} else if (busTargets.count > 0)")
