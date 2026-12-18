@@ -38,7 +38,11 @@ class SwiftPatcherTests(unittest.TestCase):
 import Foundation
 
 let args = CommandLine.arguments
-if args[1] == "mcp" {
+if args[1] == "command" {
+    let result = runCommand(args[2], Array(args.dropFirst(3)))
+    print(result.output.utf8.count)
+    exit(result.status)
+} else if args[1] == "mcp" {
     do {
         try writeMCPConfiguration(in: URL(fileURLWithPath: args[2]), server: URL(fileURLWithPath: args[3]))
     } catch {
@@ -66,7 +70,17 @@ if args[1] == "mcp" {
         ], check=True)
 
     def verify(self, *args, payload=b""):
-        return subprocess.run([self.binary, *args], input=payload, capture_output=True)
+        return subprocess.run([self.binary, *args], input=payload, capture_output=True, timeout=15)
+
+    def test_child_output_larger_than_a_pipe_does_not_deadlock(self):
+        result = self.verify("command", "/usr/bin/head", "-c", "1048576", "/dev/zero")
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), b"1048576")
+
+    def test_launch_error_is_a_failure(self):
+        result = self.verify("command", "/no/such/command")
+        self.assertEqual(result.returncode, 127)
+        self.assertGreater(int(result.stdout), 0)
 
     def test_entitlements_must_be_boolean_true(self):
         expected = {PHOTOS: True, VALIDATION: True, "com.apple.security.app-sandbox": False}
