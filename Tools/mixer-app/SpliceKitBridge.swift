@@ -1,142 +1,243 @@
+import Combine
+import CoreFoundation
 import Foundation
 import Network
 
-/// JSON-RPC client for communicating with SpliceKit's bridge inside FCP.
-/// Connects via TCP to localhost:9876 using newline-delimited JSON.
+// Keep transport callbacks and the mixer UI on the same actor. A test
+// connection can deliver a delayed event without opening a listener.
 @MainActor
-class SpliceKitBridge: ObservableObject {
-    @Published var isConnected = false
+protocol MixerConnection: AnyObject {
+    func start(_ update: @escaping @MainActor @Sendable (NWConnection.State) -> Void)
+    func receive(_ completion: @escaping @MainActor @Sendable (Data?, Bool) -> Void)
+    func send(_ data: Data, completion: @escaping @MainActor @Sendable (NWError?) -> Void)
+    func cancel()
+}
 
-    private var connection: NWConnection?
+@MainActor
+private final class MixerTCPConnection: MixerConnection {
+    private let socket = NWConnection(host: "127.0.0.1", port: 9876, using: .tcp)
+
+    func start(_ update: @escaping @MainActor @Sendable (NWConnection.State) -> Void) {
+        socket.stateUpdateHandler = { state in
+            DispatchQueue.main.async { update(state) }
+        }
+        socket.start(queue: DispatchQueue(label: "com.splicekit.mixer.connection"))
+    }
+
+    func receive(_ completion: @escaping @MainActor @Sendable (Data?, Bool) -> Void) {
+        socket.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, complete, error in
+            DispatchQueue.main.async { completion(data, complete || error != nil) }
+        }
+    }
+
+    func send(_ data: Data, completion: @escaping @MainActor @Sendable (NWError?) -> Void) {
+        socket.send(content: data, completion: .contentProcessed { error in
+            DispatchQueue.main.async { completion(error) }
+        })
+    }
+
+    func cancel() { socket.cancel() }
+}
+
+/// Newline-delimited JSON-RPC client for the standalone mixer.
+@MainActor
+final class SpliceKitBridge: ObservableObject {
+    @Published private(set) var isConnected = false
+
+    typealias Timeout = @MainActor () -> Void
+    typealias Schedule = @MainActor (Int, @escaping Timeout) -> Timeout
+
+    private struct PendingCall {
+        let continuation: CheckedContinuation<[String: Any], Error>
+        let cancelTimeout: Timeout
+    }
+
+    private let makeConnection: @MainActor () -> any MixerConnection
+    private let schedule: Schedule
+    private var connection: (any MixerConnection)?
+    private var session: UUID?
+    private var cancelConnectTimeout: Timeout?
     private var requestID = 0
-    private var pending: [Int: CheckedContinuation<[String: Any], Error>] = [:]
+    private var pending: [Int: PendingCall] = [:]
     private var receiveBuffer = Data()
 
-    private let host = NWEndpoint.Host("127.0.0.1")
-    private let port = NWEndpoint.Port(rawValue: 9876)!
+    convenience init() {
+        self.init(makeConnection: { MixerTCPConnection() }, schedule: { seconds, callback in
+            let timer = Task { @MainActor in
+                do {
+                    try await Task.sleep(for: .seconds(seconds))
+                } catch {
+                    return
+                }
+                callback()
+            }
+            return { timer.cancel() }
+        })
+    }
+
+    init(makeConnection: @escaping @MainActor () -> any MixerConnection, schedule: @escaping Schedule) {
+        self.makeConnection = makeConnection
+        self.schedule = schedule
+    }
 
     func connect() {
-        let conn = NWConnection(host: host, port: port, using: .tcp)
-        conn.stateUpdateHandler = { [weak self] state in
-            Task { @MainActor in
-                guard let self else { return }
-                switch state {
-                case .ready:
-                    self.isConnected = true
-                    self.startReceiving()
-                case .failed, .cancelled:
-                    self.isConnected = false
-                    self.failAllPending(BridgeError.disconnected)
-                default:
-                    break
-                }
+        // The model polls every 100 ms, including while a connection opens.
+        guard connection == nil else { return }
+        let transport = makeConnection()
+        let token = UUID()
+        connection = transport
+        session = token
+        cancelConnectTimeout = schedule(5) { [weak self] in
+            guard let self, self.session == token, !self.isConnected else { return }
+            self.disconnect()
+        }
+        transport.start { [weak self] state in
+            guard let self, self.session == token else { return }
+            switch state {
+            case .ready:
+                guard !self.isConnected else { return }
+                self.cancelConnectTimeout?()
+                self.cancelConnectTimeout = nil
+                self.isConnected = true
+                self.receiveNext(token)
+            case .failed, .cancelled:
+                self.disconnect()
+            case .waiting:
+                // A new connection may still become ready before its deadline.
+                if self.isConnected { self.disconnect() }
+            default:
+                break
             }
         }
-        self.connection = conn
-        conn.start(queue: .global(qos: .userInitiated))
     }
 
     func disconnect() {
-        connection?.cancel()
+        // Invalidate the old callbacks before cancel() can trigger any of them.
+        let old = connection
+        session = nil
         connection = nil
+        cancelConnectTimeout?()
+        cancelConnectTimeout = nil
+        receiveBuffer.removeAll()
+        for id in Array(pending.keys) {
+            finish(id, .failure(BridgeError.disconnected))
+        }
         isConnected = false
-        failAllPending(BridgeError.disconnected)
+        old?.cancel()
     }
 
-    /// Call a JSON-RPC method on the SpliceKit bridge.
     func call(_ method: String, params: [String: Any] = [:]) async throws -> [String: Any] {
-        guard let connection, isConnected else {
-            throw BridgeError.notConnected
-        }
-
+        try Task.checkCancellation()
+        guard let connection, let session, isConnected else { throw BridgeError.notConnected }
         requestID += 1
         let id = requestID
+        var request: [String: Any] = ["method": method, "id": id]
+        if !params.isEmpty { request["params"] = params }
+        var line = try JSONSerialization.data(withJSONObject: request)
+        line.append(0x0A)
 
-        var request: [String: Any] = [
-            "method": method,
-            "id": id
-        ]
-        if !params.isEmpty {
-            request["params"] = params
-        }
-
-        let data = try JSONSerialization.data(withJSONObject: request)
-        var line = data
-        line.append(0x0A) // newline delimiter
-
-        return try await withCheckedThrowingContinuation { continuation in
-            pending[id] = continuation
-            connection.send(content: line, completion: .contentProcessed { [weak self] error in
-                if let error {
-                    Task { @MainActor in
-                        self?.pending.removeValue(forKey: id)?.resume(throwing: error)
-                    }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
-            })
+                guard self.session == session else {
+                    continuation.resume(throwing: BridgeError.disconnected)
+                    return
+                }
+                // The native editor dispatch can take 20 s. A later timeout
+                // leaves the edit outcome unknown, so never replay it.
+                let cancel = schedule(25) { [weak self] in
+                    guard let self, self.session == session, self.pending[id] != nil else { return }
+                    self.finish(id, .failure(BridgeError.timedOut))
+                    self.disconnect()
+                }
+                pending[id] = PendingCall(continuation: continuation, cancelTimeout: cancel)
+                connection.send(line) { [weak self] error in
+                    guard let error, let self, self.session == session, self.pending[id] != nil else { return }
+                    self.finish(id, .failure(error))
+                    self.disconnect()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.finish(id, .failure(CancellationError())) }
         }
     }
 
-    // MARK: - Private
+    // Remove first. Late sends, replies, disconnects and deadlines cannot
+    // resume the same continuation twice. IDs are never reused on reconnect.
+    private func finish(_ id: Int, _ result: Result<[String: Any], Error>) {
+        guard let call = pending.removeValue(forKey: id) else { return }
+        call.cancelTimeout()
+        call.continuation.resume(with: result)
+    }
 
-    private func startReceiving() {
-        guard let connection else { return }
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] content, _, isComplete, error in
-            Task { @MainActor in
-                guard let self else { return }
-                if let content {
-                    self.receiveBuffer.append(content)
-                    self.processBuffer()
-                }
-                if isComplete || error != nil {
-                    self.isConnected = false
-                    self.failAllPending(BridgeError.disconnected)
-                    return
-                }
-                self.startReceiving()
+    private func receiveNext(_ token: UUID) {
+        guard session == token else { return }
+        connection?.receive { [weak self] data, ended in
+            guard let self, self.session == token else { return }
+            if let data {
+                self.receiveBuffer.append(data)
+                self.processBuffer()
+            }
+            if ended {
+                self.disconnect()
+            } else {
+                self.receiveNext(token)
             }
         }
     }
 
     private func processBuffer() {
-        while let newlineIndex = receiveBuffer.firstIndex(of: 0x0A) {
-            let lineData = receiveBuffer[receiveBuffer.startIndex..<newlineIndex]
-            receiveBuffer = Data(receiveBuffer[receiveBuffer.index(after: newlineIndex)...])
-
-            guard let json = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any] else {
-                continue
+        while let newline = receiveBuffer.firstIndex(of: 0x0A) {
+            let line = receiveBuffer[..<newline]
+            receiveBuffer.removeSubrange(...newline)
+            guard let json = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let number = json["id"] as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let id = number as? Int, pending[id] != nil else {
+                continue // notifications, malformed frames and stale replies
             }
-
-            // Match response to pending request by ID
-            if let id = json["id"] as? Int, let continuation = pending.removeValue(forKey: id) {
-                if let error = json["error"] as? [String: Any] {
-                    continuation.resume(returning: error)
-                } else if let result = json["result"] as? [String: Any] {
-                    continuation.resume(returning: result)
+            if let error = Self.replyError(json) {
+                finish(id, .failure(error))
+            } else if let result = json["result"] as? [String: Any] {
+                if let error = Self.replyError(result) {
+                    finish(id, .failure(error))
                 } else {
-                    // Some responses put result at top level
-                    continuation.resume(returning: json)
+                    finish(id, .success(result))
                 }
+            } else if json["result"] == nil && (json["faders"] != nil || json["ok"] != nil) {
+                // Older bridges return mixer data at the top level.
+                finish(id, .success(json))
+            } else {
+                finish(id, .failure(BridgeError.invalidResponse))
             }
-            // Ignore unsolicited events/notifications for now
         }
     }
 
-    private func failAllPending(_ error: Error) {
-        let continuations = pending
-        pending.removeAll()
-        for (_, continuation) in continuations {
-            continuation.resume(throwing: error)
+    private static func replyError(_ reply: [String: Any]) -> BridgeError? {
+        guard let value = reply["error"], !(value is NSNull) else {
+            return reply["ok"] as? Bool == false ? .rpc(nil, "Mixer request failed") : nil
         }
+        if let message = value as? String { return .rpc(nil, message) }
+        guard let error = value as? [String: Any] else { return .invalidResponse }
+        return .rpc(error["code"] as? Int, error["message"] as? String ?? "Mixer request failed")
     }
 
     enum BridgeError: LocalizedError {
         case notConnected
         case disconnected
+        case timedOut
+        case invalidResponse
+        case rpc(Int?, String)
 
         var errorDescription: String? {
             switch self {
             case .notConnected: return "Not connected to SpliceKit bridge"
             case .disconnected: return "Disconnected from SpliceKit bridge"
+            case .timedOut: return "Mixer request timed out. The edit may still complete."
+            case .invalidResponse: return "Invalid response from SpliceKit bridge"
+            case .rpc(_, let message): return message
             }
         }
     }

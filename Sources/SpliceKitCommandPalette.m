@@ -16,6 +16,7 @@
 #import "SpliceKit.h"
 #import "SpliceKitURLImport.h"
 #import "SpliceKitSilenceDetector.h"
+#import "SpliceKitTaskOutput.h"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
@@ -4915,47 +4916,22 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     NSString *swiftScript = [self buildSwiftScript:query timelineContext:timelineCtx];
     SpliceKit_log(@"[AppleAI] Script built: %.3fs (%lu bytes)", -[phaseStart timeIntervalSinceNow], (unsigned long)swiftScript.length);
 
-    // Write script to temp file
-    NSString *scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_ai.swift"];
-    NSError *writeError = nil;
-    [swiftScript writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
-    if (writeError) {
-        SpliceKit_log(@"[AppleAI] Failed to write script: %@", writeError.localizedDescription);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(nil, [NSString stringWithFormat:@"Failed to write script: %@", writeError.localizedDescription]);
-        });
-        return;
-    }
-
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *swiftStart = [NSDate date];
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/swift"];
-        task.arguments = @[scriptPath];
-
-        NSPipe *outputPipe = [NSPipe pipe];
-        NSPipe *errorPipe = [NSPipe pipe];
-        task.standardOutput = outputPipe;
-        task.standardError = errorPipe;
-
-        NSError *launchError = nil;
-        [task launchAndReturnError:&launchError];
-        if (launchError) {
-            SpliceKit_log(@"[AppleAI] Failed to launch swift: %@", launchError.localizedDescription);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, [NSString stringWithFormat:@"Failed to launch AI: %@", launchError.localizedDescription]);
-            });
+        NSError *runError = nil;
+        NSData *errorData = nil;
+        NSData *outputData = SpliceKit_runPaletteScript(task, swiftScript, &errorData, &runError);
+        if (!outputData) {
+            NSString *message = runError.localizedDescription ?: @"Apple Intelligence could not run the script.";
+            SpliceKit_log(@"[AppleAI] %@", message);
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, message); });
             return;
         }
-
-        SpliceKit_log(@"[AppleAI] Swift process launched, waiting for response...");
-        [task waitUntilExit];
         NSTimeInterval swiftElapsed = -[swiftStart timeIntervalSinceNow];
-
-        NSData *outputData = [outputPipe.fileHandleForReading readDataToEndOfFile];
-        NSData *errorData = [errorPipe.fileHandleForReading readDataToEndOfFile];
-        NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding];
-        NSString *errorOutput = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding];
+        NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding] ?: @"";
+        NSString *errorOutput = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding] ?: @"";
 
         SpliceKit_log(@"[AppleAI] Swift process exited: status=%d, elapsed=%.1fs, output=%lu bytes, stderr=%lu bytes",
                       task.terminationStatus, swiftElapsed,
@@ -4985,7 +4961,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         // Extract JSON from output (may have extra text around it)
         NSRange jsonStart = [output rangeOfString:@"["];
         NSRange jsonEnd = [output rangeOfString:@"]" options:NSBackwardsSearch];
-        if (jsonStart.location != NSNotFound && jsonEnd.location != NSNotFound) {
+        if (jsonStart.location != NSNotFound && jsonEnd.location != NSNotFound && jsonEnd.location > jsonStart.location) {
             NSRange jsonRange = NSMakeRange(jsonStart.location,
                                             jsonEnd.location - jsonStart.location + 1);
             output = [output substringWithRange:jsonRange];
@@ -7178,49 +7154,23 @@ static NSString * const kGemmaSystemPrompt =
     NSString *swiftScript = [self buildAgenticSwiftScript:query timelineContext:timelineCtx];
     SpliceKit_log(@"[AppleAI+] Script built: %.3fs (%lu bytes)", -[phaseStart timeIntervalSinceNow], (unsigned long)swiftScript.length);
 
-    // Write to temp file
-    NSString *scriptPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_ai_agentic.swift"];
-    NSError *writeError = nil;
-    [swiftScript writeToFile:scriptPath atomically:YES encoding:NSUTF8StringEncoding error:&writeError];
-    if (writeError) {
-        SpliceKit_log(@"[AppleAI+] Failed to write script: %@", writeError.localizedDescription);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(nil, [NSString stringWithFormat:@"Failed to write script: %@", writeError.localizedDescription]);
-        });
-        return;
-    }
-
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self updateGemmaStatus:@"Launching Apple Intelligence+..."];
+        [self updateGemmaStatus:@"Apple Intelligence+ thinking..."];
         NSDate *swiftStart = [NSDate date];
         NSTask *task = [[NSTask alloc] init];
         task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/swift"];
-        task.arguments = @[scriptPath];
-
-        NSPipe *outputPipe = [NSPipe pipe];
-        NSPipe *errorPipe = [NSPipe pipe];
-        task.standardOutput = outputPipe;
-        task.standardError = errorPipe;
-
-        NSError *launchError = nil;
-        [task launchAndReturnError:&launchError];
-        if (launchError) {
-            SpliceKit_log(@"[AppleAI+] Failed to launch: %@", launchError.localizedDescription);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, [NSString stringWithFormat:@"Failed to launch: %@", launchError.localizedDescription]);
-            });
+        NSError *runError = nil;
+        NSData *errorData = nil;
+        NSData *outputData = SpliceKit_runPaletteScript(task, swiftScript, &errorData, &runError);
+        if (!outputData) {
+            NSString *message = runError.localizedDescription ?: @"Apple Intelligence+ could not run the script.";
+            SpliceKit_log(@"[AppleAI+] %@", message);
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, message); });
             return;
         }
-
-        SpliceKit_log(@"[AppleAI+] Swift process launched (pid=%d)", task.processIdentifier);
-        [self updateGemmaStatus:@"Apple Intelligence+ thinking..."];
-        [task waitUntilExit];
         NSTimeInterval swiftElapsed = -[swiftStart timeIntervalSinceNow];
-
-        NSData *outputData = [outputPipe.fileHandleForReading readDataToEndOfFile];
-        NSData *errorData = [errorPipe.fileHandleForReading readDataToEndOfFile];
         NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding];
-        NSString *errorOutput = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding];
+        NSString *errorOutput = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding] ?: @"";
 
         NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
         SpliceKit_log(@"[AppleAI+] Swift exited: status=%d, elapsed=%.1fs, output=%lu bytes, stderr=%lu bytes",
@@ -7232,11 +7182,16 @@ static NSString * const kGemmaSystemPrompt =
             SpliceKit_log(@"[AppleAI+] ═══ Done: %.1fs total | FAILED ═══", totalElapsed);
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSString *errMsg = errorOutput.length > 200 ? [errorOutput substringToIndex:200] : errorOutput;
-                completion(nil, [NSString stringWithFormat:@"Apple Intelligence+ failed: %@", errMsg]);
+                completion(nil, errMsg.length ? [NSString stringWithFormat:@"Apple Intelligence+ failed: %@", errMsg]
+                                              : @"Apple Intelligence+ exited unsuccessfully.");
             });
             return;
         }
 
+        if (!output) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, @"Apple Intelligence+ returned invalid text."); });
+            return;
+        }
         NSString *result = [output stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         // Treat "null" output as success with no text (model completed tools but didn't summarize)
         if (result.length == 0 || [result isEqualToString:@"null"] || [result isEqualToString:@"(null)"]) {

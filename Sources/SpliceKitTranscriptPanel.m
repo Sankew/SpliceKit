@@ -19,6 +19,7 @@
 
 #import "SpliceKitTranscriptPanel.h"
 #import "SpliceKitTranscriptDiagnostics.h"
+#import "SpliceKitTaskOutput.h"
 #import "SpliceKit.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
@@ -2726,20 +2727,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     task.arguments = @[@"build", @"-c", @"release"];
     task.currentDirectoryPath = projectDir;
 
-    NSPipe *outputPipe = [NSPipe pipe];
-    task.standardOutput = outputPipe;
-    task.standardError = outputPipe;
-
-    @try {
-        [task launch];
-        [task waitUntilExit];
-    } @catch (NSException *e) {
-        SpliceKit_log(@"[Transcript] Failed to launch swift build: %@", e.reason);
+    NSError *runError = nil;
+    NSData *outputData = SpliceKit_captureTask(task, nil, &runError);
+    if (!outputData) {
+        SpliceKit_log(@"[Transcript] Failed to run swift build: %@", runError.localizedDescription);
         return NO;
     }
-
-    NSData *outputData = [outputPipe.fileHandleForReading readDataToEndOfFile];
-    NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding];
+    NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding] ?: @"";
 
     if (task.terminationStatus != 0) {
         SpliceKit_log(@"[Transcript] Parakeet build failed (exit code %d)", task.terminationStatus);
@@ -2791,9 +2785,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             NSTask *xcTask = [[NSTask alloc] init];
             xcTask.launchPath = @"/usr/bin/xcode-select";
             xcTask.arguments = @[@"-p"];
-            NSPipe *xcPipe = [NSPipe pipe];
-            xcTask.standardOutput = xcPipe;
-            xcTask.standardError = xcPipe;
+            xcTask.standardOutput = [NSFileHandle fileHandleWithNullDevice];
+            xcTask.standardError = [NSFileHandle fileHandleWithNullDevice];
             @try {
                 [xcTask launch];
                 [xcTask waitUntilExit];
