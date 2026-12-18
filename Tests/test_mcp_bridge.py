@@ -96,6 +96,22 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(self.server.lua_execute_file(str(path)), "ok")
             call.assert_called_once_with("lua.executeFile", path=str(path))
 
+    def test_mixer_rollback_diagnostics_survive_the_rpc_boundary(self):
+        self.bridge.sock = self.sock
+        data = {"status": "partial", "partial": True, "affectedIndices": [1],
+                "results": [{"ok": True}, {"ok": False, "error": "restore failed"}]}
+        error = {"code": -32000, "message": "Rollback failed", "data": data}
+        replies = [{"id": i, "error": error} for i in (1, 2)]
+        replies.append({"id": 3, "error": {"code": -32000, "message": "Handle not found"}})
+        self.sock.recv.return_value = b"".join(json.dumps(r).encode() + b"\n" for r in replies)
+        for result in (self.server.mixer_set_volume("h", -6),
+                       self.server.mixer_set_all_volumes([{"handle": "h", "volumeDB": -6}])):
+            self.assertIsInstance(result, self.server.FailedResult)
+            self.assertEqual(json.loads(result)["data"], data)
+            self.assertIn("Rollback failed", result)
+        self.assertEqual(self.server.mixer_set_volume("h", -6), "Error: Handle not found")
+        self.assertEqual(self.sock.sendall.call_count, 3)
+
     def test_raw_params_must_be_an_object(self):
         self.bridge.sock = self.sock
         self.assertIn("object", self.server.raw_call("test", "[]"))

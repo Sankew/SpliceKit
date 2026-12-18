@@ -166,6 +166,35 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     }
 }
 
+@Test func mixerRollbackErrorsPreserveAffectedIndicesAndNeverReplay() async throws {
+    let data: Value = ["status": "partial", "partial": true, "affectedIndices": [1],
+                       "results": [["ok": true], ["ok": false, "error": "restore failed"]]]
+    let failure: Value = ["code": -32000, "message": "Rollback failed", "data": data]
+    let replies: [Value] = [["id": 1, "error": failure], ["id": 2, "error": failure],
+                            ["id": 3, "error": ["code": -32000, "message": "Handle not found"]]]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let single = try arguments("mixer_set_volume", ["handle": "h", "volume_db": -6])
+        let batch = try arguments("mixer_set_all_volumes", ["volumes": [["handle": "h", "volumeDB": -6]]])
+        for (name, args) in [("mixer_set_volume", single), ("mixer_set_all_volumes", batch)] {
+            do {
+                _ = try await flow.call(name, args)
+                Issue.record("Unexpected success")
+            } catch let error as ToolFailure {
+                let parts = error.message.split(separator: "\n", maxSplits: 1)
+                #expect(parts.first == "Rollback failed")
+                let details = try #require(parts.last)
+                #expect(try Value.string(String(details)).decodedJSON() == data)
+            }
+        }
+        do {
+            _ = try await flow.call("mixer_set_volume", single)
+            Issue.record("Unexpected success")
+        } catch let error as ToolFailure { #expect(error.message == "Handle not found") }
+    }
+    #expect(requests.map { $0["method"].text } == ["mixer.setVolume", "mixer.setAllVolumes", "mixer.setVolume"])
+}
+
 @Test func submittedSharesRequireASeparateAcknowledgement() async throws {
     for flag: Value in [.null, false] {
         let result: Value = ["status": "queued", "exported": 1, "total": 1, "queueConfirmed": flag,

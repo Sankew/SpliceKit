@@ -98,7 +98,11 @@ actor Bridge {
                     let message = try JSONDecoder().decode(Value.self, from: line)
                     guard message.objectValue?["id"]?.intValue == sequence else { continue }
                     if let error = message.objectValue?["error"] {
-                        throw RPCFailure(message: error.objectValue?["message"]?.stringValue ?? error.description)
+                        let message = error.objectValue?["message"]?.stringValue ?? error.description
+                        if !error["data"].isNull {
+                            throw RPCFailure(message: "\(message)\n\(try error["data"].json())")
+                        }
+                        throw RPCFailure(message: message)
                     }
                     guard let result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
                     if request.method == "timeline.batchExport", let submitted = result["exported"].intValue, submitted > 0,

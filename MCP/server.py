@@ -781,7 +781,13 @@ class BridgeConnection:
                 if resp.get("id") != expected_id:
                     continue
                 if "error" in resp:
-                    return {"error": resp["error"]}
+                    error = resp["error"]
+                    if method.startswith("mixer.") and isinstance(error, dict):
+                        message = error.get("message") or "Mixer operation failed"
+                        if error.get("data") is not None:
+                            return {"error": message, "data": error["data"]}
+                        return {"error": message}
+                    return {"error": error}
                 if "result" not in resp:
                     return {"error": "Missing bridge result"}
                 result = resp["result"]
@@ -3602,6 +3608,12 @@ def assign_role(type: str, role: str) -> str:
 # Real-time audio mixer with per-clip volume faders.
 # Returns clips overlapping the playhead with volume levels.
 
+def _mixer_failure(result):
+    if isinstance(result, dict) and set(result) == {"error"} and isinstance(result["error"], str):
+        return f"Error: {result['error']}"
+    return FailedResult(_fmt(result))
+
+
 @mcp.tool(annotations=_tool_annotations("mixer_get_state"))
 def mixer_get_state() -> str:
     """Get current mixer state: all clips overlapping the playhead with their volumes.
@@ -3611,8 +3623,8 @@ def mixer_get_state() -> str:
     volumeDB, volumeLinear, lane, role, and clip name.
     """
     r = bridge.call("mixer.getState")
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
+    if _err(r) or not isinstance(r.get("faders"), list):
+        return _mixer_failure(r)
     faders = r.get("faders", [])
     if not faders:
         return f"No clips at playhead (time: {r.get('playheadSeconds', 0):.3f}s)"
@@ -3668,7 +3680,7 @@ def mixer_set_volume(handle: str, volume_db: float = None,
         return "Error: provide either volume_db or volume_linear"
     r = bridge.call("mixer.setVolume", **params)
     if _err(r) or r.get("ok") is not True or not _finite(r.get("volumeLinear")):
-        return FailedResult(_fmt(r))
+        return _mixer_failure(r)
     db = r.get("volumeDB", 0)
     db_str = f"-inf" if db == float("-inf") else f"{db:.1f}"
     return f"Volume set: {db_str} dB (linear: {r.get('volumeLinear', 0):.3f})"
@@ -3695,7 +3707,7 @@ def mixer_set_solo(index: int = -1, role: str = "", mode: str = "toggle",
 
     r = bridge.call("mixer.setSolo", **params)
     if _err(r):
-        return f"Error: {r.get('error', r)}"
+        return _mixer_failure(r)
     if mode == "clear":
         return "Mixer solo cleared"
     state = "soloed" if r.get("soloed") else "not soloed"
@@ -3727,7 +3739,7 @@ def mixer_set_mute(index: int = -1, role: str = "", mode: str = "toggle",
 
     r = bridge.call("mixer.setMute", **params)
     if _err(r):
-        return f"Error: {r.get('error', r)}"
+        return _mixer_failure(r)
     if mode == "clear":
         return "Mixer role mutes cleared"
     state = "muted" if r.get("muted") else "unmuted"
@@ -3765,7 +3777,7 @@ def mixer_apply_bus_effect(effect_id: str = "", name: str = "",
 
     r = bridge.call("mixer.applyBusEffect", **params)
     if _err(r):
-        return f"Error: {r.get('error', r)}"
+        return _mixer_failure(r)
 
     effect = r.get("effect", {})
     effect_name = effect.get("name") or effect.get("effectID") or name or effect_id
@@ -3804,7 +3816,7 @@ def mixer_open_bus_effect(effect_index: int = -1, index: int = -1, role: str = "
 
     r = bridge.call("mixer.openBusEffect", **params)
     if _err(r):
-        return f"Error: {r.get('error', r)}"
+        return _mixer_failure(r)
 
     effect = r.get("effect", {})
     effect_name = effect.get("name") or effect.get("effectID") or f"effect {effect_index}"
@@ -3845,7 +3857,7 @@ def mixer_set_bus_effect_enabled(effect_index: int = -1, enabled: bool = True,
 
     r = bridge.call("mixer.setBusEffectEnabled", **params)
     if _err(r):
-        return f"Error: {r.get('error', r)}"
+        return _mixer_failure(r)
 
     target = r.get("role") or f"fader {r.get('index', index)}"
     state = "enabled" if r.get("enabled") else "disabled"
@@ -3880,7 +3892,7 @@ def mixer_remove_bus_effect(effect_index: int = -1, index: int = -1, role: str =
 
     r = bridge.call("mixer.removeBusEffect", **params)
     if _err(r):
-        return f"Error: {r.get('error', r)}"
+        return _mixer_failure(r)
 
     target = r.get("role") or f"fader {r.get('index', index)}"
     count = r.get("busObjectCount", 0)
@@ -3899,7 +3911,7 @@ def mixer_volume_begin(effect_stack_handle: str) -> str:
     """
     r = bridge.call("mixer.volumeBegin", effectStackHandle=effect_stack_handle)
     if _err(r) or r.get("ok") is not True:
-        return FailedResult(_fmt(r))
+        return _mixer_failure(r)
     return "Undo transaction opened for volume adjustment"
 
 
@@ -3914,7 +3926,7 @@ def mixer_volume_end(effect_stack_handle: str) -> str:
     """
     r = bridge.call("mixer.volumeEnd", effectStackHandle=effect_stack_handle)
     if _err(r) or r.get("ok") is not True:
-        return FailedResult(_fmt(r))
+        return _mixer_failure(r)
     return "Undo transaction closed"
 
 
@@ -3933,7 +3945,7 @@ def mixer_set_all_volumes(volumes: list) -> str:
     if (_err(r) or r.get("ok") is not True or not isinstance(results, list) or len(results) != len(volumes)
             or any(not isinstance(item, dict) or item.get("ok") is not True or item.get("error")
                    for item in results)):
-        return FailedResult(_fmt(r))
+        return _mixer_failure(r)
     lines = [f"Set {len(results)} volumes:"]
     for res in results:
         if res.get("ok"):
