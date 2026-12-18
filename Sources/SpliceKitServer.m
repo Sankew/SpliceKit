@@ -674,7 +674,15 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
 
     NSMutableDictionary *result = [@{
         @"splicekit_version": @SPLICEKIT_VERSION,
-        @"capabilities": @{@"volumeAtPlayhead": @YES},
+        @"capabilities": @{
+            @"volumeAtPlayhead": @YES,
+            @"volumeKeyframeVerified": @YES,
+#if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
+            @"otioTimelineConversionV2": @YES,
+#else
+            @"otioTimelineConversionV2": @NO,
+#endif
+        },
         @"fcp_version": info[@"CFBundleShortVersionString"] ?: @"unknown",
         @"fcp_build": info[@"CFBundleVersion"] ?: @"unknown",
         @"macos_version": osStr,
@@ -15495,23 +15503,92 @@ static SpliceKit_CMTime SpliceKit_clipLocalTime(id clip, SpliceKit_CMTime absTim
     return absTime;
 }
 
-static BOOL SpliceKit_writeAutomationPointAtTime(id channel, double value, SpliceKit_CMTime localTime) {
+// A sample is also returned for a flat or interpolated curve. Walk the
+// channel's stored keys and compare rational times, including the epoch.
+static NSInteger SpliceKit_gainKeyCount(id channel) {
+    SEL count = NSSelectorFromString(@"keyframeCount");
+    return [channel respondsToSelector:count] ? ((NSInteger (*)(id, SEL))objc_msgSend)(channel, count) : -1;
+}
+
+static BOOL SpliceKit_canInspectGainKeys(id channel) {
+    return [channel respondsToSelector:NSSelectorFromString(@"keyframeCount")] &&
+           [channel respondsToSelector:NSSelectorFromString(@"getFirstKeyframeTime:curveDoubleValue:")] &&
+           [channel respondsToSelector:NSSelectorFromString(@"getKeyframeAfterTime:time:curveDoubleValue:")];
+}
+
+// A full walk is also used to verify rollback. Fail on a short, inconsistent
+// or non-progressing enumeration instead of accepting a partial snapshot.
+static NSArray<NSDictionary *> *SpliceKit_gainKeys(id channel) {
+    NSInteger count = SpliceKit_gainKeyCount(channel);
+    if (count < 0) return nil;
+    if (!count) return @[];
+    if (!SpliceKit_canInspectGainKeys(channel)) return nil;
+    SEL first = NSSelectorFromString(@"getFirstKeyframeTime:curveDoubleValue:");
+    SEL next = NSSelectorFromString(@"getKeyframeAfterTime:time:curveDoubleValue:");
+    NSMutableArray *keys = [NSMutableArray array];
+    CMTime time = kCMTimeInvalid;
+    double gain = NAN;
+    BOOL found = ((BOOL (*)(id, SEL, CMTime *, double *))objc_msgSend)(channel, first, &time, &gain);
+    while (found) {
+        if (keys.count >= (NSUInteger)count || !CMTIME_IS_NUMERIC(time) || time.timescale <= 0 || !isfinite(gain))
+            return nil;
+        [keys addObject:@{@"time": [NSValue valueWithCMTime:time], @"gain": @(gain)}];
+        CMTime previous = time;
+        gain = NAN;
+        found = ((BOOL (*)(id, SEL, CMTime, CMTime *, double *))objc_msgSend)(channel, next, previous, &time, &gain);
+        if (found && (!CMTIME_IS_NUMERIC(time) || time.timescale <= 0 || CMTimeCompare(previous, time) >= 0))
+            return nil;
+    }
+    return keys.count == (NSUInteger)count ? keys : nil;
+}
+
+static BOOL SpliceKit_gainEquals(double actual, double requested) {
+    return isfinite(actual) && isfinite(requested) && fabs(actual - requested) <= 0.000001;
+}
+
+static BOOL SpliceKit_hasGainKey(id channel, SpliceKit_CMTime local, double requested) {
+    CMTime wanted = CMTimeMakeWithEpoch(local.value, local.timescale, local.epoch);
+    for (NSDictionary *key in SpliceKit_gainKeys(channel)) {
+        if (CMTimeCompare([key[@"time"] CMTimeValue], wanted) == 0)
+            return SpliceKit_gainEquals([key[@"gain"] doubleValue], requested);
+    }
+    return NO;
+}
+
+// Unlike display reads, a missing or throwing getter must never become zero.
+static double SpliceKit_checkedGain(id channel, SpliceKit_CMTime time) {
     SEL read = NSSelectorFromString(@"curveDoubleValueAtTime:");
     if (![channel respondsToSelector:read]) read = NSSelectorFromString(@"doubleValueAtTime:");
+    if (![channel respondsToSelector:read]) return NAN;
+    return ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, time);
+}
+
+static BOOL SpliceKit_gainOperation(id channel, BOOL (^edit)(void)) {
     SEL begin = NSSelectorFromString(@"operationBegin");
     SEL end = NSSelectorFromString(@"operationEnd");
     BOOL bracket = [channel respondsToSelector:begin];
-    if (![channel respondsToSelector:read] || (bracket && ![channel respondsToSelector:end])) return NO;
+    if (bracket != [channel respondsToSelector:end]) return NO;
     @try {
         if (bracket) ((void (*)(id, SEL))objc_msgSend)(channel, begin);
         @try {
-            // Touch the current value as FCP's slider does. A failed read
-            // cannot be treated as silence or permission to keep writing.
-            double before = ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, localTime);
-            return isfinite(before) && SpliceKit_setChannelValueAtTimeWithOptions(channel, value, localTime, 1);
+            return edit();
         } @finally {
             if (bracket) ((void (*)(id, SEL))objc_msgSend)(channel, end);
         }
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
+
+static BOOL SpliceKit_writeAutomationPointAtTime(id channel, double value, SpliceKit_CMTime localTime) {
+    if (!SpliceKit_canInspectGainKeys(channel)) return NO;
+    @try {
+        BOOL wrote = SpliceKit_gainOperation(channel, ^BOOL{
+            return isfinite(SpliceKit_checkedGain(channel, localTime)) &&
+                   SpliceKit_setChannelValueAtTimeWithOptions(channel, value, localTime, 1);
+        });
+        return wrote && SpliceKit_hasGainKey(channel, localTime, value) &&
+               SpliceKit_gainEquals(SpliceKit_checkedGain(channel, localTime), value);
     } @catch (NSException *e) {
         return NO;
     }
@@ -15580,12 +15657,15 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
     if (![channel respondsToSelector:read] ||
         ![channel respondsToSelector:NSSelectorFromString(@"setCurveDoubleValue:atTime:options:")])
         return @{@"error": @"Selected clip does not support timed volume"};
+    if (!SpliceKit_canInspectGainKeys(channel))
+        return @{@"error": @"Cannot verify stored keyframes on this volume channel. No point written."};
     if (!SpliceKit_writeAutomationPointAtTime(channel, gain, local))
-        return @{@"error": @"Timed volume write failed"};
+        return @{@"error": @"Timed volume write unconfirmed. Inspect the curve before retrying."};
     double actual = ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, local);
     if (!isfinite(actual) || fabs(actual - gain) > 0.000001)
         return @{@"error": @"Timed volume readback did not match the requested gain"};
     return @{@"status": @"ok", @"property": @"volume", @"value": @(actual), @"atPlayhead": @YES,
+             @"keyframeVerified": @YES,
              @"clipHandle": SpliceKit_storeHandle(clip), @"playheadTime": SpliceKit_serializeCMTime(playhead),
              @"localTime": SpliceKit_serializeCMTime(local)};
 }
