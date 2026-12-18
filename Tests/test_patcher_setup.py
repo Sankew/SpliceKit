@@ -44,9 +44,12 @@ class PatcherSetupTests(unittest.TestCase):
         subprocess.run(clang + ["-Wl,-needed_library," + str(cls.library), "-o", cls.linked], check=True)
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="Editor's setup ")
+        # Move just the disposable home between filesystems. Keep the compiled
+        # probe, fixture binaries and module cache under the original TMPDIR.
+        temp = tempfile.TemporaryDirectory(prefix="Editor's setup ",
+                                           dir=os.environ.get("SPLICEKIT_TEST_SETUP_PARENT") or None)
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).absolute()
 
     def invoke(self, action, *args, success=True, timeout=20):
         result = subprocess.run([self.probe, action, self.root, *args],
@@ -743,7 +746,10 @@ class PatcherSetupTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
     def test_split_home_on_two_volumes(self):
         with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
-            self.assertNotEqual(self.root.stat().st_dev, Path(other).stat().st_dev)
+            home_device, app_device = self.root.stat().st_dev, Path(other).stat().st_dev
+            print(f"Fixture home {self.root} on device {home_device}, Applications {other} on device {app_device}",
+                  file=sys.stderr, flush=True)
+            self.assertNotEqual(home_device, app_device)
             (self.root / "Applications").symlink_to(other, target_is_directory=True)
             self.check_split_installation("")
 
