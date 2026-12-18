@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Link sources directly. The shipping project deploys and reloads on build. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <OutputType Condition="'$(LogiApiPath)' == ''">Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../src/FCPHapticsPlugin.cs" />
+    <Compile Include="BridgeLifecycle.cs" Condition="'$(LogiApiPath)' == ''" />
+  </ItemGroup>
+  <!-- Optional compile-only API check. Never copy the vendor library. -->
+  <ItemGroup Condition="'$(LogiApiPath)' != ''">
+    <Compile Include="../src/FCPHapticsApplication.cs;../src/Helpers/*.cs" />
+    <Reference Include="PluginApi" HintPath="$(LogiApiPath)" Private="false" />
+  </ItemGroup>
+</Project>
