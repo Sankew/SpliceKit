@@ -11,6 +11,7 @@
 //   2. coarse: FFT cross-correlation of envelopes video x recording -> best recording + offset (+-5 ms),
 //      confidence = peak height in standard deviations (same idea as BBC audio-offset-finder)
 //   3. fine: GCC-PHAT on 16 kHz audio around the coarse offset, parabolic peak -> sub-sample offset
+#import "../../../../Sources/SpliceKitMenuResolver.h"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
@@ -913,11 +914,10 @@ static void RunBatchSync(BOOL autoApply) {
 - (void)registerCommand:(id)c; - (void)addCommandWithIdentifier:(id)i toGroupWithIdentifier:(id)g; - (id)commandWithIdentifier:(id)i;
 @end
 static void InstallMenu(void) {
-    NSMenu *main = NSApp.mainMenu; NSMenuItem *clipItem = nil;
-    for (NSMenuItem *it in main.itemArray) if ([it.title isEqualToString:@"Clip"]) clipItem = it;
-    NSMenu *m = clipItem.submenu; if (!m || [m itemWithTitle:@"Batch Sync Audio…"]) return;
-    NSInteger idx = m.numberOfItems;
-    for (NSInteger i = 0; i < m.numberOfItems; i++) if ([[m itemAtIndex:i].title hasPrefix:@"Synchronize Clips"]) idx = i + 1;
+    NSMenu *m = SKMenuItem(NSApp.mainMenu, @"Clip", NULL).submenu;
+    if (!m || SKMenuItem(m, @"Batch Sync Audio…", NULL)) return;
+    NSInteger anchor = SKMenuIndex(m, @"Synchronize Clips");
+    NSInteger idx = anchor < 0 ? m.numberOfItems : anchor + 1;
     NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:@"Batch Sync Audio…" action:NSSelectorFromString(@"spliceKitBatchSyncAudio:") keyEquivalent:@""];
     [m insertItem:it atIndex:idx];
 }

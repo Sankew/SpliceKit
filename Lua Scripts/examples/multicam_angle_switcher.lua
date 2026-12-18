@@ -60,7 +60,7 @@ local function switch_angle(angle_num)
     -- (no direct ObjC selector for this). menu.execute navigates the
     -- full menu path: Clip > Switch Angle > Video and Audio > Angle N.
     sk.rpc("menu.execute", {
-        path = {"Clip", "Switch Angle", "Video and Audio", "Angle " .. angle_num}
+        menuPath = {"Clip", "Switch Angle", "Video and Audio", "Angle " .. angle_num}
     })
 end
 

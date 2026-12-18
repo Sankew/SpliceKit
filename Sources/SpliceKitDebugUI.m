@@ -23,6 +23,7 @@
 
 #import "SpliceKitDebugUI.h"
 #import "SpliceKit.h"
+#import "SpliceKitMenuResolver.h"
 #import "SpliceKitLogPanel.h"
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
@@ -1034,25 +1035,20 @@ BOOL SpliceKit_installDebugMenuBar(void) {
     dispatch_block_t work = ^{
         NSMenu *mainMenu = [NSApp mainMenu];
         if (!mainMenu) return;
-        if ([mainMenu indexOfItemWithTitle:@"Debug"] >= 0) {
-            sDebugMenuInstalled = YES;
-            success = YES;
-            if ([[NSUserDefaults standardUserDefaults] boolForKey:@"LogUI"]) {
-                [[SpliceKitLogPanel sharedPanel] showPanel];
+        NSMenuItem *debugItem = SKMenuItem(mainMenu, @"Debug", NULL);
+        if (!debugItem) {
+            debugItem = SKDebug_buildDebugMenuItem();
+            // Insert before "Splices" (if present) or "Help".
+            NSInteger insertIdx = SKMenuIndex(mainMenu, @"Splices");
+            if (insertIdx < 0) insertIdx = SKMenuIndex(mainMenu, @"Help");
+            if (insertIdx < 0) {
+                [mainMenu addItem:debugItem];
+            } else {
+                [mainMenu insertItem:debugItem atIndex:insertIdx];
             }
-            return;
         }
-        NSMenuItem *debugItem = SKDebug_buildDebugMenuItem();
+        // Track the exact item even when adopting an existing Debug menu.
         [SpliceKitDebugController shared].debugMenuItem = debugItem;
-
-        // Insert before "Splices" (if present) or "Help".
-        NSInteger insertIdx = [mainMenu indexOfItemWithTitle:@"Splices"];
-        if (insertIdx < 0) insertIdx = [mainMenu indexOfItemWithTitle:@"Help"];
-        if (insertIdx < 0) {
-            [mainMenu addItem:debugItem];
-        } else {
-            [mainMenu insertItem:debugItem atIndex:insertIdx];
-        }
         sDebugMenuInstalled = YES;
         success = YES;
         SpliceKit_log(@"Debug menu bar installed");
@@ -1070,8 +1066,8 @@ BOOL SpliceKit_uninstallDebugMenuBar(void) {
     __block BOOL success = NO;
     dispatch_block_t work = ^{
         NSMenu *mainMenu = [NSApp mainMenu];
-        NSInteger idx = [mainMenu indexOfItemWithTitle:@"Debug"];
-        if (idx >= 0) [mainMenu removeItemAtIndex:idx];
+        NSMenuItem *item = [SpliceKitDebugController shared].debugMenuItem;
+        if (item && item.menu == mainMenu) [mainMenu removeItem:item];
         [[SpliceKitLogPanel sharedPanel] hidePanel];
         [SpliceKitDebugController shared].debugMenuItem = nil;
         sDebugMenuInstalled = NO;

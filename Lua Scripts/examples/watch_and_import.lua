@@ -130,7 +130,7 @@ for _, filename in ipairs(files) do
 
         -- Import via menu (File > Import > Media)
         -- FCP will handle the import dialog
-        sk.rpc("menu.execute", {path = {"File", "Import", "Media..."}})
+        sk.rpc("menu.execute", {menuPath = {"File", "Import", "Media..."}})
         sk.sleep(1)
 
         -- Fill the path in the open dialog
