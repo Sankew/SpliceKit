@@ -104,8 +104,14 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
-.PHONY: test-native test-plugins test-runtime
-test-native: test-plugins test-runtime
+.PHONY: test-native test-plugins test-runtime test-bridge
+test-native: test-plugins test-runtime test-bridge
+
+# Include the handlers without the dylib's launch constructor or UI modules.
+test-bridge: | $(BUILD_DIR)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
+		Tests/native_bridge.m -o "$(BUILD_DIR)/test-bridge"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-bridge"
 
 test-runtime: | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit \

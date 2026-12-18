@@ -1821,7 +1821,6 @@ NSDictionary *SpliceKit_handleTimelineEndEdit(NSDictionary *params) {
 //
 
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params);
-static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params);
 static void SpliceKit_collectTitleText(id folder, NSMutableArray *results, int depth);
 extern NSString *SpliceKit_otioToFCPXML(NSString *otioPath);
 
@@ -1830,23 +1829,28 @@ extern NSString *SpliceKit_otioToFCPXML(NSString *otioPath);
 // titles, connected clips, exact frame-rate math).
 static NSDictionary *SpliceKit_handleOTIOToFCPXML(NSDictionary *params) {
     NSString *path = params[@"path"];
-    if (!path) return @{@"error": @"path parameter required (path to .otio file)"};
 
     // If raw JSON provided instead of file, write to temp file
     NSString *otioJson = params[@"otio_json"];
     NSString *tmpPath = nil;
     if (otioJson) {
-        tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit_otio_bridge.otio"];
-        NSData *data = [otioJson dataUsingEncoding:NSUTF8StringEncoding];
-        [data writeToFile:tmpPath atomically:YES];
+        if (![otioJson isKindOfClass:NSString.class] || !otioJson.length)
+            return @{@"error": @"otio_json must be a nonempty string"};
+        tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"otio"]];
+        NSError *error = nil;
+        if (![otioJson writeToFile:tmpPath atomically:YES encoding:NSUTF8StringEncoding error:&error])
+            return @{@"error": error.localizedDescription ?: @"Could not write temporary OTIO file"};
         path = tmpPath;
     }
+    if (![path isKindOfClass:NSString.class] || !path.length)
+        return @{@"error": @"path or otio_json parameter required"};
 
-    NSString *fcpxml = SpliceKit_otioToFCPXML(path);
-
-    // Clean up temp file
-    if (tmpPath) {
-        [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
+    NSString *fcpxml = nil;
+    @try {
+        fcpxml = SpliceKit_otioToFCPXML(path);
+    } @finally {
+        if (tmpPath) [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
     }
 
     if (!fcpxml) {
@@ -1857,7 +1861,7 @@ static NSDictionary *SpliceKit_handleOTIOToFCPXML(NSDictionary *params) {
 
 NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
     NSString *xml = params[@"xml"];
-    if (!xml) return @{@"error": @"xml parameter required"};
+    if (![xml isKindOfClass:NSString.class] || !xml.length) return @{@"error": @"xml parameter required"};
     BOOL useInternal = [params[@"internal"] boolValue];
     BOOL allowFileFallback = params[@"allowFileFallback"] ?
         [params[@"allowFileFallback"] boolValue] : !useInternal;
@@ -1865,24 +1869,25 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
     // Try the clean path first — no dialogs, no file I/O
     if (useInternal) {
         NSDictionary *pbResult = SpliceKit_handlePasteboardImportXML(@{@"xml": xml});
+        if (!pbResult) return @{@"error": @"Internal import did not finish in time"};
         if (!pbResult[@"error"]) {
             return pbResult;
         }
-        SpliceKit_log(@"Pasteboard import failed (%@), falling back to file import",
-                      pbResult[@"error"]);
         if (!allowFileFallback) {
             return @{@"error": [NSString stringWithFormat:
                          @"Internal FCPXML import failed and file fallback is disabled: %@",
                          pbResult[@"error"]],
                      @"method": @"pasteboard"};
         }
+        SpliceKit_log(@"Pasteboard import failed (%@), falling back to file import", pbResult[@"error"]);
     }
 
     // Fallback: file-based import via NSWorkspace (async, won't block bridge)
-    NSString *tmpPath = [NSTemporaryDirectory()
-        stringByAppendingPathComponent:@"splicekit_import.fcpxml"];
-    NSData *data = [xml dataUsingEncoding:NSUTF8StringEncoding];
-    [data writeToFile:tmpPath atomically:YES];
+    NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
+    NSError *error = nil;
+    if (![xml writeToFile:tmpPath atomically:YES encoding:NSUTF8StringEncoding error:&error])
+        return @{@"error": error.localizedDescription ?: @"Could not write temporary FCPXML file"};
     NSURL *fileURL = [NSURL fileURLWithPath:tmpPath];
 
     NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
@@ -1893,13 +1898,15 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
         configuration:config
         completionHandler:^(NSRunningApplication *app, NSError *error) {
             opened = (error == nil);
+            if (error) [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
             dispatch_semaphore_signal(sem);
         }];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC));
-    return @{@"status": opened ? @"ok" : @"failed",
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)))
+        return @{@"error": @"Opening FCPXML timed out. The import may still complete."};
+    if (!opened) return @{@"error": @"Failed to open FCPXML file"};
+    return @{@"status": @"ok",
              @"method": @"file",
-             @"message": opened ? @"FCPXML import triggered (may show library dialog)"
-                                : @"Failed to open file"};
+             @"message": @"FCPXML import triggered (may show library dialog)"};
 }
 
 #pragma mark - FCPXML Pasteboard Import (bypasses library dialog)
@@ -1910,31 +1917,34 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
 // pasteboard types (IXXMLPasteboardType), then tell FFXMLTranslationTask
 // to import it. Result: clean import, no dialogs, no temp files.
 //
-// After import, we also try to restore attributes (volume, opacity) that
-// the import process strips out — FCPXML supports them but FCP's importer
-// doesn't always apply them to the imported clips.
-//
 
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
     NSString *xml = params[@"xml"];
+    if (xml && (![xml isKindOfClass:NSString.class] || !xml.length))
+        return @{@"error": @"xml must be a nonempty string"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
+        NSPasteboard *privateBoard = nil;
         @try {
-            // If xml provided, write it to the pasteboard
+            // An explicit XML import must not overwrite the user's clipboard.
+            NSPasteboard *pb = nil;
             if (xml) {
                 NSData *xmlData = [xml dataUsingEncoding:NSUTF8StringEncoding];
-                NSPasteboard *pb = [NSPasteboard generalPasteboard];
-                [pb clearContents];
+                pb = privateBoard = [NSPasteboard pasteboardWithUniqueName];
                 // Use both generic and current versioned type
                 Class IXType = objc_getClass("IXXMLPasteboardType");
                 NSString *genericType = ((id (*)(id, SEL))objc_msgSend)((id)IXType, NSSelectorFromString(@"generic"));
                 NSString *currentType = ((id (*)(id, SEL))objc_msgSend)((id)IXType, NSSelectorFromString(@"current"));
-                if (genericType) [pb setData:xmlData forType:genericType];
-                if (currentType) [pb setData:xmlData forType:currentType];
+                BOOL wroteGeneric = genericType && [pb setData:xmlData forType:genericType];
+                BOOL wroteCurrent = currentType && [pb setData:xmlData forType:currentType];
+                if (!wroteGeneric && !wroteCurrent) {
+                    result = @{@"error": @"Cannot write FCPXML to a private pasteboard"};
+                    return;
+                }
+            } else {
+                pb = [NSPasteboard generalPasteboard];
             }
-
-            NSPasteboard *pb = [NSPasteboard generalPasteboard];
 
             // Check if pasteboard has XML
             SEL containsXMLSel = NSSelectorFromString(@"containsXML");
@@ -2043,11 +2053,13 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             // Import full FCPXML documents first. importClipsWithOptions: only
             // imports browser clips from project XML and can miss the timeline.
             SEL importDocSel = NSSelectorFromString(@"importWithOptions:");
-            id importObject = nil;
             BOOL importOK = NO;
             if ([task respondsToSelector:importDocSel]) {
-                importObject = ((id (*)(id, SEL, id))objc_msgSend)(task, importDocSel, options);
-                importOK = importObject != nil;
+                const char *type = [task methodSignatureForSelector:importDocSel].methodReturnType;
+                if (type && type[0] == '@')
+                    importOK = ((id (*)(id, SEL, id))objc_msgSend)(task, importDocSel, options) != nil;
+                else if (type && (type[0] == 'B' || type[0] == 'c'))
+                    importOK = ((BOOL (*)(id, SEL, id))objc_msgSend)(task, importDocSel, options);
             }
 
             // Fallback: clip-only imports for XML snippets that do not contain
@@ -2055,12 +2067,6 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             SEL importSel = NSSelectorFromString(@"importClipsWithOptions:");
             if (!importOK && [task respondsToSelector:importSel]) {
                 importOK = ((BOOL (*)(id, SEL, id))objc_msgSend)(task, importSel, options);
-            } else {
-                // Fallback: try importWithOptions:
-                SEL importSel2 = NSSelectorFromString(@"importWithOptions:");
-                if (!importOK && [task respondsToSelector:importSel2]) {
-                    importOK = ((BOOL (*)(id, SEL, id))objc_msgSend)(task, importSel2, options);
-                }
             }
 
             // Check for import errors
@@ -2077,130 +2083,14 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             id importResults = [task respondsToSelector:resultsSel] ?
                 ((id (*)(id, SEL))objc_msgSend)(task, resultsSel) : nil;
 
-            // ---------------------------------------------------------------
-            // Step 2: Parse attributes from the FCPXML that import stripped,
-            // then apply them to the imported clips via the inspector path.
-            // ---------------------------------------------------------------
-            NSMutableArray *appliedAttrs = [NSMutableArray array];
-            NSString *sourceXML = xml ?: ({
-                // Read back from pasteboard if xml wasn't provided as param
-                NSData *pbData = [pb dataForType:
-                    ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("IXXMLPasteboardType"),
-                        NSSelectorFromString(@"generic"))];
-                pbData ? [[NSString alloc] initWithData:pbData encoding:NSUTF8StringEncoding] : nil;
-            });
-
-            if (sourceXML && importOK) {
-                @try {
-                    NSData *xmlData = [sourceXML dataUsingEncoding:NSUTF8StringEncoding];
-                    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithData:xmlData options:0 error:nil];
-                    if (doc) {
-                        // Find all asset-clips and extract their attributes
-                        NSArray *clips = [doc nodesForXPath:@"//asset-clip" error:nil];
-                        for (NSXMLElement *clip in clips) {
-                            NSString *clipName = [[clip attributeForName:@"name"] stringValue];
-                            NSMutableDictionary *attrs = [NSMutableDictionary dictionary];
-                            if (clipName) attrs[@"name"] = clipName;
-
-                            // Extract adjust-volume
-                            NSArray *volNodes = [clip nodesForXPath:@"adjust-volume" error:nil];
-                            if (volNodes.count > 0) {
-                                NSString *amount = [[(NSXMLElement *)volNodes[0] attributeForName:@"amount"] stringValue];
-                                if (amount) {
-                                    // Parse dB value: "-10dB" -> -10.0
-                                    NSString *numStr = [amount stringByReplacingOccurrencesOfString:@"dB" withString:@""];
-                                    attrs[@"volume"] = @([numStr doubleValue]);
-                                }
-                            }
-
-                            // Extract adjust-blend (opacity)
-                            NSArray *blendNodes = [clip nodesForXPath:@"adjust-blend" error:nil];
-                            if (blendNodes.count > 0) {
-                                NSString *amount = [[(NSXMLElement *)blendNodes[0] attributeForName:@"amount"] stringValue];
-                                if (amount) {
-                                    attrs[@"opacity"] = @([amount doubleValue]);
-                                }
-                            }
-
-                            // Only process if we found attributes to restore
-                            if (attrs[@"volume"] || attrs[@"opacity"]) {
-                                // Find the imported clip by loading the new sequence and selecting
-                                // For now, we apply to the most recently created sequence's clips
-                                id activeModule = SpliceKit_getActiveTimelineModule();
-                                if (!activeModule) {
-                                    // The import created a new project; we need to find and load it.
-                                    // Look for a sequence matching the project name in the FCPXML.
-                                    NSArray *projNodes = [doc nodesForXPath:@"//project" error:nil];
-                                    NSString *projName = projNodes.count > 0 ?
-                                        [[(NSXMLElement *)projNodes[0] attributeForName:@"name"] stringValue] : nil;
-
-                                    if (projName) {
-                                        id libs2 = ((id (*)(id, SEL))objc_msgSend)(
-                                            objc_getClass("FFLibraryDocument"),
-                                            NSSelectorFromString(@"copyActiveLibraries"));
-                                        if (libs2 && [(NSArray *)libs2 count] > 0) {
-                                            id lib2 = [(NSArray *)libs2 objectAtIndex:0];
-                                            id seqSet = ((id (*)(id, SEL))objc_msgSend)(
-                                                lib2, NSSelectorFromString(@"_deepLoadedSequences"));
-                                            id allSeqs = ((id (*)(id, SEL))objc_msgSend)(
-                                                seqSet, @selector(allObjects));
-                                            for (id seq in (NSArray *)allSeqs) {
-                                                NSString *seqName = ((id (*)(id, SEL))objc_msgSend)(
-                                                    seq, @selector(displayName));
-                                                if ([seqName isEqualToString:projName]) {
-                                                    // Load this sequence
-                                                    id app = ((id (*)(id, SEL))objc_msgSend)(
-                                                        objc_getClass("NSApplication"), @selector(sharedApplication));
-                                                    id del = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
-                                                    id ec = ((id (*)(id, SEL))objc_msgSend)(
-                                                        del, NSSelectorFromString(@"activeEditorContainer"));
-                                                    if (ec) {
-                                                        ((void (*)(id, SEL, id))objc_msgSend)(
-                                                            ec, NSSelectorFromString(@"loadEditorForSequence:"), seq);
-                                                    }
-                                                    // Brief pause for the sequence to load
-                                                    [NSThread sleepForTimeInterval:0.5];
-                                                    activeModule = SpliceKit_getActiveTimelineModule();
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if (activeModule) {
-                                    // Select all clips in the timeline
-                                    SEL selAllSel = NSSelectorFromString(@"selectAll:");
-                                    if ([activeModule respondsToSelector:selAllSel]) {
-                                        ((void (*)(id, SEL, id))objc_msgSend)(activeModule, selAllSel, nil);
-                                    }
-                                    [NSThread sleepForTimeInterval:0.2];
-
-                                    // Apply volume via inspector path
-                                    if (attrs[@"volume"]) {
-                                        NSDictionary *volResult = SpliceKit_handleInspectorSet(
-                                            @{@"property": @"volume", @"value": attrs[@"volume"]});
-                                        if (!volResult[@"error"]) {
-                                            [appliedAttrs addObject:
-                                                [NSString stringWithFormat:@"volume=%@dB", attrs[@"volume"]]];
-                                        }
-                                    }
-                                    if (attrs[@"opacity"]) {
-                                        NSDictionary *opaResult = SpliceKit_handleInspectorSet(
-                                            @{@"property": @"opacity", @"value": attrs[@"opacity"]});
-                                        if (!opaResult[@"error"]) {
-                                            [appliedAttrs addObject:
-                                                [NSString stringWithFormat:@"opacity=%@", attrs[@"opacity"]]];
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } @catch (NSException *e) {
-                    SpliceKit_log(@"[PasteImport] Attribute restore error: %@", e.reason);
-                }
+            if (!importOK) {
+                result = @{@"error": @"Final Cut Pro did not accept the FCPXML import", @"importOK": @NO};
+                return;
             }
+
+            // FCP imports the attributes in the document. The active timeline
+            // can still be a different project. Never select or modify its clips
+            // to replay volume or opacity from the incoming document.
 
             NSMutableDictionary *info = [NSMutableDictionary dictionary];
             info[@"status"] = @"ok";
@@ -2209,13 +2099,11 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                 info[@"hasResults"] = @YES;
                 info[@"resultClass"] = NSStringFromClass([importResults class]);
             }
-            if (appliedAttrs.count > 0) {
-                info[@"restoredAttributes"] = appliedAttrs;
-            }
-
             result = info;
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+        } @finally {
+            [privateBoard releaseGlobally];
         }
     });
     return result;
