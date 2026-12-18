@@ -13,8 +13,10 @@ from unittest.mock import patch
 
 if __package__:
     from .deploy_support import ROOT, deploy, fixture, universal
+    from .mcp_support import load_server_module
 else:
     from deploy_support import ROOT, deploy, fixture, universal
+    from mcp_support import load_server_module
 
 
 RUN = subprocess.run
@@ -260,6 +262,24 @@ with patch.object(subprocess, 'run', side_effect=run):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("changed during the build", result.stderr)
         self.assertFalse((self.root / "opened").exists())
+
+    def test_mcp_releases_lock_for_make_publisher_and_checks_the_relaunched_pid(self):
+        server = load_server_module()
+        launched = self.root / "opened"
+
+        def processes(command, **options):
+            if command[0] == "make":
+                self.assertEqual(command[-1], "launch")
+                return self.run_make(command[-1], options["env"])
+            self.assertEqual(command[0], "/bin/ps")
+            stdout = f"  404 {self.binary}\n" if launched.exists() else ""
+            return subprocess.CompletedProcess(command, 0, stdout=stdout)
+        with patch.object(subprocess, "run", side_effect=processes), patch("time.sleep"), \
+                patch.object(server.bridge, "call", return_value={"pid": 404}):
+            result = server.deploy_and_restart()
+        self.assertIn("Bridge connected", result)
+        self.assertEqual(launched.read_text(), str(self.app))
+        self.assertEqual(self.tool.read_text(), "new payload")
 
     def test_real_make_recipe_preserves_user_helpers_and_obeys_cross_process_lock(self):
         custom = self.shared / "ffmpeg"

@@ -453,9 +453,13 @@ formats. [FCPXML 1.14 test setup](Tests/fixtures/upstream_otio_fcpxml/README.md)
 
 ## Deploy & Restart FCP
 ```
-deploy_and_restart()                 # build, deploy, kill FCP, relaunch, wait for bridge
-deploy_and_restart(skip_build=True)  # just restart FCP (skip make -f Scripts/Makefile deploy)
+deploy_and_restart()                   # verify the active edition, request quit, deploy and relaunch
+deploy_and_restart(edition="creator")  # choose Creator Studio with both enhanced copies closed
+deploy_and_restart(skip_build=True)    # restart the verified copy without deployment
 ```
+
+Save work first. Never force a quit or remove a pending installation marker. See
+[developer deployment and recovery](README.md#developer-deployment-and-recovery).
 
 ## Dialog Automation
 **Note:** The "video properties of this clip are not recognized" dialog is now

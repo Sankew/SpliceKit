@@ -4566,83 +4566,90 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
 # ============================================================
 # Deploy & Restart FCP
 # ============================================================
-def _patched_pids(app):
-    """Identify just the selected patched executable, including spaces in its path."""
-    import subprocess
-    binary = app / "Contents/MacOS/Final Cut Pro"
-    processes = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,comm="],
-                               capture_output=True, text=True, check=True, timeout=5)
-    pids = set()
-    for line in processes.stdout.splitlines():
-        fields = line.strip().split(None, 1)
-        if len(fields) == 2 and fields[0].isdigit() and Path(fields[1]) == binary:
-            pids.add(int(fields[0]))
-    return pids
+def _developer_deploy():
+    path = Path(__file__).resolve().parents[1] / "Scripts/deploy.py"
+    spec = importlib.util.spec_from_file_location("splicekit_deploy", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 @mcp.tool(annotations=_tool_annotations("deploy_and_restart"))
-def deploy_and_restart(skip_build: bool = False) -> str:
-    """Deploy to and restart the selected patched copy of Final Cut Pro.
+def deploy_and_restart(skip_build: bool = False, edition: str = "") -> str:
+    """Deploy and restart a managed copy of Final Cut Pro.
 
-    Save edits first. A running patched copy must have a responsive bridge
+    Save edits first. A running enhanced editor must have a responsive bridge
     so it can be asked to quit normally. Set skip_build to relaunch without
-    rebuilding. Returns the deployment, launch and bridge status.
+    rebuilding. Use edition="standard" or "creator" if both copies are closed.
     """
     import subprocess
 
-    directory = Path.home() / "Applications/SpliceKit"
-    app = directory / "Final Cut Pro.app"
-    if not app.is_dir():
-        app = directory / "Final Cut Pro Creator Studio.app"
-    if app.is_symlink() or not (app / "Contents/MacOS/Final Cut Pro").is_file():
-        return f"Error: no patched Final Cut Pro installation found in {directory}"
-
     results = []
     try:
-        running = _patched_pids(app)
-        if running:
+        deploy = _developer_deploy()
+        parent = deploy.installation()
+        deploy.check_parents(parent, Path.home())
+        with deploy.install_lock(parent) as verify:
+            app, stamp, running = deploy.select(parent, edition=edition, allow_running=True)
+            if skip_build:
+                deploy.managed_identity(app, runnable=True)
+            if running:
+                with bridge._lock:
+                    bridge.close()
+                    version = bridge.call("system.version")
+                    if (not isinstance(version, dict) or type(version.get("pid")) is not int
+                            or running != {version["pid"]}):
+                        return "Error: cannot verify the running patched copy. Quit it before deploying."
+                    verify()
+                    deploy.check_pending(parent)
+                    if deploy.managed_identity(app) != stamp or deploy.consumers(parent) != {version["pid"]: app}:
+                        return "Error: the running installation changed. Check the selected edition."
+                    # Termination can close the socket before a reply. Never repeat it.
+                    bridge.call("system.callMethodWithArgs", target="NSApplication", classMethod=False,
+                                selector="terminate:", args=[{"type": "nil"}])
+                deadline = time.monotonic() + 10
+                while deploy.consumers(parent):
+                    if time.monotonic() >= deadline:
+                        return "Error: patched Final Cut Pro did not quit. Check for a save dialog or other active tools."
+                    time.sleep(0.25)
+                results.append("Patched Final Cut Pro quit")
             bridge.close()
-            version = bridge.call("system.version")
-            if running != {version.get("pid")}:
-                return "Error: cannot verify the running patched copy. Quit it before deploying."
+            verify()
+            if skip_build:
+                launch = deploy.launch(app, stamp)
+                if launch.returncode:
+                    return f"Error: launch failed (exit {launch.returncode}): {launch.stderr.strip()}"
+            else:
+                deploy.ready(app, stamp)
 
-            # The editor can close the socket before acknowledging terminate:.
-            # Check the exact process, without retrying or forcing a quit.
-            bridge.call("system.callMethodWithArgs", target="NSApplication", classMethod=False,
-                        selector="terminate:", args=[{"type": "nil"}])
-            deadline = time.monotonic() + 10
-            while _patched_pids(app):
-                if time.monotonic() >= deadline:
-                    return "Error: patched Final Cut Pro did not quit. Check for a save dialog."
-                time.sleep(0.25)
-            results.append("Patched Final Cut Pro quit")
-
-        bridge.close()
         if not skip_build:
-            # Do not replace a loaded framework or reselect a different edition after quitting.
+            # Do not keep the lock while make builds or competes for it. Its
+            # publisher revalidates this exact directory, executable and edition
+            # under the same lock and holds it through the launch handoff.
+            env = dict(os.environ, SPLICEKIT_DEPLOY_APP=str(app), SPLICEKIT_DEPLOY_EXPECTED=json.dumps(stamp))
             proc = subprocess.run(
-                ["make", "-f", "Scripts/Makefile", "deploy", f"MODDED_APP={app}"],
-                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, timeout=120
+                ["make", "-f", "Scripts/Makefile", "launch"],
+                cwd=Path(__file__).resolve().parents[1], capture_output=True, text=True, env=env
             )
             if proc.returncode != 0:
-                return f"Error: build failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+                return f"Error: build, deployment or launch failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
             results.append("Build + deploy: OK")
 
-        launch = subprocess.run(["/usr/bin/open", str(app)], capture_output=True, text=True, timeout=10)
-        if launch.returncode:
-            return f"Error: launch failed (exit {launch.returncode}): {launch.stderr.strip()}"
         results.append(f"Launched: {app.name}")
-
         start = time.monotonic()
         while time.monotonic() - start < 30:
             time.sleep(2)
             version = bridge.call("system.version")
-            if not _err(version) and version.get("pid") in _patched_pids(app):
-                results.append(f"Bridge connected ({time.monotonic() - start:.1f}s)")
-                return "\n".join(results)
+            if isinstance(version, dict) and type(version.get("pid")) is int:
+                with deploy.install_lock(parent) as verify:
+                    deploy.check_pending(parent)
+                    if (deploy.managed_identity(app, runnable=True)[0] == stamp[0]
+                            and deploy.consumers(parent).get(version["pid"]) == app):
+                        results.append(f"Bridge connected ({time.monotonic() - start:.1f}s)")
+                        return "\n".join(results)
             bridge.close()
         return "Error: could not confirm the patched Final Cut Pro bridge after launch"
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         return f"Error: deploy and restart failed: {exc}"
 
 
