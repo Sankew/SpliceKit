@@ -2784,16 +2784,11 @@ static void SpliceKit_installDragSpy(void) {
         }
     }
 
-    // Resolution — NSSize is 16 bytes (2 x double), fits in registers on ARM64
+    // NSSize fits in registers on both arm64 and x86_64.
     SEL resSel = NSSelectorFromString(@"renderSize");
     if ([sequence respondsToSelector:resSel]) {
         @try {
-#if defined(__arm64__)
             NSSize size = ((NSSize (*)(id, SEL))objc_msgSend)(sequence, resSel);
-#else
-            NSSize size;
-            ((void (*)(NSSize *, id, SEL))objc_msgSend_stret)(&size, sequence, resSel);
-#endif
             SpliceKit_log(@"[Captions] Render size: %.0f x %.0f", size.width, size.height);
             if (size.width > 0 && size.height > 0) {
                 self.videoWidth = (int)size.width;

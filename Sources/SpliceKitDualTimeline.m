@@ -691,7 +691,7 @@ static double SpliceKit_dualTimelineSwizzledContentBrowserConstrainWidth(id self
 
     id splitView = SpliceKit_dualTimelineBrowserSplitView(self);
     if (splitView && [splitView respondsToSelector:@selector(bounds)]) {
-        NSRect bounds = ((NSRect (*)(id, SEL))objc_msgSend)(splitView, @selector(bounds));
+        NSRect bounds = [(NSView *)splitView bounds];
         double maxWidth = NSWidth(bounds) - kSpliceKitDualTimelineSecondaryBrowserMinimumCanvasWidth;
         return fmin(proposedWidth, fmax(80.0, maxWidth));
     }

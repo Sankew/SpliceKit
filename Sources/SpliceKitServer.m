@@ -11740,7 +11740,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
             // Improvement #10: Save playhead position for restore after switch-back
             SEL playheadSel = NSSelectorFromString(@"playheadTime");
             if ([tm respondsToSelector:playheadSel]) {
-                savedPlayhead = ((SpliceKit_CMTime (*)(id, SEL))objc_msgSend)(tm, playheadSel);
+                savedPlayhead = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(tm, playheadSel);
             }
         }
     }
