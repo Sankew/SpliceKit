@@ -92,8 +92,8 @@ static NSString *const kSubMixName = @"Subrole Mix";     // the long form stays 
 static const BOOL kMasterDefault = YES;       // default of NSUserDefaults RBMasterBus (set after the tests)
 static BOOL rbMasterOn(void) { id v = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBMasterBus"]; return v ? [v boolValue] : kMasterDefault; }
 static BOOL gOwnEdit;
-static BOOL gEnabled = YES, gLogAll, gMeterOn; static int gRBXFlags;   // bit1 no lane, 2 no mixer, 4 no menu, 8 no module hooks, 16 no button, 32 no timer, 64 no workspace hooks
-static int gBuildCount; static double gWinStart; static BOOL gBuildSkipLogged; static __thread int tBuildDepth;      // v535
+static _Atomic(BOOL) gEnabled = YES, gLogAll, gMeterOn; static int gRBXFlags;   // bit1 no lane, 2 no mixer, 4 no menu, 8 no module hooks, 16 no button, 32 no timer, 64 no workspace hooks
+static _Thread_local int tBuildDepth;      // v535
 
 static NSString *rb_logDir(void) {
     static NSString *dir; static dispatch_once_t once;
@@ -215,7 +215,7 @@ static BOOL rbMediaIsSilence(id item);
 static const void *kMixCacheKey = &kMixCacheKey;
 // A mix clip = name match AND its media is the plugin's silent bus file (v242; a user clip that merely carries such a name is NOT a mix clip).
 static const void *kMixFastKey = &kMixFastKey;
-static volatile long gRBGen;
+static _Atomic(long) gRBGen;
 static BOOL gPerfOff;      // v458: rb_pf_off:YES switches the speed caches off (A/B measurement)
 // v458: O(1) answer for the hot paths (dupe detector, item layer colour/height/appearance hooks): the verdict is cached per object, valid for one generation (sequence edit / undo / redo / project switch bump gRBGen) and 2 s.
 static inline long rbFastKey(void) { return (gRBGen << 24) + (long)(CACurrentMediaTime() / 2.0) + 1; }
@@ -542,7 +542,7 @@ static BOOL stackActive(id stack) {
     } @catch (id e) { return YES; }
 }
 // subrole uid -> @{main, name, role} for the audio subroles used by the project
-static volatile long gRBGen;        // v156: bumped on every sequence edit / project switch; invalidates the role caches below
+static _Atomic(long) gRBGen;        // v156: bumped on every sequence edit / project switch; invalidates the role caches below
 static NSDictionary *subRoleMapRaw(id root);
 static NSDictionary *subRoleMap(id root) {     // cached per (root, generation, 2 s): was recomputed per item per role on every slow refresh
     static __weak id cRoot; static long cGen = -1; static CFAbsoluteTime cAt; static NSDictionary *cMap; static NSObject *lock; static dispatch_once_t once; dispatch_once(&once, ^{ lock = [NSObject new]; });
@@ -706,9 +706,9 @@ static NSArray *bussesFor(id root, BOOL *fromClips) {
 }
 
 // ---- output meter (self-check) ----
-static struct { double tot, lo, hi; long frames; float lpL, hpPrevX, hpPrevY; } gMeter;
+static struct { _Atomic(double) tot, lo, hi; _Atomic(long) frames; _Atomic(float) lpL, hpPrevX, hpPrevY; } gMeter;
 static OSStatus meterNotify(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
-    if (!gMeterOn || !(*flags & kAudioUnitRenderAction_PostRender) || !io || io->mNumberBuffers < 1) return noErr;
+    if (!gMeterOn || !flags || !n || (*flags & kAudioUnitRenderAction_PostRenderError) || !(*flags & kAudioUnitRenderAction_PostRender) || !io || io->mNumberBuffers < 1) return noErr;
     const float *x = (const float *)io->mBuffers[0].mData;
     if (!x || io->mBuffers[0].mDataByteSize < n * sizeof(float)) return noErr;
     float lp = gMeter.lpL, px = gMeter.hpPrevX, py = gMeter.hpPrevY;
@@ -750,7 +750,40 @@ static NSMutableDictionary *gMasterPending;      // @(source ptr) -> NSMutableAr
 // (playRoles = that subrole) was answered with a whole role mix; with leftover counts (outer builds whose inner never came were never
 // cleared) a subrole bus nested inside itself ~30 times (a long test project: a speaker's EQ + DeEsser 30x in series; a speaker's solo went silent after an EQ edit).
 static NSString *rbRolesKey(NSSet *roles) { NSMutableArray *u = [NSMutableArray array]; for (id r in roles) [u addObject:uidOfRole(r) ?: @"?"]; [u sortUsingSelector:@selector(compare:)]; return [u componentsJoinedByString:@","]; }
-static void rbMPAdd(NSNumber *key, NSString *rk) { @synchronized (gMasterPending) { NSMutableArray *a = gMasterPending[key]; if (!a) gMasterPending[key] = a = [NSMutableArray array]; [a addObject:@{ @"t": @(CFAbsoluteTimeGetCurrent()), @"rk": rk ?: @"" }]; } }
+// A source address may be reused while a delayed inner request is pending.
+static NSNumber *rbSourceToken(id src) {
+    static char tag;
+    static unsigned long serial;
+    @synchronized (gMasterPending) {
+        NSNumber *token = objc_getAssociatedObject(src, &tag);
+        if (!token) {
+            token = @(++serial);
+            objc_setAssociatedObject(src, &tag, token, OBJC_ASSOCIATION_RETAIN);
+        }
+        return token;
+    }
+}
+static unsigned rbExpirePending(NSMutableDictionary *pending, double ttl) {
+    unsigned expired = 0;
+    double now = CFAbsoluteTimeGetCurrent();
+    for (id key in pending.allKeys) {
+        NSMutableArray *q = pending[key];
+        while (q.count && now - [q.firstObject[@"t"] doubleValue] > ttl) {
+            [q removeObjectAtIndex:0];
+            expired++;
+        }
+        if (!q.count) [pending removeObjectForKey:key];
+    }
+    return expired;
+}
+static void rbMPAdd(NSNumber *key, NSString *rk) {
+    @synchronized (gMasterPending) {
+        rbExpirePending(gMasterPending, 3);
+        NSMutableArray *a = gMasterPending[key];
+        if (!a) gMasterPending[key] = a = [NSMutableArray array];
+        [a addObject:@{ @"t": @(CFAbsoluteTimeGetCurrent()), @"rk": rk ?: @"" }];
+    }
+}
 static BOOL rbMPTake(NSNumber *key, NSString *rk) {       // YES = one matching entry removed
     @synchronized (gMasterPending) {
         NSMutableArray *a = gMasterPending[key]; if (!a) return NO; double now = CFAbsoluteTimeGetCurrent(); BOOL hit = NO;
@@ -768,7 +801,7 @@ static _Thread_local void *tMasterStack;         // (__bridge) master stack to p
 static _Thread_local void *tMasterSrc;
 static const void *kChildrenKey = &kChildrenKey;
 static Class gMixClass;
-static volatile BOOL gWantMeters, gMeterForce, gIgnoreStacks;   // gWantMeters: a view shows meters -> build a child for every audio role
+static _Atomic(BOOL) gWantMeters, gMeterForce, gIgnoreStacks;   // gWantMeters: a view shows meters -> build a child for every audio role
 
 static void *rb_adjust(id self, SEL _cmd, id opts) {
     void *raw = gOrigAdjust(self, _cmd, opts);
@@ -794,6 +827,7 @@ static void *rb_adjust(id self, SEL _cmd, id opts) {
     return raw;
 }
 
+static NSString *rbm_meterKey(id root, NSString *uuid);
 static void rbm_attachMeter(id child, NSString *uuid);     // RoleBusModel.m
 static void rbm_attachMeterAU(AudioUnit au, NSString *uuid);
 static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *roleCfg);
@@ -803,14 +837,15 @@ static NSString *subKey(id src, NSSet *roles) {
     NSMutableArray *u = [NSMutableArray array];
     for (id r in roles) [u addObject:uidOfRole(r) ?: @"?"];
     [u sortUsingSelector:@selector(compare:)];
-    return [NSString stringWithFormat:@"%p|%@", (__bridge void *)src, [u componentsJoinedByString:@","]];
+    return [NSString stringWithFormat:@"%@|%@", rbSourceToken(src), [u componentsJoinedByString:@","]];
 }
 // 2026-12-17 (dialogue dropouts): entries used to live forever. Root builds that never connect their bus (render / waveform requests)
 // left cfgs behind, and later inner requests were answered with those stale subrole mixes, even after the subrole bus was gone
 // (Brian: Dialogue went silent at the same cut twice; switching the plugin off/on cleared it). Entries now carry a time and expire.
 static const double kSubPendTTL = 4.0;
 static void rbSPAdd(NSString *pk, NSDictionary *cfg) {
-    @synchronized (gSubPending) { NSMutableArray *q = gSubPending[pk]; if (!q) gSubPending[pk] = q = [NSMutableArray array];
+    @synchronized (gSubPending) { rbExpirePending(gSubPending, kSubPendTTL);
+        NSMutableArray *q = gSubPending[pk]; if (!q) gSubPending[pk] = q = [NSMutableArray array];
         [q addObject:@{ @"cfg": cfg, @"t": @(CFAbsoluteTimeGetCurrent()) }]; }
 }
 static void rbSPDrop(NSString *pk, NSDictionary *cfg) {
@@ -819,13 +854,9 @@ static void rbSPDrop(NSString *pk, NSDictionary *cfg) {
         if (!q.count) [gSubPending removeObjectForKey:pk]; }
 }
 static NSDictionary *rbSPTake(NSString *pk, unsigned *expired) {
-    NSDictionary *cfg = nil; double now = CFAbsoluteTimeGetCurrent(); unsigned ex = 0;
+    NSDictionary *cfg = nil; unsigned ex = 0;
     @synchronized (gSubPending) {
-        for (NSString *k in [gSubPending allKeys]) {                       // purge every key, so nothing piles up
-            NSMutableArray *q = gSubPending[k];
-            for (NSDictionary *e in [q copy]) if (now - [e[@"t"] doubleValue] > kSubPendTTL) { [q removeObject:e]; ex++; }
-            if (!q.count) [gSubPending removeObjectForKey:k];
-        }
+        ex = rbExpirePending(gSubPending, kSubPendTTL);
         NSMutableArray *q = gSubPending[pk];
         if (q.count) { NSDictionary *e = q.lastObject; cfg = e[@"cfg"]; [q removeLastObject]; if (!q.count) [gSubPending removeObjectForKey:pk]; }   // newest = current setup
     }
@@ -842,6 +873,7 @@ static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray
     int err = G_AddConnectedNode(graph, &d, &mixNode, outNode, 0, 0);
     if (err || !mixNode) { rb_log(@"AddConnectedNode err=%d", err); return NULL; }
     AudioUnit au = G_GetAU(graph, mixNode);
+    if (!au) return NULL;
     UInt32 zero = 0, count = 0, sz = sizeof(count);
     AudioUnitSetProperty(au, 0xfa46, 0, 0, &zero, 4);
     AudioUnitGetProperty(au, kAudioUnitProperty_ElementCount, kAudioUnitScope_Input, 0, &count, &sz);
@@ -849,8 +881,10 @@ static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray
     double sr = G_UnitSampleRate(au, kAudioUnitScope_Output, 0);
     if (count < cfgs.count) { rb_log(@"not enough mixer inputs"); return NULL; }
     if (top) {
+#ifdef ROLEBUS_TEST_ACCESSORS
         AudioUnitAddRenderNotify(au, meterNotify, NULL);
-        if (!tMasterOuter && !tNoMasterMeter) rbm_attachMeterAU(au, kMasterUID);        // no master bus: master meter = the mix itself
+#endif
+        if (!tMasterOuter && !tNoMasterMeter) rbm_attachMeterAU(au, rbm_meterKey(msg0(src, "anchoredObject"), kMasterUID));        // no master bus: master meter = the mix itself
     }
     G_BeginFmt(graph);
     for (unsigned i = 0; i < count; i++) G_ChangeInFmt(graph, mixNode, sr, ch, i);
@@ -863,7 +897,9 @@ static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray
         if ([cfg[@"silent"] boolValue]) continue;      // v593: a disabled mix -> no child = its roles are not played
         if (cfg[@"subs"] && !cfg[@"stack"]) {
             // main role without an own bus but with subrole busses: its child IS the subrole mix
-            tChild++; child = (__bridge_transfer id)buildSubMix(src, _cmd, ctx, opts, cfg); tChild--;
+            tChild++;
+            @try { child = (__bridge_transfer id)buildSubMix(src, _cmd, ctx, opts, cfg); }
+            @finally { tChild--; }
         } else {
             NSString *pk = nil;
             if (cfg[@"subs"]) {       // role bus + subrole busses: FCP's effects bus will ask for its dry inner stream later; answer it with the subrole mix
@@ -871,15 +907,17 @@ static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray
                 rbSPAdd(pk, cfg);
             }
             tCfg = (__bridge void *)cfg; tCfgSrc = (__bridge void *)src; tChild++;
-            child = (__bridge_transfer id)gOrigNew(src, _cmd, ctx, opts);
-            tChild--; tCfg = NULL; tCfgSrc = NULL;
-            if (!child && pk) rbSPDrop(pk, cfg);
+            @try { child = (__bridge_transfer id)gOrigNew(src, _cmd, ctx, opts); }
+            @finally {
+                tChild--; tCfg = NULL; tCfgSrc = NULL;
+                if (!child && pk) rbSPDrop(pk, cfg);
+            }
         }
-        if (!child) { rb_log(@"child %u is nil", idx); continue; }
+        if (!child) { rb_log(@"child %u is nil", idx); return NULL; }
         err = G_ConnectExt(graph, mixNode, ptr0(child, "graph"), ptr0(child, "pullNode"), idx,
                            ((unsigned(*)(id,SEL))objc_msgSend)(child, SEL_("pullElem")));
-        if (err) rb_log(@"child %u connect err=%d", idx, err);
-        if (cfg[@"meter"] && cfg[@"roles"]) rbm_attachMeter(child, cfg[@"uuid"] ?: mainUUIDOfRole([cfg[@"roles"] anyObject]));
+        if (err) { rb_log(@"child %u connect err=%d", idx, err); return NULL; }
+        if (cfg[@"meter"] && cfg[@"roles"]) rbm_attachMeter(child, rbm_meterKey(msg0(src, "anchoredObject"), cfg[@"uuid"] ?: mainUUIDOfRole([cfg[@"roles"] anyObject])));
         [children addObject:child]; idx++;
     }
     rb_log(@"  %@ %u ch %.0f Hz, %u children connected", tag, ch, sr, idx);
@@ -984,7 +1022,9 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
             if (bool0(obj, "isPrimaryObjectForSequence")) {
                 BOOL fromClips = NO;
                 NSArray *busses = gIgnoreStacks ? @[] : bussesFor(obj, &fromClips);
-                if (inner && gSubPending.count) {
+                BOOL pending = NO;
+                if (inner) @synchronized (gSubPending) { pending = gSubPending.count != 0; }
+                if (pending) {
                     // a role bus (with subrole busses under it) asks for its dry inner stream: answer with the subrole mix
                     id plain = (__bridge id)gOrigAdjust(self, SEL_("_adjustAudioStreamOptions:"), opts);
                     NSSet *pr = msg0(plain, "playRoles"); NSDictionary *cfg = nil;
@@ -1002,7 +1042,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                 if (inner) {
                     // the master effects bus asks the same source for its dry inner stream: answer with the role mix
                     // (it arrives later than the outer call, often on another thread: matched by source + no playRoles, not by thread-local state)
-                    NSNumber *key = @((uintptr_t)(__bridge void *)self); BOOL mine = NO;
+                    NSNumber *key = rbSourceToken(self); BOOL mine = NO;
                     if ((busses.count || gWantMeters || gMeterForce) && rbMPHas(key)) {
                         id plain = (__bridge id)gOrigAdjust(self, SEL_("_adjustAudioStreamOptions:"), opts);
                         mine = rbMPTake(key, rbRolesKey(msg0(plain, "playRoles")));
@@ -1023,21 +1063,17 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                     if (gLogAll) rb_log(@"root request seq='%@' id=%@ obj=%p playback=%d busses=%lu master=%d fromClips=%d caller=%s", seqNameOf(obj), seqIDOf(obj), obj,
                                         bool0(opts, "isForPlayback"), (unsigned long)busses.count, master != nil, fromClips, di.dli_sname ? di.dli_sname : "?");
                     if (busses.count || gWantMeters || gMeterForce || master || masterSilentFor(obj)) {
-                        double now = CFAbsoluteTimeGetCurrent();
-                        if (now - gWinStart > 2.0) { gWinStart = now; gBuildCount = 0; gBuildSkipLogged = NO; }
-                        ++gBuildCount;
                         // v535: the old "more than 20 builds in 2 s -> switch the whole plugin off" tripped on normal skimming with the mixer pane open (every skim request builds a metered mix; Brian 2026-11-21, Untitled Project).
                         // The danger it guarded against is a mix that requests ITSELF (nested builds on one thread). Guard exactly that: too deep nesting -> this one request passes through plain; nothing is switched off.
-                        if (tBuildDepth >= 6) { if (!gBuildSkipLogged) { gBuildSkipLogged = YES; rb_log(@"SAFETY: nested build depth %d, request passed through plain", tBuildDepth); } }
+                        if (tBuildDepth >= 6) rb_log(@"SAFETY: nested build depth %d, request passed through plain", tBuildDepth);
                         else if (master) {
                             tMasterStack = (__bridge void *)master; tMasterSrc = (__bridge void *)self; tMasterOuter++;
-                            NSNumber *key = @((uintptr_t)(__bridge void *)self);
+                            NSNumber *key = rbSourceToken(self);
                             rbMPAdd(key, mrk);
                             void *r = NULL;
-                            tBuildDepth++; @try { r = gOrigNew(self, _cmd, ctx, opts); } @finally { tBuildDepth--; tMasterOuter--; tMasterStack = NULL; tMasterSrc = NULL; }
-                            if (!r) rbMPDrop(key, mrk);
+                            tBuildDepth++; @try { r = gOrigNew(self, _cmd, ctx, opts); } @finally { tBuildDepth--; tMasterOuter--; tMasterStack = NULL; tMasterSrc = NULL; if (!r) rbMPDrop(key, mrk); }
                             rb_log(@"master bus built: outer stream %p", r);
-                            if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, kMasterUID); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
+                            if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rbm_meterKey(obj, kMasterUID)); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
                             return r;
                         } else {
                             tBuildDepth++; void *r = NULL; @try { r = buildMix(self, _cmd, ctx, opts, obj, busses); } @finally { tBuildDepth--; }
@@ -1049,9 +1085,8 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
         } @catch (id e) { rb_log(@"exception in newStream %@", e); }
     }
     tInner += inner;
-    void *r = gOrigNew(self, _cmd, ctx, opts);
-    tInner -= inner;
-    return r;
+    @try { return gOrigNew(self, _cmd, ctx, opts); }
+    @finally { tInner -= inner; }
 }
 
 // ---- mixer stream class: forwards the stream lifecycle to all children ----
@@ -1781,7 +1816,7 @@ static NSString *c_toggle(id s, SEL c) { return onMain(doToggleUser); }
 static NSString *c_status(id s, SEL c) { return onMain(doStatus); }
 static void rbl2_enabledChanged(BOOL on);     // RoleBusLaneView.m
 static void rbx_enabledChanged(BOOL on);      // RoleBusMixerView.m
-static void c_setEnabled(id s, SEL c, BOOL v) { gEnabled = v; gBuildCount = 0; rb_log(@"enabled=%d", v); rbl2_enabledChanged(v); rbx_enabledChanged(v); }
+static void c_setEnabled(id s, SEL c, BOOL v) { gEnabled = v; rb_log(@"enabled=%d", v); rbl2_enabledChanged(v); rbx_enabledChanged(v); }
 static void c_setMeter(id s, SEL c, BOOL v) { gMeterOn = v; if (v) startMeterTimer(); rb_log(@"meter=%d", v); }
 static void c_setMasterBus(id s, SEL c, BOOL v) { [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBMasterBus"]; rb_log(@"RBMasterBus=%d", v); }
 static void c_setAllMeters(id s, SEL c, BOOL v) { gMeterForce = v; rb_log(@"allMeters force=%d", v); }

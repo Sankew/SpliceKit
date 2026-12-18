@@ -49,6 +49,16 @@ static NSMutableSet *gFxWindowRoles;       // uuids with an effect window opened
 static NSMutableSet *gFxCustomRoles;       // uuids edited via custom mixer controls (need plugin undo even on shown clips)
 static long gFxCommits, gFxPolls; static NSString *gFxNote = @"-";
 static void rbf_closeEffectWindow(id fx);
+// A role UUID can exist in many projects. Drop delayed UI bookkeeping on a
+// switch so an old editor can never register an undo on the new project.
+static void rbf_bindProject(void) {
+    static __weak id owner;
+    id root = rbm_root();
+    if (owner && owner == root) return;
+    owner = root;
+    [gFxSnap removeAllObjects]; [gFxHash removeAllObjects]; [gFxLast removeAllObjects];
+    [gFxWindowRoles removeAllObjects]; [gFxCustomRoles removeAllObjects];
+}
 
 @interface RBFxWatch : NSObject { NSTimer *_t; }
 + (instancetype)shared; - (void)start; - (void)tick:(NSTimer *)t;
@@ -56,6 +66,7 @@ static void rbf_closeEffectWindow(id fx);
 static void rbw_tintForEffect(id fx);
 static void rbf_noteChanged(NSString *uuid) { if (!gFxLast) gFxLast = [NSMutableDictionary dictionary]; gFxLast[uuid] = @(CFAbsoluteTimeGetCurrent()); [[RBFxWatch shared] start]; }
 static void rbf_snapIfNone(NSString *uuid) {
+    rbf_bindProject();
     if (!gFxSnap) gFxSnap = [NSMutableDictionary dictionary];
     if (gFxSnap[uuid]) return; id root = rbm_root(); id st = rbm_stack(root, uuid, NO, NULL); NSData *d = archive(st); if (d) gFxSnap[uuid] = d;
 }
@@ -66,6 +77,7 @@ static BOOL rbf_windowOpenFor(id st) {
 }
 static BOOL rbf_fxOn(id fx) { return [fx respondsToSelector:SEL_("enabled")] ? bool0(fx, "enabled") : bool0(fx, "isEnabled"); }
 static void rbf_commit(NSString *uuid) {
+    rbf_bindProject();
     id root = rbm_root(); id st = rbm_stack(root, uuid, NO, NULL); NSData *before = gFxSnap[uuid]; NSData *now = archive(st);
     [gFxLast removeObjectForKey:uuid];
     if (!st || !before || !now) return;
@@ -102,6 +114,7 @@ static BOOL gFxWatchOff;   // v624 test switch: pause the effect-window watcher 
 - (void)tick:(NSTimer *)t {
     @try {
         if (!gEnabled || gFxWatchOff) return;
+        rbf_bindProject();
         id root = rbm_root(); gFxPolls++;
         for (NSString *u in [gFxWindowRoles copy]) {                                    // window open: parameters change through the AU view, watch the archive
             id st = rbm_stack(root, u, NO, NULL); if (!st) { [gFxWindowRoles removeObject:u]; continue; }

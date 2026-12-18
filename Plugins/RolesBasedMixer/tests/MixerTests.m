@@ -230,12 +230,14 @@ static void switchTests(void) {
 }
 
 #include "Native.h"
+#include "Audio.h"
 
 int main(void) {
     @autoreleasepool {
         if (!getenv("RB_TEST_HOME") || !getenv("ROLEBUS_LOADED_FROM")) return 2;
         switchTests();
         nativeTests();
+        audioTests();
         printf("%d tests, %d failures\n", total, failures);
         return failures ? 1 : 0;
     }

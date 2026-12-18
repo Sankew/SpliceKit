@@ -3,7 +3,12 @@
 static NSString *doToggleUser(void);
 static BOOL rbfm_masterOnly(void); static int rbfm_put(NSDictionary *m);
 static void menuAction(id self, SEL _cmd, id sender) { onMain(doToggleUser); }
-static void menuClips(id self, SEL _cmd, id sender) { dispatch_async(dispatch_get_main_queue(), ^{ rbui_setHideClips(!rbui_hideClipsRaw()); }); }
+static void menuClips(id self, SEL _cmd, id sender) {
+    id root = rbm_root();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gEnabled && root && root == rbm_root() && !rb_idleHere() && rbui_mixesOn()) rbui_setHideClips(!rbui_hideClipsRaw());
+    });
+}
 static void menuShowClipsPref(id self, SEL _cmd, id sender) { BOOL v = !rbui_showClipsOnShow(); [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBShowClipsOnShow"]; rb_log(@"menu: Show Clips with Role Mixes=%d", v); }
 static void menuMasterRight(id self, SEL _cmd, id sender) {      // v617: Master strip on the right of the role strips (remembered)
     BOOL v = !rbx_masterRight(); [[NSUserDefaults standardUserDefaults] setBool:v forKey:kRBXMasterRightKey]; rb_log(@"menu: Master Strip on Right=%d", v);
@@ -24,7 +29,7 @@ static void menuStyle(id self, SEL _cmd, NSMenuItem *sender) { BOOL single = sen
 static void menuNative(id self, SEL _cmd, id sender) { rbn_menuAction(); }
 static BOOL menuValidate(id self, SEL _cmd, NSMenuItem *item) {
     SEL a = item.action;
-    if (a == SEL_("rbNative:")) return gEnabled && !gRBNBusy && activeSequence() != nil;
+    if (a == SEL_("rbNative:")) return gEnabled && !gRBNBusy && !rb_idleHere() && rbm_root() != nil;
     if (a == SEL_("rbStyle:")) { item.state = (item.tag == 1) == rbsw_on() ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
     if (a == SEL_("rbHelp:")) return YES;
     if (a == SEL_("rbMasterRight:")) { item.state = rbx_masterRight() ? NSControlStateValueOn : NSControlStateValueOff; return YES; }
@@ -36,7 +41,7 @@ static BOOL menuValidate(id self, SEL _cmd, NSMenuItem *item) {
     if (!gEnabled) { item.title = @"Show Role Mixes"; return NO; }
     id root = msg0(activeSequence(), "primaryObject");
     item.title = rbui_mixTitle(NO);      // 2026-11-30: "Hide Subrole Mixes" in the subrole view, like the Roles-index button
-    return root != nil;
+    return root && !gRBNBusy && !rb_idleHere();
 }
 // ---- Role Bus Enabled (v268): OFF = mixes leave the timeline (like Hide, undo registration off), playback and export dry at once; ON = they come back ----
 static NSString *const kShownWhenOff = @"RBShownWhenOff";        // NSUserDefaults array of project keys whose mixes were shown when the switch went off
@@ -174,7 +179,9 @@ static void menuEnable(id self, SEL _cmd, id sender) {
     gEnabled = v;
     gRBGen++;
     gRestoreKey = nil;
-    gBuildCount = 0; rbl2_enabledChanged(v); rbx_enabledChanged(v);
+    @synchronized (gMasterPending) { [gMasterPending removeAllObjects]; }
+    @synchronized (gSubPending) { [gSubPending removeAllObjects]; }
+    rbl2_enabledChanged(v); rbx_enabledChanged(v);
     @try {
         if (v) rb_restoreOnOpen(); else rb_sweepWhileOff();
         rbRefreshLiveMix();

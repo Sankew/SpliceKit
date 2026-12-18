@@ -967,7 +967,12 @@ static NSString *rbn_run(BOOL alert) {
         return gRBNLast;
     }
 }
-static void rbn_menuAction(void) { dispatch_async(dispatch_get_main_queue(), ^{ rbn_run(YES); }); }
+static void rbn_menuAction(void) {
+    id root = rbm_root();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gEnabled && root && root == rbm_root() && !rb_idleHere()) rbn_run(YES);
+    });
+}
 static NSString *rbn_c_convert(id s, SEL c) { __block NSString *r; if ([NSThread isMainThread]) r = rbn_run(NO); else dispatch_sync(dispatch_get_main_queue(), ^{ r = rbn_run(NO); }); return r; }
 static NSString *rbn_c_last(id s, SEL c) { return gRBNLast; }
 static NSString *rbn_c_exportTest(id s, SEL c, NSString *path, NSNumber *version) {

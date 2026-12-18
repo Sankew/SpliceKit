@@ -567,6 +567,7 @@ static BOOL rbx_ensureShown(NSString *what) {      // YES = the mixes are shown 
     RBBall _bl, _br; BOOL _dragging, _panDrag, _meterHover; NSTimeInterval _lastDownT; NSPoint _lastDownP; double _grab, _panY0, _pan0; NSTextField *_field; NSPopover *_pop;
     double _lastL, _lastR; double _thumbA; id _fade; CFAbsoluteTime _fadeT; CFAbsoluteTime _clipT; BOOL _wasPlaying;
     double _dB0, _virtY, _lastPY; BOOL _trim, _pendJump, _scrollEdit, _handPushed; NSPoint _pendP;      // v551 fader feel
+    __weak id _levelRoot, _fieldRoot;
     double _pk; NSString *_pkShown; NSMenu *_addMenu;      // v563: held peak (linear, click resets), the open "+" menu
     double _pkL, _pkR, _vL, _vR, _hL, _hR; CFAbsoluteTime _htL, _htR, _lastTick;      // v611 (style A, FCP meters): per-channel held peaks (linear), shown level + peak-hold line (dB)
 }
@@ -1052,25 +1053,28 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 // ---- v551: one level edit = one undo step; while playing the new level is heard live (bus output trim) ----
 - (NSString *)trimUID { return _bus.roleUID ?: _uid; }
 - (void)beginLevelEdit {
+    _levelRoot = rbm_root();
     [RBBusModel beginEdit:@"Set Bus Level"]; _dB0 = _levelDB;
     BOOL playing = NO; @try { playing = bool0(activeTimeline(), "isPlaying"); } @catch (id x) {}
     _trim = playing && isfinite(_dB0) && _dB0 > -95 && rbm_trimBegin([self trimUID]);
 }
 - (void)setLiveDB:(double)dB {
+    if (!_levelRoot || _levelRoot != rbm_root()) return;
     [self applyDB:dB];
     if (_trim) rbm_trimSet([self trimUID], pow(10, _levelDB / 20.0) / pow(10, _dB0 / 20.0));
 }
 - (void)endLevelEdit {
     [RBBusModel endEdit];      // commit: undo step + save + playback rebuild (the rebuilt stream carries the level, the trim stays on the old one)
     BOOL playing = NO; @try { playing = bool0(activeTimeline(), "isPlaying"); } @catch (id x) {}
-    if (_trim && !playing) rbm_trimClear([self trimUID]);
+    if (_trim && !playing && _levelRoot == rbm_root()) rbm_trimClear([self trimUID]);
     _trim = NO;
 }
 // soft stop at 0 dB: 3 px of travel hold the fader at unity in each direction
 - (double)detentY:(double)raw geom:(RBXGeom)g { double y0 = [self yForDB:0 geom:g], d = raw - y0; return fabs(d) <= 3 ? y0 : raw - copysign(3, d); }
 - (double)rawForY:(double)y geom:(RBXGeom)g { double y0 = [self yForDB:0 geom:g], d = y - y0; return fabs(d) < 0.5 ? y0 : y + copysign(3, d); }
 - (void)applyPendingJump {
-    if (!_pendJump) return; _pendJump = NO; if (rbx_hiddenNow()) return;
+    if (!_pendJump) return; _pendJump = NO;
+    if (!gEnabled || !_levelRoot || _levelRoot != rbm_root() || rbx_hiddenNow()) return;
     RBXGeom g = [self geom]; double y0 = [self yForDB:0 geom:g], y = fabs(_pendP.y - y0) <= 3 ? y0 : _pendP.y;      // a jump lands where clicked (snaps only within 3 px of 0 dB)
     [self beginLevelEdit]; [self setLiveDB:[self dBForY:y geom:g]]; [self endLevelEdit];
 }
@@ -1163,6 +1167,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 
 // ---- dB field ----
 - (void)beginField:(NSRect)r {
+    _fieldRoot = rbm_root();
     _field = [[NSTextField alloc] initWithFrame:r]; _field.font = [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightRegular]; _field.alignment = NSTextAlignmentCenter;
     _field.bezeled = NO; _field.drawsBackground = YES; _field.backgroundColor = rbx_rgb(12, 12, 14, 1); _field.textColor = [NSColor whiteColor]; _field.focusRingType = NSFocusRingTypeNone;
     _field.stringValue = rbx_dbText(_levelDB); _field.target = self; _field.action = @selector(commitField:); _field.delegate = (id)self;
@@ -1170,6 +1175,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 }
 - (void)cancelField { if (_field) { NSTextField *f = _field; _field = nil; [f removeFromSuperview]; [self.window makeFirstResponder:nil]; self.needsDisplay = YES; } }
 - (void)commitField:(NSTextField *)f {
+    if (!gEnabled || !_fieldRoot || _fieldRoot != rbm_root()) { [self cancelField]; return; }
     NSString *s = [f.stringValue lowercaseString]; double dB = [s doubleValue]; BOOL inf = [s containsString:@"inf"] || [s containsString:@"∞"];
     [self cancelField];
     if (!inf && s.length == 0) return;
@@ -2379,7 +2385,7 @@ static NSString *x_scroll(id s, SEL c, double dy, int precise, NSString *role) {
 }
 static NSString *x_stripInfo(id s, SEL c, NSString *role) {
     return RBX_MAIN(({ RBMixerStrip *st = [[[RBMixerCtl shared] mixerView] stripForRole:role]; NSString *r = @"no strip";
-        if (st) { NSUInteger i = [gSlotRoles indexOfObject:st.bus.roleUID ?: st.uid]; r = [NSString stringWithFormat:@"lvl=%.3f thumbA=%.2f slot=%ld trim=%.4f trimGen=%ld gen=%ld undo=%@", st.levelDB, st.thumbAlpha, (long)(i == NSNotFound ? -1 : (long)i), i == NSNotFound ? -1.0 : gSlots[i].trim, i == NSNotFound ? -1L : gSlots[i].trimGen, i == NSNotFound ? -1L : gSlots[i].gen, [seqUndoManager() undoActionName] ?: @"-"]; } r; }));
+        if (st) { NSString *key = rbm_meterKey(rbm_root(), st.bus.roleUID ?: st.uid); os_unfair_lock_lock(&gSlotRolesLock); NSUInteger i = key && gSlotRoles ? [gSlotRoles indexOfObject:key] : NSNotFound; os_unfair_lock_unlock(&gSlotRolesLock); r = [NSString stringWithFormat:@"lvl=%.3f thumbA=%.2f slot=%ld trim=%.4f trimGen=%ld gen=%ld undo=%@", st.levelDB, st.thumbAlpha, (long)(i == NSNotFound ? -1 : (long)i), i == NSNotFound ? -1.0 : gSlots[i].trim, i == NSNotFound ? -1L : gSlots[i].trimGen, i == NSNotFound ? -1L : gSlots[i].gen, [seqUndoManager() undoActionName] ?: @"-"]; } r; }));
 }
 static NSString *x_drag(id s, SEL c, double d0, double d1, int steps, NSString *role) {
     return RBX_MAIN(({ RBMixerStrip *st = [[[RBMixerCtl shared] mixerView] stripForRole:role]; NSString *r = @"no strip";

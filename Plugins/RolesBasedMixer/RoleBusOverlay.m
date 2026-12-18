@@ -163,7 +163,7 @@ static BOOL ovc_isStoryAudio(id o) { static Class sp, cs; if (!sp) sp = objc_get
 static NSSet *ovc_mains(id o) {      // main uuids of the audio roles an object carries (cached per object + gRBGen)
     NSArray *c = objc_getAssociatedObject(o, &kOvCMainsKey); if (c && [c[0] longValue] == gRBGen) return c[1];
     NSMutableSet *s = [NSMutableSet set]; @try { for (id r in [[msg0(o, "roles") allObjects] copy]) if (isAudioRole(r)) { NSString *m = mainUUIDOfRole(r); if (m) [s addObject:m]; } } @catch (id e) {}
-    objc_setAssociatedObject(o, &kOvCMainsKey, @[@(gRBGen), s], OBJC_ASSOCIATION_RETAIN_NONATOMIC); return s; }
+    objc_setAssociatedObject(o, &kOvCMainsKey, @[@((long)gRBGen), s], OBJC_ASSOCIATION_RETAIN_NONATOMIC); return s; }
 static NSMutableDictionary *gOvCH;      // bus key -> last laid-out row height of that mix (from FCP's own layout pass)
 static NSMutableDictionary *gOvCY;      // bus key -> last laid-out bottom y (origin.y) of that mix
 static NSDictionary *ovc_topKeys(void) {      // bus keys of shown mixes that must sit above their storyline audio: role mixes of COLLAPSED roles (main uuid), subrole mixes of EXPANDED roles (subrole uid); cached 0.3 s / gRBGen

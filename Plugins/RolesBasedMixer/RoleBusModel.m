@@ -267,8 +267,8 @@ static BOOL rbm_rebuild(void) {
     ((void(*)(id,SEL,CMTime))objc_msgSend)(tl, SEL_("setPlayheadTime:"), to);
     return YES;
 }
-static NSString *rbm_saveNow(void) {
-    id root = rbm_root(); NSString *key = seqKeyOf(root);
+static NSString *rbm_saveRoot(id root) {
+    NSString *key = seqKeyOf(root);
     if (!root || !key) return @"no project";
     NSMutableDictionary *ents = rbm_entries(root, NO);
     if (!ents) return [[NSFileManager defaultManager] fileExistsAtPath:key] ? @"NOT saved" : @"nothing to save";
@@ -280,6 +280,7 @@ static NSString *rbm_saveNow(void) {
     }
     return writeStore(key, seqNameOf(root), ents) ? @"saved" : @"NOT saved";
 }
+static NSString *rbm_saveNow(void) { return rbm_saveRoot(rbm_root()); }
 static void rbm_notify(NSString *what, NSArray *uuids) {
     id root = rbm_root(); gBYTags = nil;
     for (NSString *u in uuids) {
@@ -309,20 +310,23 @@ static void rbm_markDirty(id stack) {
 // (~50-150 ms later), an audible gap after every effect-window tweak during playback, although the running audio unit already
 // has the new value. A parameter-only change during playback now waits: the dirty mark (needed so it is saved with the
 // library) is applied once playback stops. Level / effect-list changes are unchanged (they need the rebuild anyway).
-static NSMutableSet *gRBDeferDirty;
+static NSHashTable *gRBDeferDirty;
 static BOOL gRBDeferOff;              // test switch: old behaviour
 static BOOL rbm_isPlayingNow(void) { id tl = activeTimeline(); return tl && bool0(tl, "isPlaying"); }
 static void rbm_flushDeferredDirty(void) {
     if (!gRBDeferDirty.count) return;
     if (rbm_isPlayingNow()) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbm_flushDeferredDirty(); }); return; }
-    id root = rbm_root(); NSArray *uu = [gRBDeferDirty allObjects]; [gRBDeferDirty removeAllObjects];
-    for (NSString *u in uu) { BOOL isClip = NO; id st = root ? rbm_stack(root, u, NO, &isClip) : nil; if (isClip) rbm_markDirty(st); }
-    rb_log(@"rbm: playback stopped, deferred save mark applied to %lu bus(ses)", (unsigned long)uu.count);
+    NSArray *stacks = gRBDeferDirty.allObjects; [gRBDeferDirty removeAllObjects];
+    for (id st in stacks) rbm_markDirty(st);
+    rb_log(@"rbm: playback stopped, deferred save mark applied to %lu bus(ses)", (unsigned long)stacks.count);
 }
 static void rbm_afterChange(NSArray *uuids, NSString *what) {
     BOOL defer = gRBSkipRebuild && !gRBDeferOff && rbm_isPlayingNow();
     { id root = rbm_root(); for (NSString *u in uuids) { BOOL isClip = NO; id st = rbm_stack(root, u, NO, &isClip); if (!isClip) continue;
-        if (defer) { if (!gRBDeferDirty) gRBDeferDirty = [NSMutableSet set]; [gRBDeferDirty addObject:u]; }
+        if (defer) {
+            if (!gRBDeferDirty) gRBDeferDirty = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+            if (st) [gRBDeferDirty addObject:st];
+        }
         else rbm_markDirty(st); } }
     if (defer && gRBDeferDirty.count) { rb_log(@"rbm: parameter-only change during playback, save mark deferred until stop (no stream rebuild)");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbm_flushDeferredDirty(); }); }
@@ -335,47 +339,69 @@ static void rbm_afterChange(NSArray *uuids, NSString *what) {
 
 // ---------- undo ----------
 static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *name) {
+    NSString *key = seqKeyOf(rbm_root());
+    __weak NSUndoManager *owner = um;
     [um registerUndoWithTarget:[NSBlockOperation class] handler:^(id t) {
         id root = rbm_root(); NSMutableDictionary *cur = [NSMutableDictionary dictionary];
-        for (NSString *u in states) { id st = rbm_stack(root, u, NO, NULL); NSData *d = st ? archive(st) : nil; cur[u] = d ?: [NSNull null]; }
+        NSUndoManager *manager = owner;
+        if (!manager || manager != seqUndoManager() || ![key isEqual:seqKeyOf(root)]) return;
+        for (NSString *u in states) {
+            id st = rbm_stack(root, u, NO, NULL);
+            NSData *d = st ? archive(st) : nil;
+            if (st && !d) return;
+            cur[u] = d ?: [NSNull null];
+        }
         for (NSString *u in states) rbm_restore(root, u, states[u]);
-        rbm_registerUndo(um, cur, name);                    // the inverse (undo <-> redo)
+        rbm_registerUndo(manager, cur, name);               // the inverse (undo <-> redo)
         rbm_afterChange(states.allKeys, @"undo");
     }];
     [um setActionName:name];
 }
 static void rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
     NSUndoManager *um = seqUndoManager();
-    if (um) { [um beginUndoGrouping]; rbm_registerUndo(um, before, name); [um endUndoGrouping]; }
+    if (um) { [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name); } @finally { [um endUndoGrouping]; } }
     rbm_afterChange(before.allKeys, what);
 }
 
 // ---------- edit grouping ----------
 static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
+static id gEditRoot;
 static NSString *rbm_begin(NSString *name) {
-    if (gEditDepth++ == 0) { gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
+    if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
 static NSString *rbm_end(void) {
     if (gEditDepth <= 0) return @"not in an edit";
     if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
     NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
+    id root = gEditRoot; gEditRoot = nil;
+    if (b.count && root != rbm_root()) {
+        for (NSString *u in b) {
+            BOOL clip = NO;
+            id st = rbm_stack(root, u, NO, &clip);
+            if (clip) rbm_markDirty(st);
+        }
+        return [NSString stringWithFormat:@"edit finished after switching projects: %@", rbm_saveRoot(root)];
+    }
     if (b.count) rbm_commit(b, n, w);
     return [NSString stringWithFormat:@"edit ended: %lu busses, one undo step '%@'", (unsigned long)b.count, n];
 }
 // run a mutation on a role's bus. blk returns nil on success or an error string.
 static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
     id root = rbm_root(); if (!root) return @"ERR no open project";
+    if (gEditDepth && root != gEditRoot) return @"ERR project changed during the edit";
     NSString *u = rbm_resolve(root, roleArg); if (!u) return [NSString stringWithFormat:@"ERR no audio role '%@' in this project", roleArg];
     id existing = rbm_stack(root, u, NO, NULL);
-    id callBefore = existing ? (archive(existing) ?: [NSNull null]) : [NSNull null];
+    id callBefore = existing ? archive(existing) : [NSNull null];
+    if (!callBefore) return @"ERR could not snapshot the bus";
     id st = existing ?: rbm_stack(root, u, YES, NULL); if (!st) return @"ERR could not get or create the bus stack";
     BOOL addedEditEntry = NO;
     if (gEditDepth > 0) {
         if (!gEditBefore[u]) { gEditBefore[u] = callBefore; addedEditEntry = YES; }
         if (!gEditWhat) gEditWhat = what;
     }
-    NSString *err = blk(st);
+    NSString *err = nil;
+    @try { err = blk(st); } @catch (id e) { err = @"the host rejected the edit"; }
     if (!err && rb_stackBad(st)) {                  // v470 backstop: whatever the block did, never leave NaN/Inf in a level or pan
         rb_log(@"rbm_mutate '%@' on %@ produced a non-finite level/pan; restoring the previous state", action, rbm_nameOf(root, u));
         err = @"non-finite level/pan refused";
@@ -509,27 +535,45 @@ static void rbBallUpdate(RBBall *b, double pk, CFAbsoluteTime now) {      // pk 
 // v551 live trim: while a fader is dragged during playback, the new level is heard at once by scaling the bus output
 // in this same render notify (smoothed per sample, ~10 ms), with no playback rebuild. Only streams that existed when
 // the drag began get it (gen <= trimGen); the stream rebuilt after the commit already carries the new level.
-typedef struct { double rmsL, rmsR, pkL, pkR, stamp; long blocks; long gen; volatile double trim; volatile long trimGen; } RBMeterSlot;
+// Render callbacks cannot wait for the UI or allocate. The slot fields are
+// individual samples, published without locks on Apple silicon.
+_Static_assert(__atomic_always_lock_free(sizeof(double), 0) && __atomic_always_lock_free(sizeof(long), 0),
+               "Meters require lock-free atomics");
+typedef struct {
+    _Atomic(double) rmsL, rmsR, pkL, pkR, stamp, trim;
+    _Atomic(long) blocks, gen, trimGen, firstGen;
+} RBMeterSlot;
+static NSString *rbm_meterKey(id root, NSString *uuid) {
+    id seq = msg0(root, "sequence");
+    NSString *lib = libPathOfSeq(seq), *sid = str(msg0(seq, "mediaIdentifier"));
+    if (!lib.length || !sid.length || !uuid.length) return nil;
+    return [NSString stringWithFormat:@"%@|%@|%@", lib, sid, uuid];
+}
 typedef struct { void *sl; long gen; float cur; } RBMeterRef;
 #define RB_SLOTS 40
 static os_unfair_lock gSlotRolesLock = OS_UNFAIR_LOCK_INIT;
-static RBMeterSlot gSlots[RB_SLOTS]; static NSMutableArray *gSlotRoles; static BOOL gBusMeter = YES;
+static RBMeterSlot gSlots[RB_SLOTS]; static NSMutableArray *gSlotRoles; static _Atomic(BOOL) gBusMeter = YES;
 static inline void rbm_trimBuf(float *x, UInt32 m, UInt32 stride, float *cur, float tgt) {
     float c = *cur; const float k = 0.002f;
     for (UInt32 i = 0; i < m; i++) { if (i % stride == 0 && c != tgt) { c += (tgt - c) * k; if (fabsf(tgt - c) < 1e-5f) c = tgt; } x[i] *= c; }
     *cur = c;
 }
 static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
-    if (!(*flags & kAudioUnitRenderAction_PostRender) || !io || !io->mNumberBuffers) return noErr;
+    if (!gEnabled || !n || !refp || !flags || !(*flags & kAudioUnitRenderAction_PostRender) ||
+        (*flags & (kAudioUnitRenderAction_PostRenderError | kAudioUnitRenderAction_OutputIsSilence)) ||
+        !io || !io->mNumberBuffers) return noErr;
     RBMeterRef *ref = (RBMeterRef *)refp; RBMeterSlot *sl = (RBMeterSlot *)ref->sl;
-    float tgt = (ref->gen <= sl->trimGen) ? (float)sl->trim : 1.0f; if (!isfinite(tgt) || tgt < 0) tgt = 1.0f;
+    if (!sl) return noErr;
+    float tgt = (ref->gen <= sl->trimGen) ? (float)sl->trim : 1.0f;
+    if (ref->gen < sl->firstGen) return noErr;
+    if (!isfinite(tgt) || tgt < 0) tgt = 1.0f;
     if (tgt != 1.0f || ref->cur != 1.0f) {
         if (io->mNumberBuffers >= 2) {
             float c0 = ref->cur, c = c0;
             for (UInt32 b = 0; b < io->mNumberBuffers; b++) { float *x = (float *)io->mBuffers[b].mData; if (!x) continue; UInt32 m = io->mBuffers[b].mDataByteSize / sizeof(float); if (n && m > n) m = n; c = c0; rbm_trimBuf(x, m, 1, &c, tgt); }
             ref->cur = c;
         } else {
-            float *x = (float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (n && m > n * nc) m = n * nc;
+            float *x = (float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (m > (uint64_t)n * nc) m = n * nc;
             if (x) rbm_trimBuf(x, m, nc, &ref->cur, tgt);
         }
     }
@@ -538,11 +582,11 @@ static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, c
     if (io->mNumberBuffers >= 2) {                       // non-interleaved: buffer 0 = L, buffer 1 = R
         for (UInt32 b = 0; b < 2; b++) {
             const float *x = (const float *)io->mBuffers[b].mData; UInt32 m = io->mBuffers[b].mDataByteSize / sizeof(float); if (n && m > n) m = n; if (!x) continue;      // v377: only the frames of THIS render call (a larger buffer holds stale/zero frames and read ~3 dB low)
-            for (UInt32 i = 0; i < m; i++) { float a = fabsf(x[i]); if (a > pk[b]) pk[b] = a; sum[b] += (double)x[i] * x[i]; } cnt[b] = m;
+            for (UInt32 i = 0; i < m; i++) { if (!isfinite(x[i])) continue; float a = fabsf(x[i]); if (a > pk[b]) pk[b] = a; sum[b] += (double)x[i] * x[i]; cnt[b]++; }
         }
     } else {
-        const float *x = (const float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (n && nc && m > n * nc) m = n * nc; if (!x) return noErr;
-        for (UInt32 i = 0; i < m; i++) { UInt32 c = nc >= 2 ? (i % nc) : 0; if (c > 1) continue; float a = fabsf(x[i]); if (a > pk[c]) pk[c] = a; sum[c] += (double)x[i] * x[i]; cnt[c]++; }
+        const float *x = (const float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (m > (uint64_t)n * nc) m = n * nc; if (!x) return noErr;
+        for (UInt32 i = 0; i < m; i++) { UInt32 c = nc >= 2 ? (i % nc) : 0; if (c > 1 || !isfinite(x[i])) continue; float a = fabsf(x[i]); if (a > pk[c]) pk[c] = a; sum[c] += (double)x[i] * x[i]; cnt[c]++; }
         if (nc < 2) { pk[1] = pk[0]; sum[1] = sum[0]; cnt[1] = cnt[0]; }
     }
     if (!cnt[0]) return noErr;
@@ -560,6 +604,21 @@ static void rbm_attachMeterAU(AudioUnit au, NSString *uuid) {
     NSUInteger i = [gSlotRoles indexOfObject:uuid];
     if (i == NSNotFound) {
         if (gSlotRoles.count < RB_SLOTS) { [gSlotRoles addObject:uuid]; i = gSlotRoles.count - 1; }
+        else {
+            // Recycle only idle slots. Old callbacks cannot take a new project's trim.
+            double oldest = CFAbsoluteTimeGetCurrent() - 2;
+            for (NSUInteger j = 0; j < RB_SLOTS; j++) {
+                double stamp = gSlots[j].stamp;
+                if (stamp < oldest) { oldest = stamp; i = j; }
+            }
+            if (i != NSNotFound) {
+                RBMeterSlot *sl = &gSlots[i];
+                sl->firstGen = sl->gen + 1; sl->trimGen = 0; sl->trim = 1;
+                sl->pkL = sl->pkR = sl->rmsL = sl->rmsR = 0;
+                sl->stamp = 0;
+                gSlotRoles[i] = uuid;
+            }
+        }
     }
     if (i != NSNotFound) { slot = &gSlots[i]; gen = ++gSlots[i].gen; }
     os_unfair_lock_unlock(&gSlotRolesLock);
@@ -572,6 +631,7 @@ static void rbm_attachMeterAU(AudioUnit au, NSString *uuid) {
 // live trim API (main thread). begin: streams alive now take the trim; set: linear ratio new/old; end: nothing to undo,
 // later-built streams ignore it, and the next begin resets it.
 static BOOL rbm_trimBegin(NSString *uuid) {
+    uuid = rbm_meterKey(rbm_root(), uuid);
     if (!uuid) return NO;
     BOOL ok = NO;
     os_unfair_lock_lock(&gSlotRolesLock);
@@ -581,6 +641,7 @@ static BOOL rbm_trimBegin(NSString *uuid) {
     return ok;
 }
 static void rbm_trimSet(NSString *uuid, double ratio) {
+    uuid = rbm_meterKey(rbm_root(), uuid);
     if (!uuid || !isfinite(ratio) || ratio < 0) return;
     os_unfair_lock_lock(&gSlotRolesLock);
     NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
@@ -588,6 +649,7 @@ static void rbm_trimSet(NSString *uuid, double ratio) {
     os_unfair_lock_unlock(&gSlotRolesLock);
 }
 static void rbm_trimClear(NSString *uuid) {
+    uuid = rbm_meterKey(rbm_root(), uuid);
     if (!uuid) return;
     os_unfair_lock_lock(&gSlotRolesLock);
     NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
@@ -603,15 +665,18 @@ static void rbm_attachMeter(id child, NSString *uuid) {
     } @catch (id e) { rb_log(@"rbm: attachMeter exception %@", e); }
 }
 static BOOL rbm_meterReadLR(NSString *uuid, double *rmsL, double *rmsR, double *pkL, double *pkR) {   // linear; 0 when no audio was rendered in the last 0.3 s
+    uuid = rbm_meterKey(rbm_root(), uuid);
     *rmsL = *rmsR = *pkL = *pkR = 0;
     if (!uuid) return NO;
     os_unfair_lock_lock(&gSlotRolesLock);
     NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
+    BOOL valid = i != NSNotFound && CFAbsoluteTimeGetCurrent() - gSlots[i].stamp <= 0.3;
+    if (valid) {
+        RBMeterSlot *sl = &gSlots[i];
+        *rmsL = sl->rmsL; *rmsR = sl->rmsR; *pkL = sl->pkL; *pkR = sl->pkR;
+    }
     os_unfair_lock_unlock(&gSlotRolesLock);
-    if (i == NSNotFound) return NO;
-    RBMeterSlot *sl = &gSlots[i];
-    if (CFAbsoluteTimeGetCurrent() - sl->stamp > 0.3) return NO;
-    *rmsL = sl->rmsL; *rmsR = sl->rmsR; *pkL = sl->pkL; *pkR = sl->pkR; return YES;
+    return valid;
 }
 
 // ---------- ObjC surface for views ----------
