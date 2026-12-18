@@ -932,6 +932,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         self.fullText = nil;
         self.status = SpliceKitTranscriptStatusIdle;
         self.lastRestoredSequenceKey = nil;
+        self.editSession = nil;
+        self.editRevision = nil;
         if (self.panel) {
             [self rebuildTextView];
             self.deleteSilencesButton.enabled = NO;
@@ -985,6 +987,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         @"status": @"ready",
         @"formatVersion": @3,
         @"sourceRevision": self.editRevision ?: @[],
+        @"sourceSequenceID": SpliceKit_sequenceIdentity(self.editSession.sequence)[@"mediaIdentifier"] ?: @"",
         @"frameRate": @(self.frameRate),
         @"silenceThreshold": @(self.silenceThreshold),
         @"speakerDetectionEnabled": @(self.speakerDetectionEnabled),
@@ -1020,10 +1023,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     else [state removeObjectForKey:@"transcript"];
 
     NSError *error = nil;
-    if (!SpliceKit_saveSequenceState(sequence, state, &error) && error) {
+    if (!SpliceKit_saveSequenceState(sequence, state, &error)) {
         SpliceKit_log(@"[Transcript] Failed to persist transcript state: %@", error.localizedDescription);
     } else {
-        self.lastRestoredSequenceKey = SpliceKit_loadSequenceState(sequence)[@"sequenceIdentity"][@"cacheKey"];
+        self.lastRestoredSequenceKey = SpliceKit_sequenceIdentity(sequence)[@"cacheKey"];
     }
 }
 
@@ -1102,7 +1105,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     self.suppressPersistenceWrites = YES;
     self.editSession = [SpliceKitEditSession capture];
-    self.editRevision = [transcript[@"sourceRevision"] isKindOfClass:NSArray.class] ? transcript[@"sourceRevision"] : nil;
+    // Persistence keys can be shared by same-named projects. A name alone
+    // cannot rebind a cached transcript for destructive edits.
+    NSString *liveID = SpliceKit_sequenceIdentity(sequence)[@"mediaIdentifier"];
+    self.editRevision = liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
+        [transcript[@"sourceRevision"] isKindOfClass:NSArray.class] ? transcript[@"sourceRevision"] : nil;
     @synchronized (self.mutableWords) {
         [self.mutableWords removeAllObjects];
         for (NSDictionary *wordDict in wordDicts) {
@@ -3565,8 +3572,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 // After an edit, find where each untranscribed clip's source range now sits on
-// the timeline (it may have moved, been bladed, or been deleted). Mirrors how
-// The post-edit refresh rematches words by source path and source time.
+// the timeline. Use the same path and source time as the word refresh.
 - (void)remapUntranscribedRangesToClips:(NSArray<NSDictionary *> *)actualClips {
     if (self.untranscribedClips.count == 0) return;
     NSMutableArray<NSArray<NSNumber *> *> *ranges = [NSMutableArray array];
@@ -4777,6 +4783,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         }
     }
     if (![self refreshAfterEdits]) return @{@"error":@"Edit applied. Refresh transcript before editing again"};
+    if (self.editSession.selectionWarning)
+        return @{@"error":[@"Edit applied. " stringByAppendingString:self.editSession.selectionWarning]};
     NSDictionary *range = @{@"start":@(start), @"end":@(end)};
     return destination ? @{@"status":@"ok", @"movedWords":@(count), @"from":range, @"to":@(dest)} :
         @{@"status":@"ok", @"deletedWords":@(count), @"timeRange":range, @"duration":@(length)};
@@ -4812,6 +4820,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     if (!ranges.count) return @{@"status":@"ok", @"deletedCount":@0, @"message":@"No silences to delete"};
     for (SpliceKitTranscriptWord *word in self.mutableWords) {
         if (![self wordMatchesSource:word]) return @{@"error":@"Cannot match words to the current primary media"};
+    }
+    for (NSArray *unknown in self.untranscribedRanges) {
+        if (unknown.count != 2) return @{@"error":@"Unverified transcript coverage"};
+        for (NSDictionary *range in ranges)
+            if ([range[@"start"] doubleValue] < [unknown[1] doubleValue] &&
+                [range[@"end"] doubleValue] > [unknown[0] doubleValue])
+                return @{@"error":@"Pause overlaps untranscribed media"};
     }
     NSMutableDictionary *response = [[self.editSession removePauses:ranges] mutableCopy];
     NSArray *removed = response[@"removed"];

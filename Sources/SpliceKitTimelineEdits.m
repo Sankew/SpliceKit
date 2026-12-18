@@ -386,6 +386,23 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return [self at:time selected:@[row[@"item"]]] ? nil : @"Clip selection was not confirmed";
 }
 
+// Never let a restoration failure conceal a confirmed mutation, or attempt
+// restoration on a replacement project.
+- (void)restoreItems:(NSArray *)previous affected:(id)affected {
+    @try {
+        if ([self active]) {
+            NSArray *live = SKEditObject(_primary, @"containedItems");
+            NSMutableArray *keep = [NSMutableArray array];
+            for (id item in previous) {
+                if (item != affected || (live && [live indexOfObjectIdenticalTo:item] != NSNotFound))
+                    [keep addObject:item];
+            }
+            if ([self selectionIsItems:keep] || ([self setItems:keep] && [self selectionIsItems:keep])) return;
+        }
+    } @catch (NSException *e) {}
+    _selectionWarning = @"Original selection could not be restored. Inspect the original timeline";
+}
+
 // Select the intended primary clip directly. A previous connected selection
 // must never redirect blade:. Confirm both new boundaries and the rest of the
 // spine before accepting the new revision for subsequent work.
@@ -413,14 +430,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
                 return @"Another item changed during the split";
         _rows = after;
     } @finally {
-        if ([self active]) {
-            NSArray *live = SKEditObject(_primary, @"containedItems");
-            NSMutableArray *surviving = [NSMutableArray array];
-            for (id item in previous)
-                if (item != row[@"item"] || (live && [live indexOfObjectIdenticalTo:item] != NSNotFound))
-                    [surviving addObject:item];
-            [self setItems:surviving];
-        }
+        [self restoreItems:previous affected:row[@"item"]];
     }
     return nil;
 }
@@ -434,7 +444,11 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         return @"Need unchanged, online, normal-speed media with one aligned audio track and no connected items";
     for (NSDictionary *other in _rows) {
         if (row == other) continue;
-        if ([other[@"start"] doubleValue] < end && [other[@"end"] doubleValue] > start)
+        // A connection anchored to an earlier clip can extend over the
+        // proposed removal. Its audio is absent from the primary file.
+        if (!SKEditNoChildren(other[@"item"], @"anchoredItems", NO))
+            return @"Cannot establish silence across connected clips";
+        if ([other[@"start"] doubleValue] < end - SKEditEpsilon && [other[@"end"] doubleValue] > start + SKEditEpsilon)
             return @"Overlapping media or transition at the edit";
     }
     for (NSString *sel in @[@"setPlayheadTime:", @"playheadTime", @"blade:", @"setSelectedItems:",
@@ -458,7 +472,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     if (SKEditClose(t, [_rows.lastObject[@"end"] doubleValue])) return nil;
     NSDictionary *row = [self rowAt:t];
     if (row && SKEditClose(t, [row[@"start"] doubleValue])) return nil;
-    return [self bladeAt:t];
+    return [self bladeAt:t] ?: self.selectionWarning;
 }
 
 - (NSString *)selectSegment:(NSDictionary *)row {
@@ -545,13 +559,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     } @catch (NSException *e) {
         return e.reason ?: @"Edit not confirmed. Inspect before retrying";
     } @finally {
-        if (changedSelection && [self active]) {
-            NSArray *live = SKEditObject(_primary, @"containedItems");
-            NSMutableArray *keep = [NSMutableArray array];
-            for (id item in previous)
-                if (item != original || (live && [live indexOfObjectIdenticalTo:item] != NSNotFound)) [keep addObject:item];
-            [self setItems:keep];
-        }
+        if (changedSelection) [self restoreItems:previous affected:original];
     }
 }
 
@@ -567,11 +575,12 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         double end = [self align:[range[@"end"] doubleValue] direction:-1];
         @try { failure = [self editFrom:start to:end moveTo:nil]; }
         @catch (NSException *e) { failure = e.reason ?: @"Removal unconfirmed. Inspect the timeline"; }
-        [entries addObject:failure ? @{@"index":@(entries.count), @"error":failure} :
-                                     @{@"index":@(entries.count), @"success":@YES}];
-        if (failure) break;
+        NSMutableDictionary *entry = [@{@"index":@(entries.count), @"success":@(!failure)} mutableCopy];
+        [entries addObject:entry];
+        if (failure) { entry[@"error"] = failure; break; }
         [removed addObject:@{@"start":@(start), @"end":@(end)}];
         total += end - start;
+        if (_selectionWarning) { entry[@"warning"] = _selectionWarning; break; }
     }
     NSMutableDictionary *summary = [SKBatchSummary(entries, plan.count, @"ok") mutableCopy];
     [summary addEntriesFromDictionary:@{@"deletedCount":@(removed.count), @"totalSilences":@(plan.count),

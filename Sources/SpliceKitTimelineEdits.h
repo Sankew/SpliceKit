@@ -18,6 +18,7 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 @property (nonatomic, readonly) CMTime frame;
 @property (nonatomic, readonly, copy) NSArray<NSDictionary *> *rows;
 @property (nonatomic, readonly) double origin;
+@property (nonatomic, readonly, copy) NSString *selectionWarning;
 + (instancetype)capture;
 - (BOOL)matches;
 - (double)align:(double)seconds direction:(NSInteger)direction;

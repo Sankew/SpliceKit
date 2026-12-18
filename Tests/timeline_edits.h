@@ -42,7 +42,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
 @property NSUInteger reads, ignoreDeleteNumber, audioTracks;
 @property NSInteger changeCount;
-@property BOOL ignoreCopy, ignorePaste;
+@property BOOL ignoreCopy, ignorePaste, ignoreRestore;
 @property (strong) FixtureAnchoredClip *copied;
 @property (strong) NSMutableArray *deletions;
 @property (copy) NSString *missing;
@@ -52,6 +52,10 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 @implementation FixtureTimeline
 - (BOOL)respondsToSelector:(SEL)selector {
     return ![self.missing isEqual:NSStringFromSelector(selector)] && [super respondsToSelector:selector];
+}
+- (void)setSelectedItems:(NSArray *)items {
+    if (self.ignoreRestore && self.blades && items.firstObject == self.clips.lastObject) return;
+    [super setSelectedItems:items];
 }
 - (id)sequence { return self.otherSequence ?: self; }
 - (CMTime)duration { return CMTimeMake(60, 1); }
@@ -314,6 +318,11 @@ static void checkTimedEdits(void) {
     CHECK(host.selectedItems.firstObject == host.clips.lastObject);
     NSDictionary *cuts = SpliceKit_handleBladeAtTimes(@{@"times":@[@14,@8,@15]});
     CHECK([cuts[@"completedIndices"] isEqual:@[@1,@0]] && [cuts[@"failedIndex"] isEqual:@2]);
+    host = editFixture();
+    host.ignoreRestore = YES;
+    NSDictionary *warning = SpliceKit_handleBladeAtTimes(@{@"times":@[@2, @4]});
+    CHECK([warning[@"status"] isEqual:@"partial"] && [warning[@"applied"] isEqual:@1]);
+    CHECK(warning[@"cuts"][0][@"warning"] && [warning[@"skippedIndices"] isEqual:@[@1]]);
     host = editFixture();
     host.ignoreSeek = YES;
     NSDictionary *repeat = SpliceKit_repeatOnTimeline([FixtureEdit capture], @"blade", 4);

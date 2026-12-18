@@ -4797,6 +4797,7 @@ static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *m
         NSMutableDictionary *entry = [@{@"index":@(results.count), @"time":m[@"time"], @"success":@NO} mutableCopy];
         [results addObject:entry];
         @try {
+            if (!edit) { entry[@"error"] = @"Cannot verify marker timeline"; break; }
             double ticks = round(([m[@"time"] doubleValue] + edit.origin) * edit.frame.timescale);
             NSDictionary *row = [edit rowAt:ticks / edit.frame.timescale];
             id target = row[@"item"];
@@ -4878,6 +4879,7 @@ static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *t
         [results addObject:entry];
         if (failure) { entry[@"error"] = failure; break; }
         ++applied;
+        if (edit.selectionWarning) { entry[@"warning"] = edit.selectionWarning; break; }
     }
     NSMutableDictionary *result = [SKBatchSummary(results, times.count, @"ok") mutableCopy];
     [result addEntriesFromDictionary:@{@"count":@(times.count), @"applied":@(applied), @"cuts":results}];
@@ -5793,6 +5795,7 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                             if (edit && edit.sequence == sequence && isfinite(t)) {
                                 failure = [actionName isEqual:@"blade"] ? [edit bladeAt:[edit align:t direction:0]] :
                                                                          [edit selectAt:t];
+                                if (!failure) failure = edit.selectionWarning;
                             }
                             step = failure ? @{@"error":failure} : @{@"status":@"ok"};
                         } else {
