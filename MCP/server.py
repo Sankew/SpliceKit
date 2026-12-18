@@ -3375,7 +3375,7 @@ def set_inspector_property(property: str, value: float | str | bool,
         if (r.get("status") != "ok" or r.get("atPlayhead") is not True
                 or (clip_handle and r.get("clipHandle") != clip_handle)
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in values)
-                or not math.isclose(values[0], value, abs_tol=1e-6)):
+                or not math.isclose(values[0], value, rel_tol=0, abs_tol=1e-6)):
             return "Error: timed gain write unconfirmed. Verify the edit before retrying."
     return _fmt(r)
 

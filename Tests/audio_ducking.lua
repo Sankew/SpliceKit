@@ -15,7 +15,10 @@ local function run(fault, clips)
     function sk.seek(time)
         seeks[#seeks + 1] = time
         if fault == "seek" then return {error = "cannot seek"} end
-        return {status = "ok", seconds = fault == "stale" and 9 or time}
+        local seek = {status = "ok", seconds = fault == "stale" and 9 or time,
+                      time = {seconds = fault == "edge" and 5 or time}}
+        if fault == "noTarget" then seek.time = nil end
+        return seek
     end
     function sk.rpc(method, params)
         calls[#calls + 1] = method
@@ -38,6 +41,7 @@ local function run(fault, clips)
         end
         assert(method == "inspector.set" and params.property == "volume")
         assert(params.atPlayhead == true and params.clipHandle == "obj_music")
+        assert(params.expectedPlayheadSeconds == seeks[#seeks])
         writes[#writes + 1] = params.value
         assert(#seeks == #writes and seeks[#seeks] >= 1 and seeks[#seeks] < 5)
         if fault == "write" then return {error = "cannot write"} end
@@ -47,21 +51,28 @@ local function run(fault, clips)
         if fault == "handle" then result.clipHandle = "obj_other" end
         if fault == "constant" then result.atPlayhead = nil end
         if fault == "gain" then result.value = 0 end
+        if fault == "moved" then result.playheadTime.seconds = 2.5 end
         return result
     end
+    local convert = u.db_to_gain
+    if fault == "oldLibrary" then u.db_to_gain = nil end
     local ok, err = pcall(dofile, "Lua Scripts/examples/audio_ducking.lua")
+    u.db_to_gain = convert
     assert(ok == (fault == nil), err or fault)
-    assert(calls[1] == "system.version")
+    if fault ~= "oldLibrary" then assert(calls[1] == "system.version") end
     return calls, seeks, writes
 end
 
-for _, fault in ipairs({"old", "integer", "bounds", "seek", "stale", "write", "missing", "handle", "constant", "gain"}) do
+for _, fault in ipairs({"oldLibrary", "old", "integer", "bounds", "seek", "stale", "edge", "noTarget",
+                        "write", "missing", "handle", "constant", "gain", "moved"}) do
     local calls, seeks, writes = run(fault)
-    if fault == "old" or fault == "integer" then
+    if fault == "oldLibrary" then
+        assert(#calls == 0 and #seeks == 0 and #writes == 0)
+    elseif fault == "old" or fault == "integer" then
         assert(#calls == 1 and #seeks == 0 and #writes == 0)
     elseif fault == "bounds" then
         assert(#seeks == 0 and #writes == 0)
-    elseif fault == "seek" or fault == "stale" then
+    elseif fault == "seek" or fault == "stale" or fault == "edge" or fault == "noTarget" then
         assert(#seeks == 1 and #writes == 0)
     else
         assert(#seeks == 1 and #writes == 1)
@@ -77,4 +88,4 @@ local _, edges, levels = run(nil, {
 })
 assert(#edges == 1 and edges[1] == 1)
 near(levels[1], 10 ^ (-15 / 20))
-print("PASS signed gain conversions, 10 safe stops and 2 timed envelopes")
+print("PASS signed gain conversions, 14 safe stops and 2 timed envelopes")

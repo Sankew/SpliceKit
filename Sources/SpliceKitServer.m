@@ -15017,7 +15017,8 @@ static NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
     return result ?: @{@"error": @"Inspector get failed"};
 }
 
-static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain);
+static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain,
+                                                              NSNumber *expectedSeconds);
 
 static BOOL SpliceKit_readFiniteNumber(id value, double *gain) {
     if ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) {
@@ -15042,6 +15043,9 @@ static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
         return @{@"error": @"atPlayhead is only supported for volume"};
     if (params[@"clipHandle"] && (!atPlayhead || ![params[@"clipHandle"] isKindOfClass:NSString.class]))
         return @{@"error": @"clipHandle requires a timed volume write and a string handle"};
+    NSNumber *expectedSeconds = params[@"expectedPlayheadSeconds"];
+    if (expectedSeconds && (!atPlayhead || !SpliceKit_validSeconds(expectedSeconds)))
+        return @{@"error": @"expectedPlayheadSeconds requires a timed volume write and a nonnegative time"};
     double gain = 0;
     if ([property isEqualToString:@"volume"] && (!SpliceKit_readFiniteNumber(value, &gain) || gain < 0))
         return @{@"error": @"Volume must be a finite nonnegative linear gain"};
@@ -15053,7 +15057,7 @@ static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
             if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
 
             if (atPlayhead) {
-                result = SpliceKit_writeSelectedVolumeAtPlayhead(timeline, params[@"clipHandle"], gain);
+                result = SpliceKit_writeSelectedVolumeAtPlayhead(timeline, params[@"clipHandle"], gain, expectedSeconds);
                 return;
             }
             id clip = nil;
@@ -15535,7 +15539,8 @@ static BOOL SpliceKit_rangeContainsPlayhead(SpliceKit_CMTimeRange range, SpliceK
 
 // A timed RPC must never substitute the first child, the previous clip, a
 // timeline-relative time or an indefinite (whole-clip) write.
-static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain) {
+static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain,
+                                                              NSNumber *expectedSeconds) {
     id selection = nil;
     SEL selected = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
     if ([timeline respondsToSelector:@selector(selectedItems)])
@@ -15555,6 +15560,10 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
     SpliceKit_CMTimeRange range;
     if (!SpliceKit_tryReadTimelineRange(primary, clip, &range) || !SpliceKit_rangeContainsPlayhead(range, playhead))
         return @{@"error": @"Cannot confirm the playhead is within the selected clip"};
+    // playback.seek returns the requested CMTime. Check the host's actual position
+    // in this same main-thread operation before touching the automation curve.
+    if (expectedSeconds && fabs(SpliceKit_secondsFromTime(playhead) - expectedSeconds.doubleValue) > 0.000001)
+        return @{@"error": @"The playhead is no longer at the requested automation point"};
     SEL convert = NSSelectorFromString(@"containerToLocalTime:container:");
     if (![clip respondsToSelector:convert]) return @{@"error": @"Clip cannot convert playhead time"};
     SpliceKit_CMTime local = ((SpliceKit_CMTime (*)(id, SEL, SpliceKit_CMTime, id))STRET_MSG)(
@@ -15574,7 +15583,7 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
     if (!SpliceKit_writeAutomationPointAtTime(channel, gain, local))
         return @{@"error": @"Timed volume write failed"};
     double actual = ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, local);
-    if (!isfinite(actual) || fabs(actual - gain) > 0.00001)
+    if (!isfinite(actual) || fabs(actual - gain) > 0.000001)
         return @{@"error": @"Timed volume readback did not match the requested gain"};
     return @{@"status": @"ok", @"property": @"volume", @"value": @(actual), @"atPlayhead": @YES,
              @"clipHandle": SpliceKit_storeHandle(clip), @"playheadTime": SpliceKit_serializeCMTime(playhead),

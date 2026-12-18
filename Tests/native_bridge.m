@@ -378,6 +378,7 @@ static void checkGain(void) {
     }
     CHECK(SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@1, @"atPlayhead":@1})[@"error"]);
     CHECK(SpliceKit_handleInspectorSet(@{@"property":@"opacity", @"value":@1, @"atPlayhead":@YES})[@"error"]);
+    CHECK(SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@1, @"expectedPlayheadSeconds":@3603})[@"error"]);
     CHECK(b.staticWrites == 9 && !b.points.count);
     puts("PASS invalid gain and ambiguous timed requests fail before writing");
     NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"});
@@ -387,7 +388,13 @@ static void checkGain(void) {
     CHECK([selection[@"handle"] isEqual:handle] && [selection[@"startTime"][@"seconds"] isEqual:@3603] &&
           [selection[@"endTime"][@"seconds"] isEqual:@3606]);
     NSDictionary *point = @{@"property":@"volume", @"value":@0.25, @"atPlayhead":@YES, @"clipHandle":handle};
-    NSDictionary *write = SpliceKit_handleInspectorSet(point);
+    NSMutableDictionary *guarded = [point mutableCopy];
+    for (id otherTime in @[@3604, @YES, @"3603", @(NAN), @(-1)]) {
+        guarded[@"expectedPlayheadSeconds"] = otherTime;
+        CHECK(SpliceKit_handleInspectorSet(guarded)[@"error"] && !b.points.count && !b.operationDepth);
+    }
+    guarded[@"expectedPlayheadSeconds"] = @3603;
+    NSDictionary *write = SpliceKit_handleInspectorSet(guarded);
     CHECK([write[@"atPlayhead"] isEqual:@YES] && [write[@"clipHandle"] isEqual:handle] &&
           [write[@"localTime"][@"seconds"] isEqual:@5] && [write[@"playheadTime"][@"seconds"] isEqual:@3603]);
     timeline.playhead = (SpliceKit_CMTime){3604, 1, 1, 0};
@@ -410,6 +417,9 @@ static void checkGain(void) {
     b.refuseWrite = NO;
     b.ignoreWrite = YES;
     CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    b.points[@7] = @0.250005;
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    [b.points removeObjectForKey:@7];
     CHECK(!a.staticWrites && b.staticWrites == 9 && b.gain == 0.5 && b.points.count == 2);
     puts("PASS failed write, invalid selection and time never fall back to global gain");
     b.ignoreWrite = NO;

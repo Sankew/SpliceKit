@@ -2,8 +2,8 @@
   Audio Ducking
 
   Lower one connected music clip during primary-storyline dialogue.
-  Put the playhead inside the music clip on MUSIC_LANE, adjust the dB
-  settings below and run dofile("examples/audio_ducking.lua").
+  Pause inside the music clip on MUSIC_LANE, adjust the dB settings below
+  and run lua_execute_file("examples/audio_ducking.lua") via the Python MCP server.
 
   Every non-gap, non-transition primary clip is treated as dialogue.
   Overlapping fades form one region. Only the selected music clip is
@@ -15,6 +15,9 @@ local DUCK_AMOUNT = -15.0  -- dB relative to the normal level
 local NORMAL_VOLUME = 0.0  -- dB (unity)
 local FADE_DURATION = 0.3  -- seconds
 local u = require("skutil")
+if type(u.db_to_gain) ~= "function" then
+    error("Update lib/skutil.lua together with examples/audio_ducking.lua and reopen Final Cut Pro")
+end
 
 -- Older bridges ignore unknown arguments and could set a constant gain
 -- across the entire clip. Check support before selecting or seeking.
@@ -72,16 +75,23 @@ local written = 0
 local function point(time, gain)
     if time < first or time >= last then return end
     local seek = sk.seek(time)
-    if not seek or seek.error or seek.status ~= "ok" or seek.seconds ~= time then
+    if not seek or seek.error or seek.status ~= "ok" or seek.seconds ~= time or
+            not seek.time or type(seek.time.seconds) ~= "number" then
         error("Could not seek to the next ducking point")
     end
+    -- seek.seconds echoes the request. seek.time is the target rounded to the
+    -- sequence timescale. The native write checks it against the actual position.
+    local target = seek.time.seconds
+    if not (first <= target and target < last) then error("Ducking point is outside the music clip") end
     local result = sk.rpc("inspector.set", {
         property = "volume", value = gain, atPlayhead = true, clipHandle = music.handle,
+        expectedPlayheadSeconds = target,
     })
     if not result or result.error or result.status ~= "ok" or result.atPlayhead ~= true or
             result.clipHandle ~= music.handle or type(result.value) ~= "number" or
             math.abs(result.value - gain) > 0.000001 or
             not result.playheadTime or type(result.playheadTime.seconds) ~= "number" or
+            math.abs(result.playheadTime.seconds - target) > 0.000001 or
             not (first <= result.playheadTime.seconds and result.playheadTime.seconds < last) or
             not result.localTime or type(result.localTime.seconds) ~= "number" then
         error("Timed gain write failed or was not confirmed after " .. written .. " points")
