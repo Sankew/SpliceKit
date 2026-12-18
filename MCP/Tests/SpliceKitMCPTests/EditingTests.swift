@@ -351,11 +351,34 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
     }
     let accepted: Value = ["status": "accepted", "importKind": "clips", "importOK": true]
-    _ = try await recordedRequests(replies: [reply(1, accepted)]) { bridge in
+    let requests = try await recordedRequests(replies: [reply(1, accepted)]) { bridge in
         let clips = try arguments(name, ["xml": "<fcpxml><event><asset-clip/></event></fcpxml>"])
         let response = try await EditingWorkflows(bridge: bridge).call(name, clips)
         #expect(try Value.string(response).decodedJSON() == accepted)
     }
+    #expect(requests.count == 1)
+    #expect(requests.first?["params"]["requireProject"] == false)
+}
+
+@Test func adapterOutputRequiresAnIndependentImportProbe() async throws {
+    let documents: Value = [["xml": projectXML]]
+    for flag: Value in [.null, false, 1, "true"] {
+        let version: Value = flag.isNull ? [:] : ["capabilities": ["fcpxmlImportAcknowledgement": flag]]
+        let requests = try await recordedRequests(replies: [reply(1, version)]) { bridge in
+            await #expect(throws: ToolFailure.self) {
+                try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl")
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version"])
+    }
+    let accepted: Value = ["importOK": true, "importKind": "project", "status": "accepted"]
+    let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, accepted)]) { bridge in
+        let result = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl")
+        let report = try Value.string(result).decodedJSON()
+        #expect(report["timelines_imported"] == 0 && report["timelines_accepted"] == 1)
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["requireProject"] == true)
 }
 
 @Test func nativeConversionRequiresV2AndNeverReplaysAnAmbiguousImport() async throws {

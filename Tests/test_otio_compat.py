@@ -202,6 +202,17 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertIsInstance(self.module.import_otio(path="clips.edl"), self.module.FailedResult)
             call.assert_not_called()
 
+    def test_adapter_output_reprobes_import_capability_after_pure_conversion(self):
+        docs = [{"xml": PROJECT}]
+        for flag in (None, False, 1, "true"):
+            legacy = {"capabilities": {} if flag is None else {"fcpxmlImportAcknowledgement": flag}}
+            with self.subTest(flag=flag), patch.object(self.module.otio_adapter, "convert", return_value=docs), \
+                    patch.object(self.module.bridge, "call", side_effect=[{}, legacy]) as call:
+                result = self.module.import_otio(otio_json="{}")
+                self.assertIsInstance(result, self.module.FailedResult)
+                self.assertIn("Update", result)
+                self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "system.version"])
+
     def test_partial_collection_import_identifies_the_failed_project(self):
         docs = [{"summary": {"name": "One"}, "xml": PROJECT},
                 {"summary": {"name": "Two"}, "error": "conversion failed"},
@@ -264,7 +275,9 @@ class OTIOCompatTests(unittest.TestCase):
                     result = self.module.export_xml(str(target))
                     self.assertEqual(call.call_count, 2)
                     self.assertEqual(target.read_text(), PROJECT if outcome == "ok" else "saved edit")
-                    self.assertEqual(list(Path(folder).iterdir()), [target])
+                    files = list(Path(folder).iterdir())
+                    self.assertEqual(len(files), 1)
+                    self.assertTrue(files[0].samefile(target))
                     if outcome != "ok":
                         self.assertIn("Error:", result)
                     else:

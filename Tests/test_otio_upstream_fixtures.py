@@ -52,6 +52,14 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
         # Each clip contributes 300 frames at 30 fps. The two dissolves overlap the clips.
         self.assertEqual(summary["duration_seconds"], 30.0)
         self.assertEqual(len(transitions), 2)
+        track = timeline.video_tracks()[0]
+        clips = [item for item in track if isinstance(item, otio.schema.Clip)]
+
+        def start_frames(items):
+            return [track.range_of_child(item).start_time.rescaled_to(30).value for item in items]
+
+        self.assertEqual(start_frames(clips), [0, 300, 600])
+        self.assertEqual(start_frames(transitions), [285, 585])
         for transition in transitions:
             self.assertEqual(transition.in_offset, otio.opentime.RationalTime(15, 30))
             self.assertEqual(transition.out_offset, otio.opentime.RationalTime(15, 30))
