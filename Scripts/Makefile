@@ -308,6 +308,8 @@ mkv-prototype: $(MKV_IMPORT_EXEC)
 	@echo "Staged: $(MKV_BUILD_DIR)"
 
 deploy: $(OUTPUT) $(LUA_LICENSE) tools vp9-prototype mkv-prototype
+	@test ! -L "$(MODDED_APP)" && test -x "$(MODDED_APP)/Contents/MacOS/Final Cut Pro" || \
+		{ echo "No patched Final Cut Pro installation at $(MODDED_APP). Run the patcher first." >&2; exit 1; }
 	@echo "=== Deploying SpliceKit to modded FCP ==="
 		@rm -rf "$(FW_DIR)"
 		@mkdir -p "$(FW_DIR)/Versions/A/Resources"

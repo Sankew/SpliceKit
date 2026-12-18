@@ -4288,92 +4288,84 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
 # ============================================================
 # Deploy & Restart FCP
 # ============================================================
-# One-shot command to build, deploy, re-sign, kill FCP, relaunch,
-# and wait for the bridge to come back online.
+def _patched_pids(app):
+    """Identify just the selected patched executable, including spaces in its path."""
+    import subprocess
+    binary = app / "Contents/MacOS/Final Cut Pro"
+    processes = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,comm="],
+                               capture_output=True, text=True, check=True, timeout=5)
+    pids = set()
+    for line in processes.stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) == 2 and fields[0].isdigit() and Path(fields[1]) == binary:
+            pids.add(int(fields[0]))
+    return pids
+
 
 @mcp.tool(annotations=_tool_annotations("deploy_and_restart"))
 def deploy_and_restart(skip_build: bool = False) -> str:
-    """Build SpliceKit, deploy to the modded FCP app, and restart FCP.
+    """Deploy to and restart the selected patched copy of Final Cut Pro.
 
-    This automates the entire deploy cycle:
-    1. Run `make -f Scripts/Makefile deploy` (builds dylib + copies to framework path + re-signs)
-    2. Kill any running FCP process
-    3. Relaunch the modded FCP
-    4. Wait for the SpliceKit bridge to come online (up to 30 seconds)
-
-    Args:
-        skip_build: If True, skip `make -f Scripts/Makefile deploy` and just restart FCP.
-                    Useful when you've already built and just need to relaunch.
-
-    Returns success/failure status and bridge connection state.
+    Save edits first. A running patched copy must have a responsive bridge
+    so it can be asked to quit normally. Set skip_build to relaunch without
+    rebuilding. Returns the deployment, launch and bridge status.
     """
-    import subprocess, os, time as _time
+    import subprocess
 
-    project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    directory = Path.home() / "Applications/SpliceKit"
+    app = directory / "Final Cut Pro.app"
+    if not app.is_dir():
+        app = directory / "Final Cut Pro Creator Studio.app"
+    if app.is_symlink() or not (app / "Contents/MacOS/Final Cut Pro").is_file():
+        return f"Error: no patched Final Cut Pro installation found in {directory}"
+
     results = []
+    try:
+        running = _patched_pids(app)
+        if running:
+            bridge.close()
+            version = bridge.call("system.version")
+            if running != {version.get("pid")}:
+                return "Error: cannot verify the running patched copy. Quit it before deploying."
 
-    # Step 1: Build and deploy
-    if not skip_build:
-        try:
+        if not skip_build:
             proc = subprocess.run(
-                ["make", "-f", "Scripts/Makefile", "deploy"],
-                cwd=project_dir, capture_output=True, text=True, timeout=120
+                ["make", "-f", "Scripts/Makefile", "deploy"], cwd=Path(__file__).resolve().parents[1],
+                capture_output=True, text=True, timeout=120
             )
             if proc.returncode != 0:
-                return f"Build failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+                return f"Error: build failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
             results.append("Build + deploy: OK")
-        except subprocess.TimeoutExpired:
-            return "Error: build timed out after 120s"
-        except Exception as e:
-            return f"Error running make -f Scripts/Makefile deploy: {e}"
 
-    # Step 2: Kill FCP
-    try:
-        subprocess.run(["pkill", "-x", "Final Cut Pro"], capture_output=True, timeout=5)
-        results.append("Killed FCP")
-        _time.sleep(2)  # wait for process to fully exit
-    except Exception:
-        results.append("FCP was not running")
+        if running:
+            # The editor can close the socket before acknowledging terminate:.
+            # Check the exact process, without retrying or forcing a quit.
+            bridge.call("system.callMethodWithArgs", target="NSApplication", classMethod=False,
+                        selector="terminate:", args=[{"type": "nil"}])
+            deadline = time.monotonic() + 10
+            while _patched_pids(app):
+                if time.monotonic() >= deadline:
+                    return "Error: patched Final Cut Pro did not quit. Check for a save dialog."
+                time.sleep(0.25)
+            results.append("Patched Final Cut Pro quit")
 
-    # Step 3: Relaunch
-    # Find the modded app
-    modded_standard = os.path.expanduser("~/Applications/SpliceKit/Final Cut Pro.app")
-    modded_creator = os.path.expanduser("~/Applications/SpliceKit/Final Cut Pro Creator Studio.app")
-    modded_app = modded_standard if os.path.isdir(modded_standard) else modded_creator
-
-    if not os.path.isdir(modded_app):
-        return f"Error: modded FCP not found at {modded_standard} or {modded_creator}"
-
-    try:
-        subprocess.Popen(["open", modded_app])
-        results.append(f"Launched: {os.path.basename(modded_app)}")
-    except Exception as e:
-        return f"Error launching FCP: {e}"
-
-    # Step 4: Wait for bridge
-    # Drop the existing connection so we don't use a stale socket
-    bridge.close()
-
-    max_wait = 30
-    start = _time.time()
-    connected = False
-    while _time.time() - start < max_wait:
-        _time.sleep(2)
-        try:
-            r = bridge.call("system.version")
-            if not _err(r):
-                connected = True
-                break
-        except Exception:
-            pass
         bridge.close()
+        launch = subprocess.run(["/usr/bin/open", str(app)], capture_output=True, text=True, timeout=10)
+        if launch.returncode:
+            return f"Error: launch failed (exit {launch.returncode}): {launch.stderr.strip()}"
+        results.append(f"Launched: {app.name}")
 
-    if connected:
-        results.append(f"Bridge connected ({_time.time() - start:.1f}s)")
-        return "\n".join(results)
-    else:
-        results.append(f"Bridge NOT connected after {max_wait}s — FCP may still be loading")
-        return "\n".join(results)
+        start = time.monotonic()
+        while time.monotonic() - start < 30:
+            time.sleep(2)
+            version = bridge.call("system.version")
+            if not _err(version) and version.get("pid") in _patched_pids(app):
+                results.append(f"Bridge connected ({time.monotonic() - start:.1f}s)")
+                return "\n".join(results)
+            bridge.close()
+        return "Error: could not confirm the patched Final Cut Pro bridge after launch"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"Error: deploy and restart failed: {exc}"
 
 
 # ============================================================
