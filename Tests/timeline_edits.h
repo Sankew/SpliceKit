@@ -35,12 +35,52 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 
 @interface FixtureTimeline : TestTimeline
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
-@property NSUInteger reads;
+@property NSUInteger reads, ignoreDeleteNumber, audioTracks;
+@property NSInteger changeCount;
+@property BOOL ignoreCopy, ignorePaste;
+@property (strong) FixtureAnchoredClip *copied;
+@property (strong) NSMutableArray *deletions;
+@property (copy) NSString *missing;
 @property (strong) id otherSequence;
 @property (strong) NSMutableArray *splits;
 @end
 @implementation FixtureTimeline
+- (BOOL)respondsToSelector:(SEL)selector {
+    return ![self.missing isEqual:NSStringFromSelector(selector)] && [super respondsToSelector:selector];
+}
 - (id)sequence { return self.otherSequence ?: self; }
+- (CMTime)duration { return CMTimeMake(60, 1); }
+- (NSArray *)tracksWithMediaType:(NSString *)type { return self.audioTracks == 1 ? @[@1] : @[@1, @2]; }
+- (NSArray *)types { return @[@"com.apple.flexo.proFFPasteboardUTI"]; }
+- (void)copy:(id)sender {
+    if (self.ignoreCopy) return;
+    self.copied = self.selectedItems.firstObject;
+    self.changeCount++;
+}
+- (void)paste:(id)sender {
+    if (self.ignorePaste) return;
+    CHECK(self.copied && !self.selectedItems.count);
+    double t = SpliceKit_secondsFromTime(self.playhead);
+    NSMutableArray *clips = [self.clips mutableCopy];
+    NSUInteger index = 0;
+    for (FixtureAnchoredClip *c in clips) {
+        if (c.left < t) ++index;
+        else c.left += self.copied.length;
+    }
+    [clips insertObject:piece(t, self.copied.length, self.copied.trim) atIndex:index];
+    self.clips = clips;
+}
+- (void)delete:(id)sender {
+    FixtureAnchoredClip *c = self.selectedItems.firstObject;
+    CHECK(self.selectedItems.count == 1 && c && c.trim != 20);
+    [self.deletions addObject:@[@(c.left), @(c.left + c.length)]];
+    if (self.ignoreDeleteNumber == self.deletions.count) return;
+    NSMutableArray *clips = [self.clips mutableCopy];
+    [clips removeObjectIdenticalTo:c];
+    for (FixtureAnchoredClip *other in clips) if (other.left > c.left) other.left -= c.length;
+    self.clips = clips;
+    self.selectedItems = @[];
+}
 - (SpliceKit_CMTime)frameDuration { return (SpliceKit_CMTime){1, 24, 1, 0}; }
 - (void)setPlayheadTime:(SpliceKit_CMTime)time {
     if (self.ignoreSeek) return;
@@ -90,6 +130,12 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 }
 @end
 
+@interface FixtureEdit : SpliceKitEditSession @end
+@implementation FixtureEdit
+- (AVAsset *)assetForPath:(NSString *)path { return (id)self.timeline; }
+- (NSPasteboard *)pasteboardForMove { return (id)self.timeline; }
+@end
+
 static FixtureTimeline *editFixture(void) {
     FixtureTimeline *host = [FixtureTimeline new];
     timeline = host;
@@ -99,10 +145,72 @@ static FixtureTimeline *editFixture(void) {
     host.targets = [NSMutableArray array];
     host.markers = [NSMutableArray array];
     host.splits = [NSMutableArray array];
+    host.deletions = [NSMutableArray array];
+    host.audioTracks = 1;
     return host;
 }
 
+static void checkTranscriptEdits(void) {
+    NSArray *pauses = @[@{@"start":@2, @"end":@3}, @{@"start":@8, @"end":@10},
+                        @{@"start":@8, @"end":@9}];
+    FixtureTimeline *host = editFixture();
+    id protected = host.clips.firstObject, prior = host.clips.lastObject;
+    NSDictionary *removed = [[FixtureEdit capture] removePauses:pauses];
+    CHECK([removed[@"status"] isEqual:@"ok"] && [removed[@"timeRemoved"] isEqual:@3]);
+    CHECK([host.splits isEqual:@[@10,@8,@3,@2]] && [host.deletions isEqual:@[@[@8,@10],@[@2,@3]]]);
+    CHECK(host.clips.firstObject == protected && [(FixtureAnchoredClip *)protected length] == 2);
+    CHECK(host.selectedItems.firstObject == prior && [(FixtureAnchoredClip *)prior left] == 9);
+    CHECK(SKEditRippleTime(0.5, removed[@"removed"]) == 0.5);
+    CHECK(SKEditRippleTime(4, removed[@"removed"]) == 3 && SKEditRippleTime(11, removed[@"removed"]) == 8);
+    host = editFixture();
+    host.ignoreDeleteNumber = 2;
+    removed = [[FixtureEdit capture] removePauses:pauses];
+    CHECK([removed[@"status"] isEqual:@"partial"] && [removed[@"deletedCount"] isEqual:@1]);
+    CHECK(SKEditRippleTime(4, removed[@"removed"]) == 4 && SKEditRippleTime(11, removed[@"removed"]) == 9);
+    host = editFixture();
+    host.ignoreDeleteNumber = 1;
+    CHECK([[[FixtureEdit capture] removePauses:pauses][@"deletedCount"] isEqual:@0] && host.deletions.count == 1);
+    for (NSString *missing in @[@"delete:", @"blade:", @"selectClipAtPlayhead:", @"setPlayheadTime:"]) {
+        host = editFixture();
+        host.missing = missing;
+        CHECK([[[FixtureEdit capture] removePauses:pauses][@"status"] isEqual:@"error"]);
+        CHECK(!host.blades && !host.deletions.count);
+    }
+    for (NSString *mode in @[@"ignoreSeek", @"ignoreBlade", @"ignoreSelection", @"switchProject"]) {
+        host = editFixture();
+        [host setValue:@YES forKey:mode];
+        prior = host.clips.lastObject;
+        CHECK([[[FixtureEdit capture] removePauses:pauses][@"deletedCount"] isEqual:@0]);
+        CHECK(!host.deletions.count && host.selectedItems.firstObject == prior);
+    }
+    host = editFixture();
+    FixtureEdit *stale = [FixtureEdit capture];
+    [(FixtureAnchoredClip *)host.clips.firstObject setTrim:1];
+    CHECK([stale editFrom:2 to:3 moveTo:nil] && !host.blades);
+    host = editFixture();
+    host.audioTracks = 2;
+    CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:nil] && !host.blades);
+    host = editFixture();
+    [(FixtureAnchoredClip *)host.clips.firstObject setRetimed:YES];
+    CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:nil] && !host.blades);
+    host = editFixture();
+    [(FixtureAnchoredClip *)host.clips.firstObject setAnchoredItems:@[[NSObject new]]];
+    CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:nil] && !host.blades);
+    for (NSString *mode in @[@"ignoreCopy", @"ignorePaste"]) {
+        host = editFixture();
+        [host setValue:@YES forKey:mode];
+        CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:@8] && !host.deletions.count);
+        CHECK([(FixtureAnchoredClip *)host.clips.lastObject left] == 12);
+    }
+    host = editFixture();
+    FixtureEdit *move = [FixtureEdit capture];
+    CHECK(![move editFrom:2 to:3 moveTo:@8] && host.deletions.count == 1);
+    CHECK([[move rowAt:7][@"source"][@"trim"] isEqual:@2] && [(FixtureAnchoredClip *)host.clips.lastObject left] == 12);
+    puts("PASS original descending intervals, protected dialogue, selection, source, partial ripple and move checks");
+}
+
 static void checkTimedEdits(void) {
+    checkTranscriptEdits();
     FixtureTimeline *host = editFixture();
     host.clips = @[piece(3600, 3, 0), piece(3603, 3, 3)];
     FixtureMarker *old = [FixtureMarker new];

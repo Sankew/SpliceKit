@@ -131,6 +131,20 @@ static BOOL SKEditPiece(NSDictionary *piece, NSDictionary *whole, double start, 
            SKEditClose([a[@"trim"] doubleValue], [b[@"trim"] doubleValue] + (start - [whole[@"start"] doubleValue]));
 }
 
+static BOOL SKEditNoChildren(id object, NSString *key, BOOL required) {
+    if (![object respondsToSelector:NSSelectorFromString(key)]) return !required;
+    NSArray *children = SKEditArray(SKEditObject(object, key));
+    return children && !children.count;
+}
+
+static BOOL SKEditNormalSpeed(id item) {
+    SEL sel = NSSelectorFromString(@"hasArtisticRetime");
+    if (![item respondsToSelector:sel]) return NO;
+    NSMethodSignature *sig = [item methodSignatureForSelector:sel];
+    if (!sig || !strchr("Bc", sig.methodReturnType[0])) return NO;
+    return !((BOOL (*)(id, SEL))objc_msgSend)(item, sel);
+}
+
 static NSDictionary *SKEditSource(id item, CMTime duration) {
     NSString *cls = NSStringFromClass([item class]);
     NSMutableDictionary *source = [@{@"class":cls} mutableCopy];
@@ -143,7 +157,52 @@ static NSDictionary *SKEditSource(id item, CMTime duration) {
     CMTimeRange full = SKEditRange(item, @"mediaRange");
     if (SKEditNumericRange(clipped)) source[@"clipped"] = [NSValue valueWithCMTimeRange:clipped];
     if (SKEditNumericRange(full)) source[@"full"] = [NSValue valueWithCMTimeRange:full];
+    // As in the Audio Sync plug-in, clippedRange is in media timecode,
+    // mediaRange.start is the file origin. Never substitute a missing trim.
+    BOOL direct = [cls containsString:@"MediaComponent"] || [cls containsString:@"AnchoredClip"] ||
+                  [cls containsString:@"MediaRef"];
+    if (direct && ![cls containsString:@"Collection"] && [source[@"lane"] isEqual:@0] &&
+        source[@"path"] && source[@"clipped"] && source[@"full"] &&
+        CMTimeRangeContainsTimeRange(full, clipped) && CMTimeCompare(duration, clipped.duration) == 0 &&
+        SKEditNormalSpeed(item) && SKEditNoChildren(item, @"containedItems", NO) &&
+        SKEditNoChildren(item, @"anchoredItems", YES)) {
+        source[@"linear"] = @YES;
+        source[@"trim"] = @(CMTimeGetSeconds(CMTimeSubtract(clipped.start, full.start)));
+        source[@"origin"] = @(CMTimeGetSeconds(full.start));
+        source[@"mediaDuration"] = @(CMTimeGetSeconds(full.duration));
+        CMTimeRange audio = SKEditRange(item, @"audioClippedRange");
+        if (![item respondsToSelector:@selector(audioClippedRange)] ||
+            (SKEditNumericRange(audio) && CMTimeRangeEqual(audio, clipped))) source[@"audioAligned"] = @YES;
+    }
     return [source copy];
+}
+
+// Merge overlaps before reversing. A later ripple cannot move an earlier
+// interval. Adjacent segments can belong to different clips, so keep them.
+NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges) {
+    NSMutableArray *merged = [NSMutableArray array];
+    for (NSDictionary *range in [ranges sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"start"] compare:b[@"start"]];
+    }]) {
+        NSNumber *start = range[@"start"], *end = range[@"end"];
+        if (!start || !end || !isfinite(start.doubleValue) || !isfinite(end.doubleValue) ||
+            start.doubleValue < 0 || end.doubleValue <= start.doubleValue) return nil;
+        NSDictionary *last = merged.lastObject;
+        if (last && start.doubleValue < [last[@"end"] doubleValue]) {
+            if (end.doubleValue > [last[@"end"] doubleValue])
+                merged[merged.count - 1] = @{@"start":last[@"start"], @"end":end};
+        } else [merged addObject:range];
+    }
+    return [merged.reverseObjectEnumerator allObjects];
+}
+
+double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
+    double shift = 0;
+    for (NSDictionary *segment in removed) {
+        double start = [segment[@"start"] doubleValue], end = [segment[@"end"] doubleValue];
+        shift += MAX(0, MIN(time, end) - start);
+    }
+    return time - shift;
 }
 
 @implementation SpliceKitEditSession
@@ -216,6 +275,52 @@ static NSDictionary *SKEditSource(id item, CMTime duration) {
     return found;
 }
 
+- (NSArray *)sourceRevision {
+    NSMutableArray *revision = [NSMutableArray array];
+    NSMutableDictionary *stamps = [NSMutableDictionary dictionary];
+    for (NSDictionary *row in _rows) {
+        NSDictionary *source = row[@"source"];
+        NSString *path = source[@"path"];
+        NSMutableDictionary *record = [@{@"start":row[@"start"], @"end":row[@"end"],
+            @"class":source[@"class"], @"linear":source[@"linear"] ?: @NO} mutableCopy];
+        if (path) {
+            if (!stamps[path]) {
+                NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
+                stamps[path] = attrs ? @[attrs[NSFileSystemFileNumber] ?: @0, attrs[NSFileSize] ?: @0,
+                    @([attrs[NSFileModificationDate] timeIntervalSince1970])] : @[];
+            }
+            record[@"file"] = stamps[path];
+            record[@"path"] = path;
+        }
+        for (NSString *key in @[@"origin", @"trim", @"lane", @"mediaDuration", @"audioAligned"])
+            if (source[key]) record[key] = source[key];
+        [revision addObject:record];
+    }
+    return revision;
+}
+
+- (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row {
+    NSDictionary *source = row[@"source"];
+    if (![source[@"linear"] boolValue] || !isfinite(time)) return NAN;
+    double start = [row[@"start"] doubleValue], end = [row[@"end"] doubleValue];
+    double mapped = start + (time - [source[@"trim"] doubleValue]);
+    return mapped >= start && mapped <= end ? mapped : NAN;
+}
+
+- (AVAsset *)assetForPath:(NSString *)path {
+    return [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:path] options:nil];
+}
+
+- (BOOL)hasSingleAudioSource:(NSDictionary *)row {
+    NSDictionary *source = row[@"source"];
+    if (![source[@"linear"] boolValue] || ![source[@"audioAligned"] boolValue]) return NO;
+    AVAsset *asset = [self assetForPath:source[@"path"]];
+    // Conformed media can have project-rate units even at nominal 1x.
+    // Decline a differing file duration, including a hidden rate conversion.
+    return asset && [asset tracksWithMediaType:AVMediaTypeAudio].count == 1 &&
+           fabs(CMTimeGetSeconds(asset.duration) - [source[@"mediaDuration"] doubleValue]) < 0.001;
+}
+
 - (BOOL)seek:(double)time {
     if (!isfinite(time) || fabs(time) * _frame.timescale >= 0x1p63) return NO;
     CMTime tick = CMTimeMake(llround(time * _frame.timescale), _frame.timescale);
@@ -286,5 +391,153 @@ static NSDictionary *SKEditSource(id item, CMTime duration) {
         }
     }
     return nil;
+}
+
+- (NSString *)checkFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    NSDictionary *row = [self rowAt:start];
+    if (!row || !isfinite(start) || !isfinite(end) || end <= start || end > [row[@"end"] doubleValue] ||
+        !SKEditClose(start, [self align:start direction:0]) || !SKEditClose(end, [self align:end direction:0]))
+        return @"Select at least one whole frame inside a single primary clip";
+    if (![self matches] || ![self hasSingleAudioSource:row] || !SKEditNoChildren(_primary, @"anchoredItems", NO))
+        return @"Need unchanged, online, normal-speed media with one aligned audio track and no connected items";
+    for (NSDictionary *other in _rows) {
+        if (row == other) continue;
+        if ([other[@"start"] doubleValue] < end && [other[@"end"] doubleValue] > start)
+            return @"Overlapping media or transition at the edit";
+    }
+    for (NSString *sel in @[@"setPlayheadTime:", @"playheadTime", @"blade:", @"setSelectedItems:",
+                             @"selectClipAtPlayhead:", @"delete:"])
+        if (![_timeline respondsToSelector:NSSelectorFromString(sel)])
+            return [NSString stringWithFormat:@"Timeline cannot perform %@", sel];
+    if (![self selectionIsItems:SKEditSelection(_timeline)]) return @"Clear the range selection before editing";
+    if (destination) {
+        double at = destination.doubleValue;
+        NSDictionary *dest = [self rowAt:at];
+        if (![_timeline respondsToSelector:@selector(copy:)] || ![_timeline respondsToSelector:@selector(paste:)] ||
+            !isfinite(at) || (at >= start && at <= end) || !SKEditClose(at, [self align:at direction:0]) ||
+            (!SKEditClose(at, [_rows.lastObject[@"end"] doubleValue]) &&
+             (!dest || ![dest[@"source"][@"linear"] boolValue])))
+            return @"Move requires copy and paste at a distinct, verified primary position";
+    }
+    return nil;
+}
+
+- (NSString *)splitIfNeeded:(double)t {
+    if (SKEditClose(t, [_rows.lastObject[@"end"] doubleValue])) return nil;
+    NSDictionary *row = [self rowAt:t];
+    if (row && SKEditClose(t, [row[@"start"] doubleValue])) return nil;
+    return [self bladeAt:t];
+}
+
+- (NSString *)selectSegment:(NSDictionary *)row {
+    double start = [row[@"start"] doubleValue], end = [row[@"end"] doubleValue];
+    double inside = [self align:(start + end) * 0.5 direction:-1];
+    // Clear the previous selection first. Even if an earlier blade selected
+    // this item, a no-op selectClipAtPlayhead: must fail the readback.
+    if (![self setItems:@[]]) return @"Cannot clear previous selection";
+    return [self selectAt:inside];
+}
+
+- (NSPasteboard *)pasteboardForMove {
+    return NSPasteboard.generalPasteboard;
+}
+
+// Copy first, prove that paste inserted exactly the expected source, and
+// only then remove the original. A refused paste cannot lose the dialogue.
+- (NSString *)copySegment:(NSDictionary *)row to:(double)at {
+    NSString *failure = [self selectSegment:row];
+    if (failure) return failure;
+    NSPasteboard *board = [self pasteboardForMove];
+    NSInteger before = board.changeCount;
+    ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(copy:), nil);
+    NSInteger copied = board.changeCount;
+    if (copied == before || ![board.types containsObject:@"com.apple.flexo.proFFPasteboardUTI"] ||
+        ![self matches] || ![self setItems:@[]] || ![self seek:at] || ![self at:at selected:@[]] ||
+        board.changeCount != copied) return @"Copy or destination not confirmed. Original retained";
+    ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(paste:), nil);
+    NSArray *after = [self readRows];
+    NSString *uncertain = @"Paste not confirmed. Original retained. Inspect the timeline before retrying";
+    if (after.count != _rows.count + 1) return uncertain;
+    NSUInteger index = 0;
+    while (index < _rows.count && [_rows[index][@"start"] doubleValue] < at) ++index;
+    double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
+    NSDictionary *inserted = after[index];
+    if (![inserted[@"source"] isEqual:row[@"source"]] || inserted[@"item"] == row[@"item"] ||
+        !SKEditClose([inserted[@"start"] doubleValue], at) ||
+        !SKEditClose([inserted[@"end"] doubleValue], at + length)) return uncertain;
+    for (NSUInteger i = 0; i < _rows.count; ++i) {
+        if (!SKEditSameRow(_rows[i], after[i + (i >= index)], i >= index ? length : 0)) return uncertain;
+    }
+    _rows = after;
+    return nil;
+}
+
+- (NSString *)editFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    NSArray *previous = SKEditSelection(_timeline);
+    id original = [self rowAt:start][@"item"];
+    BOOL changedSelection = NO;
+    @try {
+        NSString *failure = [self checkFrom:start to:end moveTo:destination];
+        if (failure) return failure;
+        if (destination && ![self seek:destination.doubleValue]) return @"Move destination seek failed";
+        changedSelection = YES;
+        if ((failure = [self splitIfNeeded:end]) || (failure = [self splitIfNeeded:start]) ||
+            (destination && (failure = [self splitIfNeeded:destination.doubleValue]))) return failure;
+        NSDictionary *segment = [self rowAt:start];
+        if (!segment || !SKEditClose([segment[@"start"] doubleValue], start) ||
+            !SKEditClose([segment[@"end"] doubleValue], end) || ![self matches])
+            return @"Both segment boundaries must be confirmed";
+        if (destination) {
+            if ((failure = [self copySegment:segment to:destination.doubleValue])) return failure;
+            double shifted = destination.doubleValue < start ? start + (end - start) : start;
+            NSDictionary *actual = [self rowAt:shifted];
+            if (actual[@"item"] != segment[@"item"]) return @"Cannot find original after paste. Inspect before retrying";
+            segment = actual;
+        }
+        if ((failure = [self selectSegment:segment])) return failure;
+        NSUInteger index = [_rows indexOfObjectIdenticalTo:segment];
+        ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);
+        NSArray *after = [self readRows];
+        if (!after || after.count + 1 != _rows.count) return @"Ripple delete not confirmed. Inspect before retrying";
+        for (NSUInteger i = 0; i < after.count; ++i) {
+            if (!SKEditSameRow(_rows[i + (i >= index)], after[i], i >= index ? start - end : 0))
+                return @"Unexpected ripple result. Inspect the timeline before retrying";
+        }
+        _rows = after;
+        return nil;
+    } @catch (NSException *e) {
+        return e.reason ?: @"Edit not confirmed. Inspect before retrying";
+    } @finally {
+        if (changedSelection && [self active]) {
+            NSArray *live = SKEditObject(_primary, @"containedItems");
+            NSMutableArray *keep = [NSMutableArray array];
+            for (id item in previous)
+                if (item != original || (live && [live indexOfObjectIdenticalTo:item] != NSNotFound)) [keep addObject:item];
+            [self setItems:keep];
+        }
+    }
+}
+
+- (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges {
+    NSArray *plan = SKEditPausePlan(ranges);
+    NSMutableArray *removed = [NSMutableArray array], *entries = [NSMutableArray array];
+    double total = 0;
+    NSString *failure = nil;
+    if (!plan) return @{@"error":@"Invalid silence interval"};
+    for (NSDictionary *range in plan) {
+        // Never round outwards onto neighbouring speech.
+        double start = [self align:[range[@"start"] doubleValue] direction:1];
+        double end = [self align:[range[@"end"] doubleValue] direction:-1];
+        failure = [self editFrom:start to:end moveTo:nil];
+        [entries addObject:failure ? @{@"index":@(entries.count), @"error":failure} :
+                                     @{@"index":@(entries.count), @"success":@YES}];
+        if (failure) break;
+        [removed addObject:@{@"start":@(start), @"end":@(end)}];
+        total += end - start;
+    }
+    NSMutableDictionary *summary = [SKBatchSummary(entries, plan.count, @"ok") mutableCopy];
+    [summary addEntriesFromDictionary:@{@"deletedCount":@(removed.count), @"totalSilences":@(plan.count),
+                                      @"timeRemoved":@(total), @"removed":removed}];
+    return summary;
 }
 @end

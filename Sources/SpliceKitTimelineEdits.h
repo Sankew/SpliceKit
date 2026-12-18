@@ -24,4 +24,13 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 - (NSDictionary *)rowAt:(double)time;
 - (NSString *)bladeAt:(double)time;
 - (NSString *)selectAt:(double)time;
+- (NSArray *)sourceRevision;
+- (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
+- (BOOL)hasSingleAudioSource:(NSDictionary *)row;
+- (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges;
+- (NSString *)editFrom:(double)start to:(double)end moveTo:(NSNumber *)destination;
 @end
+
+// Map an absolute timestamp through verified, non-overlapping deletions.
+double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed);
+NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges);
