@@ -116,9 +116,28 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.count == 2)
 }
 
+@Test func frameRoundedSeekAndNativeActionSelectorsAreValid() async throws {
+    let seek: Value = ["status": "ok", "verified": true, "seconds": 2.003, "actualTime": 2, "time": ["seconds": 2]]
+    let actions: Value = [["type": "playback", "action": "goToStart"], ["action": "selectClipAtPlayhead"]]
+    let replies = [reply(1, seek), reply(2, ["status": "ok", "action": "gotoStart:"]),
+                   reply(3, ["status": "ok", "action": "selectClipAtPlayhead:"])]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        _ = try await flow.call("seek_to_time", arguments("seek_to_time", ["seconds": 2.003]))
+        let args = try arguments("batch_timeline_actions", ["actions": .string(try actions.json())])
+        let summary = try await flow.call("batch_timeline_actions", args)
+        #expect(summary.contains("Executed 2 actions"))
+    }
+    #expect(requests.map { $0["params"]["action"].text } == ["", "goToStart", "selectClipAtPlayhead"])
+}
+
 @Test func batchPreflightsTailAndStopsBeforeDependentEdits() async throws {
     let cases: [(String, [Value])] = [
         (#"[{"action":"blade"},{"action":"delete","repeat":false}]"#, []),
+        (#"[{"action":"blade"},{"type":"wait","repeat":"oops"}]"#, []),
+        (#"[{"type":"playback","action":"nextFrame","repeat":10},{"action":"delete"}]"#,
+         [reply(1, ["frameRate": 25, "seconds": 0]),
+          reply(2, ["status": "ok", "seconds": 2, "verified": true, "actualTime": 2, "time": ["seconds": 2]])]),
         (#"[{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#, [reply(1, [:])]),
         (#"[{"type":"playback","action":"nextFrame","repeat":10},{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#,
          [reply(1, ["frameRate": 25, "seconds": 0]), reply(2, ["status": "ok", "seconds": 0.4, "time": ["seconds": 0.4]])])
@@ -167,8 +186,11 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
 }
 
 @Test func mixerRollbackErrorsPreserveAffectedIndicesAndNeverReplay() async throws {
-    let data: Value = ["status": "partial", "partial": true, "affectedIndices": [1],
-                       "results": [["ok": true], ["ok": false, "error": "restore failed"]]]
+    let data: Value = ["status": "partial", "partial": true, "failedIndex": 1,
+                       "completedIndices": [], "skippedIndices": [2],
+                       "results": [["ok": false, "status": "restored"],
+                                   ["ok": false, "status": "unconfirmed", "error": "restore failed"],
+                                   ["ok": false, "status": "skipped"]]]
     let failure: Value = ["code": -32000, "message": "Rollback failed", "data": data]
     let replies: [Value] = [["id": 1, "error": failure], ["id": 2, "error": failure],
                             ["id": 3, "error": ["code": -32000, "message": "Handle not found"]]]
@@ -217,7 +239,7 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     let end = start + 1001.0 / 30000
     let scene: Value = ["status": "ok", "count": 1, "applied": 1, "detectedCount": 3, "excludedCount": 2,
                         "sceneChanges": [["time": 10.5, "timelineTime": .double(start + 0.5)]]]
-    let live: Value = ["rangeStartSet": true, "rangeEndSet": true, "verified": true,
+    let live: Value = ["status": "ok", "rangeStartSet": true, "rangeEndSet": true, "verified": true,
                        "startSeconds": .double(start), "endSeconds": .double(end)]
     var missing = live.fields
     missing.removeValue(forKey: "verified")

@@ -778,7 +778,7 @@ class BridgeConnection:
                     continue
                 # Skip responses whose id doesn't match (stale from a prior
                 # call that timed out or got interrupted)
-                if resp.get("id") != expected_id:
+                if type(resp["id"]) is not int or resp["id"] != expected_id:
                     continue
                 if "error" in resp:
                     error = resp["error"]
@@ -1218,9 +1218,11 @@ def _edit_scenes(action, threshold, sample_interval):
     if not isinstance(r, dict):
         raise BridgeError("Missing scene edit response")
     changes = r.get("sceneChanges")
-    if (_err(r) or r.get("status") != "ok" or not isinstance(changes, list)
+    if (_err(r) or r.get("status") != "ok" or r.get("warning") or r.get("failedIndex") is not None
+            or not isinstance(changes, list)
             or any(type(r.get(key)) is not int or r[key] < 0 for key in ("detectedCount", "excludedCount", "count", "applied"))
             or r["applied"] != r["count"] or len(changes) != r["count"]
+            or r["detectedCount"] != r["count"] + r["excludedCount"]
             or any(not isinstance(c, dict) or not _finite(c.get("time")) or not _finite(c.get("timelineTime"))
                    for c in changes)):
         raise BridgeError(f"Incomplete scene edits: {_fmt(r)}")
@@ -1343,7 +1345,7 @@ def set_timeline_range(start_seconds: float, end_seconds: float) -> str:
     """
     r = bridge.call("timeline.setRange", startSeconds=start_seconds, endSeconds=end_seconds)
     if (not isinstance(r, dict) or _err(r) or r.get("verified") is not True
-            or r.get("rangeStartSet") is not True or r.get("rangeEndSet") is not True
+            or r.get("status") != "ok" or r.get("warning") or r.get("rangeStartSet") is not True or r.get("rangeEndSet") is not True
             or not _finite(r.get("startSeconds")) or not _finite(r.get("endSeconds"))
             or r["endSeconds"] <= r["startSeconds"]):
         return FailedResult(_fmt(r))
@@ -1838,7 +1840,8 @@ def _seek(seconds):
     actual = r.get("actualTime")
     live = r.get("time")
     if (r.get("status") != "ok" or r.get("verified") is not True or not _finite(actual)
-            or not _finite(r.get("seconds")) or not isinstance(live, dict) or not _finite(live.get("seconds"))
+            or not _finite(r.get("seconds")) or abs(r["seconds"] - seconds) > 1e-6
+            or not isinstance(live, dict) or not _finite(live.get("seconds"))
             or abs(actual - live["seconds"]) > 1e-6):
         raise BridgeError(f"Unconfirmed playhead position: {_fmt(r)}")
     return r
@@ -1846,8 +1849,9 @@ def _seek(seconds):
 
 def _dispatch(action_type, action):
     r = _confirmed_object(f"{action_type}.action", action=action)
+    # The bridge can report the dispatched selector (e.g. gotoStart:) for an alias.
     if (r.get("status") != "ok" or r.get("warning") or r.get("success") is False
-            or r.get("action", action) != action):
+            or r.get("ok") is False):
         raise BridgeError(f"Unconfirmed {action}: {_fmt(r)}")
     return r
 
@@ -1884,13 +1888,15 @@ def _perform_action(action_type, action, repeat):
         raise BridgeError("Expected a timeline or playback action and a positive integer repeat count")
     steps = {"nextFrame": 1, "prevFrame": -1, "nextFrame10": 10, "prevFrame10": -10}
     if action_type == "playback" and repeat > 1 and action in steps:
-        position = _call("playback.getPosition")
+        position = _confirmed_object("playback.getPosition")
         rate = position.get("frameRate", 0)
         if not _finite(rate) or rate <= 0 or not _finite(position.get("seconds")):
             raise BridgeError("Cannot seek without the timeline position and frame rate")
         target = max(0, position["seconds"] + repeat * steps[action] / rate)
-        duration = (position.get("duration") or {}).get("seconds", 0)
-        if duration > 0:
+        duration = position.get("duration")
+        if isinstance(duration, dict):
+            duration = duration.get("seconds")
+        if _finite(duration) and duration > 0:
             target = min(duration, target)
         _seek(target)
         return
@@ -1920,7 +1926,8 @@ def batch_timeline_actions(actions: str) -> str:
     if not isinstance(action_list, list) or not action_list:
         return "Error: expected a nonempty array of actions"
     for i, act in enumerate(action_list):
-        if not isinstance(act, dict):
+        if (not isinstance(act, dict) or type(act.get("repeat", 1)) is not int
+                or act.get("repeat", 1) <= 0):
             return f"Error: invalid action at index {i}"
         kind = act.get("type", "timeline")
         if kind == "wait":
@@ -1928,7 +1935,7 @@ def batch_timeline_actions(actions: str) -> str:
             if not _finite(secs) or not 0 <= secs <= threading.TIMEOUT_MAX:
                 return f"Error: invalid wait at index {i}"
         elif (kind not in ("playback", "timeline") or not isinstance(act.get("action"), str)
-              or not act["action"].strip() or type(act.get("repeat", 1)) is not int or act.get("repeat", 1) <= 0):
+              or not act["action"].strip()):
             return f"Error: invalid action at index {i}"
 
     results = []

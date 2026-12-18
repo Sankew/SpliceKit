@@ -157,21 +157,26 @@ private extension BridgeRequest {
         case "playback.seekToTime":
             let live = result["time"]["seconds"]
             let actual = result["actualTime"]
+            guard let requested = parameters["seconds"], requested.isFiniteNumber else { return false }
             return result["status"] == "ok" && result["verified"] == true && result["seconds"].isFiniteNumber &&
+                abs(result["seconds"].number - requested.number) <= 0.000001 &&
                 actual.isFiniteNumber && live.isFiniteNumber && abs(actual.number - live.number) <= 0.000001
         case "timeline.action", "playback.action":
             if parameters["dry_run"] == true { return true }
-            return result["status"] == "ok" && !result["warning"].truthy && result["success"] != false &&
-                (result["action"].isNull || result["action"] == parameters["action"])
+            // The bridge can report the dispatched selector (e.g. gotoStart:) for an alias.
+            return result["status"] == "ok" && !result["warning"].truthy && result["success"] != false
         case "effects.apply":
             return result["status"] == "ok"
         case "timeline.setRange":
-            return result["verified"] == true && result["rangeStartSet"] == true && result["rangeEndSet"] == true &&
+            return result["status"] == "ok" && !result["warning"].truthy && result["verified"] == true &&
+                result["rangeStartSet"] == true && result["rangeEndSet"] == true &&
                 result["startSeconds"].isFiniteNumber && result["endSeconds"].isFiniteNumber &&
                 result["endSeconds"].number > result["startSeconds"].number
         case "scene.detect" where parameters["action"] == "blade" || parameters["action"] == "markers":
-            guard result["status"] == "ok", let changes = result["sceneChanges"].arrayValue,
-                  (result["detectedCount"].intValue ?? -1) >= 0, (result["excludedCount"].intValue ?? -1) >= 0,
+            guard result["status"] == "ok", !result["warning"].truthy, result["failedIndex"].isNull,
+                  let changes = result["sceneChanges"].arrayValue,
+                  let detected = result["detectedCount"].intValue, let excluded = result["excludedCount"].intValue,
+                  excluded >= 0, detected >= excluded, detected - excluded == changes.count,
                   result["count"].intValue == changes.count, result["applied"].intValue == changes.count else { return false }
             return changes.allSatisfy { $0["time"].isFiniteNumber && $0["timelineTime"].isFiniteNumber }
         case "timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport":

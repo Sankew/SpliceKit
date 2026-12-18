@@ -107,7 +107,8 @@ struct EditingWorkflows {
                 throw ToolFailure("Cannot seek by frames without the timeline's playhead position and frame rate.")
             }
             var target = max(0, seconds.number + Double(step) * Double(count) / frameRate)
-            if let duration = position["duration"].fields["seconds"], duration.number > 0 {
+            let duration = position["duration"].fields["seconds"] ?? position["duration"]
+            if duration.isFiniteNumber, duration.number > 0 {
                 target = min(target, duration.number)
             }
             _ = try await rpc("playback.seekToTime", ["seconds": .double(target)])
@@ -124,6 +125,9 @@ struct EditingWorkflows {
         guard !actions.isEmpty else { throw ToolFailure("Expected a nonempty array of actions.") }
         for (index, entry) in actions.enumerated() {
             let kind = entry.fields["type"] ?? "timeline"
+            guard let count = (entry.fields["repeat"] ?? 1).intValue, count > 0 else {
+                throw ToolFailure("Invalid action at index \(index).")
+            }
             if kind == "wait" {
                 let value = entry.fields["seconds"] ?? 0.5
                 guard value.isFiniteNumber, value.number >= 0, value.number < Double(Int64.max) else {
@@ -131,8 +135,7 @@ struct EditingWorkflows {
                 }
             } else {
                 guard kind == "timeline" || kind == "playback",
-                      !entry["action"].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                      let count = (entry.fields["repeat"] ?? 1).intValue, count > 0 else {
+                      !entry["action"].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     throw ToolFailure("Invalid action at index \(index).")
                 }
             }

@@ -25,6 +25,7 @@ class BridgeTests(unittest.TestCase):
     def test_method_parameter_and_mixed_notifications(self):
         self.bridge.sock = self.sock
         self.sock.recv.side_effect = [
+            b'{"id":true,"result":{"name":"wrong request"}}\n'
             b'{"method":"event"}\n{"id":51,"result":{}}\n{"id":',
             b'1,"result":{"name":"timeline.action"}}\n{"id":2,"result":{"alive":true}}\n',
         ]
@@ -98,8 +99,11 @@ class BridgeTests(unittest.TestCase):
 
     def test_mixer_rollback_diagnostics_survive_the_rpc_boundary(self):
         self.bridge.sock = self.sock
-        data = {"status": "partial", "partial": True, "affectedIndices": [1],
-                "results": [{"ok": True}, {"ok": False, "error": "restore failed"}]}
+        data = {"status": "partial", "partial": True, "failedIndex": 1,
+                "completedIndices": [], "skippedIndices": [2],
+                "results": [{"ok": False, "status": "restored"},
+                            {"ok": False, "status": "unconfirmed", "error": "restore failed"},
+                            {"ok": False, "status": "skipped"}]}
         error = {"code": -32000, "message": "Rollback failed", "data": data}
         replies = [{"id": i, "error": error} for i in (1, 2)]
         replies.append({"id": 3, "error": {"code": -32000, "message": "Handle not found"}})
@@ -136,6 +140,16 @@ class BridgeTests(unittest.TestCase):
                 self.assertAlmostEqual(call.call_args_list[-3].kwargs["seconds"], 5.001)
                 self.assertEqual(call.call_args_list[-1].kwargs["seconds"], 0)
 
+    def test_verified_seek_allows_frame_rounding_and_aliases_return_native_selectors(self):
+        seek = {"status": "ok", "seconds": 2.003, "actualTime": 2, "verified": True, "time": {"seconds": 2}}
+        actions = [{"type": "playback", "action": "goToStart"}, {"action": "selectClipAtPlayhead"}]
+        replies = [seek, {"status": "ok", "action": "gotoStart:"},
+                   {"status": "ok", "action": "selectClipAtPlayhead:"}]
+        with patch.object(self.bridge, "call", side_effect=replies) as call:
+            self.assertEqual(json.loads(self.server.seek_to_time(2.003)), seek)
+            self.assertIn("Executed 2 actions", self.server.batch_timeline_actions(json.dumps(actions)))
+        self.assertEqual([c.kwargs.get("action") for c in call.call_args_list], [None, "goToStart", "selectClipAtPlayhead"])
+
     def test_failed_repeat_is_not_masked_by_later_success(self):
         with patch.object(self.bridge, "call", side_effect=[{"error": "lost reply"}, {}]) as call:
             result = self.server.batch_timeline_actions('[{"action":"blade","repeat":2}]')
@@ -143,7 +157,8 @@ class BridgeTests(unittest.TestCase):
         call.assert_called_once()
 
     def test_invalid_tail_is_rejected_before_first_edit(self):
-        for tail in (None, {"type": "wait", "seconds": -1}, {"type": "unknown"}, {"action": "cut", "repeat": True}):
+        for tail in (None, {"type": "wait", "seconds": -1}, {"type": "wait", "repeat": "oops"},
+                     {"type": "unknown"}, {"action": "cut", "repeat": True}):
             with patch.object(self.bridge, "call") as call:
                 self.assertIn("Error:", self.server.batch_timeline_actions(json.dumps([{"action": "blade"}, tail])))
                 call.assert_not_called()
@@ -153,7 +168,9 @@ class BridgeTests(unittest.TestCase):
         select = {"action": "selectClipAtPlayhead"}
         position = {"seconds": 0, "frameRate": 25}
         for actions, replies in (
-            ([select], [{}]), ([select], [{"error": "No selection"}]),
+            ([select], [{}]), ([select], [{"error": "No selection"}]), ([select], [{"status": "ok", "ok": False}]),
+            ([seek, select], [position, {"status": "ok", "seconds": 2, "verified": True,
+                                         "actualTime": 2, "time": {"seconds": 2}}]),
             ([seek, select], [position, {"status": "ok", "seconds": 0.4, "time": {"seconds": 0.4}}]),
             ([seek, select], [position, {"status": "ok", "seconds": 0.4, "verified": True,
                                          "actualTime": 0.4, "time": {"seconds": 0}}]),
@@ -218,7 +235,9 @@ class BridgeTests(unittest.TestCase):
             call.assert_called_once_with("scene.detect", threshold=0.35, action="blade", sampleInterval=0.1)
         with patch.object(self.bridge, "call", return_value=dict(reply, sceneChanges=[{"time": 10.5}])):
             self.assertIn("Error:", self.server.mark_scene_changes())
-        verified = {"rangeStartSet": True, "rangeEndSet": True, "startSeconds": start,
+        with patch.object(self.bridge, "call", return_value=dict(reply, excludedCount=1)):
+            self.assertIn("Error:", self.server.mark_scene_changes())
+        verified = {"status": "ok", "rangeStartSet": True, "rangeEndSet": True, "startSeconds": start,
                     "endSeconds": start + duration, "verified": True}
         with patch.object(self.bridge, "call", side_effect=[verified, dict(verified, verified=1)]):
             self.assertEqual(json.loads(self.server.set_timeline_range(start, start + duration)), verified)
