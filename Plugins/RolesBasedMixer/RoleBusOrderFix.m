@@ -180,7 +180,7 @@ static NSString *rbl_auReq(id s0, SEL c0, NSString *needle) { NSMutableString *r
         NSString *tag = [NSString stringWithFormat:@"%@ / %@", str(msg0(clip, "displayName")), nm];
         void (^blk)(id) = ^(id unit) { rb_log(@"aureq: %@ -> unit=%@ %@", tag, unit ? [NSString stringWithFormat:@"%p", unit] : @"NIL", unit ? NSStringFromClass([unit class]) : @""); };
         @try { ((void(*)(id,SEL,id))objc_msgSend)(e, SEL_("requestMasterUnitUsingCompletionBlock:"), blk); rb_log(@"aureq: requested %@ active=%@", tag, msg0(e, "activeMasterUnit") ? @"yes" : @"no"); } @catch (id x) { rb_log(@"aureq: %@ exception %@", tag, x); } } }
-    } @catch (id x) { rb_log(@"aureq exception %@", x); } }); return @"requested (see /tmp/rb.log)"; }
+    } @catch (id x) { rb_log(@"aureq exception %@", x); } }); return @"requested (see ~/Library/Logs/RolesBasedMixer/rb.log)"; }
 static NSString *rbl_auRel(id s0, SEL c0, NSString *needle) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; id root = rbm_root();
     for (NSDictionary *cd in findBusClips(root)) for (id e in [msg0(msg0(cd[@"clip"], "localAudioEffects"), "effects") copy]) { NSString *nm = str(msg0(e, "displayName")) ?: @"?"; if (needle.length && ![nm containsString:needle]) continue; @try { ((void(*)(id,SEL))objc_msgSend)(e, SEL_("releaseMasterUnit")); [o appendFormat:@"released %@\n", nm]; } @catch (id x) {} }
     o; })); }

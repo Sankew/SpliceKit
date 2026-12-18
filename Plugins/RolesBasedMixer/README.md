@@ -22,7 +22,7 @@ On first launch the plugin writes a 2-hour silent audio file (~3 MB) to `~/Libra
 - Manual: `manual/index.html` in this folder, or **Splices > Roles Based Mixer > Roles Based Mixer Help**.
 - Menu: **Splices > Roles Based Mixer** > Show/Hide Role Mixes (ctrl-opt-B), Show/Hide Role Mixer (cmd-8), Roles Based Mixer Enabled. The toolbar button (sliders icon) is the same on/off switch.
 - Saved busses live inside each library: `<Library>.fcpbundle/__RoleBus/`. Silent media: `~/Library/Application Support/RoleBus/`.
-- Log: `/tmp/rb.log`.
+- Log: `~/Library/Logs/RolesBasedMixer/rb.log`.
 
 ## Switch it off (without deleting anything)
 - Untick **Splices > Roles Based Mixer > Roles Based Mixer Enabled** (or click the toolbar button). Playback and export are then dry, the Role Mix clips stay as they are, and all edit guards are off. The choice persists (NSUserDefaults key `RBEnabled`); tick it again to switch back on.

@@ -504,6 +504,7 @@ static void rbBallUpdate(RBBall *b, double pk, CFAbsoluteTime now) {      // pk 
 typedef struct { double rmsL, rmsR, pkL, pkR, stamp; long blocks; long gen; volatile double trim; volatile long trimGen; } RBMeterSlot;
 typedef struct { void *sl; long gen; float cur; } RBMeterRef;
 #define RB_SLOTS 40
+static os_unfair_lock gSlotRolesLock = OS_UNFAIR_LOCK_INIT;
 static RBMeterSlot gSlots[RB_SLOTS]; static NSMutableArray *gSlotRoles; static BOOL gBusMeter = YES;
 static inline void rbm_trimBuf(float *x, UInt32 m, UInt32 stride, float *cur, float tgt) {
     float c = *cur; const float k = 0.002f;
@@ -544,27 +545,46 @@ static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, c
     return noErr;
 }
 static void rbm_attachMeterAU(AudioUnit au, NSString *uuid) {
+    if (!uuid) return;
+    RBMeterSlot *slot = NULL; long gen = 0;
+    os_unfair_lock_lock(&gSlotRolesLock);
     if (!gSlotRoles) gSlotRoles = [NSMutableArray array];
     NSUInteger i = [gSlotRoles indexOfObject:uuid];
-    if (i == NSNotFound) { if (gSlotRoles.count >= RB_SLOTS) return; [gSlotRoles addObject:uuid]; i = gSlotRoles.count - 1; }
+    if (i == NSNotFound) {
+        if (gSlotRoles.count < RB_SLOTS) { [gSlotRoles addObject:uuid]; i = gSlotRoles.count - 1; }
+    }
+    if (i != NSNotFound) { slot = &gSlots[i]; gen = ++gSlots[i].gen; }
+    os_unfair_lock_unlock(&gSlotRolesLock);
+    if (!slot) return;
     RBMeterRef *ref = calloc(1, sizeof(RBMeterRef)); if (!ref) return;      // one small ref per stream (never freed: the AU may render until it is torn down)
-    ref->sl = &gSlots[i]; ref->gen = ++gSlots[i].gen; ref->cur = 1.0f;
+    ref->sl = slot; ref->gen = gen; ref->cur = 1.0f;
     OSStatus e = AudioUnitAddRenderNotify(au, rbm_meterNotify, ref);
     if (e) { rb_log(@"rbm: bus meter AddRenderNotify err=%d", (int)e); free(ref); }
 }
 // live trim API (main thread). begin: streams alive now take the trim; set: linear ratio new/old; end: nothing to undo,
 // later-built streams ignore it, and the next begin resets it.
 static BOOL rbm_trimBegin(NSString *uuid) {
-    NSUInteger i = uuid ? [gSlotRoles indexOfObject:uuid] : NSNotFound; if (i == NSNotFound) return NO;
-    gSlots[i].trim = 1.0; gSlots[i].trimGen = gSlots[i].gen; return YES;
+    if (!uuid) return NO;
+    BOOL ok = NO;
+    os_unfair_lock_lock(&gSlotRolesLock);
+    NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
+    if (i != NSNotFound) { gSlots[i].trim = 1.0; gSlots[i].trimGen = gSlots[i].gen; ok = YES; }
+    os_unfair_lock_unlock(&gSlotRolesLock);
+    return ok;
 }
 static void rbm_trimSet(NSString *uuid, double ratio) {
-    NSUInteger i = uuid ? [gSlotRoles indexOfObject:uuid] : NSNotFound; if (i == NSNotFound || !isfinite(ratio) || ratio < 0) return;
-    gSlots[i].trim = MIN(ratio, 16.0);
+    if (!uuid || !isfinite(ratio) || ratio < 0) return;
+    os_unfair_lock_lock(&gSlotRolesLock);
+    NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
+    if (i != NSNotFound) gSlots[i].trim = MIN(ratio, 16.0);
+    os_unfair_lock_unlock(&gSlotRolesLock);
 }
 static void rbm_trimClear(NSString *uuid) {
-    NSUInteger i = uuid ? [gSlotRoles indexOfObject:uuid] : NSNotFound; if (i == NSNotFound) return;
-    gSlots[i].trim = 1.0; gSlots[i].trimGen = 0;
+    if (!uuid) return;
+    os_unfair_lock_lock(&gSlotRolesLock);
+    NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
+    if (i != NSNotFound) { gSlots[i].trim = 1.0; gSlots[i].trimGen = 0; }
+    os_unfair_lock_unlock(&gSlotRolesLock);
 }
 // called from buildMix for each bus child
 static void rbm_attachMeter(id child, NSString *uuid) {
@@ -575,7 +595,11 @@ static void rbm_attachMeter(id child, NSString *uuid) {
     } @catch (id e) { rb_log(@"rbm: attachMeter exception %@", e); }
 }
 static BOOL rbm_meterReadLR(NSString *uuid, double *rmsL, double *rmsR, double *pkL, double *pkR) {   // linear; 0 when no audio was rendered in the last 0.3 s
-    NSUInteger i = [gSlotRoles indexOfObject:uuid]; *rmsL = *rmsR = *pkL = *pkR = 0;
+    *rmsL = *rmsR = *pkL = *pkR = 0;
+    if (!uuid) return NO;
+    os_unfair_lock_lock(&gSlotRolesLock);
+    NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
+    os_unfair_lock_unlock(&gSlotRolesLock);
     if (i == NSNotFound) return NO;
     RBMeterSlot *sl = &gSlots[i];
     if (CFAbsoluteTimeGetCurrent() - sl->stamp > 0.3) return NO;

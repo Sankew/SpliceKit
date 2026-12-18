@@ -66,6 +66,7 @@ static void rb_restoreIfFlagged(id root) {    // ON: restore mixes for projects 
 static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s while playing; stopped: nudge the playhead so the next play builds a fresh root stream
     @try { if (rbm_root() && !rbm_rebuild()) rb_log(@"rebuild: stopped, next play builds a fresh stream"); } @catch (id e) {}
 }
+static void rbui_onEnabledChanged(BOOL on); static void rbmn_syncButton(void);
 static void menuEnable(id self, SEL _cmd, id sender) {
     if (gRBNBusy) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
     BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
@@ -74,6 +75,8 @@ static void menuEnable(id self, SEL _cmd, id sender) {
     else gEnabled = YES;
     gBuildCount = 0; rbl2_enabledChanged(v); rbx_enabledChanged(v);
     if (v) { rb_restoreIfFlagged(rbm_root()); }
+    rbui_onEnabledChanged(v);
+    @try { rbmn_syncButton(); } @catch (id e) {}
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rb_forceRebuild(); });
 }
 static void menuMixer(id self, SEL _cmd, id sender) {

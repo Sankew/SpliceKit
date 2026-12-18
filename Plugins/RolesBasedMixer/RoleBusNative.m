@@ -209,14 +209,14 @@ static NSString *rbn_compare(NSXMLElement *seqA, NSDictionary *sigA, NSXMLElemen
     *cutsOK = !missing.count && !extra.count;
     NSMutableString *r = [NSMutableString string];
     if (*cutsOK) [r appendFormat:@"Cuts: identical. All %lu clips are in the same place, with the same length, lane, source and role.", (unsigned long)na];
-    else [r appendFormat:@"Cuts: DIFFERENT. %lu clip(s) of the original are not in the same place in the copy, %lu are new. Do not send it; see /tmp/rb.log.", (unsigned long)missing.count, (unsigned long)extra.count];
+    else [r appendFormat:@"Cuts: DIFFERENT. %lu clip(s) of the original are not in the same place in the copy, %lu are new. Do not send it; see ~/Library/Logs/RolesBasedMixer/rb.log.", (unsigned long)missing.count, (unsigned long)extra.count];
     if (!changed.count) [r appendString:@"\nClip settings (effects, masks, titles): identical."];
     else {
         NSMutableArray *names = [NSMutableArray array];
         for (NSString *k in changed) { NSRange q = [k rangeOfString:@"\""]; NSRange q2 = q.location == NSNotFound ? q : [k rangeOfString:@"\"" options:0 range:NSMakeRange(q.location + 1, k.length - q.location - 1)];
             NSString *nm = (q.location != NSNotFound && q2.location != NSNotFound) ? [k substringWithRange:NSMakeRange(q.location + 1, q2.location - q.location - 1)] : k;
             if (![names containsObject:nm]) [names addObject:nm]; }
-        [r appendFormat:@"\nClip settings: %lu clip(s) differ (%@%@). Check them before sending; details in /tmp/rb.log.", (unsigned long)changed.count, [[names subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)6, names.count))] componentsJoinedByString:@", "], names.count > 6 ? @", …" : @""];
+        [r appendFormat:@"\nClip settings: %lu clip(s) differ (%@%@). Check them before sending; details in ~/Library/Logs/RolesBasedMixer/rb.log.", (unsigned long)changed.count, [[names subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)6, names.count))] componentsJoinedByString:@", "], names.count > 6 ? @", …" : @""];
     }
     rb_log(@"native: compared %lu vs %lu clips: missing %lu, extra %lu, settings differ %lu", (unsigned long)na, (unsigned long)nb, (unsigned long)missing.count, (unsigned long)extra.count, (unsigned long)changed.count);
     return r;
@@ -432,19 +432,8 @@ static id rbn2_innerSeq(id clip) {
     }
     return [o isKindOfClass:sc] ? o : nil;
 }
-// Final Cut's AddAudioComponentsChangeFlags(nil, 4): @{ <key>: @4 }. The key is a constant string inside Flexo (not exported):
-// read it from its address in this Final Cut build, used only if it really is a string, else an empty dictionary.
-static NSDictionary *rbn2_changeInfo(void) {
-    static NSString *key; static BOOL tried;
-    if (!tried) { tried = YES;
-        Dl_info di; if (dladdr((__bridge void *)objc_getClass("FFAnchoredSequence"), &di) && di.dli_fbase) {
-            id k = (__bridge id)(void *)((char *)di.dli_fbase + 0x14fce08);
-            @try { if ([k isKindOfClass:[NSString class]] && [(NSString *)k length] < 120) key = [k copy]; } @catch (id e) {}
-        }
-        rb_log(@"native2: change-info key %@", key ?: @"(not found, empty dictionary)");
-    }
-    return key ? @{ key: @4 } : @{};
-}
+// Final Cut's audio-component layout change info dictionary; returning an empty dictionary avoids brittle FCP binary offsets.
+static NSDictionary *rbn2_changeInfo(void) { return @{}; }
 // copy a bus stack onto a component / clip stack: effects (copies), parameters, level curve, pan
 static NSString *rbn2_copyStack(id dst, id src, BOOL *panned, BOOL *okOut) {
     if (okOut) *okOut = NO;

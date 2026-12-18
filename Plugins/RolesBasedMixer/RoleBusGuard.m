@@ -195,16 +195,27 @@ static BOOL rbg_extendInPlace(id root) {
         if (fabs(CMTimeGetSeconds(r.start) - CMTimeGetSeconds(rr.start)) > 0.02) return NO;
         if (fabs(CMTimeGetSeconds(r.duration) - CMTimeGetSeconds(sd)) > 0.05) [fix addObject:m]; }
     if (!fix.count) return NO;
-    id seq = activeSequence(); BOOL ok = YES; BOOL grouped = NO;
+    id seq = activeSequence(); BOOL ok = NO; BOOL grouped = NO; BOOL completed = NO;
     id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
     BOOL dis = um && [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
-    gOwnEdit = YES;
+    BOOL prevOwn = gOwnEdit; gOwnEdit = YES;
     @try {
         @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Fit Role Mixes"); grouped = YES; } @catch (id e) {}
         for (id m in fix) { CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRange")); r.duration = sd; ((void(*)(id,SEL,CMTimeRange))objc_msgSend)(m, SEL_("setClippedRange:"), r); }
-        if (grouped) { NSError *err = nil; ok = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Fit Role Mixes", YES, &err); }
+        completed = YES;
+        ok = YES;
     } @catch (id e) { rb_log(@"extend exception %@", e); ok = NO; }
-    gOwnEdit = NO; if (dis) [(NSUndoManager *)um enableUndoRegistration];
+    @finally {
+        if (grouped) {
+            NSError *err = nil;
+            @try {
+                BOOL endOk = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Fit Role Mixes", completed, &err);
+                if (completed) ok = endOk;
+            } @catch (id e2) { rb_log(@"extend actionEnd exception %@", e2); ok = NO; }
+        }
+        gOwnEdit = prevOwn;
+        if (dis) [(NSUndoManager *)um enableUndoRegistration];
+    }
     rb_log(@"lanes: stretched %lu mix clip(s) to %.3f s in place (ok=%d)", (unsigned long)fix.count, CMTimeGetSeconds(sd), ok);
     return ok;
 }

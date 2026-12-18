@@ -30,6 +30,6 @@ cp README.md "$DEST/README.md"
 rm -rf "$DEST/manual"; [ -d manual ] && cp -R manual "$DEST/manual"
 echo "installed in $DEST"
 echo
-echo "Switch off:   Splices > Role Bus > untick 'Role Bus Enabled' (persists)"
+echo "Switch off:   Splices > Roles Based Mixer > untick 'Roles Based Mixer Enabled' (persists)"
 echo "              or quit FCP and move the folder to ~/Library/Application Support/SpliceKit/plugins-disabled/"
 echo "Uninstall:    quit Final Cut Pro, then: rm -rf \"$DEST\""

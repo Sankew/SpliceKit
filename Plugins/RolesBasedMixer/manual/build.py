@@ -259,7 +259,7 @@ BODY = f"""
 
 <h2 id="off">Switching it off</h2>
 <ul>
-<li>Click the toolbar button, or untick <b>Roles Based Mixer Enabled</b>. The mix components leave the timeline, playback and export are dry, and the mixer closes. Turn it back on and everything returns.</li>
+<li>Click the toolbar button, or untick <b>Roles Based Mixer Enabled</b>. Playback and export are dry, the mix components stay in place, all edit guards are off, and the mixer closes. Turn it back on to resume.</li>
 <li>To stop it loading at all: quit Final Cut Pro and move the plugin folder to <code>~/Library/Application Support/SpliceKit/plugins-disabled/</code>.</li>
 <li>To uninstall: quit Final Cut Pro and delete the plugin folder. Settings stored in libraries are harmless.</li>
 </ul>

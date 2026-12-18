@@ -118,6 +118,22 @@ static NSSet *rbui_computeHidden(id root) {
 }
 // ONE change, FCP's own path: items that leave / enter the view are queued exactly like FCP's change log does (queueDeleted/InsertedObjectsForReload:ofType:TLKItemObjectType) and reloadPendingChangesWithAnimation:YES
 // (what FCP itself calls from _storyPresentationChanged:) animates them together with the lane move; scroll position / anchor are kept by FCP. No reloadData unless there is no earlier state to diff.
+static int gUILastHC = -1;
+static BOOL rbui_applyFilter(NSString *why);
+static void rbui_onEnabledChanged(BOOL on) {
+    gUILastSig = nil; gUIHidden = nil; gUILastHC = -1; gUIRideFailKey = nil; gUIRideFailAt = 0;
+    void (^refresh)(void) = ^{
+        if (!on) {
+            @try { rbui_reloadKeepingAnchor(nil); }
+            @catch (id e) {
+                @try { NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); } @catch (id e2) {}
+            }
+        } else {
+            @try { if (!rbui_applyFilter(@"enable")) rbui_reloadKeepingAnchor(nil); } @catch (id e) {}
+        }
+    };
+    if ([NSThread isMainThread]) refresh(); else dispatch_async(dispatch_get_main_queue(), refresh);
+}
 static BOOL rbui_applyFilter(NSString *why) {
     if (!gEnabled || gUIHold > 0 || gRBNBusy || gODTx || rb_idleHere()) return NO; id root = rbm_root(); if (!root) return NO;      // 2026-12-05: no filter reloads while Convert to Native Mix runs
     NSArray *mixes = findBusClips(root); if (!mixes.count) { gUILastSig = nil; gUIHidden = nil; return NO; }
@@ -210,7 +226,7 @@ static NSString *rbui_pSpeed(id s, SEL c, int which, BOOL on) {      // 2026-12-
     return [NSString stringWithFormat:@"prerole=%d (hits %d, miss %d) seedHC=%d ndMix=%d fullReloads=%d", !gPreRoleOff, gPreRoleHits, gPreRoleMiss, gUISeedHC, gUINdMix, gUIFullN]; }
 static NSString *rbui_pFade(id s, SEL c, BOOL on) { gUIFadeMixes = on; return on ? @"fade on" : @"fade off"; }
 static NSString *rbui_pFadeAll(id s, SEL c, BOOL all) { gUIFadeSubOnly = !all; return all ? @"fade all mixes" : @"fade sub mixes only"; }
-static int gUILastHC = -1; static void rbui_hcSeen(void) { gUILastHC = rbmn_hideCompsOn() ? 1 : 0; }      // the Hide Clips state the view was last drawn with
+static void rbui_hcSeen(void) { gUILastHC = rbmn_hideCompsOn() ? 1 : 0; }      // the Hide Clips state the view was last drawn with
 static void rbui_hookLog(id self, SEL c, id log) {
     // 2026-12-05 crash fix: while Convert to Native Mix rebuilds a copy (mix clips removed, everything moved into compounds),
     // add nothing of ours to Final Cut's redraw: it draws its own change log only.

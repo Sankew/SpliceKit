@@ -197,7 +197,7 @@ static NSString *doShowUser(void) {
             if (swPre && [r hasPrefix:@"shown"] && (!rbod_on() || gODFull)) { gODFull = NO; double t0 = CACurrentMediaTime(); BOOL did = rbui_applyFilter(@"single: show"); rb_log(@"single: timeline reloaded at the end of Show (%d) %.0f ms", did, (CACurrentMediaTime() - t0) * 1000); }      /* 2026-12-07: clips inside connected storylines only take the minimized look on a FULL reload; the filter's first look did it 0.6 s later (Music full, then collapsed) */
             gODFull = NO;
             if ([r hasPrefix:@"shown"] && !rbsw_on() && !rbui_showClipsOnShow()) { gUIForceHC = YES; rbui_setHideClips(YES); gUIForceHC = NO; }      /* v554: menu "Show Clips with Role Mixes" off */
-            return r ?: @"show failed (see /tmp/rb.log)"; });
+            return r ?: @"show failed (see ~/Library/Logs/RolesBasedMixer/rb.log)"; });
     } @finally { gSelFreeze--; }
 }
 // v509: the v503-v507 "focus first" Show was reverted (Brian's eye test 2026-11-21: clips not minimized, sub mixes shown while collapsed, role mix under its sub mixes when expanded)
@@ -212,7 +212,7 @@ static NSString *doHideUser(void) {
                 id root = rbm_root();
                 if (!findBusClips(root).count) { @try { rbfm_onHide(root); } @catch (id e) {} rbln_restore(); }
             });
-            return hr ?: @"hide failed (see /tmp/rb.log)"; });
+            return hr ?: @"hide failed (see ~/Library/Logs/RolesBasedMixer/rb.log)"; });
     } @finally { gSelFreeze--; }
 }      // v641: hiding the mixes closes the bus effect windows; the mixer stays open, dimmed
 static NSString *doToggleUser(void) { id root = msg0(activeSequence(), "primaryObject"); return findBusClips(root).count ? doHideUser() : doShowUser(); }
