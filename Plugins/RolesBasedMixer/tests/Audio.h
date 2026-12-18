@@ -301,6 +301,35 @@ static void audioTests(void) {
         dst.surroundPannerEffect.points[1] = @[@3,@1,@20];
         return !rbm_channelsMatch(dst, src) && rbm_syncStack(dst, src);
     });
+    test("a dropped pan insert cannot pass on an equal constant or erase its nearby neighbour", ^BOOL{
+        project(YES);
+        FixtureStack *pan = [FixtureStack new]; pan.gain = 4;
+        [pan.points addObject:@[@23999,@24000,@2]];
+        dialogue().surroundPannerEffect = pan;
+        pan.dropInsert = 2;
+        if (![[RBBusModel setPan:4 atSeconds:1 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            pan.points.count != 1 || host.undoManager.canUndo) return NO;
+        pan.dropInsert = 0;
+        return [[RBBusModel setPan:4 atSeconds:1 forRole:@"dialogue"] containsString:@" ok"] &&
+            pan.points.count == 2 && [pan.points.firstObject[0] integerValue] == 23999;
+    });
+    test("a refused effect bypass does not publish a change or undo entry", ^BOOL{
+        project(YES);
+        FixtureEffect *fx = [FixtureEffect new];
+        fx.effectID = @"EQ"; fx.parameter = @3; fx.enabled = YES; fx.reject = YES;
+        dialogue().effects = @[fx];
+        if (![[RBBusModel setEffectAt:0 enabled:NO forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            !fx.enabled || host.undoManager.canUndo) return NO;
+        fx.reject = NO;
+        return [[RBBusModel setEffectAt:0 enabled:NO forRole:@"dialogue"] containsString:@" ok"] && !fx.enabled;
+    });
+    test("an unreadable survivor leaves the last committed playback stack available", ^BOOL{
+        project(YES); host.removalLimit = 0; toggle(); toggle();
+        FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+        clip.localAudioEffects = nil;
+        NSDictionary *plan = rbPlaybackPlan(rbm_root());
+        return playDialogue(plan).gain == 0.5 && stackVolume(plan[@"master"]) == 0.8;
+    });
     test("deferred saving marks the edited stack after switching projects", ^BOOL{
         project(YES); host.isPlaying = YES;
         FixtureStack *edited = dialogue();

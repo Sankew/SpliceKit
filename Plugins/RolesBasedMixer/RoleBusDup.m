@@ -85,7 +85,8 @@ static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOO
     d[@"copiedFrom"] = src;
     if (![rbdup_storeFile(newSeq) isEqual:dst] ||
         ![fm fileExistsAtPath:libPathOfSeq(newSeq)] ||
-        ![fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:NO attributes:nil error:nil])
+        (![fm fileExistsAtPath:dst.stringByDeletingLastPathComponent] &&
+         ![fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:NO attributes:nil error:nil]))
         return @"destination unavailable";
     BOOL ok = [d writeToFile:dst atomically:YES];
     if (ok) {

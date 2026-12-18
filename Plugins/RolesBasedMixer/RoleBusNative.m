@@ -708,6 +708,18 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
     NSDictionary *anchors = rbn2_liveState(live);
     NSDictionary *saved = savedBusses(key, nil);
+    NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:key];
+    if (([[NSFileManager defaultManager] fileExistsAtPath:key] && ![disk[@"busses"] isKindOfClass:NSDictionary.class]) ||
+        [disk[@"busses"] count] != saved.count) {
+        *failure = @"The saved mix is unavailable or changed"; return nil;
+    }
+    for (NSString *uid in saved) {
+        NSDictionary *entry = disk[@"busses"][uid];
+        if (![entry isKindOfClass:NSDictionary.class] || ![entry[@"stackData"] isEqual:saved[uid][@"stackData"]] ||
+            entryOn(entry) != entryOn(saved[uid]) || !rbm_channelsMatch(unarchive(entry[@"stackData"]), saved[uid][@"stack"])) {
+            *failure = @"Finish or retry the pending mixer edits before duplicating"; return nil;
+        }
+    }
     NSMutableDictionary *used = [NSMutableDictionary dictionary];
     if (!anchors || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:key]) || !rbn2_content(root, 0, used)) {
         *failure = @"Could not read every mix, audio role, effect stack and mute state"; return nil;
@@ -1071,7 +1083,8 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
         NSData *marker = [NSPropertyListSerialization dataWithPropertyList:@{@"id":sf, @"project":newName, @"native":@YES, @"busses":@{}}
             format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
         if (![sf isEqual:rbdup_storeFile(seq)] || ![[NSFileManager defaultManager] fileExistsAtPath:libPathOfSeq(seq)] ||
-            ![[NSFileManager defaultManager] createDirectoryAtPath:sf.stringByDeletingLastPathComponent withIntermediateDirectories:NO attributes:nil error:nil] ||
+            (![[NSFileManager defaultManager] fileExistsAtPath:sf.stringByDeletingLastPathComponent] &&
+             ![[NSFileManager defaultManager] createDirectoryAtPath:sf.stringByDeletingLastPathComponent withIntermediateDirectories:NO attributes:nil error:nil]) ||
             ![marker writeToFile:sf options:NSDataWritingWithoutOverwriting error:nil]) {
             rbn_finish(@"Could not save the Native Mix marker. The copy may play the bus effects twice. Do not use it for delivery.", alert);
             return;

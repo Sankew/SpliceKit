@@ -145,6 +145,7 @@ static NSString *rbrm_pRoles(id s, SEL c);
 #endif
 static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh subrole mix (one undo step "Add Subrole Mix"); off = remove it and forget its settings (one undo step "Remove Subrole Mix")
     id root = rbm_root(); if (!root || !uid) return; id seq = activeSequence();
+    if (rb_restorePending(root) || !rbs_sync(seqKeyOf(root), seq)) return;
     id clip = rbm_clipFor(root, uid);
     if (!clip && !rbsm_busExists(root, uid)) {
         NSDictionary *want = rbsm_desired(root); (void)want; NSDictionary *g = rbx_subGroups(YES); NSDictionary *one = nil;
@@ -167,7 +168,16 @@ static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh sub
         } @catch (id e) { rb_log(@"remove submix exception %@", e); return; }
         if (!ok) return;
     }
-    if (ents[uid]) { [ents removeObjectForKey:uid]; writeStore(seqKey, seqNameOf(root), ents); }
+    if (ents[uid]) {
+        NSMutableDictionary *next = [ents mutableCopy];
+        [next removeObjectForKey:uid];
+        if (seq != activeSequence() || ![seqKey isEqual:seqKeyOf(root)] || !writeStore(seqKey, seqNameOf(root), next)) {
+            rb_log(@"Subrole removal was not saved. Stored settings retained.");
+            if (NSApp) NSBeep();
+            return;
+        }
+        [ents removeObjectForKey:uid];
+    }
     rbm_rebuild();
 }
 static void rbsm_toggleFlag(NSString *uid) { id root = rbm_root(); rbsm_setFlag(root, uid, !rbsm_flagged(root, uid)); gSMTries = 0; gSMSig = nil; rbsm_reconcile(); }

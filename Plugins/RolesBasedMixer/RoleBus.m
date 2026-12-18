@@ -636,8 +636,21 @@ static NSDictionary *rbPlaybackPlan(id root) {
     if ([disk[@"native"] boolValue]) return @{};
     NSDictionary *saved = [disk[@"busses"] isKindOfClass:NSDictionary.class] ? disk[@"busses"] : @{};
     NSDictionary *published = rbExportMix(root, key);
-    NSDictionary *local = published.count ? @{} : rb_liveByKey(scanBusClips(root));
-    if (!local) return @{};
+    NSMutableDictionary *local = [NSMutableDictionary dictionary];
+    if (!published.count) {
+        // A temporarily unreadable survivor cannot mask its last durable
+        // stack, or force unrelated roles and Master to play dry.
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSDictionary *record in scanBusClips(root)) {
+            id clip = record[@"clip"];
+            NSString *uid = busKeyOfClip(clip);
+            if (!uid) continue;
+            if ([seen containsObject:uid]) { [local removeObjectForKey:uid]; continue; }
+            [seen addObject:uid];
+            if (rb_busRoleMatchesTitle(clip) && rb_playback(clip) &&
+                rbm_stackState(msg0(clip, "localAudioEffects"))) local[uid] = clip;
+        }
+    }
     NSMutableSet *uids = [NSMutableSet setWithArray:saved.allKeys];
     if (published) [uids addObjectsFromArray:published.allKeys];
     [uids addObjectsFromArray:local.allKeys];
@@ -818,7 +831,7 @@ static void *rbConnectChildren(id src, SEL _cmd, void *ctx, id opts, NSArray *cf
                 @try { child = (__bridge_transfer id)buildSubMix(src, _cmd, ctx, opts, cfg, epoch); }
                 @finally { tChild--; }
             } else {
-                NSMutableDictionary *request = [cfg mutableCopy];
+                __attribute__((objc_precise_lifetime)) NSMutableDictionary *request = [cfg mutableCopy];
                 if (cfg[@"subs"]) {
                     NSSet *roles = rbRequestRoles(src, cfg[@"roles"], @{@"sub":cfg}, epoch);
                     if (!roles) return NULL;
@@ -1013,7 +1026,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                         else if (master) {
                             NSSet *roles = rbRequestRoles(self, masterRoles, @{@"master":plan}, epoch);
                             if (!roles) return NULL;
-                            NSMutableDictionary *request = [@{@"stack":master, @"roles":roles, @"handoff":@YES} mutableCopy];
+                            __attribute__((objc_precise_lifetime)) NSMutableDictionary *request = [@{@"stack":master, @"roles":roles, @"handoff":@YES} mutableCopy];
                             tMasterRequest = (__bridge void *)request; tMasterSrc = (__bridge void *)self; tMasterOuter++;
                             void *r = NULL;
                             tBuildDepth++;
@@ -2079,14 +2092,12 @@ static NSString *c_umState(id s, SEL c, NSString *role) {
 static NSString *c_umUndo(id s, SEL c) { NSUndoManager *um = seqUndoManager(); [um undo]; return @"undo done"; }
 static NSString *c_umRedo(id s, SEL c) { NSUndoManager *um = seqUndoManager(); [um redo]; return @"redo done"; }
 // Q5: save hidden stacks (re-archive the live stacks into the library store)
+static NSString *rbm_saveRoot(id root);
 static NSString *doSave(void) {
     id root = msg0(activeSequence(), "primaryObject");
-    NSString *key = seqKeyOf(root), *nm = seqNameOf(root);
-    NSMutableDictionary *entries = nil;
-    @synchronized (gStore) { entries = gStore[key]; }
-    if (!entries || ![entries isKindOfClass:[NSMutableDictionary class]]) return @"nothing in the saved store";
-    for (NSString *u in entries) { NSMutableDictionary *e = entries[u]; NSData *d = archive(e[@"stack"]); if (d) e[@"stackData"] = d; }
-    BOOL ok = writeStore(key, nm, entries);
+    NSString *key = seqKeyOf(root);
+    if (!key || !rbs_sync(key, activeSequence())) return @"ERR Cannot verify project start time";
+    BOOL ok = [rbm_saveRoot(root) isEqual:@"saved"];
     return [NSString stringWithFormat:@"saved ok=%d %@", ok, key];
 }
 static NSString *c_save(id s, SEL c) { return onMain(doSave); }
