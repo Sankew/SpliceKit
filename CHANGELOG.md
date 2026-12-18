@@ -1,8 +1,14 @@
 # Changelog
 
-Download signed, notarized SpliceKit DMGs from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases).
+Download signed, notarized SpliceKit ZIPs from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases).
 
-## [4.0.0] — Unreleased
+## [4.0.1] — 2026-12-18
+
+- **Localized menus.** SpliceKit now finds Final Cut Pro menu commands across supported interface languages. Thanks to [p0page](https://github.com/p0page) for [#4](https://github.com/latenitefilms/SpliceKit/pull/4).
+- **Roles Based Mixer.** The new [optional plug-in](Plugins/RolesBasedMixer/) lets you mix audio on role, subrole and master busses without creating compound clips. Thanks to [bcassin](https://github.com/bcassin) / InnerParakeet for [#5](https://github.com/latenitefilms/SpliceKit/pull/5). Two rounds of follow-up fixes improved security, thread safety and stability.
+- **SpliceKit Patcher 4.0.1 (Build 2).** Developer ID release builds now sign bundled hardened-runtime executables with secure timestamps.
+
+## [4.0.0] — 2026-11-24
 
 This is the first LateNite Films edition of SpliceKit. The changes below are relative to [Elliott Tate’s v3.3.9 release](https://github.com/elliotttate/SpliceKit/releases/tag/v3.3.9).
 
