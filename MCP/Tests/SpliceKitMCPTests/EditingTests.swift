@@ -138,6 +138,25 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.first?["params"]["xml"].stringValue == xml)
 }
 
+@Test func partialAdapterImportReportsBothProjectsWithoutRetrying() async throws {
+    let documents: Value = [["summary": ["name": "First"], "xml": "<fcpxml/>"],
+                            ["summary": ["name": "Second"], "error": "Conversion failed"]]
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"])]) { bridge in
+        let exchange = TimelineExchange(bridge: bridge)
+        await #expect(throws: ToolFailure.self) { try await exchange.importDocuments([], format: "otio") }
+        do {
+            _ = try await exchange.importDocuments(documents, format: "otio")
+            Issue.record("A partial import was reported as successful")
+        } catch let failure as ToolFailure {
+            let report = try Value.string(failure.message).decodedJSON()
+            #expect(report["status"] == "partial")
+            #expect(report["timelines_imported"] == 1)
+            #expect(report["details"].list.last?["name"] == "Second")
+        }
+    }
+    #expect(requests.map { $0["method"].text } == ["fcpxml.import"])
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SPLICEKIT_OTIO_PYTHON"] != nil))
 func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws {
     let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()

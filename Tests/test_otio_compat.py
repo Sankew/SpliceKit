@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
+import json
 import sys
 import tempfile
 import types
 import unittest
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 if __package__:
     from .mcp_support import load_server_module
@@ -98,6 +101,94 @@ class OTIOCompatTests(unittest.TestCase):
                 self.module.otio_adapter._otio_fcpx_adapter_candidates(),
                 ["fcpxml", "fcpx_xml"],
             )
+
+    def test_clean_only_removes_direct_browser_assets(self):
+        for indent in ("", "\n  ", "\n" + " " * 24):
+            with self.subTest(indent=indent):
+                xml = """<fcpxml><library location="file:///tmp/示例"><event>
+                    <asset-clip ref="browser"><marker value="A"/></asset-clip>
+                    <project><sequence><spine>
+                    <asset-clip ref="story"/>
+                    <gap><asset-clip ref="connected" lane="1"/></gap>
+                    </spine></sequence></project>
+                </event></library></fcpxml>"""
+                xml = indent.join(line.strip() for line in xml.splitlines())
+                root = ET.fromstring(self.module.otio_adapter._otio_fcpxml_clean_for_paste(xml))
+                self.assertIsNone(root.find("library"))
+                self.assertEqual([clip.get("ref") for clip in root.findall("./event//asset-clip")],
+                                 ["story", "connected"])
+
+    def test_exact_fractional_rates_survive_edl_conversion(self):
+        normalize = self.module.otio_adapter._otio_normalize_rate
+        for numerator in (24000, 30000, 48000, 60000):
+            self.assertEqual(normalize(numerator / 1001), numerator / 1001)
+        self.assertEqual(normalize(29.97), 30000 / 1001)
+        self.assertEqual(normalize(30), 30)
+        self.assertEqual(normalize(24.25), 24.25)
+
+    def test_native_exchange_does_not_require_optional_modules(self):
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"opentimelineio": None}):
+            path = Path(folder) / "Été 京都.fcpxmld"
+            xml = "<fcpxml><event/></fcpxml>"
+
+            def call(method, **params):
+                if method == "fcpxml.export":
+                    Path(params["path"]).write_text(xml, encoding="utf-8")
+                else:
+                    self.assertEqual(method, "fcpxml.import")
+                    self.assertEqual(params, {"xml": xml, "internal": True})
+                return {"status": "ok"}
+
+            with patch.object(self.module.bridge, "call", call):
+                result = json.loads(self.module.export_otio(str(path)))
+                self.assertEqual(result["bytes"], len(xml))
+                self.assertEqual(json.loads(self.module.import_otio(str(path)))["status"], "ok")
+
+    def test_native_import_is_never_retried_as_an_adapter_import(self):
+        responses = [{"fcpxml": "<fcpxml/>"}, OSError("connection lost")]
+        with patch.object(self.module.bridge, "call", side_effect=responses) as bridge, \
+                patch.object(self.module.otio_adapter, "convert") as adapter:
+            with self.assertRaisesRegex(OSError, "connection lost"):
+                self.module.import_otio(otio_json="{}")
+            self.assertEqual(bridge.call_count, 2)
+            adapter.assert_not_called()
+
+    def test_partial_collection_import_identifies_the_failed_project(self):
+        docs = [{"summary": {"name": "One"}, "xml": "<fcpxml/>"},
+                {"summary": {"name": "Two"}, "error": "conversion failed"}]
+        with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
+                patch.object(self.module.bridge, "call", return_value={"status": "ok"}) as bridge:
+            result = json.loads(self.module.import_otio(path="collection.aaf"))
+            self.assertEqual(result["status"], "partial")
+            self.assertEqual(result["timelines_imported"], 1)
+            self.assertEqual(result["details"][1]["name"], "Two")
+            bridge.assert_called_once()
+
+    def test_failed_export_preserves_destination_and_cleans_intermediates(self):
+        with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "New cut 🎥.otio"
+            destination.write_text("original")
+            sources = []
+
+            def export(method, **params):
+                source = Path(params["path"])
+                sources.append(source)
+                source.write_text("<fcpxml/>")
+                return {"status": "ok"}
+
+            def fail(timeline, path):
+                Path(path).write_text("partial")
+                raise ValueError("write failed")
+
+            otio.adapters.write_to_file = Mock(side_effect=fail)
+            with patch.object(self.module.bridge, "call", export), \
+                    patch.object(self.module.otio_adapter, "_otio_read_fcpx_string", return_value=object()):
+                for _ in range(2):
+                    self.assertIn("write failed", self.module.export_otio(str(destination)))
+            self.assertEqual(destination.read_text(), "original")
+            self.assertEqual(len(set(sources)), 2)
+            self.assertTrue(all(not source.exists() for source in sources))
+            self.assertEqual(list(Path(folder).iterdir()), [destination])
 
     def test_adapter_operation_falls_back_to_legacy_name(self):
         with self.fake_otio(available_adapters=["fcpxml", "fcpx_xml"]):

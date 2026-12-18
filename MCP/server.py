@@ -4204,8 +4204,7 @@ def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> st
       .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)
       .otioz  — OpenTimelineIO bundled with media references (zipped)
       .otiod  — OpenTimelineIO directory bundle
-      .fcpxml — Final Cut Pro XML (uses FCP's native exporter for full fidelity,
-                then round-trips through OTIO for normalization)
+      .fcpxml — Final Cut Pro XML (uses FCP's native exporter for full fidelity)
       .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)
       .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)
       .aaf    — Advanced Authoring Format (Avid Media Composer)
@@ -4214,87 +4213,46 @@ def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> st
         path: Output file path. Extension determines format.
               Default: /tmp/splicekit_export.otio
         rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).
-              Required for .edl, ignored for other formats. If 0, auto-detected
-              from timeline.
+              A value of 0 uses the timeline's frame rate.
 
     Returns:
         JSON with status, output path, timeline name, track/clip counts, and duration.
     """
+    import tempfile
+
+    if not path:
+        return "Error: an output path is required"
+    ext = Path(path).suffix.lower()
     try:
-        import opentimelineio as otio
-    except ImportError:
-        return "Error: opentimelineio not installed. Run: pip install opentimelineio otio-fcpxml-adapter (or legacy otio-fcpx-xml-adapter)"
-
-    import tempfile, os
-
-    # For .fcpxml/.fcpxmld output, use FCP's native exporter directly for maximum fidelity.
-    if path.lower().endswith((".fcpxml", ".fcpxmld")):
-        export_path = path
-        if path.lower().endswith(".fcpxmld"):
-            os.makedirs(path, exist_ok=True)
-            export_path = os.path.join(path, "Info.fcpxml")
-
-        r = bridge.call("fcpxml.export", path=export_path)
-        if _err(r):
-            return f"Error exporting FCPXML: {r.get('error', r)}"
-        # Also parse through OTIO for summary info
-        try:
-            with open(export_path, "r") as f:
-                fcpxml_str = f.read()
-            result = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-            timeline = otio_adapter._otio_first_timeline(result)
-            summary = otio_adapter._otio_timeline_summary(timeline)
-        except Exception:
+        if ext in (".fcpxml", ".fcpxmld"):
+            destination = Path(path).absolute()
+            if ext == ".fcpxmld":
+                destination.mkdir(parents=True, exist_ok=True)
+                destination /= "Info.fcpxml"
+            _call("fcpxml.export", path=str(destination))
             summary = {}
-        summary.update({
-            "status": "ok",
-            "path": path,
-            "bytes": os.path.getsize(export_path),
-            "format": "fcpxmld" if path.lower().endswith(".fcpxmld") else "fcpxml",
-        })
-        return _fmt(summary)
+            try:
+                result = otio_adapter._otio_read_fcpx_string(destination.read_text(encoding="utf-8"))
+                summary = otio_adapter._otio_timeline_summary(otio_adapter._otio_first_timeline(result))
+            except Exception:
+                pass  # Native exchange works even without the optional metadata reader.
+            return _fmt({**summary, "status": "ok", "path": path, "bytes": destination.stat().st_size,
+                         "format": ext[1:]})
 
-    # For OTIO formats: export FCPXML from FCP, convert via adapter, write target format
-    fcpxml_path = os.path.join(tempfile.gettempdir(), "splicekit_otio_export.fcpxml")
-    r = bridge.call("fcpxml.export", path=fcpxml_path)
-    if _err(r):
-        return f"Error exporting FCPXML: {r.get('error', r)}"
-
-    try:
-        with open(fcpxml_path, "r") as f:
-            fcpxml_str = f.read()
-        result = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-    except Exception as e:
-        return f"Error reading FCPXML into OTIO: {e}"
-
-    timeline = otio_adapter._otio_first_timeline(result)
-
-    # Format-specific write options
-    ext = path.rsplit(".", 1)[-1].lower()
-    try:
-        if ext == "edl":
-            # EDL needs a rate; auto-detect from timeline or use provided rate
-            edl_rate = otio_adapter._otio_normalize_rate(rate) if rate > 0 else otio_adapter._otio_detect_rate(timeline)
-            otio.adapters.write_to_file(timeline, path, rate=edl_rate)
-        else:
-            otio.adapters.write_to_file(timeline, path)
-    except Exception as e:
+        # Each request owns its intermediate export, including on adapter failure.
+        with tempfile.TemporaryDirectory(prefix="splicekit-otio-") as folder:
+            source = str(Path(folder) / "timeline.fcpxml")
+            _call("fcpxml.export", path=source)
+            return _fmt(otio_adapter.convert({"operation": "export", "source": source, "path": path, "rate": rate}))
+    except ImportError as exc:
+        return f"Error: install opentimelineio and the required format adapters: {exc}"
+    except Exception as exc:
         hint = ""
-        if ext == "aaf" and "mob" in str(e).lower():
+        if ext == ".aaf" and "mob" in str(exc).lower():
             hint = " (AAF requires Avid-specific metadata on clips — try .edl or .otio instead)"
-        elif ext == "otioz" and ("NotAFileOnDisk" in type(e).__name__ or "not" in str(e).lower()):
-            hint = " (.otioz bundles media files — referenced files must exist on disk)"
-        return f"Error writing {ext.upper()} file: {e}{hint}"
-
-    summary = otio_adapter._otio_timeline_summary(timeline)
-    summary.update({"status": "ok", "path": path, "bytes": os.path.getsize(path), "format": ext})
-
-    try:
-        os.unlink(fcpxml_path)
-    except OSError:
-        pass
-
-    return _fmt(summary)
+        elif ext in (".otioz", ".otiod") and "NotAFileOnDisk" in type(exc).__name__:
+            hint = " (bundle media files must exist on disk)"
+        return f"Error: export failed: {exc}{hint}"
 
 
 @mcp.tool(annotations=_tool_annotations("import_otio"))
@@ -4325,126 +4283,62 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     Returns:
         JSON with import status, timeline name, track/clip counts.
     """
-    try:
-        import opentimelineio as otio
-    except ImportError:
-        return "Error: opentimelineio not installed. Run: pip install opentimelineio otio-fcpxml-adapter (or legacy otio-fcpx-xml-adapter)"
-
-    # For .fcpxml/.fcpxmld input, send directly to FCP's native importer for full fidelity.
-    if path and path.lower().endswith((".fcpxml", ".fcpxmld")):
+    if not path and not otio_json:
+        return "Error: provide either 'path' (file path) or 'otio_json' (raw OTIO JSON string)"
+    ext = Path(path).suffix.lower()
+    xml = None
+    summary = {"format": ext[1:] if path else "otio_json"}
+    if ext in (".fcpxml", ".fcpxmld"):
         try:
-            fcpxml_str = otio_adapter._otio_read_fcpx_document(path)
-        except Exception as e:
-            return f"Error reading file: {e}"
+            xml = otio_adapter._otio_read_fcpx_document(path)
+        except OSError as exc:
+            return f"Error: reading file: {exc}"
+    elif ext == ".otio" or not path:
+        # Only conversion can fall back to the adapter. Never replay an import
+        # after a lost reply, or after a failure in optional summary generation.
+        params = {"path": str(Path(path).absolute())} if path else {"path": "/dev/null", "otio_json": otio_json}
+        converted = bridge.call("otio.toFCPXML", **params)
+        if not _err(converted) and converted.get("fcpxml"):
+            xml = otio_adapter._otio_fcpxml_clean_for_paste(converted["fcpxml"])
+            summary["converter"] = "native"
 
-        r = bridge.call("fcpxml.import", xml=fcpxml_str, internal=True)
-
-        # Also parse through OTIO for summary info
-        summary = {"format": path.rsplit(".", 1)[-1].lower()}
+    if xml is not None:
+        reply = bridge.call("fcpxml.import", xml=xml, internal=True)
+        if _err(reply):
+            return _fmt({**summary, "status": "error", "error": reply["error"]})
         try:
-            result = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-            timelines = otio_adapter._otio_all_timelines(result)
+            timelines = otio_adapter._otio_all_timelines(otio_adapter._otio_read_fcpx_string(xml))
             summary["timelines_total"] = len(timelines)
             summary["details"] = [otio_adapter._otio_timeline_summary(tl) for tl in timelines]
         except Exception:
-            pass
+            pass  # The import succeeded. Optional metadata is best effort.
+        return _fmt({**summary, "status": "ok"})
 
-        if _err(r):
-            summary["status"] = "error"
-            summary["error"] = r.get("error", str(r))
-        else:
-            summary["status"] = "ok"
-        return _fmt(summary)
-
-    # For .otio files: prefer the native ObjC converter (correct transitions,
-    # titles, connected clips, exact frame-rate math) over the Python adapter.
-    ext = path.rsplit(".", 1)[-1].lower() if path else ""
-    if ext == "otio" or (not path and otio_json):
-        native_ok = False
-        try:
-            if path and ext == "otio":
-                r = bridge.call("otio.toFCPXML", path=path)
-            elif otio_json:
-                r = bridge.call("otio.toFCPXML", path="/dev/null", otio_json=otio_json)
-            else:
-                r = {"error": "no input"}
-
-            if not _err(r) and r.get("fcpxml"):
-                fcpxml_str = r["fcpxml"]
-                fcpxml_str = otio_adapter._otio_fcpxml_clean_for_paste(fcpxml_str)
-                ir = bridge.call("fcpxml.import", xml=fcpxml_str, internal=True)
-                # Parse through OTIO for summary
-                summary = {"format": ext or "otio_json", "converter": "native"}
-                try:
-                    parsed = otio_adapter._otio_read_fcpx_string(fcpxml_str)
-                    timelines = otio_adapter._otio_all_timelines(parsed)
-                    summary["timelines_total"] = len(timelines)
-                    summary["details"] = [otio_adapter._otio_timeline_summary(tl) for tl in timelines]
-                except Exception:
-                    pass
-                if _err(ir):
-                    summary["status"] = "error"
-                    summary["error"] = ir.get("error", str(ir))
-                else:
-                    summary["status"] = "ok"
-                return _fmt(summary)
-        except Exception:
-            pass  # Fall through to Python adapter path
-
-    # Fallback: read via Python OTIO adapter, convert to FCPXML, import into FCP
     try:
-        if path:
-            if ext == "edl":
-                edl_rate = otio_adapter._otio_normalize_rate(rate) if rate > 0 else 24
-                result = otio.adapters.read_from_file(path, rate=edl_rate)
+        documents = otio_adapter.convert({"operation": "import", "path": path, "otio_json": otio_json, "rate": rate})
+    except ImportError as exc:
+        return f"Error: install opentimelineio and the required format adapters: {exc}"
+    except Exception as exc:
+        hint = " (try setting rate=29.97 for drop-frame EDLs)" if ext == ".edl" and "drop frame" in str(exc).lower() else ""
+        return f"Error: reading file: {exc}{hint}"
+
+    imported = 0
+    entries = []
+    for document in documents:
+        entry = document["summary"]
+        if "error" in document:
+            entry["error"] = document["error"]
+        else:
+            reply = bridge.call("fcpxml.import", xml=document["xml"], internal=True)
+            if _err(reply):
+                entry["error"] = reply["error"]
             else:
-                result = otio.adapters.read_from_file(path)
-        elif otio_json:
-            result = otio.adapters.read_from_string(otio_json, "otio_json")
-        else:
-            return "Error: provide either 'path' (file path) or 'otio_json' (raw OTIO JSON string)"
-    except Exception as e:
-        hint = ""
-        if path and path.lower().endswith(".edl") and "drop frame" in str(e).lower():
-            hint = " (try setting rate=29.97 for drop-frame EDLs)"
-        return f"Error reading file: {e}{hint}"
-
-    timelines = otio_adapter._otio_all_timelines(result)
-    if not timelines:
-        return "Error: no timelines found in OTIO file"
-
-    imported = []
-    for tl in timelines:
-        otio_adapter._otio_prepare_for_fcp(tl)
-        try:
-            fcpxml_str = otio_adapter._otio_write_fcpx_string(tl)
-            fcpxml_str = otio_adapter._otio_fcpxml_clean_for_paste(fcpxml_str)
-        except Exception as e:
-            err_msg = f"FCPXML conversion failed: {e}"
-            if "kind" in str(e):
-                err_msg += " (nested compound clips may not convert — try flattening first)"
-            elif "start_time" in str(e) or "NoneType" in str(e):
-                err_msg += " (clip has missing source range — may need media references)"
-            imported.append({"name": getattr(tl, "name", "unknown"), "error": err_msg})
-            continue
-
-        r = bridge.call("fcpxml.import", xml=fcpxml_str, internal=True)
-        entry = otio_adapter._otio_timeline_summary(tl)
-        entry["converter"] = "python_adapter"
-        if _err(r):
-            entry["error"] = r.get("error", str(r))
-        else:
-            entry["status"] = "ok"
-        imported.append(entry)
-
-    summary = {
-        "status": "ok" if any(i.get("status") == "ok" for i in imported) else "error",
-        "format": path.rsplit(".", 1)[-1] if path else "otio_json",
-        "timelines_imported": len([i for i in imported if i.get("status") == "ok"]),
-        "timelines_total": len(imported),
-        "details": imported,
-    }
-    return _fmt(summary)
+                imported += 1
+                entry["status"] = "ok"
+        entries.append(entry)
+    status = "ok" if imported == len(entries) else "partial" if imported else "error"
+    return _fmt({**summary, "status": status, "timelines_imported": imported,
+                 "timelines_total": len(entries), "details": entries})
 
 
 # ============================================================

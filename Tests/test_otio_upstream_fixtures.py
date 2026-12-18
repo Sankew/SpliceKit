@@ -1,4 +1,9 @@
 #!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -60,6 +65,28 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
         self.assertIn("<fcpxml", xml)
         projects = ET.fromstring(xml).findall(".//project")
         self.assertEqual(names, [project.attrib["name"] for project in projects])
+
+    def test_adapter_executable_handles_symlinks_unicode_and_both_protocols(self):
+        executable = self.fixture_root.parents[2] / "MCP" / "otio-adapter"
+        with tempfile.TemporaryDirectory(prefix="Été 東京 ") as folder:
+            adapter = Path(folder) / "linked adapter"
+            adapter.symlink_to(executable)
+            path = Path(folder) / "編集 original.otio"
+            env = {**os.environ, "SPLICEKIT_OTIO_PYTHON": sys.executable}
+            request = {"operation": "export", "source": str(self.transitions_fixture), "path": str(path)}
+            result = subprocess.run([adapter], input=json.dumps(request), env=env, capture_output=True,
+                                    timeout=30, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["bytes"], path.stat().st_size)
+            xml = Path(folder) / "編集 copy.fcpxml"
+            result = subprocess.run([adapter, "import", path, xml], env=env, capture_output=True,
+                                    timeout=30, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(ET.parse(xml).findall(".//transition")), 2)
+
+    def test_title_parameters_in_real_otio_dictionary(self):
+        ref = otio.schema.GeneratorReference(generator_kind="custom", parameters={"text_xml": ["<text/>"]})
+        self.assertTrue(self.module.otio_adapter._otio_is_title_generator_reference(ref))
 
 
 if __name__ == "__main__":

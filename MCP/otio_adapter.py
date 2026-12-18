@@ -3,6 +3,8 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
 
 
 def _otio_prepare_for_fcp(timeline):
@@ -32,7 +34,8 @@ def _otio_is_title_generator_reference(media_reference):
         return True
 
     parameters = getattr(media_reference, "parameters", {}) or {}
-    if not isinstance(parameters, dict):
+    # Real OTIO objects expose an AnyDictionary, not a built-in dict.
+    if not hasattr(parameters, "get"):
         return False
     return bool(parameters.get("text_xml") or parameters.get("text_style_def_xml"))
 
@@ -131,17 +134,25 @@ def _otio_fcpxml_clean_for_paste(fcpxml_str):
     - Strips <library> wrapper (pasteboard merges into active library)
     - Strips standalone <asset-clip> elements at event level (browser clutter)
     """
-    lines = fcpxml_str.split("\n")
-    clean = []
-    for line in lines:
-        s = line.strip()
-        if s in ("<library>", "</library>"):
-            continue
-        if s.startswith("<asset-clip ") and s.endswith("/>"):
-            if (len(line) - len(line.lstrip())) <= 16:
-                continue
-        clean.append(line)
-    return "\n".join(clean)
+    # Indentation varies between adapters. A storyline asset-clip can be
+    # indented less than a browser asset, or both can share a single line.
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+    root = ET.fromstring(fcpxml_str, parser=parser)
+    if root.tag != "fcpxml":
+        raise ValueError("Expected an FCPXML document")
+    changed = False
+    for library in root.findall("library"):
+        index = list(root).index(library)
+        root.remove(library)
+        root[index:index] = list(library)
+        changed = True
+    for event in root.findall("event"):
+        for clip in event.findall("asset-clip"):
+            event.remove(clip)
+            changed = True
+    if not changed:
+        return fcpxml_str
+    return '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n' + ET.tostring(root, encoding="unicode")
 
 
 def _otio_first_timeline(result):
@@ -224,13 +235,42 @@ def _otio_normalize_rate(rate):
         59.94: 60000 / 1001,
         60: 60,
     }
-    # Check exact match first, then closest integer
-    if rate in rate_map:
-        return rate_map[rate]
-    rounded = round(rate)
-    if rounded in rate_map:
-        return rate_map[rounded]
-    return rate
+    # In particular, do not round 30000/1001 from a modern adapter to 30.
+    return rate_map.get(rate, rate)
+
+
+def _write_timeline(timeline, path, **options):
+    """Publish only complete conversions. Some writers truncate before failing."""
+    import opentimelineio as otio
+
+    target = Path(path)
+    suffix = target.suffix.lower()
+    if suffix in (".otiod", ".otioz") and target.exists():
+        raise FileExistsError(f"Bundle already exists: {target}")
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".splicekit-") as folder:
+        staged = Path(folder) / target.with_suffix(suffix).name
+        otio.adapters.write_to_file(timeline, str(staged), **options)
+        size = (sum(item.stat().st_size for item in staged.rglob("*") if item.is_file())
+                if staged.is_dir() else staged.stat().st_size)
+        if not size:
+            raise ValueError("The adapter produced an empty timeline")
+        staged.replace(target)
+        return size
+
+
+def _read_timeline(path, rate=0):
+    import opentimelineio as otio
+
+    extension = Path(path).suffix.lower()
+    options = {}
+    if extension == ".edl":
+        options["rate"] = _otio_normalize_rate(rate) if rate > 0 else 24
+    elif extension == ".otiod":
+        # FCP reads a separate XML file outside the bundle.
+        options["absolute_media_reference_paths"] = True
+        path = str(Path(path).absolute())
+    return otio.adapters.read_from_file(path, **options)
+
 
 def convert(request):
     import opentimelineio as otio
@@ -239,17 +279,16 @@ def convert(request):
     rate = request.get("rate") or 0
     extension = Path(path).suffix.lower()
     if request["operation"] == "export":
-        timeline = _otio_first_timeline(_otio_read_fcpx_string(Path(request["source"]).read_text(encoding="utf-8")))
+        timeline = _otio_first_timeline(_otio_read_fcpx_string(_otio_read_fcpx_document(request["source"])))
         options = {"rate": _otio_normalize_rate(rate) if rate > 0 else _otio_detect_rate(timeline)} if extension == ".edl" else {}
-        otio.adapters.write_to_file(timeline, path, **options)
-        return {**_otio_timeline_summary(timeline), "status": "ok", "format": extension.lstrip("."),
-                "path": path, "bytes": Path(path).stat().st_size}
+        summary = _otio_timeline_summary(timeline)
+        size = _write_timeline(timeline, path, **options)
+        return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size}
 
     if request["operation"] != "import":
         raise ValueError("Unknown adapter operation")
     if path:
-        options = {"rate": _otio_normalize_rate(rate) if rate > 0 else 24} if extension == ".edl" else {}
-        result = otio.adapters.read_from_file(path, **options)
+        result = _read_timeline(path, rate)
     else:
         result = otio.adapters.read_from_string(request["otio_json"], "otio_json")
     documents = []
@@ -272,9 +311,15 @@ if __name__ == "__main__":
         elif len(sys.argv) == 4 and sys.argv[1] == "export":
             convert({"operation": "export", "source": sys.argv[2], "path": sys.argv[3]})
         elif len(sys.argv) == 4 and sys.argv[1] == "import":
-            import opentimelineio as otio
-            timeline = _otio_first_timeline(otio.adapters.read_from_file(sys.argv[2]))
-            Path(sys.argv[3]).write_text(_otio_write_fcpx_string(timeline), encoding="utf-8")
+            timelines = _otio_all_timelines(_read_timeline(sys.argv[2]), collection_fallback=False)
+            if len(timelines) != 1:
+                raise ValueError("This menu needs a single timeline. Use import_otio for collections.")
+            xml = _otio_write_fcpx_string(_otio_prepare_for_fcp(timelines[0]))
+            destination = Path(sys.argv[3])
+            with tempfile.TemporaryDirectory(dir=destination.parent) as folder:
+                staged = Path(folder) / destination.name
+                staged.write_text(xml, encoding="utf-8")
+                staged.replace(destination)
         else:
             raise ValueError("Expected JSON on stdin or import/export <source> <destination>")
     except Exception as exc:
