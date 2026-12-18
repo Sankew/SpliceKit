@@ -1,8 +1,10 @@
 // Exercise production handlers in a standalone process, with in-memory stand-ins
 // for editor objects. Never access the real pasteboard or start the bridge.
 #import <AppKit/AppKit.h>
+#include <float.h>
 static NSUInteger generalReads, releases, imports;
 static BOOL acceptImport;
+static NSString *importedXML;
 @interface TestPasteboard : NSPasteboard @end
 @interface TestBoardContents : NSObject
 @property (copy) NSData *data;
@@ -21,7 +23,7 @@ static BOOL acceptImport;
 #import "../Sources/SpliceKitServer.m"
 #undef NSPasteboard
 
-#define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+#define CHECK(...) do { if (!(__VA_ARGS__)) { fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #__VA_ARGS__); exit(1); } } while (0)
 
 @interface IXXMLPasteboardType : NSObject @end
 @implementation IXXMLPasteboardType
@@ -34,6 +36,7 @@ static BOOL acceptImport;
 @implementation FFXMLTranslationTask
 - (instancetype)initForPasteboard:(TestBoardContents *)board {
     CHECK(board.containsXML);
+    importedXML = [[NSString alloc] initWithData:board.data encoding:NSUTF8StringEncoding];
     return [super init];
 }
 - (NSError *)error { return nil; }
@@ -42,9 +45,35 @@ static BOOL acceptImport;
 
 @interface TestClip : NSObject
 @property NSInteger start;
+@property double gain;
+@property NSUInteger staticWrites;
+@property BOOL invalidTime, refuseWrite, ignoreWrite;
+@property (strong) NSMutableDictionary *points;
 @end
 @implementation TestClip
 - (SpliceKit_CMTime)duration { return (SpliceKit_CMTime){5, 1, 1, 0}; }
+- (id)effectStack { return self; }
+- (id)audioLevelChannel { return self; }
+- (SpliceKit_CMTime)containerToLocalTime:(SpliceKit_CMTime)time container:(id)primary {
+    if (!primary || self.invalidTime) return (SpliceKit_CMTime){0, 0, 17, 0};
+    time.value += (5 - self.start) * time.timescale;
+    return time;
+}
+- (double)curveDoubleValueAtTime:(SpliceKit_CMTime)time {
+    return time.timescale ? [self.points[@(time.value)] doubleValue] : self.gain;
+}
+- (void)setCurveDoubleValue:(double)gain atTime:(SpliceKit_CMTime)time options:(unsigned int)options {
+    if (self.refuseWrite) [NSException raise:@"fixture" format:@"write rejected"];
+    if (self.ignoreWrite) return;
+    if (!options) {
+        CHECK(time.flags == 17 && time.timescale == 0);
+        self.staticWrites++;
+        self.gain = gain;
+    } else {
+        CHECK(options == 1 && time.timescale > 0);
+        self.points[@(time.value)] = @(gain);
+    }
+}
 @end
 
 @interface TestTimeline : NSObject
@@ -52,6 +81,7 @@ static BOOL acceptImport;
 @property BOOL refuseSeek;
 @property SpliceKit_CMTime playhead;
 @property (copy) NSArray *clips;
+@property (copy) NSArray *selectedItems;
 @property (strong) NSMutableArray *targets, *markers;
 @property (strong) id renamed;
 @property SpliceKit_CMTimeRange lastRange;
@@ -59,6 +89,7 @@ static BOOL acceptImport;
 @implementation TestTimeline
 - (id)timelineModule { return self; }
 - (id)sequence { return self; }
+- (SpliceKit_CMTime)playheadTime { return self.playhead; }
 - (void)selectAll:(id)sender { self.selections++; }
 - (SpliceKit_CMTime)frameDuration { return (SpliceKit_CMTime){1001, 24000, 1, 0}; }
 - (void)setPlayheadTime:(SpliceKit_CMTime)time {
@@ -88,6 +119,7 @@ static BOOL acceptImport;
 static TestTimeline *timeline;
 static NSString *lastOTIOPath;
 void SpliceKit_log(NSString *format, ...) {}
+NSDictionary *SpliceKit_getSwizzleResults(void) { return @{}; }
 void SpliceKit_executeOnMainThread(dispatch_block_t block) { block(); }
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
 BOOL SpliceKit_isDualTimelineInstalled(void) { return YES; }
@@ -216,6 +248,75 @@ static void checkTimedEdits(void) {
     puts("PASS valid edits and fractional frame-rate tick rounding");
 }
 
+static void checkGain(void) {
+    timeline = [TestTimeline new];
+    TestClip *a = [TestClip new], *b = [TestClip new];
+    a.start = 3600;
+    b.start = 3603;
+    b.points = [NSMutableDictionary dictionary];
+    timeline.clips = @[a, b];
+    timeline.selectedItems = @[b];
+    NSString *handle = SpliceKit_storeHandle(b);
+    acceptImport = YES;
+    for (NSString *attribute in @[@"amount='0dB'", @"amount='-15dB'", @"amount='+6dB'",
+                                  @"amount='-infdB'", @"amount='invalid'", @""]) {
+        NSString *xml = [NSString stringWithFormat:@"<fcpxml><project><asset-clip name='Other'>"
+            "<adjust-volume %@/></asset-clip></project></fcpxml>", attribute];
+        CHECK([SpliceKit_handlePasteboardImportXML(@{@"xml": xml})[@"importOK"] boolValue]);
+        CHECK([importedXML isEqual:xml] && !timeline.selections && !b.staticWrites && !b.points.count);
+    }
+    puts("PASS XML passes dB through once and never adjusts an unrelated clip");
+    for (NSArray *pair in @[@[@0, @1], @[@(-15), @0.177827941], @[@6, @1.995262315], @[@(-144), @0]]) {
+        NSDictionary *mix = SpliceKit_handleMixerSetVolume(@{@"handle":handle, @"volumeDB":pair[0]});
+        CHECK([mix[@"ok"] boolValue] && fabs(b.gain - [pair[1] doubleValue]) < 1e-8);
+        CHECK([SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":pair[1]})[@"status"] isEqual:@"ok"]);
+        NSDictionary *read = SpliceKit_handleInspectorGet(@{@"property":@"audio"});
+        CHECK([read[@"properties"][@"audio"][@"volume"] isEqual:pair[1]]);
+    }
+    CHECK(!SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@0.5, @"atPlayhead":@NO})[@"error"]);
+    CHECK(b.staticWrites == 9 && b.gain == 0.5 && !b.points.count);
+    puts("PASS mixer dB conversion and default linear inspector round trips");
+    CHECK(SpliceKit_handleInspectorSet(@{@"property":@"volume"})[@"error"]);
+    for (id bad in @[NSNull.null, @NO, @(-1), @(NAN), @(INFINITY), @"0.1dB", @""]) {
+        CHECK(SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":bad})[@"error"]);
+    }
+    CHECK(SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@1, @"atPlayhead":@1})[@"error"]);
+    CHECK(SpliceKit_handleInspectorSet(@{@"property":@"opacity", @"value":@1, @"atPlayhead":@YES})[@"error"]);
+    CHECK(b.staticWrites == 9 && !b.points.count);
+    puts("PASS invalid gain and ambiguous timed requests fail before writing");
+    CHECK([SpliceKit_handleSystemVersion(@{})[@"capabilities"][@"volumeAtPlayhead"] isEqual:@YES]);
+    timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};
+    NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane":@0});
+    CHECK([selection[@"handle"] isEqual:handle] && [selection[@"startTime"][@"seconds"] isEqual:@3603] &&
+          [selection[@"endTime"][@"seconds"] isEqual:@3606]);
+    NSDictionary *point = @{@"property":@"volume", @"value":@0.25, @"atPlayhead":@YES, @"clipHandle":handle};
+    NSDictionary *write = SpliceKit_handleInspectorSet(point);
+    CHECK([write[@"atPlayhead"] isEqual:@YES] && [write[@"clipHandle"] isEqual:handle] &&
+          [write[@"localTime"][@"seconds"] isEqual:@5] && [write[@"playheadTime"][@"seconds"] isEqual:@3603]);
+    timeline.playhead = (SpliceKit_CMTime){3604, 1, 1, 0};
+    CHECK(!SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@1, @"atPlayhead":@YES})[@"error"]);
+    CHECK([b.points isEqual:@{@5:@0.25, @6:@1}]);
+    puts("PASS capability, lane boundary and multiple clip-local automation points");
+    timeline.playhead = (SpliceKit_CMTime){3606, 1, 1, 0};
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    timeline.playhead = (SpliceKit_CMTime){3605, 1, 1, 0};
+    for (NSArray *bad in @[@[], @[a,b], @[a]]) {
+        timeline.selectedItems = bad;
+        CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    }
+    timeline.selectedItems = @[b];
+    b.invalidTime = YES;
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    b.invalidTime = NO;
+    b.refuseWrite = YES;
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    b.refuseWrite = NO;
+    b.ignoreWrite = YES;
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    CHECK(!a.staticWrites && b.staticWrites == 9 && b.gain == 0.5 && b.points.count == 2);
+    puts("PASS failed write, invalid selection and time never fall back to global gain");
+}
+
 static void checkRegistries(void) {
     SpliceKitMethodHandler handler = ^NSDictionary *(NSDictionary *params) { return params; };
     SpliceKit_registerPluginMethod(@"test", handler, @{@"description": @"old"});
@@ -251,6 +352,7 @@ int main(void) {
         checkMenuDispatch();
         checkFraming();
         checkTimedEdits();
+        checkGain();
         checkRegistries();
     }
 }

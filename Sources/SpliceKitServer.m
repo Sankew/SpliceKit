@@ -674,6 +674,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
 
     NSMutableDictionary *result = [@{
         @"splicekit_version": @SPLICEKIT_VERSION,
+        @"capabilities": @{@"volumeAtPlayhead": @YES},
         @"fcp_version": info[@"CFBundleShortVersionString"] ?: @"unknown",
         @"fcp_build": info[@"CFBundleVersion"] ?: @"unknown",
         @"macos_version": osStr,
@@ -15088,10 +15089,34 @@ static NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
     return result ?: @{@"error": @"Inspector get failed"};
 }
 
+static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain);
+
+static BOOL SpliceKit_readLinearGain(id value, double *gain) {
+    if ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) {
+        *gain = [value doubleValue];
+    } else if ([value isKindOfClass:NSString.class]) {
+        NSScanner *scanner = [NSScanner scannerWithString:value];
+        if (![scanner scanDouble:gain] || !scanner.isAtEnd) return NO;
+    } else return NO;
+    return isfinite(*gain) && *gain >= 0;
+}
+
 static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
     NSString *property = params[@"property"]; // "opacity", "positionX", "positionY", "rotation", "scaleX", "scaleY", "volume", etc.
     NSNumber *value = params[@"value"];
-    if (!property || !value) return @{@"error": @"property and value parameters required"};
+    if (![property isKindOfClass:NSString.class] || !value)
+        return @{@"error": @"property and value parameters required"};
+    id timed = params[@"atPlayhead"];
+    if (timed && CFGetTypeID((__bridge CFTypeRef)timed) != CFBooleanGetTypeID())
+        return @{@"error": @"atPlayhead must be a Boolean"};
+    BOOL atPlayhead = [timed boolValue];
+    if (atPlayhead && ![property isEqualToString:@"volume"])
+        return @{@"error": @"atPlayhead is only supported for volume"};
+    if (params[@"clipHandle"] && (!atPlayhead || ![params[@"clipHandle"] isKindOfClass:NSString.class]))
+        return @{@"error": @"clipHandle requires a timed volume write and a string handle"};
+    double gain = 0;
+    if ([property isEqualToString:@"volume"] && !SpliceKit_readLinearGain(value, &gain))
+        return @{@"error": @"Volume must be a finite nonnegative linear gain"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -15099,11 +15124,15 @@ static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
             id timeline = SpliceKit_getActiveTimelineModule();
             if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
 
+            if (atPlayhead) {
+                result = SpliceKit_writeSelectedVolumeAtPlayhead(timeline, params[@"clipHandle"], gain);
+                return;
+            }
             id clip = nil;
             id effectStack = SpliceKit_getSelectedClipEffectStack(timeline, &clip);
             if (!effectStack) { result = @{@"error": @"No clip selected or clip has no effect stack"}; return; }
 
-            double val = [value doubleValue];
+            double val = [property isEqualToString:@"volume"] ? gain : [value doubleValue];
             BOOL success = NO;
             NSString *desc = [NSString stringWithFormat:@"Set %@", property];
 
@@ -15534,13 +15563,7 @@ static SpliceKit_CMTime SpliceKit_clipLocalTime(id clip, SpliceKit_CMTime absTim
     return absTime;
 }
 
-// Write one automation point to the mixer's volume channel at the live playhead.
-// The current timeline state is refreshed here so drag writes do not depend on UI poll cadence.
-BOOL SpliceKit_mixerWriteAutomationPoint(id clip, id channel, double value) {
-    if (!clip || !channel) return NO;
-    if (!SpliceKit_refreshMixerTimelineState()) return NO;
-
-    SpliceKit_CMTime localTime = SpliceKit_clipLocalTime(clip, sMixerPlayheadTime, sMixerContainer);
+static BOOL SpliceKit_writeAutomationPointAtTime(id channel, double value, SpliceKit_CMTime localTime) {
     BOOL beganOperation = NO;
 
     @try {
@@ -15564,6 +15587,74 @@ BOOL SpliceKit_mixerWriteAutomationPoint(id clip, id channel, double value) {
     } @catch (NSException *e) {}
 
     return ok;
+}
+
+// Refresh the live playhead for each drag write, independent of UI polling.
+BOOL SpliceKit_mixerWriteAutomationPoint(id clip, id channel, double value) {
+    if (!clip || !channel || !SpliceKit_refreshMixerTimelineState()) return NO;
+    SpliceKit_CMTime localTime = SpliceKit_clipLocalTime(clip, sMixerPlayheadTime, sMixerContainer);
+    return SpliceKit_writeAutomationPointAtTime(channel, value, localTime);
+}
+
+static BOOL SpliceKit_isNumericTime(SpliceKit_CMTime t) {
+    return t.timescale > 0 && (t.flags & kCMTimeFlags_Valid) && !(t.flags & kCMTimeFlags_ImpliedValueFlagsMask);
+}
+
+static BOOL SpliceKit_rangeContainsPlayhead(SpliceKit_CMTimeRange range, SpliceKit_CMTime playhead) {
+    if (!SpliceKit_isNumericTime(playhead) || !SpliceKit_isNumericTime(range.start) ||
+        !SpliceKit_isNumericTime(range.duration) || range.duration.value <= 0 ||
+        range.start.epoch != playhead.epoch || range.duration.epoch != 0) return NO;
+    CMTime start = CMTimeMake(range.start.value, range.start.timescale);
+    CMTime duration = CMTimeMake(range.duration.value, range.duration.timescale);
+    return CMTimeRangeContainsTime(CMTimeRangeMake(start, duration), CMTimeMake(playhead.value, playhead.timescale));
+}
+
+// A timed RPC must never substitute the first child, the previous clip, a
+// timeline-relative time or an indefinite (whole-clip) write.
+static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain) {
+    id selection = nil;
+    SEL selected = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
+    if ([timeline respondsToSelector:@selector(selectedItems)])
+        selection = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedItems));
+    else if ([timeline respondsToSelector:selected])
+        selection = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, selected, NO, NO);
+    if ([selection isKindOfClass:NSSet.class]) selection = [selection allObjects];
+    if (![selection isKindOfClass:NSArray.class] || [selection count] != 1)
+        return @{@"error": @"Select exactly one timeline clip for timed volume"};
+    id clip = [selection firstObject];
+    if (handle && SpliceKit_resolveHandle(handle) != clip)
+        return @{@"error": @"Selected clip no longer matches clipHandle"};
+
+    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+    id primary = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
+    SpliceKit_CMTime playhead = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
+    SpliceKit_CMTimeRange range;
+    if (!SpliceKit_tryReadTimelineRange(primary, clip, &range) || !SpliceKit_rangeContainsPlayhead(range, playhead))
+        return @{@"error": @"Cannot confirm the playhead is within the selected clip"};
+    SEL convert = NSSelectorFromString(@"containerToLocalTime:container:");
+    if (![clip respondsToSelector:convert]) return @{@"error": @"Clip cannot convert playhead time"};
+    SpliceKit_CMTime local = ((SpliceKit_CMTime (*)(id, SEL, SpliceKit_CMTime, id))STRET_MSG)(
+        clip, convert, playhead, primary);
+    if (!SpliceKit_isNumericTime(local)) return @{@"error": @"Invalid clip-local playhead time"};
+
+    id stack = SpliceKit_getClipAudioEffectStack(clip);
+    if (!stack && [clip respondsToSelector:@selector(effectStack)])
+        stack = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effectStack));
+    SEL volume = NSSelectorFromString(@"audioLevelChannel");
+    id channel = [stack respondsToSelector:volume] ? ((id (*)(id, SEL))objc_msgSend)(stack, volume) : nil;
+    SEL read = NSSelectorFromString(@"curveDoubleValueAtTime:");
+    if (![channel respondsToSelector:read]) read = NSSelectorFromString(@"doubleValueAtTime:");
+    if (![channel respondsToSelector:read] ||
+        ![channel respondsToSelector:NSSelectorFromString(@"setCurveDoubleValue:atTime:options:")])
+        return @{@"error": @"Selected clip does not support timed volume"};
+    if (!SpliceKit_writeAutomationPointAtTime(channel, gain, local))
+        return @{@"error": @"Timed volume write failed"};
+    double actual = ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, local);
+    if (!isfinite(actual) || fabs(actual - gain) > 0.00001)
+        return @{@"error": @"Timed volume readback did not match the requested gain"};
+    return @{@"status": @"ok", @"property": @"volume", @"value": @(actual), @"atPlayhead": @YES,
+             @"clipHandle": SpliceKit_storeHandle(clip), @"playheadTime": SpliceKit_serializeCMTime(playhead),
+             @"localTime": SpliceKit_serializeCMTime(local)};
 }
 
 static NSNumber *SpliceKit_mixerJSONDBNumber(double db, double floorDB);
@@ -19181,42 +19272,24 @@ static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *para
                 }
             }
 
-            // Find candidate under playhead
+            // Effective ranges are half-open. An offset in an anchor's local
+            // coordinate system cannot override a known timeline range.
             id bestMatch = nil;
+            SpliceKit_CMTimeRange selectedRange = {0};
             for (id item in candidates) {
-                // Try to get time range of item
+                SpliceKit_CMTimeRange range;
                 if (canGetRange) {
-                    @try {
-                        SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                            primaryObj, erSel, item);
-                        double startSec = (double)range.start.value / range.start.timescale;
-                        double durSec = (double)range.duration.value / range.duration.timescale;
-                        double endSec = startSec + durSec;
-                        double playheadSec = (double)playhead.value / playhead.timescale;
-
-                        if (playheadSec >= startSec - 0.001 && playheadSec <= endSec + 0.001) {
-                            bestMatch = item;
-                            break;
-                        }
-                    } @catch (NSException *e) {
-                        continue;
-                    }
+                    if (!SpliceKit_tryReadTimelineRange(primaryObj, item, &range)) continue;
+                } else {
+                    SEL offsetSel = NSSelectorFromString(@"anchoredOffset");
+                    if (![item respondsToSelector:offsetSel] || ![item respondsToSelector:@selector(duration)]) continue;
+                    range.start = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, offsetSel);
+                    range.duration = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
                 }
-
-                // Fallback: check anchoredOffset for connected clips
-                SEL offsetSel = NSSelectorFromString(@"anchoredOffset");
-                if (!bestMatch && [item respondsToSelector:offsetSel]) {
-                    SpliceKit_CMTime offset = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, offsetSel);
-                    SpliceKit_CMTime dur = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                    double startSec = (double)offset.value / offset.timescale;
-                    double durSec = (double)dur.value / dur.timescale;
-                    double endSec = startSec + durSec;
-                    double playheadSec = (double)playhead.value / playhead.timescale;
-
-                    if (playheadSec >= startSec - 0.001 && playheadSec <= endSec + 0.001) {
-                        bestMatch = item;
-                        break;
-                    }
+                if (SpliceKit_rangeContainsPlayhead(range, playhead)) {
+                    bestMatch = item;
+                    selectedRange = range;
+                    break;
                 }
             }
 
@@ -19237,6 +19310,9 @@ static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *para
                 SEL selectSel = NSSelectorFromString(@"selectItems:");
                 if ([timeline respondsToSelector:selectSel]) {
                     ((void (*)(id, SEL, id))objc_msgSend)(timeline, selectSel, selArray);
+                } else {
+                    result = @{@"error": @"Timeline does not support clip selection"};
+                    return;
                 }
             }
 
@@ -19247,13 +19323,19 @@ static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *para
 
             NSString *handle = SpliceKit_storeHandle(bestMatch);
 
-            result = @{
+            NSMutableDictionary *selection = [@{
                 @"status": @"ok",
                 @"lane": @(targetLane),
                 @"clip": clipName,
                 @"class": NSStringFromClass([bestMatch class]),
                 @"handle": handle,
-            };
+            } mutableCopy];
+            if (canGetRange) {
+                selection[@"startTime"] = SpliceKit_serializeCMTime(selectedRange.start);
+                selection[@"endTime"] = @{@"seconds": @(SpliceKit_secondsFromTime(selectedRange.start) +
+                                                         SpliceKit_secondsFromTime(selectedRange.duration))};
+            }
+            result = selection;
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
