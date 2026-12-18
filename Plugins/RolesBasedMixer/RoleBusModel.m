@@ -545,7 +545,8 @@ static NSString *rbm_setConstant(id st, double dB) {
       if (!isfinite(rawAfter) || !isfinite(rawBefore)) rb_log(@"rbm_setConstant DIAG: ch=%@ set %.5f lin: raw before=%f after=%f init=%f keys=%ld", [ch class], lin, rawBefore, rawAfter, ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("initialCurveDoubleValue")), rbm_keyCount(st)); }
     if (fabs(rbm_levelAt(st, 0) - lin) > 1e-4 || fabs(rbm_levelAt(st, 5) - lin) > 1e-4)      // fall back to a plain set
         ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), lin, rbm_t(0), 0u);
-    if (fabs(rbm_levelAt(st, 0) - lin) > 1e-4) return @"constant level did not stick";
+    if (rbm_keyCount(st) || fabs(rbm_levelAt(st, 0) - lin) > 1e-4 ||
+        fabs(rbm_levelAt(st, 5) - lin) > 1e-4) return @"constant level did not stick";
     return nil;
 }
 static NSString *rbm_setKey(id st, double t, double dB) {
@@ -558,20 +559,29 @@ static NSString *rbm_setKey(id st, double t, double dB) {
             fabs([point[@"linear"] doubleValue] - value) < 1e-5) return nil;
     return @"keyframe was not saved";
 }
+static BOOL rbm_deletePoint(id ch, CMTime time) {
+    NSArray *before = rbm_points(ch);
+    if (!before.count || !((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), time)) return NO;
+    NSMutableArray *remaining = [NSMutableArray array];
+    for (NSDictionary *point in before) if (CMTimeCompare(rbm_pointTime(point), time)) [remaining addObject:point];
+    return remaining.count + 1 == before.count && [remaining isEqual:rbm_points(ch)];
+}
 static NSString *rbm_moveKey(id st, double t0, double t1, double dB /* NAN = keep */) {
     id ch = rbm_levelCh(st);
     CMTime ex; if (!rbm_keyTime(st, t0, &ex)) return [NSString stringWithFormat:@"no keyframe at %.3f", t0];
-    double v = rbm_levelAt(st, CMTimeGetSeconds(ex));
+    double v = NAN;
+    for (NSDictionary *point in rbm_points(ch)) if (!CMTimeCompare(rbm_pointTime(point), ex))
+        v = [point[@"linear"] doubleValue];
+    if (!isfinite(v)) return @"could not read the keyframe";
     if (!isnan(dB)) v = rbm_lin(rb_clampDB(dB));
     if (!isfinite(t1)) return @"NaN time skipped";
-    if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex)) return @"could not remove keyframe";
+    if (!rbm_deletePoint(ch, ex)) return @"could not remove keyframe";
     return rbm_setKey(st, t1, rbm_dB(v));
 }
 static NSString *rbm_removeKey(id st, double t) {
     id ch = rbm_levelCh(st);
     CMTime ex; if (!rbm_keyTime(st, t, &ex)) return [NSString stringWithFormat:@"no keyframe at %.3f", t];
-    if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex)) return @"could not remove keyframe";
-    return nil;
+    return rbm_deletePoint(ch, ex) ? nil : @"could not remove keyframe";
 }
 static NSString *rbm_clearKeys(id st) {
     id ch = rbm_levelCh(st);
@@ -605,35 +615,52 @@ static NSArray *rbm_presetEffects(NSString *effectID) {
     } @catch (id e) { rb_log(@"preset: exception %@", e); return @[]; }
 }
 static NSString *rbm_addEffect(id st, NSString *effectID) {
-    NSUInteger n0 = [msg0(st, "effects") count];
+    NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
+    if (!expected) return @"could not read the effect stack";
     Class ek = objc_getClass("FFEffect");
     NSArray *pfx = rbm_presetEffects(effectID);
     if (pfx) {
         if (!pfx.count) return @"effects preset holds no audio effects (or could not be read)";
-        for (id f in pfx) { id c = [f copy]; if (c) ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), c); }
-        if ([msg0(st, "effects") count] <= n0) return @"addEffect: did not add the preset's effects";
+        for (id f in pfx) {
+            id c = [f copy];
+            NSArray *state = rbm_effectState(f);
+            if (!c || !state) return @"could not copy every preset effect";
+            [expected addObject:state];
+            ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), c);
+        }
+        if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"the applied preset differs";
         return nil;
     }
     id fx = nil;
     if ([ek respondsToSelector:SEL_("newEffectWithID:")]) fx = (__bridge_transfer id)((void *(*)(id,SEL,id))objc_msgSend)(ek, SEL_("newEffectWithID:"), effectID);
     if (!fx) return [NSString stringWithFormat:@"unknown effect ID '%@'", effectID];
+    NSArray *state = rbm_effectState(fx);
+    if (!state || ![state.firstObject isEqual:effectID]) return @"could not identify the new effect";
+    [expected addObject:state];
     ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), fx);
-    if ([msg0(st, "effects") count] <= n0) return @"addEffect: did not add the effect";
+    if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"the added effect differs";
     return nil;
 }
 static NSString *rbm_removeEffect(id st, NSUInteger i) {
     NSArray *fx = [msg0(st, "effects") copy];
     if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
+    NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
+    if (i >= expected.count) return @"could not read the effect stack";
+    [expected removeObjectAtIndex:i];
     rbf_closeEffectWindow(fx[i]);
     ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("removeEffect:"), fx[i]);
-    if ([msg0(st, "effects") count] >= fx.count) return @"removeEffect: did not remove it";
+    if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"could not confirm effect removal";
     return nil;
 }
 static NSString *rbm_enableEffect(id st, NSUInteger i, BOOL on) {
     NSArray *fx = [msg0(st, "effects") copy];
     if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
+    NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
+    if (i >= expected.count) return @"could not read the effect stack";
+    NSMutableArray *effect = [expected[i] mutableCopy];
+    effect[1] = @(on); expected[i] = effect;
     ((void(*)(id,SEL,BOOL))objc_msgSend)(fx[i], SEL_("setEnabled:"), on);
-    return nil;
+    return [expected isEqual:rbm_stackState(st)[@"effects"]] ? nil : @"could not confirm effect bypass";
 }
 
 
