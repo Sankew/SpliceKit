@@ -24,16 +24,23 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                 tools = {t.name: t for t in (await session.list_tools()).tools}
                 props = tools["set_inspector_property"].inputSchema["properties"]
                 self.assertEqual(props["at_playhead"]["default"], False)
-                with patch.object(server.bridge, "sock") as sock:
-                    data = {"partial": False, "error": "Original curve retained."}
-                    error = {"code": -32000, "message": "Gain rejected", "data": data}
-                    sock.recv.side_effect = [json.dumps({"jsonrpc": "2.0", "id": 1, "error": error}).encode() + b"\n"]
-                    result = await session.call_tool("set_inspector_property", {"property": "volume", "value": 0.25})
-                    self.assertTrue(result.isError)
-                    text = result.content[0].text
-                    report, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
-                    self.assertEqual(report, {"error": "Gain rejected", "code": -32000, "data": data})
-                    sock.sendall.assert_called_once()
+                params = {"property": "volume", "value": 0.25}
+                for request_id, partial in enumerate((False, True), 1):
+                    with self.subTest(partial=partial), patch.object(server.bridge, "sock") as sock:
+                        detail = "Inspect the curve." if partial else "Original curve retained."
+                        data = {"partial": partial, "error": detail}
+                        error = {"code": -32000, "message": "Gain rejected", "data": data}
+                        reply = {"jsonrpc": "2.0", "id": request_id, "error": error}
+                        sock.recv.side_effect = [json.dumps(reply).encode() + b"\n"]
+                        result = await session.call_tool("set_inspector_property", params)
+                        self.assertIs(result.isError, True)
+                        text = result.content[0].text
+                        report, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+                        self.assertEqual(report, {"error": "Gain rejected", "code": -32000, "data": data})
+                        self.assertIs(report["data"]["partial"], partial)
+                        sock.sendall.assert_called_once()
+                        self.assertEqual(json.loads(sock.sendall.call_args.args[0]), {
+                            "jsonrpc": "2.0", "id": request_id, "method": "inspector.set", "params": params})
                 with patch.object(server.bridge, "call", return_value={"alive": True}):
                     result = await session.call_tool("bridge_alive", {})
                     self.assertFalse(result.isError)
