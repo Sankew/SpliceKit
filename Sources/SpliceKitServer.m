@@ -27744,11 +27744,52 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
 // one JSON-RPC request per line, one JSON response per line. No framing,
 // no content-length headers — just newline-delimited JSON over TCP.
 //
-// The 64KB buffer is generous — most requests are well under 1KB.
-// The only large ones are FCPXML imports, and even those rarely hit 64KB.
-//
+// An XML document or marker batch can span many 64 KiB reads. Parse exactly
+// one newline-delimited message and keep the next request on the stream.
+static NSDictionary *SpliceKit_readRequest(FILE *stream, NSDictionary **error) {
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t length = getline(&line, &capacity, stream);
+    if (length < 0) {
+        free(line);
+        return nil;
+    }
+    NSData *data = [NSData dataWithBytesNoCopy:line length:(NSUInteger)length freeWhenDone:YES];
+    id request = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:nil];
+    if (!request) {
+        *error = @{@"code": @(-32700), @"message": @"Parse error"};
+        return nil;
+    }
+    if (![request isKindOfClass:NSDictionary.class]) {
+        *error = @{@"code": @(-32600), @"message": @"Expected a JSON-RPC request object"};
+        return nil;
+    }
+    return request;
+}
+
+static NSData *SpliceKit_encodeResponse(NSDictionary *response) {
+    NSData *json = nil;
+    @try {
+        json = [NSJSONSerialization dataWithJSONObject:response options:0 error:nil];
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"Cannot encode bridge response: %@", exception.reason);
+    }
+    if (json) return json;
+    // Never leave a client waiting for a response when a host object or
+    // nonfinite measurement could not be represented in JSON.
+    NSDictionary *failure = @{
+        @"jsonrpc": @"2.0", @"id": response[@"id"] ?: NSNull.null,
+        @"error": @{@"code": @(-32603), @"message": @"Result cannot be represented as JSON"}
+    };
+    return [NSJSONSerialization dataWithJSONObject:failure options:0 error:nil];
+}
 
 static void SpliceKit_handleClient(int clientFd) {
+    FILE *stream = fdopen(clientFd, "r");
+    if (!stream) {
+        close(clientFd);
+        return;
+    }
     SpliceKit_addConnectedClientFd(clientFd);
 
     // Publish the fd for this thread so handlers like events.subscribe can
@@ -27756,25 +27797,16 @@ static void SpliceKit_handleClient(int clientFd) {
     // when the client disconnects.
     SpliceKit_asyncSetCurrentFd(clientFd);
 
-    FILE *stream = fdopen(clientFd, "r+");
-    if (!stream) {
-        close(clientFd);
-        return;
-    }
-
     CFAbsoluteTime connectedAt = CFAbsoluteTimeGetCurrent();
     NSUInteger requestCount = 0;
     char firstMethod[128] = {0};
     char lastMethod[128] = {0};
 
-    char buffer[65536];
-    while (fgets(buffer, sizeof(buffer), stream)) {
+    while (YES) {
         @autoreleasepool {
-            NSData *data = [NSData dataWithBytes:buffer length:strlen(buffer)];
-            NSError *jsonError = nil;
-            NSDictionary *request = [NSJSONSerialization JSONObjectWithData:data
-                                                                   options:0
-                                                                     error:&jsonError];
+            NSDictionary *error = nil;
+            NSDictionary *request = SpliceKit_readRequest(stream, &error);
+            if (!request && !error) break;
 
             NSMutableDictionary *response = [NSMutableDictionary dictionary];
             response[@"jsonrpc"] = @"2.0";
@@ -27783,9 +27815,9 @@ static void SpliceKit_handleClient(int clientFd) {
                 response[@"id"] = request[@"id"];
             }
 
-            if (jsonError || !request) {
-                response[@"error"] = @{@"code": @(-32700),
-                                       @"message": @"Parse error"};
+            if (error) {
+                response[@"id"] = NSNull.null;
+                response[@"error"] = error;
             } else {
                 NSString *method = [request[@"method"] isKindOfClass:[NSString class]]
                     ? request[@"method"] : nil;
@@ -27814,16 +27846,14 @@ static void SpliceKit_handleClient(int clientFd) {
                 }
             }
 
-            NSData *responseJson = [NSJSONSerialization dataWithJSONObject:response
-                                                                  options:0
-                                                                    error:nil];
+            NSData *responseJson = SpliceKit_encodeResponse(response);
             if (responseJson) {
                 // Route through the per-fd write lock so async event broadcasts
                 // can't slice into the middle of this reply. Matches the
                 // broadcast path — same raw write(), same lock.
                 NSMutableData *line = [responseJson mutableCopy];
                 [line appendBytes:"\n" length:1];
-                SpliceKit_writeLineToClientFd(clientFd, line);
+                if (!SpliceKit_writeLineToClientFd(clientFd, line)) break;
             }
         }
     }

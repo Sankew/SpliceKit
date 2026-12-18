@@ -116,9 +116,35 @@ static void checkMenuDispatch(void) {
     puts("PASS menu validation, dry run and actual dispatch result");
 }
 
+static void checkFraming(void) {
+    NSString *xml = [@"<fcpxml>" stringByPaddingToLength:100000 withString:@"é" startingAtIndex:0];
+    NSMutableData *lines = [[NSJSONSerialization dataWithJSONObject:
+        @{@"method": @"fcpxml.import", @"id": @1, @"params": @{@"xml": xml}} options:0 error:nil] mutableCopy];
+    [lines appendData:[@"\n[]\n{\n{\"id\":2}\n" dataUsingEncoding:NSUTF8StringEncoding]];
+    FILE *stream = fmemopen(lines.mutableBytes, lines.length, "r");
+    CHECK(stream);
+    NSDictionary *error = nil;
+    NSDictionary *request = SpliceKit_readRequest(stream, &error);
+    CHECK(!error && [request[@"params"][@"xml"] isEqual:xml]);
+    CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32600)]);
+    CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32700)]);
+    error = nil;
+    CHECK([SpliceKit_readRequest(stream, &error)[@"id"] isEqual:@2]);
+    CHECK(!SpliceKit_readRequest(stream, &error) && !error);
+    fclose(stream);
+    puts("PASS large XML frame and recovery at the next request");
+    for (id invalid in @[@(NAN), [NSObject new]]) {
+        NSData *json = SpliceKit_encodeResponse(@{@"id": @123, @"result": invalid});
+        NSDictionary *response = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+        CHECK([response[@"id"] isEqual:@123] && [response[@"error"][@"code"] isEqual:@(-32603)]);
+    }
+    puts("PASS invalid host values return a correlated error");
+}
+
 int main(void) {
     @autoreleasepool {
         checkImports();
         checkMenuDispatch();
+        checkFraming();
     }
 }
