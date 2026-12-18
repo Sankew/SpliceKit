@@ -185,6 +185,24 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     }
 }
 
+@Test func mixerAcceptsReadbackAndRejectsContradictorySuccess() async throws {
+    let single: Value = ["ok": true, "handle": "h", "volumeLinear": 0.501187, "volumeDB": -6]
+    let batch: Value = ["ok": true, "results": [single]]
+    let replies = [reply(1, single), reply(2, batch),
+                   reply(3, ["ok": true, "partial": true, "volumeLinear": 0.501187, "volumeDB": -6]),
+                   reply(4, ["ok": true, "warning": "unconfirmed", "results": [single]])]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let change = BridgeRequest("mixer.setVolume", ["handle": "h", "volumeDB": -6])
+        let group = BridgeRequest("mixer.setAllVolumes", ["volumes": [["handle": "h", "volumeDB": -6]]])
+        let one = try await bridge.call(change)
+        let all = try await bridge.call(group)
+        #expect(one == single && all == batch)
+        await #expect(throws: ToolFailure.self) { try await bridge.call(change) }
+        await #expect(throws: ToolFailure.self) { try await bridge.call(group) }
+    }
+    #expect(requests.count == 4)
+}
+
 @Test func mixerRollbackErrorsPreserveAffectedIndicesAndNeverReplay() async throws {
     let data: Value = ["status": "partial", "partial": true, "failedIndex": 1,
                        "completedIndices": [], "skippedIndices": [2],

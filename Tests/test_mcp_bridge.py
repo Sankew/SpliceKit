@@ -64,7 +64,8 @@ class BridgeTests(unittest.TestCase):
         for replies in ([{}], [{"capabilities": {"volumeAtPlayhead": 1, "volumeKeyframeVerified": True}}],
                         [{"capabilities": {"volumeAtPlayhead": True}}],
                         [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": 1}}],
-                        [ready, {"error": "lost"}], [ready, dict(result, keyframeVerified=1)],
+                        [ready, {"error": "lost"}], [ready, None], [ready, dict(result, warning="Verify key")],
+                        [ready, dict(result, keyframeVerified=1)],
                         [ready, dict(result, keyframeVerified=False)],
                         [ready, dict(result, localTime=None)], [ready, dict(result, clipHandle="obj_2")],
                         [ready, dict(result, atPlayhead=False)], [ready, dict(result, value=1)]):
@@ -78,6 +79,7 @@ class BridgeTests(unittest.TestCase):
             for value in (-6, True, "0.5", float("inf")):
                 self.assertIn("Error:", self.server.set_inspector_property("volume", value, True))
             self.assertIn("Error:", self.server.set_inspector_property("opacity", 0.5, True))
+            self.assertIn("Error:", self.server.set_inspector_property("volume", 0.5, 0))
             self.assertIn("Error:", self.server.set_inspector_property("volume", 0.5, clip_handle="obj_1"))
             self.server.set_inspector_property("volume", 0.5)
             call.assert_called_once_with("inspector.set", property="volume", value=0.5)
@@ -105,6 +107,20 @@ class BridgeTests(unittest.TestCase):
             path.write_text('require("skducking_4_1")')
             self.assertEqual(self.server.lua_execute_file(str(path)), "ok")
             call.assert_called_once_with("lua.executeFile", path=str(path))
+
+    def test_mixer_distinguishes_unavailable_gain_and_incomplete_writes(self):
+        fader = {"index": 0, "lane": 1, "volumeAvailable": False, "volumeDB": 0}
+        gain = {"ok": True, "handle": "h", "volumeLinear": 0.501187, "volumeDB": -6}
+        batch = {"ok": True, "results": [gain]}
+        with patch.object(self.bridge, "call", side_effect=[
+                {"faders": [fader]}, gain, batch, dict(gain, partial=True), dict(batch, warning="unconfirmed")]) as call:
+            self.assertIn("gain unavailable", self.server.mixer_get_state())
+            self.assertIn("-6.0 dB", self.server.mixer_set_volume("h", -6))
+            request = [{"handle": "h", "volumeDB": -6}]
+            self.assertIn("-6.0 dB", self.server.mixer_set_all_volumes(request))
+            self.assertIsInstance(self.server.mixer_set_volume("h", -6), self.server.FailedResult)
+            self.assertIsInstance(self.server.mixer_set_all_volumes(request), self.server.FailedResult)
+            self.assertEqual(call.call_count, 5)
 
     def test_mixer_rollback_diagnostics_survive_the_rpc_boundary(self):
         self.bridge.sock = self.sock

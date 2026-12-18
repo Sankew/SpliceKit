@@ -3445,7 +3445,7 @@ def get_inspector_properties(property: str = "all") -> str:
 
 @mcp.tool(annotations=_tool_annotations("set_inspector_property"))
 def set_inspector_property(property: str, value: float | str | bool,
-                           at_playhead: bool = False, clip_handle: str = "") -> str:
+                           at_playhead: StrictBool = False, clip_handle: str = "") -> str:
     """Set a property on the selected clip's effect parameters.
 
     Args:
@@ -3473,6 +3473,8 @@ def set_inspector_property(property: str, value: float | str | bool,
     """
     import math
     params = {"property": property, "value": value}
+    if type(at_playhead) is not bool:
+        return "Error: at_playhead must be a Boolean"
     if clip_handle and not at_playhead:
         return "Error: clip_handle requires at_playhead=True"
     if at_playhead:
@@ -3482,6 +3484,8 @@ def set_inspector_property(property: str, value: float | str | bool,
         if clip_handle:
             params["clipHandle"] = clip_handle
         r = bridge.guarded_call("inspector.set", ["volumeAtPlayhead", "volumeKeyframeVerified"], **params)
+        if not isinstance(r, dict):
+            return "Error: timed gain write unconfirmed. Verify the edit before retrying."
     else:
         r = bridge.call("inspector.set", **params)
     if _err(r):
@@ -3490,7 +3494,7 @@ def set_inspector_property(property: str, value: float | str | bool,
         values = [r.get("value")]
         for key in ("playheadTime", "localTime"):
             values.append(r[key].get("seconds") if isinstance(r.get(key), dict) else None)
-        if (r.get("status") != "ok" or r.get("atPlayhead") is not True
+        if (r.get("status") != "ok" or r.get("warning") or r.get("atPlayhead") is not True
                 or r.get("keyframeVerified") is not True
                 or not isinstance(r.get("clipHandle"), str) or not r["clipHandle"]
                 or (clip_handle and r.get("clipHandle") != clip_handle)
@@ -3619,6 +3623,12 @@ def assign_role(type: str, role: str) -> str:
 # Real-time audio mixer with per-clip volume faders.
 # Returns clips overlapping the playhead with volume levels.
 
+def _mixer_acknowledged(result):
+    return (isinstance(result, dict) and result.get("ok") is True and not _err(result)
+            and not result.get("partial") and not result.get("warning")
+            and result.get("status", "ok") == "ok")
+
+
 def _mixer_failure(result):
     if isinstance(result, dict) and set(result) == {"error"} and isinstance(result["error"], str):
         return f"Error: {result['error']}"
@@ -3634,7 +3644,7 @@ def mixer_get_state() -> str:
     volumeDB, volumeLinear, lane, role, and clip name.
     """
     r = bridge.call("mixer.getState")
-    if _err(r) or not isinstance(r.get("faders"), list):
+    if not isinstance(r, dict) or _err(r) or not isinstance(r.get("faders"), list):
         return _mixer_failure(r)
     faders = r.get("faders", [])
     if not faders:
@@ -3642,8 +3652,8 @@ def mixer_get_state() -> str:
     lines = [f"Mixer State (playhead: {r.get('playheadSeconds', 0):.3f}s, {len(faders)} faders):"]
     lines.append("")
     for f in faders:
-        db = f.get("volumeDB", 0)
-        db_str = f"-inf" if db == float("-inf") else f"{db:.1f}"
+        db = f.get("volumeDB")
+        gain = f"{db:.1f} dB" if _finite(db) and f.get("volumeAvailable") is not False else "gain unavailable"
         role_str = f" [{f['role']}]" if f.get("role") else ""
         flags = []
         if f.get("soloed"):
@@ -3656,7 +3666,7 @@ def mixer_get_state() -> str:
             flags.append("mute-mixed")
         flag_str = f" ({', '.join(flags)})" if flags else ""
         lines.append(f"  Fader {f['index']}: {f.get('name', '?')} (lane {f['lane']})"
-                     f"  {db_str} dB{role_str}{flag_str}")
+                     f"  {gain}{role_str}{flag_str}")
         lines.append(f"    handles: clip={f.get('clipHandle','?')}"
                      f" vol={f.get('volumeChannelHandle','?')}"
                      f" es={f.get('effectStackHandle','?')}"
@@ -3664,8 +3674,8 @@ def mixer_get_state() -> str:
         if f.get("busKind") and f.get("busKind") != "none":
             lines.append(f"    bus: {f.get('busKind')} ({f.get('busObjectCount', 0)} object(s),"
                          f" {f.get('busEffectCount', 0)} effect(s))")
-    if r.get("totalClipsAtPlayhead", 0) > 10:
-        lines.append(f"\n  ({r['totalClipsAtPlayhead']} total clips, showing first 10)")
+    if r.get("totalClipsAtPlayhead", 0) > len(faders):
+        lines.append(f"\n  ({r['totalClipsAtPlayhead']} total clips, showing {len(faders)} faders)")
     return "\n".join(lines)
 
 
@@ -3690,7 +3700,7 @@ def mixer_set_volume(handle: str, volume_db: float = None,
     else:
         return "Error: provide either volume_db or volume_linear"
     r = bridge.call("mixer.setVolume", **params)
-    if _err(r) or r.get("ok") is not True or not _finite(r.get("volumeLinear")):
+    if not _mixer_acknowledged(r) or not _finite(r.get("volumeLinear")) or not _finite(r.get("volumeDB")):
         return _mixer_failure(r)
     db = r.get("volumeDB", 0)
     db_str = f"-inf" if db == float("-inf") else f"{db:.1f}"
@@ -3921,7 +3931,7 @@ def mixer_volume_begin(effect_stack_handle: str) -> str:
         effect_stack_handle: The effectStackHandle from mixer_get_state()
     """
     r = bridge.call("mixer.volumeBegin", effectStackHandle=effect_stack_handle)
-    if _err(r) or r.get("ok") is not True:
+    if not _mixer_acknowledged(r):
         return _mixer_failure(r)
     return "Undo transaction opened for volume adjustment"
 
@@ -3936,7 +3946,7 @@ def mixer_volume_end(effect_stack_handle: str) -> str:
         effect_stack_handle: The effectStackHandle used in mixer_volume_begin()
     """
     r = bridge.call("mixer.volumeEnd", effectStackHandle=effect_stack_handle)
-    if _err(r) or r.get("ok") is not True:
+    if not _mixer_acknowledged(r):
         return _mixer_failure(r)
     return "Undo transaction closed"
 
@@ -3952,10 +3962,9 @@ def mixer_set_all_volumes(volumes: list) -> str:
                   {"handle": "obj_43", "volumeDB": -3.0}]
     """
     r = bridge.call("mixer.setAllVolumes", volumes=volumes)
-    results = r.get("results")
-    if (_err(r) or r.get("ok") is not True or not isinstance(results, list) or len(results) != len(volumes)
-            or any(not isinstance(item, dict) or item.get("ok") is not True or item.get("error")
-                   for item in results)):
+    results = r.get("results") if isinstance(r, dict) else None
+    if (not _mixer_acknowledged(r) or not isinstance(results, list) or len(results) != len(volumes)
+            or any(not _mixer_acknowledged(item) or not _finite(item.get("volumeDB")) for item in results)):
         return _mixer_failure(r)
     lines = [f"Set {len(results)} volumes:"]
     for res in results:

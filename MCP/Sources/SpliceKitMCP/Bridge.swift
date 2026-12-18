@@ -195,10 +195,14 @@ private extension BridgeRequest {
                     item["success"] == true && (!share || item["status"] == "queued")
             }
         case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
-            return result["ok"] == true
+            return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&
+                (method != "mixer.setVolume" || (result["volumeLinear"].isFiniteNumber && result["volumeDB"].isFiniteNumber))
         case "mixer.setAllVolumes":
-            return result["ok"] == true && result["results"].arrayValue?.count == parameters["volumes"]?.list.count &&
-                result["results"].list.allSatisfy { $0["ok"] == true && !$0["error"].truthy }
+            return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&
+                result["results"].arrayValue?.count == parameters["volumes"]?.list.count &&
+                result["results"].list.allSatisfy {
+                    $0["ok"] == true && !$0["error"].truthy && !$0["warning"].truthy && $0["volumeDB"].isFiniteNumber
+                }
         default:
             return true
         }
