@@ -231,6 +231,10 @@ NSDictionary *SpliceKit_listHandles(void) {
     return @{@"handles": entries, @"count": @(entries.count)};
 }
 
+// These gates are consumed by system.version in the integrated bridge.
+#define SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT 1
+#define SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2 1
+
 #pragma mark - Type Helpers
 //
 // We define our own CMTime/CMTimeRange structs so we can read them from
@@ -262,7 +266,7 @@ static BOOL SpliceKit_addExactDuration(SpliceKit_CMTime start, SpliceKit_CMTime 
     if (!CMTIME_IS_NUMERIC(a) || !CMTIME_IS_NUMERIC(b) || a.timescale <= 0 ||
         b.timescale <= 0 || b.value < 0 || b.epoch != 0) return NO;
     CMTime sum = CMTimeAdd(CMTimeMake(a.value, a.timescale), CMTimeMake(b.value, b.timescale));
-    if (!CMTIME_IS_NUMERIC(sum) || CMTIME_HAS_BEEN_ROUNDED(sum)) return NO;
+    if (!CMTIME_IS_NUMERIC(sum) || (sum.flags & kCMTimeFlags_HasBeenRounded)) return NO;
     *end = (SpliceKit_CMTime){sum.value, sum.timescale, sum.flags, start.epoch};
     return YES;
 }
@@ -1860,11 +1864,10 @@ NSDictionary *SpliceKit_handleTimelineEndEdit(NSDictionary *params) {
 
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params);
 static void SpliceKit_collectTitleText(id folder, NSMutableArray *results, int depth);
-extern NSString *SpliceKit_otioToFCPXML(NSString *otioPath);
+extern NSString *SpliceKit_otioToFCPXMLWithError(NSString *otioPath, NSString **error);
 
-// Convert .otio file → FCPXML via the native ObjC converter.
-// This produces better FCPXML than the Python adapter (correct transitions,
-// titles, connected clips, exact frame-rate math).
+// Conversion is a pure preflight. The caller can choose its adapter here,
+// before invoking fcpxml.import exactly once.
 static NSDictionary *SpliceKit_handleOTIOToFCPXML(NSDictionary *params) {
     NSString *path = params[@"path"];
 
@@ -1885,14 +1888,15 @@ static NSDictionary *SpliceKit_handleOTIOToFCPXML(NSDictionary *params) {
         return @{@"error": @"path or otio_json parameter required"};
 
     NSString *fcpxml = nil;
+    NSString *conversionError = nil;
     @try {
-        fcpxml = SpliceKit_otioToFCPXML(path);
+        fcpxml = SpliceKit_otioToFCPXMLWithError(path, &conversionError);
     } @finally {
         if (tmpPath) [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
     }
 
     if (!fcpxml) {
-        return @{@"error": @"Failed to convert .otio to FCPXML"};
+        return @{@"error": conversionError ?: @"Failed to convert .otio to FCPXML"};
     }
     return @{@"status": @"ok", @"fcpxml": fcpxml};
 }
@@ -1948,6 +1952,8 @@ static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSString *> **proje
 NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
     NSString *xml = params[@"xml"];
     if (![xml isKindOfClass:NSString.class] || !xml.length) return @{@"error": @"xml parameter required"};
+    if ([params[@"requireProject"] boolValue] && ![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
+        return @{@"error": @"The converter did not produce an FCPXML project"};
     BOOL useInternal = [params[@"internal"] boolValue];
     BOOL allowFileFallback = params[@"allowFileFallback"] ?
         [params[@"allowFileFallback"] boolValue] : !useInternal;

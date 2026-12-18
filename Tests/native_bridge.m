@@ -201,9 +201,15 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block) {
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
 BOOL SpliceKit_isDualTimelineInstalled(void) { return YES; }
 id SpliceKit_dualTimelineFocusedEditorContainer(void) { return timeline; }
-NSString *SpliceKit_otioToFCPXML(NSString *path) {
+// Observe path ownership without replacing conversion with a JSON echo.
+#define SPLICEKIT_OTIO_CONVERTER_ONLY 1
+#define SpliceKit_otioToFCPXMLWithError TestProductionOTIOToFCPXML
+#import "../Sources/SpliceKit.m"
+#undef SpliceKit_otioToFCPXMLWithError
+#undef SPLICEKIT_OTIO_CONVERTER_ONLY
+NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
     lastOTIOPath = path;
-    return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    return TestProductionOTIOToFCPXML(path, error);
 }
 
 @interface TestMixedRangeTimeline : TestTimeline
@@ -242,6 +248,7 @@ static void checkRangeEnds(void) {
 }
 
 #import "native_exchange_exports.h"
+#import "native_exchange_otio.h"
 
 static void checkImports(void) {
     checkRangeEnds();
@@ -293,13 +300,7 @@ static void checkImports(void) {
     CHECK([SpliceKit_handlePasteboardImportXML(@{})[@"importKind"] isEqual:@"clips"] && clipImports == 2);
     puts("PASS only the requested importer runs and project confirmation requires the expected sequence");
 
-    NSDictionary *raw = @{@"otio_json": @"{\"name\":\"one\"}"};
-    CHECK([SpliceKit_handleOTIOToFCPXML(raw)[@"fcpxml"] isEqual:raw[@"otio_json"]]);
-    NSString *first = lastOTIOPath;
-    CHECK(![NSFileManager.defaultManager fileExistsAtPath:first]);
-    CHECK(SpliceKit_handleOTIOToFCPXML(raw)[@"fcpxml"]);
-    CHECK(![lastOTIOPath isEqual:first] && ![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
-    puts("PASS inline OTIO input uses isolated temporary files");
+    checkNativeOTIO();
 
     // The app may not have consumed the first URL by the next request.
     NSDictionary *second = @{@"xml":clips};

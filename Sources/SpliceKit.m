@@ -8,6 +8,11 @@
 //  install our menu, toolbar buttons, feature swizzles, and spin up the server.
 //
 
+#import <AVFoundation/AVFoundation.h>
+
+// The standalone bridge fixture includes only the production converter. It
+// must never load the menu controller or run the dylib's launch constructor.
+#ifndef SPLICEKIT_OTIO_CONVERTER_ONLY
 #import "SpliceKit.h"
 #import "SpliceKitMenuResolver.h"
 #import "SpliceKitLua.h"
@@ -595,6 +600,8 @@ static void SpliceKit_checkCompatibility(void) {
     });
 }
 
+#endif
+
 #pragma mark - OpenTimelineIO Native Conversion
 
 // ---- OTIO → FCPXML helpers ----
@@ -610,69 +617,67 @@ static NSString *otio_esc(id value) {
     return s;
 }
 
-static long long otio_gcd(long long a, long long b) {
-    a = llabs(a); b = llabs(b);
-    while (b) { long long t = b; b = a % b; a = t; }
-    return a ?: 1;
+// OTIO RationalTime is a count in its own rate. Keep exact rational seconds
+// across edits, including audio sample positions and NTSC rate aliases.
+static CMTime otio_frameDuration(double rate) {
+    if (!isfinite(rate) || rate <= 0 || rate > INT32_MAX) return kCMTimeInvalid;
+    for (NSNumber *base in @[@24000, @30000, @48000, @60000, @120000]) {
+        if (fabs(rate - base.doubleValue / 1001.0) <= 0.0005 ||
+            (base.intValue == 24000 && rate == 23.98))
+            return CMTimeMake(1001, base.intValue);
+    }
+    if (rate != round(rate)) return kCMTimeInvalid;
+    if (rate <= 240) return CMTimeMake(100, (int32_t)rate * 100);
+    return CMTimeMake(1, (int32_t)rate);
 }
 
-/// Convert OTIO RationalTime dict {value, rate} to FCPXML time string (e.g. "385385/24000s").
-/// Uses canonical SMPTE timebases to keep frame-exact alignment.
-static NSString *otio_time(NSDictionary *rt) {
-    if (!rt) return @"0s";
-    double val = [rt[@"value"] doubleValue];
-    double rate = [rt[@"rate"] doubleValue];
-    if (rate <= 0 || val == 0) return @"0s";
-
-    // Map known SMPTE rates to canonical numerator multiplier and denominator.
-    // OTIO stores frame counts at the clip rate. FCPXML needs rational seconds
-    // aligned to the sequence timebase so every time lands on a frame boundary.
-    // For 23.976fps: value * 1001 / 24000 = exact seconds
-    //
-    // IMPORTANT: Do NOT GCD-simplify for known rates. FCP requires the canonical
-    // denominator (e.g. 24000) — simplified fractions like 1001/800 (= 30030/24000)
-    // cause "unexpected value" errors even though they're mathematically equal.
-    long long frameVal = (long long)round(val);
-    long long num, den;
-    BOOL canonical = NO;
-
-    if (fabs(rate - 24000.0/1001.0) < 0.01) {       // 23.976
-        num = frameVal * 1001; den = 24000; canonical = YES;
-    } else if (fabs(rate - 24.0) < 0.01) {
-        num = frameVal * 100;  den = 2400;  canonical = YES;
-    } else if (fabs(rate - 25.0) < 0.01) {
-        num = frameVal * 100;  den = 2500;  canonical = YES;
-    } else if (fabs(rate - 30000.0/1001.0) < 0.01) { // 29.97
-        num = frameVal * 1001; den = 30000; canonical = YES;
-    } else if (fabs(rate - 30.0) < 0.01) {
-        num = frameVal * 100;  den = 3000;  canonical = YES;
-    } else if (fabs(rate - 50.0) < 0.01) {
-        num = frameVal * 100;  den = 5000;  canonical = YES;
-    } else if (fabs(rate - 60000.0/1001.0) < 0.01) { // 59.94
-        num = frameVal * 1001; den = 60000; canonical = YES;
-    } else if (fabs(rate - 60.0) < 0.01) {
-        num = frameVal * 100;  den = 6000;  canonical = YES;
-    } else {
-        // Unknown rate — GCD-simplify
-        num = (long long)round(val * 1000.0);
-        den = (long long)round(rate * 1000.0);
-    }
-
-    if (!canonical) {
-        long long g = otio_gcd(num, den);
-        num /= g; den /= g;
-    }
-    if (num == 0) return @"0s";
-    if (den == 1) return [NSString stringWithFormat:@"%llds", num];
-    return [NSString stringWithFormat:@"%lld/%llds", num, den];
+static BOOL otio_exact(CMTime t) {
+    return CMTIME_IS_NUMERIC(t) && t.timescale > 0 && !(t.flags & kCMTimeFlags_HasBeenRounded);
 }
 
-/// Convert OTIO RationalTime to seconds.
-static double otio_sec(NSDictionary *rt) {
-    if (!rt) return 0;
-    double val = [rt[@"value"] doubleValue];
-    double rate = [rt[@"rate"] doubleValue];
-    return (rate > 0) ? val / rate : 0;
+static CMTime otio_readTime(NSDictionary *rt) {
+    if (![rt isKindOfClass:NSDictionary.class]) return kCMTimeInvalid;
+    NSNumber *count = rt[@"value"], *rate = rt[@"rate"];
+    if (![count isKindOfClass:NSNumber.class] || ![rate isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)count) == CFBooleanGetTypeID() ||
+        CFGetTypeID((__bridge CFTypeRef)rate) == CFBooleanGetTypeID()) return kCMTimeInvalid;
+    CMTime unit = otio_frameDuration(rate.doubleValue);
+    double frames = count.doubleValue;
+    if (!otio_exact(unit) || !isfinite(frames) || fabs(frames) >= 0x1p53) return kCMTimeInvalid;
+    // Fractional frame positions are common for sound. Preserve decimal
+    // subframes when representable, never silently round one to a video frame.
+    int64_t factor = 1;
+    while (frames != round(frames) && factor < 1000000) {
+        factor *= 10;
+        frames = count.doubleValue * factor;
+    }
+    if (fabs(frames - round(frames)) > 1e-7 || fabs(frames) >= 0x1p53) return kCMTimeInvalid;
+    int64_t ticks;
+    if (__builtin_mul_overflow((int64_t)round(frames), unit.value, &ticks)) return kCMTimeInvalid;
+    int64_t scale = (int64_t)unit.timescale * factor;
+    if (factor > 1) {
+        int64_t a = llabs(ticks), b = scale;
+        while (b) { int64_t r = a % b; a = b; b = r; }
+        ticks /= a;
+        scale /= a;
+    }
+    return scale <= INT32_MAX ? CMTimeMake(ticks, (int32_t)scale) : kCMTimeInvalid;
+}
+
+static NSString *otio_seconds(CMTime t, int32_t preferredScale) {
+    if (!otio_exact(t)) return nil;
+    if (!t.value) return @"0s";
+    if (preferredScale > 0 && t.timescale != preferredScale) {
+        CMTime scaled = CMTimeConvertScale(t, preferredScale, kCMTimeRoundingMethod_Default);
+        if (otio_exact(scaled)) t = scaled;
+    }
+    if (t.timescale == 1) return [NSString stringWithFormat:@"%llds", t.value];
+    return [NSString stringWithFormat:@"%lld/%ds", t.value, t.timescale];
+}
+
+static id otio_reject(NSString **error, NSString *reason) {
+    if (error) *error = reason;
+    return nil;
 }
 
 /// Get the media reference from an OTIO Clip dict.
@@ -687,7 +692,8 @@ static NSDictionary *otio_mediaRef(NSDictionary *clip) {
 /// Check if a media reference is a usable external file.
 static BOOL otio_isExternal(NSDictionary *ref) {
     NSString *schema = ref[@"OTIO_SCHEMA"] ?: @"";
-    return [schema hasPrefix:@"ExternalReference."] && ref[@"target_url"] != nil;
+    return [schema hasPrefix:@"ExternalReference."] && [ref[@"target_url"] isKindOfClass:NSString.class]
+        && [ref[@"target_url"] length] > 0;
 }
 
 /// Normalize OTIO media references to valid FCPXML URLs.
@@ -700,21 +706,6 @@ static NSString *otio_mediaSrcURL(NSString *targetURL) {
         return [NSURL fileURLWithPath:targetURL].absoluteString;
     }
     return targetURL;
-}
-
-/// Compute clip source start relative to asset start=0.
-/// Returns the in-point in seconds for the start= attribute.
-static double otio_sourceStart(NSDictionary *clip) {
-    NSDictionary *sr = clip[@"source_range"];
-    NSDictionary *ref = otio_mediaRef(clip);
-    double srStart = otio_sec(sr[@"start_time"]);
-    if (ref && ref[@"available_range"]) {
-        double arStart = otio_sec(ref[@"available_range"][@"start_time"]);
-        return srStart - arStart;
-    }
-    // No available_range → use 0 (safer than absolute Premiere timecodes)
-    if (!otio_isExternal(ref)) return 0;
-    return srStart;
 }
 
 /// Return FCPXML-specific metadata using either the modern upstream key ("fcpx")
@@ -900,7 +891,7 @@ static NSString *otio_extractPremiereText(NSDictionary *clip) {
 /// titleEffectRef is the resource ID for the Basic Title effect (e.g. "r4").
 static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
                                         NSString *offsetStr, NSString *durationStr,
-                                        int *tsCounter, NSString *titleEffectRef) {
+                                        int *tsCounter, NSString *titleEffectRef, NSInteger lane) {
     NSDictionary *genMeta = otio_fcpxMeta(ref);
     NSDictionary *params = otio_generatorParams(ref);
     NSString *clipName = otio_esc(child[@"name"] ?: @"Title");
@@ -929,6 +920,8 @@ static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
     NSString *effectRef = genMeta[@"ref"] ?: titleEffectRef;
     [xml appendFormat:@"<title name=\"%@\" ref=\"%@\" offset=\"%@\" duration=\"%@\" start=\"3600s\"",
         clipName, effectRef, offsetStr, durationStr];
+    if (lane) [xml appendFormat:@" lane=\"%ld\"", (long)lane];
+    if (child[@"enabled"] && ![child[@"enabled"] boolValue]) [xml appendString:@" enabled=\"0\""];
 
     // Add role if present
     NSString *role = genMeta[@"role"] ?: params[@"role"];
@@ -997,68 +990,174 @@ static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
         [xml appendFormat:@"                            <adjust-transform%@/>\n", attrStr];
     }
 
-    [xml appendString:@"                        </title>"];
+    // A primary title may itself anchor connected media.
+    if (lane) [xml appendString:@"                        </title>"];
     return xml;
+}
+
+static BOOL otio_fullRange(NSDictionary *container, CMTime length) {
+    id trim = container[@"source_range"];
+    if (!trim || trim == NSNull.null) return YES;
+    CMTime start = otio_readTime(trim[@"start_time"]), duration = otio_readTime(trim[@"duration"]);
+    return otio_exact(start) && !start.value && otio_exact(duration) && CMTimeCompare(duration, length) == 0;
+}
+
+// Normalize each track before producing any XML. Transitions straddle a cut
+// and consume no additional storyline time. Every other item, gaps included,
+// advances this track's own cursor exactly once.
+static NSArray *otio_timedChildren(NSDictionary *track, BOOL primary, CMTime *total, NSString **error) {
+    NSArray *children = otio_array(track[@"children"]);
+    BOOL audio = [track[@"kind"] isEqual:@"Audio"];
+    if (!children || (track[@"OTIO_SCHEMA"] && ![track[@"OTIO_SCHEMA"] hasPrefix:@"Track."]) ||
+        (!audio && track[@"kind"] && ![track[@"kind"] isEqual:@"Video"]))
+        return otio_reject(error, @"Native OTIO requires flat video and audio tracks");
+    if ([otio_array(track[@"effects"]) count])
+        return otio_reject(error, @"Track effects require the external OTIO adapter");
+    NSMutableArray *items = [NSMutableArray array];
+    CMTime cursor = kCMTimeZero, previousCut = kCMTimeZero, transitionEnd = kCMTimeZero;
+    BOOL previousTransition = NO;
+    for (NSDictionary *child in children) {
+        NSString *schema = child[@"OTIO_SCHEMA"];
+        NSMutableDictionary *item = [child mutableCopy];
+        CMTime offset = cursor, duration;
+        if ([schema hasPrefix:@"Transition."]) {
+            if (!primary || previousTransition)
+                return otio_reject(error, @"Connected or adjacent transitions require the external OTIO adapter");
+            CMTime inTime = otio_readTime(child[@"in_offset"]);
+            CMTime outTime = otio_readTime(child[@"out_offset"]);
+            if (!otio_exact(inTime) || !otio_exact(outTime) || inTime.value < 0 || outTime.value < 0)
+                return otio_reject(error, @"Invalid transition in_offset or out_offset");
+            duration = CMTimeAdd(inTime, outTime);
+            offset = CMTimeSubtract(cursor, inTime);
+            CMTime end = CMTimeAdd(cursor, outTime);
+            if (!otio_exact(offset) || !otio_exact(end) || !otio_exact(duration) || !duration.value ||
+                CMTimeCompare(offset, previousCut) < 0 || CMTimeCompare(offset, transitionEnd) < 0)
+                return otio_reject(error, @"Transition extends beyond its edit or overlaps another transition");
+            item[@"fade"] = @(!inTime.value || !outTime.value);
+            transitionEnd = end;
+            previousTransition = YES;
+        } else {
+            BOOL clip = [schema hasPrefix:@"Clip."];
+            if (!clip && ![schema hasPrefix:@"Gap."])
+                return otio_reject(error, @"Unsupported OTIO track item. Use the external adapter.");
+            NSDictionary *ref = clip ? otio_mediaRef(child) : nil;
+            if (clip && !otio_isExternal(ref) && (audio || !otio_isTitleGenerator(ref)))
+                return otio_reject(error, @"A clip lacks a usable external media reference or supported title");
+            if (!primary && [otio_array(child[@"effects"]) count] && !otio_isTitleGenerator(ref))
+                return otio_reject(error, @"Connected clip effects require the external OTIO adapter");
+            NSDictionary *available = otio_dict(ref[@"available_range"]);
+            NSDictionary *range = otio_dict(child[@"source_range"]) ?: available;
+            duration = otio_readTime(range[@"duration"]);
+            if (!otio_exact(duration) || duration.value <= 0)
+                return otio_reject(error, @"Clip or gap has a missing, invalid or unrepresentable duration");
+            previousCut = cursor;
+            cursor = CMTimeAdd(cursor, duration);
+            if (!otio_exact(cursor) || CMTimeCompare(cursor, transitionEnd) < 0)
+                return otio_reject(error, @"Track time overflows or the dissolve exceeds the following clip");
+            previousTransition = NO;
+            if (track[@"enabled"] && ![track[@"enabled"] boolValue]) item[@"enabled"] = @NO;
+            item[@"source_range"] = range;
+            if (otio_isExternal(ref)) {
+                CMTime origin = available[@"start_time"] ? otio_readTime(available[@"start_time"]) : kCMTimeZero;
+                CMTime source = range[@"start_time"] ? otio_readTime(range[@"start_time"]) : origin;
+                if (!otio_exact(origin) || !otio_exact(source) || CMTimeCompare(source, origin) < 0)
+                    return otio_reject(error, @"Invalid media source in-point");
+                CMTime start = CMTimeSubtract(source, origin);
+                CMTime end = CMTimeAdd(start, duration);
+                CMTime extent = available ? otio_readTime(available[@"duration"]) : end;
+                if (!otio_exact(start) || !otio_exact(end) || !otio_exact(extent) ||
+                    CMTimeCompare(extent, end) < 0)
+                    return otio_reject(error, @"Source trim exceeds the available media range");
+                // Asset starts are normalized to zero. Keep the actual in-point
+                // relative to that origin, even for independently recorded audio.
+                item[@"sourceStart"] = [NSValue valueWithCMTime:start];
+                item[@"assetDuration"] = [NSValue valueWithCMTime:extent];
+            }
+        }
+        item[@"timelineStart"] = [NSValue valueWithCMTime:offset];
+        item[@"timelineDuration"] = [NSValue valueWithCMTime:duration];
+        [items addObject:item];
+    }
+    if (CMTimeCompare(transitionEnd, cursor) > 0 || !otio_fullRange(track, cursor))
+        return otio_reject(error, @"Trailing dissolve or trimmed OTIO track cannot be represented natively");
+    *total = cursor;
+    return items;
 }
 
 /// Parse a .otio JSON file and convert to FCPXML 1.14 string.
 /// Handles multi-track, transitions, titles, markers, source trimming, connected clips.
-NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
+static NSString *otio_convert(NSString *otioPath, NSString **error) {
     NSData *data = [NSData dataWithContentsOfFile:otioPath];
-    if (!data) { SpliceKit_log(@"[OTIO] Could not read: %@", otioPath); return nil; }
+    if (!data) return otio_reject(error, @"Could not read OTIO input");
 
     NSError *jsonErr = nil;
     NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
-    if (!root || jsonErr) { SpliceKit_log(@"[OTIO] JSON error: %@", jsonErr); return nil; }
-    if (![root[@"OTIO_SCHEMA"] hasPrefix:@"Timeline."]) { SpliceKit_log(@"[OTIO] Not a Timeline"); return nil; }
+    if (!otio_dict(root) || jsonErr) return otio_reject(error, @"Invalid OTIO JSON");
+    if (![root[@"OTIO_SCHEMA"] hasPrefix:@"Timeline."]) return otio_reject(error, @"Expected a single OTIO Timeline");
 
     NSString *projectName = root[@"name"] ?: @"";
     if (![projectName isKindOfClass:[NSString class]] || projectName.length == 0) {
         projectName = otioPath.lastPathComponent.stringByDeletingPathExtension ?: @"Imported";
     }
-    NSArray *tracks = root[@"tracks"][@"children"] ?: @[];
-
-    // Resolution from metadata (Premiere stores it in PremierePro_OTIO)
-    NSDictionary *stackMeta = root[@"tracks"][@"metadata"] ?: @{};
-    NSDictionary *pMeta = stackMeta[@"PremierePro_OTIO"] ?: @{};
+    NSDictionary *stack = otio_dict(root[@"tracks"]);
+    NSMutableArray *videoTracks = [NSMutableArray array], *audioTracks = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSValue *> *assetLengths = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSValue *> *videoRates = [NSMutableDictionary dictionary];
+    NSDictionary *globalStart = otio_dict(root[@"global_start_time"]);
+    if (root[@"global_start_time"] && root[@"global_start_time"] != NSNull.null && !globalStart)
+        return otio_reject(error, @"Malformed OTIO global start time");
+    CMTime origin = globalStart ? otio_readTime(globalStart) : kCMTimeZero;
+    if (!otio_exact(origin)) return otio_reject(error, @"Invalid OTIO global start time");
+    double fps = [globalStart[@"rate"] doubleValue];
+    // A start time in seconds or audio samples is not a picture rate.
+    if (fps <= 1 || fps > 240) fps = 0;
+    CMTime sequenceDuration = kCMTimeZero, primaryDuration = kCMTimeZero;
+    for (NSDictionary *track in otio_array(stack[@"children"])) {
+        BOOL audio = [track[@"kind"] isEqual:@"Audio"];
+        BOOL primary = !audio && !videoTracks.count;
+        CMTime length;
+        NSArray *items = otio_timedChildren(track, primary, &length, error);
+        if (!items) return nil;
+        if (primary) primaryDuration = length;
+        if (CMTimeCompare(length, sequenceDuration) > 0) sequenceDuration = length;
+        [(audio ? audioTracks : videoTracks) addObject:@{@"children": items, @"kind": audio ? @"Audio" : @"Video"}];
+        for (NSDictionary *c in items) {
+            NSDictionary *ref = otio_mediaRef(c);
+            double rate = [otio_dict(c[@"source_range"])[@"duration"][@"rate"] doubleValue];
+            if (!audio && !fps && rate > 1 && rate <= 240) fps = rate;
+            if (!otio_isExternal(ref)) continue;
+            NSString *url = ref[@"target_url"];
+            if (!audio && !videoRates[url]) {
+                NSDictionary *available = otio_dict(ref[@"available_range"]);
+                CMTime frame = otio_frameDuration([available[@"duration"][@"rate"] doubleValue] ?: rate);
+                if (!otio_exact(frame) || frame.timescale > 240 * frame.value)
+                    return otio_reject(error, @"Unsupported source frame rate");
+                videoRates[url] = [NSValue valueWithCMTime:frame];
+            }
+            if (!assetLengths[url] || CMTimeCompare([c[@"assetDuration"] CMTimeValue], assetLengths[url].CMTimeValue) > 0)
+                assetLengths[url] = c[@"assetDuration"];
+        }
+    }
+    if (!sequenceDuration.value || !otio_fullRange(stack, sequenceDuration) || [otio_array(stack[@"effects"]) count])
+        return otio_reject(error, @"Expected a nonempty untrimmed OTIO timeline without stack effects");
+    if (!fps) {
+        for (NSDictionary *track in audioTracks) {
+            NSDictionary *first = [track[@"children"] firstObject];
+            double rate = [first[@"source_range"][@"duration"][@"rate"] doubleValue];
+            if (rate > 1 && rate <= 120) { fps = rate; break; }
+        }
+    }
+    if (!fps) fps = 24;
+    CMTime frame = otio_frameDuration(fps);
+    if (!otio_exact(frame) || fps > 240) return otio_reject(error, @"Unsupported OTIO sequence frame rate");
+    int32_t scale = frame.timescale;
+    NSString *frameDur = otio_seconds(frame, scale);
+    NSDictionary *pMeta = stack[@"metadata"][@"PremierePro_OTIO"];
     int width = [pMeta[@"VideoResolution"][@"width"] intValue] ?: 1920;
     int height = [pMeta[@"VideoResolution"][@"height"] intValue] ?: 1080;
-
-    // Separate video/audio tracks
-    NSMutableArray *videoTracks = [NSMutableArray array];
-    NSMutableArray *audioTracks = [NSMutableArray array];
-    for (NSDictionary *t in tracks) {
-        if ([t[@"kind"] isEqualToString:@"Audio"]) [audioTracks addObject:t];
-        else [videoTracks addObject:t];
-    }
-
-    // Detect fps from first video clip
-    double fps = 24.0;
-    for (NSDictionary *t in videoTracks) {
-        for (NSDictionary *c in t[@"children"] ?: @[]) {
-            double r = [c[@"source_range"][@"duration"][@"rate"] doubleValue];
-            if (r > 1) { fps = r; goto found; }
-        }
-    }
-    found:;
-
-    // FCP format name + frame duration
-    NSString *fmtName, *frameDur;
-    struct { double lo, hi; const char *name; const char *dur; } fmts[] = {
-        {23.9, 24.0, "2398", "1001/24000s"}, {24.0, 24.1, "24", "100/2400s"},
-        {24.9, 25.1, "25", "100/2500s"}, {29.9, 30.0, "2997", "1001/30000s"},
-        {30.0, 30.1, "30", "100/3000s"}, {49.9, 50.1, "50", "100/5000s"},
-        {59.9, 60.0, "5994", "1001/60000s"}, {60.0, 60.1, "60", "100/6000s"},
-    };
-    fmtName = [NSString stringWithFormat:@"FFVideoFormat%dp%d", height, (int)round(fps)];
-    frameDur = [NSString stringWithFormat:@"100/%ds", (int)round(fps * 100)];
-    for (int i = 0; i < 8; i++) {
-        if (fps >= fmts[i].lo && fps < fmts[i].hi) {
-            fmtName = [NSString stringWithFormat:@"FFVideoFormat%dp%s", height, fmts[i].name];
-            frameDur = @(fmts[i].dur);
-            break;
-        }
-    }
+    NSString *fmtName = [NSString stringWithFormat:@"FFVideoFormat%dp%d", height,
+        frame.value == 1001 ? (int)round(100.0 * scale / 1001) : (int)fps];
+    NSArray *tracks = [videoTracks arrayByAddingObjectsFromArray:audioTracks];
 
     // ---- Effect resources ----
     // Standard FCP effect IDs (stable across all installations).
@@ -1069,7 +1168,10 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
 
     // ---- Collect unique assets ----
     NSMutableDictionary *assets = [NSMutableDictionary dictionary]; // targetUrl → assetId
+    NSMutableDictionary *assetFormats = [NSMutableDictionary dictionary];
+    NSMutableDictionary *formats = [@{frameDur: @"r1"} mutableCopy];
     NSMutableString *assetXml = [NSMutableString string];
+    NSMutableString *browserXml = [NSMutableString string];
     NSMutableDictionary *effectRefs = [NSMutableDictionary dictionary]; // effectRef → effectId
     NSMutableString *effectXml = [NSMutableString string];
     int resCounter = 5; // r1=format, r2=cross dissolve, r3=audio crossfade, r4=basic title
@@ -1085,24 +1187,33 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
             NSString *aid = [NSString stringWithFormat:@"r%d", resCounter++];
             assets[url] = aid;
 
-            // Duration from available_range or source_range
-            NSDictionary *durRT = ref[@"available_range"] ? ref[@"available_range"][@"duration"] : c[@"source_range"][@"duration"];
-            NSString *durStr = otio_time(durRT);
-
-            // hasVideo/hasAudio: check track kind
-            NSString *kind = t[@"kind"] ?: @"Video";
-            BOOL isVideo = [kind isEqualToString:@"Video"];
+            // A repeated URL may have a later trim or be used by both video
+            // and sound. The first occurrence alone cannot define this asset.
+            NSString *durStr = otio_seconds(assetLengths[url].CMTimeValue, 0);
+            BOOL isVideo = videoRates[url] != nil;
+            if (isVideo) {
+                NSString *unit = otio_seconds(videoRates[url].CMTimeValue, 0);
+                if (!formats[unit]) {
+                    formats[unit] = [NSString stringWithFormat:@"r%d", resCounter++];
+                    [assetXml appendFormat:@"        <format id=\"%@\" frameDuration=\"%@\" width=\"%d\" height=\"%d\"/>\n",
+                        formats[unit], unit, width, height];
+                }
+                assetFormats[url] = formats[unit];
+            }
 
             // Preserve asset metadata from FCPXML round-trip (uid, audioChannels, etc.)
             NSDictionary *refMeta = otio_fcpxMeta(ref);
             NSMutableString *assetAttrs = [NSMutableString stringWithFormat:
-                @"        <asset name=\"%@\" format=\"r1\" id=\"%@\" duration=\"%@\" start=\"0s\" hasVideo=\"%d\" hasAudio=\"1\"",
+                @"        <asset name=\"%@\" id=\"%@\" duration=\"%@\" start=\"0s\" hasVideo=\"%d\" hasAudio=\"1\"",
                 otio_esc(c[@"name"] ?: @"Clip"), aid, durStr, isVideo ? 1 : 0];
+            if (isVideo) [assetAttrs appendFormat:@" format=\"%@\"", assetFormats[url]];
+            [browserXml appendFormat:@"        <asset-clip name=\"%@\" ref=\"%@\" duration=\"%@\"/>\n",
+                otio_esc(c[@"name"] ?: @"Clip"), aid, durStr];
             // Optional metadata attributes
             for (NSString *metaKey in @[@"uid", @"audioSources", @"audioChannels",
                                         @"audioRate", @"videoSources"]) {
                 id val = otio_fcpxAssetValue(refMeta, metaKey);
-                if (val) [assetAttrs appendFormat:@" %@=\"%@\"", metaKey, val];
+                if (val) [assetAttrs appendFormat:@" %@=\"%@\"", metaKey, otio_esc(val)];
             }
             [assetAttrs appendString:@">\n"];
             [assetXml appendString:assetAttrs];
@@ -1170,174 +1281,59 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
         }
     }
 
-    // ---- Build spine items array from primary video track ----
-    // Accumulate frame counts (not seconds) to preserve frame-exact alignment.
-    NSDictionary *primaryTrack = videoTracks.firstObject;
+    // Primary offsets include the global project origin. Anchor positions
+    // below stay relative to the start of the track for interval matching.
     NSMutableArray *spineItems = [NSMutableArray array];
-
-    // Helper: build an offset RationalTime dict from accumulated frames
-    // Uses the primary track's rate for all offsets so they align to the sequence timebase.
-    double (^frameVal)(NSDictionary *) = ^double(NSDictionary *rt) {
-        return rt ? [rt[@"value"] doubleValue] : 0;
-    };
-    double (^frameRate)(NSDictionary *) = ^double(NSDictionary *rt) {
-        double r = rt ? [rt[@"rate"] doubleValue] : 0;
-        return r > 0 ? r : fps;
-    };
-
-    double runFrames = 0; // accumulated offset in frames at primary track rate
-
-    // Pre-scan: for each clip, determine how many frames are eaten by
-    // adjacent transitions (in_offset from following transition, out_offset from preceding).
-    NSArray *primaryChildren = primaryTrack[@"children"] ?: @[];
-    NSInteger pCount = primaryChildren.count;
-
-    for (NSInteger ci = 0; ci < pCount; ci++) {
-        NSDictionary *child = primaryChildren[ci];
-        NSString *schema = child[@"OTIO_SCHEMA"] ?: @"";
-        NSDictionary *srDur = child[@"source_range"][@"duration"];
-        double durFrames = frameVal(srDur);
-        double rate = frameRate(srDur);
-        double durSec = (rate > 0) ? durFrames / rate : 0;
-
-        // All time strings use the clip's native RationalTime directly
-        // (no seconds→frames round-trip). For offsets, build from accumulated frames.
-        NSDictionary *offRT = @{@"value": @(runFrames), @"rate": @(rate)};
-
-        NSMutableDictionary *item = [NSMutableDictionary dictionary];
-        item[@"timelineStartSec"] = @(runFrames / rate);
-        item[@"timelineDurSec"] = @(durSec);
-        item[@"rate"] = @(rate);
-        item[@"childXml"] = [NSMutableString string];
-
+    int tsCounter = 1;
+    for (NSDictionary *child in videoTracks.firstObject[@"children"]) {
+        NSString *schema = child[@"OTIO_SCHEMA"];
+        CMTime position = [child[@"timelineStart"] CMTimeValue];
+        CMTime duration = [child[@"timelineDuration"] CMTimeValue];
+        NSString *offsetStr = otio_seconds(CMTimeAdd(origin, position), scale);
+        NSString *durationStr = otio_seconds(duration, scale);
+        if (!offsetStr || !durationStr) return otio_reject(error, @"Cannot represent the primary edit time");
+        NSMutableDictionary *item = [@{
+            @"timelineStart": child[@"timelineStart"], @"timelineDuration": child[@"timelineDuration"],
+            @"localStart": [NSValue valueWithCMTime:CMTimeMake(3600, 1)],
+            @"childXml": [NSMutableString string], @"markers": [NSMutableString string]
+        } mutableCopy];
         if ([schema hasPrefix:@"Transition."]) {
-            NSDictionary *inRT = child[@"in_offset"];
-            NSDictionary *outRT = child[@"out_offset"];
-            double inFrames = frameVal(inRT);
-            double outFrames = frameVal(outRT);
-            double totalFrames = inFrames + outFrames;
-            double tRate = frameRate(inRT);
-            NSDictionary *durRT = @{@"value": @(totalFrames), @"rate": @(tRate)};
-            NSDictionary *transOffRT = @{@"value": @(runFrames - inFrames), @"rate": @(tRate)};
-
             item[@"type"] = @"transition";
-            if (inFrames == 0 && outFrames > 0) {
-                // Fade-in from black (no effect reference needed)
+            if ([child[@"fade"] boolValue]) {
                 item[@"openTag"] = [NSString stringWithFormat:
                     @"<transition offset=\"%@\" duration=\"%@\">\n"
                     @"                        <filter-video ref=\"%@\" enabled=\"0\"/>\n"
-                    @"                    </transition>",
-                    otio_time(transOffRT), otio_time(durRT), crossDissolveEffectId];
-            } else if (inFrames > 0 && outFrames == 0) {
-                // Fade-out to black
-                item[@"openTag"] = [NSString stringWithFormat:
-                    @"<transition offset=\"%@\" duration=\"%@\">\n"
-                    @"                        <filter-video ref=\"%@\" enabled=\"0\"/>\n"
-                    @"                    </transition>",
-                    otio_time(transOffRT), otio_time(durRT), crossDissolveEffectId];
+                    @"                    </transition>", offsetStr, durationStr, crossDissolveEffectId];
             } else {
-                // Cross dissolve — needs effect references
                 item[@"openTag"] = [NSString stringWithFormat:
                     @"<transition name=\"Cross Dissolve\" offset=\"%@\" duration=\"%@\">\n"
                     @"                        <filter-video ref=\"%@\" name=\"Cross Dissolve\"/>\n"
                     @"                        <filter-audio ref=\"%@\" name=\"Audio Crossfade\"/>\n"
-                    @"                    </transition>",
-                    otio_time(transOffRT), otio_time(durRT),
-                    crossDissolveEffectId, audioCrossfadeEffectId];
+                    @"                    </transition>", offsetStr, durationStr, crossDissolveEffectId, audioCrossfadeEffectId];
             }
-            // Transitions overlap — do NOT advance runFrames
         } else if ([schema hasPrefix:@"Gap."]) {
             item[@"type"] = @"gap";
-            item[@"sourceStartSec"] = @(3600.0);
             item[@"openTag"] = [NSString stringWithFormat:
-                @"<gap name=\"Gap\" offset=\"%@\" duration=\"%@\" start=\"3600s\">",
-                otio_time(offRT), otio_time(srDur)];
-            runFrames += durFrames;
-        } else if ([schema hasPrefix:@"Clip."]) {
+                @"<gap name=\"Gap\" offset=\"%@\" duration=\"%@\" start=\"3600s\">", offsetStr, durationStr];
+        } else {
             NSDictionary *ref = otio_mediaRef(child);
-            NSString *refSchema = ref[@"OTIO_SCHEMA"] ?: @"";
             if (otio_isTitleGenerator(ref)) {
-                // Title generator clip — build <title> element
-                static int tsCounter = 1;
-                NSString *titleXml = otio_buildTitleElement(child, ref,
-                    otio_time(offRT), otio_time(srDur), &tsCounter, basicTitleEffectId);
+                NSString *title = otio_buildTitleElement(child, ref, offsetStr, durationStr,
+                                                         &tsCounter, basicTitleEffectId, 0);
                 item[@"type"] = @"title";
-                item[@"sourceStartSec"] = @(3600.0);
-                item[@"openTag"] = titleXml;
-                runFrames += durFrames;
-                goto clipDone;
-            } else if ([refSchema hasPrefix:@"GeneratorReference."]) {
-                // Non-title generators do not map cleanly to FCPXML in this path.
-                item[@"type"] = @"gap";
-                item[@"sourceStartSec"] = @(3600.0);
-                item[@"openTag"] = [NSString stringWithFormat:
-                    @"<gap name=\"%@\" offset=\"%@\" duration=\"%@\" start=\"3600s\">",
-                    otio_esc(child[@"name"] ?: @"Gap"), otio_time(offRT), otio_time(srDur)];
-            } else if (!otio_isExternal(ref)) {
-                item[@"type"] = @"gap";
-                item[@"sourceStartSec"] = @(3600.0);
-                item[@"openTag"] = [NSString stringWithFormat:
-                    @"<gap name=\"%@\" offset=\"%@\" duration=\"%@\" start=\"3600s\">",
-                    otio_esc(child[@"name"] ?: @"Gap"), otio_time(offRT), otio_time(srDur)];
+                item[@"openTag"] = title;
             } else {
-                NSString *aid = assets[ref[@"target_url"]] ?: @"r2";
-                double srcStartSec = otio_sourceStart(child);
-                double srcStartFrames = round(srcStartSec * rate);
+                NSString *url = ref[@"target_url"];
+                NSString *aid = assets[url];
+                NSString *sourceStr = otio_seconds([child[@"sourceStart"] CMTimeValue], videoRates[url].CMTimeValue.timescale);
                 BOOL enabled = child[@"enabled"] == nil || [child[@"enabled"] boolValue];
-
-                // Check for adjacent transitions that eat into this clip's duration.
-                // A preceding transition's out_offset eats from this clip's start.
-                // A following transition's in_offset eats from this clip's end.
-                double eatFromStart = 0; // frames eaten from start by preceding transition
-                double eatFromEnd = 0;   // frames eaten from end by following transition
-                if (ci > 0) {
-                    NSDictionary *prev = primaryChildren[ci - 1];
-                    if ([prev[@"OTIO_SCHEMA"] hasPrefix:@"Transition."]) {
-                        double outOff = frameVal(prev[@"out_offset"]);
-                        if (outOff > 0 && frameVal(prev[@"in_offset"]) > 0) {
-                            eatFromStart = outOff; // cross-dissolve eats from our start
-                        }
-                    }
-                }
-                if (ci + 1 < pCount) {
-                    NSDictionary *next = primaryChildren[ci + 1];
-                    if ([next[@"OTIO_SCHEMA"] hasPrefix:@"Transition."]) {
-                        double inOff = frameVal(next[@"in_offset"]);
-                        if (inOff > 0 && frameVal(next[@"out_offset"]) > 0) {
-                            eatFromEnd = inOff; // cross-dissolve eats from our end
-                        }
-                    }
-                }
-
-                // Adjusted duration and source start for transition overlap
-                double adjDurFrames = durFrames - eatFromStart - eatFromEnd;
-                double adjSrcStartFrames = srcStartFrames + eatFromStart;
-                NSDictionary *adjDurRT = @{@"value": @(adjDurFrames), @"rate": @(rate)};
-                NSDictionary *adjSrcStartRT = @{@"value": @(adjSrcStartFrames), @"rate": @(rate)};
-
-                // Use <clip> with nested <video> (not <asset-clip>) for spine items.
-                // <asset-clip> has a restricted DTD that doesn't allow markers,
-                // filter-video, filter-audio, or connected clips as children.
-                NSMutableString *tag = [NSMutableString stringWithFormat:
-                    @"<clip name=\"%@\" offset=\"%@\" duration=\"%@\" start=\"%@\" format=\"r1\"",
-                    otio_esc(child[@"name"] ?: @"Clip"),
-                    otio_time(offRT), otio_time(adjDurRT), otio_time(adjSrcStartRT)];
-                if (!enabled) [tag appendString:@" enabled=\"0\""];
-                [tag appendString:@">"];
-
                 item[@"type"] = @"clip";
-                item[@"sourceStartSec"] = @(srcStartSec);
-                item[@"assetUrl"] = ref[@"target_url"] ?: @"";
-                item[@"openTag"] = tag;
-
+                item[@"localStart"] = child[@"sourceStart"];
+                item[@"openTag"] = [NSString stringWithFormat:
+                    @"<clip name=\"%@\" offset=\"%@\" duration=\"%@\" start=\"%@\" format=\"%@\"%@>",
+                    otio_esc(child[@"name"] ?: @"Clip"), offsetStr, durationStr, sourceStr,
+                    assetFormats[url], enabled ? @"" : @" enabled=\"0\""];
                 NSMutableString *cx = item[@"childXml"];
-
-                // DTD requires strict ordering inside <clip>:
-                //   1. adjust-* elements (conform, transform, blend, etc.)
-                //   2. adjust-volume, adjust-panner
-                //   3. timeMap / frame-sampling
-                //   4. <video> (with filter-video/filter-audio as children)
-                //   5. markers, then connected clips/titles (added later by secondary track loop)
 
                 // Phase 1: adjust-* elements (before timeMap/video)
                 NSMutableString *filterXml = [NSMutableString string]; // filters go inside <video>
@@ -1386,22 +1382,26 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
                             @"\n                            <timept time=\"0s\" value=\"0s\" interp=\"linear\"/>"
                             @"\n                            <timept time=\"%@\" value=\"0s\" interp=\"linear\"/>"
                             @"\n                        </timeMap>",
-                            otio_time(adjDurRT)];
+                            durationStr];
                     } else if ([eSchema hasPrefix:@"LinearTimeWarp."]) {
                         double timeScalar = [eff[@"time_scalar"] doubleValue];
-                        if (timeScalar != 0.0 && timeScalar != 1.0) {
-                            NSDictionary *mappedEndRT = @{
-                                @"value": @(llround((double)adjDurFrames * fabs(timeScalar))),
-                                @"rate": adjDurRT[@"rate"] ?: @1
-                            };
-                            NSString *startValue = timeScalar < 0.0 ? otio_time(mappedEndRT) : @"0s";
-                            NSString *endValue = timeScalar < 0.0 ? @"0s" : otio_time(mappedEndRT);
+                        if (!isfinite(timeScalar) || timeScalar == 0.0)
+                            return otio_reject(error, @"Invalid linear time warp");
+                        if (timeScalar != 1.0) {
+                            NSDictionary *sourceDuration = child[@"source_range"][@"duration"];
+                            CMTime mapped = otio_readTime(@{
+                                @"value": @([sourceDuration[@"value"] doubleValue] * fabs(timeScalar)),
+                                @"rate": sourceDuration[@"rate"]});
+                            NSString *mappedEnd = otio_seconds(mapped, 0);
+                            if (!mappedEnd) return otio_reject(error, @"Unrepresentable time warp");
+                            NSString *startValue = timeScalar < 0.0 ? mappedEnd : @"0s";
+                            NSString *endValue = timeScalar < 0.0 ? @"0s" : mappedEnd;
                             [timeMapXml appendFormat:
                                 @"\n                        <timeMap>"
                                 @"\n                            <timept time=\"0s\" value=\"%@\" interp=\"linear\"/>"
                                 @"\n                            <timept time=\"%@\" value=\"%@\" interp=\"linear\"/>"
                                 @"\n                        </timeMap>",
-                                startValue, otio_time(adjDurRT), endValue];
+                                startValue, durationStr, endValue];
                         }
                     } else if ([fcpxElement isEqualToString:@"filter-audio"] ||
                                [fcpxMeta[@"type"] isEqualToString:@"audio"]) {
@@ -1436,31 +1436,34 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
                 // Phase 2: retime metadata before <video>
                 if (timeMapXml.length > 0) {
                     [cx appendString:timeMapXml];
+                    item[@"retimed"] = @YES;
                 }
 
                 // Phase 3: <video> child with filters nested inside
                 if (filterXml.length > 0) {
                     [cx appendFormat:
-                        @"\n                        <video offset=\"%@\" ref=\"%@\" duration=\"%@\">%@"
+                        @"\n                        <video offset=\"%@\" start=\"%@\" ref=\"%@\" duration=\"%@\">%@"
                         @"\n                        </video>",
-                        otio_time(adjSrcStartRT), aid, otio_time(adjDurRT), filterXml];
+                        sourceStr, sourceStr, aid, durationStr, filterXml];
                 } else {
                     [cx appendFormat:
-                        @"\n                        <video offset=\"%@\" ref=\"%@\" duration=\"%@\"/>",
-                        otio_time(adjSrcStartRT), aid, otio_time(adjDurRT)];
+                        @"\n                        <video offset=\"%@\" start=\"%@\" ref=\"%@\" duration=\"%@\"/>",
+                        sourceStr, sourceStr, aid, durationStr];
                 }
 
-                // Phase 4: Markers (after video, before connected clips)
+                // Anchor items must precede markers in the final clip.
+                NSMutableString *markers = item[@"markers"];
                 for (NSDictionary *m in child[@"markers"] ?: @[]) {
                     NSDictionary *fcpxMeta = otio_fcpxMeta(m);
                     NSString *markerType = fcpxMeta[@"marker_type"] ?: @"marker";
-                    NSString *startStr = otio_time(m[@"marked_range"][@"start_time"]);
-                    NSString *durStr = otio_time(m[@"marked_range"][@"duration"]);
+                    NSString *startStr = otio_seconds(otio_readTime(m[@"marked_range"][@"start_time"]), 0);
+                    NSString *durStr = otio_seconds(otio_readTime(m[@"marked_range"][@"duration"]), 0);
+                    if (!startStr || !durStr) return otio_reject(error, @"Invalid OTIO marker range");
                     NSString *name = otio_esc(m[@"name"] ?: @"Marker");
 
                     if ([markerType isEqualToString:@"chapter-marker"]) {
                         NSString *posterOff = fcpxMeta[@"posterOffset"] ?: @"0s";
-                        [cx appendFormat:
+                        [markers appendFormat:
                             @"\n                        <chapter-marker start=\"%@\" duration=\"%@\" value=\"%@\" posterOffset=\"%@\"/>",
                             startStr, durStr, name, posterOff];
                     } else {
@@ -1472,144 +1475,79 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
                         } else if ([color isEqualToString:@"GREEN"]) {
                             [attrs appendString:@" completed=\"1\""];
                         }
-                        [cx appendFormat:@"\n                        <%@ %@/>", markerType, attrs];
+                        [markers appendFormat:@"\n                        <%@ %@/>", markerType, attrs];
                     }
                 }
-                // Phase 5: Connected clips/titles are added later by the secondary track loop
-
-                // Advance by adjusted duration (transitions eat into clip edges)
-                runFrames += adjDurFrames;
-                goto clipDone;
             }
-            runFrames += durFrames; // non-external clips (gaps)
-            clipDone:;
-        } else {
-            // Unknown schema — treat as gap
-            runFrames += durFrames;
         }
         [spineItems addObject:item];
     }
 
-    // ---- Attach connected clips from secondary video tracks (lane 1, 2, ...) ----
-    for (NSInteger ti = 1; ti < videoTracks.count; ti++) {
-        NSDictionary *secTrack = videoTracks[ti];
-        int lane = (int)ti;
-        double secOff = 0; // in seconds
-
-        for (NSDictionary *child in secTrack[@"children"] ?: @[]) {
-            NSString *schema = child[@"OTIO_SCHEMA"] ?: @"";
-            double durSec = otio_sec(child[@"source_range"][@"duration"]);
-            double clipRate = [child[@"source_range"][@"duration"][@"rate"] doubleValue] ?: fps;
-
-            if ([schema hasPrefix:@"Clip."]) {
-                NSDictionary *ref = otio_mediaRef(child);
-                NSString *refSchema = ref[@"OTIO_SCHEMA"] ?: @"";
-
-                if (otio_isTitleGenerator(ref)) {
-                    // Connected title clip — build <title> with lane attribute
-                    for (NSMutableDictionary *si in spineItems) {
-                        double siStart = [si[@"timelineStartSec"] doubleValue];
-                        double siEnd = siStart + [si[@"timelineDurSec"] doubleValue];
-                        if (secOff >= siStart - 0.001 && secOff < siEnd + 0.001) {
-                            double relOffSec = [si[@"sourceStartSec"] doubleValue] + (secOff - siStart);
-                            double relOffFrames = round(relOffSec * clipRate);
-                            NSDictionary *offRT = @{@"value": @(relOffFrames), @"rate": @(clipRate)};
-                            NSDictionary *durRT = child[@"source_range"][@"duration"];
-
-                            static int connTsCounter = 100;
-                            NSString *titleXml = otio_buildTitleElement(child, ref,
-                                otio_time(offRT), otio_time(durRT), &connTsCounter, basicTitleEffectId);
-                            // Inject lane attribute into the title opening tag
-                            NSString *connTitle = [titleXml stringByReplacingOccurrencesOfString:@" start=\"3600s\""
-                                withString:[NSString stringWithFormat:@" lane=\"%d\" start=\"3600s\"", lane]];
-                            NSMutableString *cx = si[@"childXml"];
-                            [cx appendFormat:@"\n                        %@", connTitle];
-                            break;
-                        }
-                    }
-                } else if ([refSchema hasPrefix:@"GeneratorReference."]) {
-                    // Ignore non-title generators on secondary lanes for now.
-                } else if (otio_isExternal(ref)) {
-                    NSString *aid = assets[ref[@"target_url"]] ?: @"r2";
-                    double srcStart = otio_sourceStart(child);
-
-                    for (NSMutableDictionary *si in spineItems) {
-                        double siStart = [si[@"timelineStartSec"] doubleValue];
-                        double siEnd = siStart + [si[@"timelineDurSec"] doubleValue];
-                        if (secOff >= siStart - 0.001 && secOff < siEnd + 0.001) {
-                            double relOffSec = [si[@"sourceStartSec"] doubleValue] + (secOff - siStart);
-                            double relOffFrames = round(relOffSec * clipRate);
-                            NSDictionary *offRT = @{@"value": @(relOffFrames), @"rate": @(clipRate)};
-                            NSDictionary *srcRT = @{@"value": @(round(srcStart * clipRate)), @"rate": @(clipRate)};
-
-                            NSMutableString *cx = si[@"childXml"];
-                            [cx appendFormat:
-                                @"\n                        <asset-clip name=\"%@\" ref=\"%@\" lane=\"%d\""
-                                @" offset=\"%@\" duration=\"%@\" format=\"r1\"",
-                                otio_esc(child[@"name"] ?: @"Clip"), aid, lane,
-                                otio_time(offRT), otio_time(child[@"source_range"][@"duration"])];
-                            if (srcStart > 0.001) {
-                                [cx appendFormat:@" start=\"%@\"", otio_time(srcRT)];
-                            }
-                            [cx appendString:@"/>"];
-                            break;
-                        }
-                    }
-                }
-            }
-            if (![schema hasPrefix:@"Transition."]) secOff += durSec;
-        }
+    // A sound-only edit or a tail beyond picture still needs a parent. A
+    // single additional gap covers the uncovered interval on the spine.
+    if (CMTimeCompare(sequenceDuration, primaryDuration) > 0) {
+        CMTime tail = CMTimeSubtract(sequenceDuration, primaryDuration);
+        NSString *offset = otio_seconds(CMTimeAdd(origin, primaryDuration), scale);
+        NSString *duration = otio_seconds(tail, scale);
+        if (!offset || !duration) return otio_reject(error, @"Cannot represent the extended storyline");
+        [spineItems addObject:@{@"type": @"gap", @"timelineStart": [NSValue valueWithCMTime:primaryDuration],
+            @"timelineDuration": [NSValue valueWithCMTime:tail], @"localStart": [NSValue valueWithCMTime:kCMTimeZero],
+            @"childXml": [NSMutableString string], @"openTag": [NSString stringWithFormat:
+                @"<gap name=\"Gap\" offset=\"%@\" duration=\"%@\" start=\"0s\">", offset, duration]}];
     }
 
-    // ---- Attach connected audio clips (lane -1, -2, ...) ----
-    // Match audio to spine items by asset reference (same source media)
-    // rather than by timeline position — transitions cause position drift
-    // between video and audio tracks.
-    for (NSInteger ai = 0; ai < audioTracks.count; ai++) {
-        NSDictionary *aTrack = audioTracks[ai];
-        int lane = -(int)(ai + 1);
-
-        for (NSDictionary *child in aTrack[@"children"] ?: @[]) {
-            NSString *schema = child[@"OTIO_SCHEMA"] ?: @"";
-            if (![schema hasPrefix:@"Clip."]) continue;
-
-            NSDictionary *ref = otio_mediaRef(child);
-            if (!otio_isExternal(ref)) continue;
-
-            NSString *audioUrl = ref[@"target_url"];
-            NSString *aid = assets[audioUrl] ?: @"r2";
-            double clipRate = [child[@"source_range"][@"duration"][@"rate"] doubleValue] ?: fps;
-            double audioSrcStart = otio_sourceStart(child);
-
-            // Find the spine item that uses the SAME asset (matched by URL)
-            for (NSMutableDictionary *si in spineItems) {
-                NSString *siAssetUrl = si[@"assetUrl"];
-                if (!siAssetUrl || ![siAssetUrl isEqualToString:audioUrl]) continue;
-
-                // Audio offset = same as the parent clip's source start
-                double srcStartFrames = round([si[@"sourceStartSec"] doubleValue] * clipRate);
-                NSDictionary *offRT = @{@"value": @(srcStartFrames), @"rate": @(clipRate)};
-
-                NSMutableString *cx = si[@"childXml"];
-                [cx appendFormat:
-                    @"\n                        <audio ref=\"%@\" lane=\"%d\""
-                    @" offset=\"%@\" duration=\"%@\" role=\"dialogue\"/>",
-                    aid, lane, otio_time(offRT),
-                    otio_time(child[@"source_range"][@"duration"])];
-                break;
+    // Locate an anchor by its half-open timeline interval, never its URL.
+    // The child's offset is in the parent's local coordinate system, while
+    // the child's start comes from its own source trim.
+    for (NSUInteger ti = videoTracks.count ? 1 : 0; ti < tracks.count; ti++) {
+        BOOL audio = ti >= videoTracks.count;
+        NSInteger lane = audio ? -(NSInteger)(ti - videoTracks.count + 1) : (NSInteger)ti;
+        NSUInteger anchorIndex = 0;
+        for (NSDictionary *child in tracks[ti][@"children"]) {
+            if ([child[@"OTIO_SCHEMA"] hasPrefix:@"Gap."]) continue;
+            CMTime start = [child[@"timelineStart"] CMTimeValue];
+            NSDictionary *anchor = nil;
+            for (; anchorIndex < spineItems.count; anchorIndex++) {
+                NSDictionary *candidate = spineItems[anchorIndex];
+                if ([candidate[@"type"] isEqual:@"transition"]) continue;
+                CMTimeRange range = CMTimeRangeMake([candidate[@"timelineStart"] CMTimeValue],
+                                                    [candidate[@"timelineDuration"] CMTimeValue]);
+                if (CMTimeRangeContainsTime(range, start)) { anchor = candidate; break; }
             }
+            if (!anchor || [anchor[@"retimed"] boolValue])
+                return otio_reject(error, @"Connected media needs an unretimed storyline anchor");
+            CMTime relative = CMTimeSubtract(start, [anchor[@"timelineStart"] CMTimeValue]);
+            CMTime local = CMTimeAdd([anchor[@"localStart"] CMTimeValue], relative);
+            NSString *offset = otio_seconds(local, scale);
+            NSString *duration = otio_seconds([child[@"timelineDuration"] CMTimeValue], audio ? 0 : scale);
+            if (!otio_exact(relative) || !offset || !duration)
+                return otio_reject(error, @"Cannot represent the connected clip position");
+            NSMutableString *cx = anchor[@"childXml"];
+            NSDictionary *ref = otio_mediaRef(child);
+            if (otio_isTitleGenerator(ref)) {
+                [cx appendFormat:@"\n                        %@", otio_buildTitleElement(child, ref, offset,
+                    duration, &tsCounter, basicTitleEffectId, lane)];
+                continue;
+            }
+            NSString *url = ref[@"target_url"];
+            NSString *source = otio_seconds([child[@"sourceStart"] CMTimeValue], 0);
+            if (!source || !assets[url]) return otio_reject(error, @"Missing connected clip media or source trim");
+            [cx appendFormat:@"\n                        <%@ ref=\"%@\" lane=\"%ld\" name=\"%@\""
+                    @" offset=\"%@\" start=\"%@\" duration=\"%@\"",
+                audio ? @"audio" : @"asset-clip", assets[url], (long)lane, otio_esc(child[@"name"] ?: @"Clip"),
+                offset, source, duration];
+            if (audio) {
+                NSString *role = otio_fcpxMeta(child)[@"role"] ?: @"dialogue";
+                [cx appendFormat:@" role=\"%@\"", otio_esc(role)];
+            } else {
+                [cx appendFormat:@" format=\"%@\" srcEnable=\"video\"", assetFormats[url]];
+            }
+            if (child[@"enabled"] && ![child[@"enabled"] boolValue]) [cx appendString:@" enabled=\"0\""];
+            [cx appendString:@"/>"];
         }
     }
 
     // ---- Assemble FCPXML ----
-    // runFrames is total frames accumulated from the primary track
-    double totalRate = fps;
-    // Find the rate from the primary track's first clip for consistency
-    for (NSDictionary *child in primaryTrack[@"children"] ?: @[]) {
-        double r = [child[@"source_range"][@"duration"][@"rate"] doubleValue];
-        if (r > 0) { totalRate = r; break; }
-    }
-    NSDictionary *seqDurRT = @{@"value": @(runFrames), @"rate": @(totalRate)};
     NSMutableString *xml = [NSMutableString string];
     [xml appendString:@"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE fcpxml>\n"];
     [xml appendFormat:@"<fcpxml version=\"1.14\">\n    <resources>\n"];
@@ -1623,54 +1561,17 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
     [xml appendString:@"    </resources>\n"];
     [xml appendFormat:@"    <event name=\"%@\">\n", otio_esc(projectName)];
 
-    // Asset-clip browser items (so clips appear in FCP's event browser)
-    for (NSString *url in assets) {
-        NSString *aid = assets[url];
-        // Find the clip to get its name and duration
-        for (NSDictionary *t in tracks) {
-            for (NSDictionary *c in t[@"children"] ?: @[]) {
-                NSDictionary *cRef = otio_mediaRef(c);
-                if (cRef && [cRef[@"target_url"] isEqualToString:url]) {
-                    NSDictionary *durRT = cRef[@"available_range"] ?
-                        cRef[@"available_range"][@"duration"] : c[@"source_range"][@"duration"];
-                    [xml appendFormat:
-                        @"        <asset-clip name=\"%@\" ref=\"%@\" format=\"r1\" duration=\"%@\"/>\n",
-                        otio_esc(c[@"name"] ?: @"Clip"), aid, otio_time(durRT)];
-                    goto nextAsset;
-                }
-            }
-        }
-        nextAsset:;
-    }
-
+    [xml appendString:browserXml];
     [xml appendFormat:@"        <project name=\"%@\">\n", otio_esc(projectName)];
-    [xml appendFormat:@"            <sequence format=\"r1\" duration=\"%@\" tcStart=\"0s\" tcFormat=\"NDF\">\n",
-        otio_time(seqDurRT)];
+    [xml appendFormat:@"            <sequence format=\"r1\" duration=\"%@\" tcStart=\"%@\" tcFormat=\"NDF\">\n",
+        otio_seconds(sequenceDuration, scale), otio_seconds(origin, scale)];
     [xml appendString:@"                <spine>\n"];
-
     for (NSDictionary *si in spineItems) {
         NSString *type = si[@"type"];
-        NSString *openTag = si[@"openTag"];
-        NSString *childXml = si[@"childXml"];
-
-        if ([type isEqualToString:@"transition"] || [type isEqualToString:@"title"]) {
-            // Transitions and titles are self-contained elements (already have closing tags)
-            [xml appendFormat:@"                    %@\n", openTag];
-        } else {
-            BOOL hasChildren = childXml.length > 0;
-            if (hasChildren) {
-                [xml appendFormat:@"                    %@%@\n", openTag, childXml];
-                // Close tag: determine element name from opening tag
-                NSString *closeTag = [openTag hasPrefix:@"<asset-clip"] ? @"</asset-clip>" :
-                                     [openTag hasPrefix:@"<gap"] ? @"</gap>" : @"</clip>";
-                [xml appendFormat:@"                    %@\n", closeTag];
-            } else {
-                // Self-close
-                NSString *selfClose = [openTag stringByReplacingOccurrencesOfString:@">" withString:@"/>"
-                    options:NSBackwardsSearch range:NSMakeRange(openTag.length - 1, 1)];
-                [xml appendFormat:@"                    %@\n", selfClose];
-            }
-        }
+        [xml appendFormat:@"                    %@", si[@"openTag"]];
+        if (![type isEqual:@"transition"])
+            [xml appendFormat:@"%@%@</%@>", si[@"childXml"], si[@"markers"] ?: @"", type];
+        [xml appendString:@"\n"];
     }
 
     [xml appendString:@"                </spine>\n"];
@@ -1679,12 +1580,65 @@ NSString *SpliceKit_otioToFCPXML(NSString *otioPath) {
     [xml appendString:@"    </event>\n"];
     [xml appendString:@"</fcpxml>\n"];
 
+    NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml
+        options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    if (!document || [document nodesForXPath:@"/fcpxml/event/project/sequence/spine" error:nil].count != 1)
+        return otio_reject(error, @"Native conversion did not produce a complete FCPXML timeline");
     SpliceKit_log(@"[OTIO] Converted %@ → FCPXML (%lu bytes, %lu spine items, %lu assets)",
         otioPath.lastPathComponent, (unsigned long)xml.length,
         (unsigned long)spineItems.count, (unsigned long)assets.count);
     return xml;
 }
 
+NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
+    @try {
+        return otio_convert(path, error);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[OTIO] Cannot convert input: %@", exception.reason);
+        return otio_reject(error, @"Malformed or unsupported OTIO timeline");
+    }
+}
+
+NSString *SpliceKit_otioToFCPXML(NSString *path) {
+    return SpliceKit_otioToFCPXMLWithError(path, NULL);
+}
+
+// Resolve all conversion choices before the single import call. In particular
+// a missing acknowledgment is never a reason to launch another converter.
+static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
+    NSString *(^adapter)(NSString *source, NSString *destination)) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    BOOL direct = [ext isEqual:@"fcpxml"] || [ext isEqual:@"fcpxmld"];
+    BOOL otio = [ext isEqual:@"otio"];
+    NSString *xml = nil;
+    if (direct) {
+        NSString *input = [ext isEqual:@"fcpxmld"] ? [path stringByAppendingPathComponent:@"Info.fcpxml"] : path;
+        NSError *readError = nil;
+        xml = [NSString stringWithContentsOfFile:input encoding:NSUTF8StringEncoding error:&readError];
+        if (!xml) return @{@"error": readError.localizedDescription ?: @"Cannot read FCPXML"};
+    } else {
+        NSString *reason = nil;
+        if (otio) xml = SpliceKit_otioToFCPXMLWithError(path, &reason);
+        else if (![@[@"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext])
+            return @{@"error": @"Unsupported timeline format"};
+        if (!xml) {
+            NSString *stage = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
+            @try {
+                NSString *failure = adapter(path, stage);
+                if (failure) return @{@"error": reason ? [NSString stringWithFormat:@"%@. %@", reason, failure] : failure};
+                xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
+                if (!xml.length) return @{@"error": @"The adapter produced no FCPXML"};
+            } @finally {
+                [NSFileManager.defaultManager removeItemAtPath:stage error:nil];
+            }
+        }
+    }
+    return SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @(direct || otio),
+                                         @"requireProject": @(!direct)});
+}
+
+#ifndef SPLICEKIT_OTIO_CONVERTER_ONLY
 #pragma mark - OpenTimelineIO Import / Export
 
 // The optional adapter takes file paths as separate arguments and reports failures on stderr.
@@ -1806,104 +1760,16 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
     if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
 
     NSString *inPath = panel.URL.path;
-    NSString *ext = inPath.pathExtension.lowercaseString;
-
-    // .fcpxml/.fcpxmld files → import directly into the active library.
-    if ([ext isEqualToString:@"fcpxml"] || [ext isEqualToString:@"fcpxmld"]) {
-        NSString *openPath = inPath;
-        if ([ext isEqualToString:@"fcpxmld"]) {
-            openPath = [inPath stringByAppendingPathComponent:@"Info.fcpxml"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary *reply = SpliceKit_importTimelineFile(inPath, ^NSString *(NSString *source, NSString *destination) {
+            return SpliceKit_convertTimelineFile(@"import", source, destination);
+        });
+        if (![reply[@"importOK"] boolValue]) {
+            SpliceKit_showTimelineConversionError(@"Import Failed", reply[@"error"] ?: @"No import acknowledgement");
+        } else {
+            SpliceKit_log(@"[OTIO] %@ import %@ for %@", reply[@"importKind"], reply[@"status"], inPath);
         }
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSError *readErr = nil;
-            NSString *fcpxmlStr = [NSString stringWithContentsOfFile:openPath
-                                                             encoding:NSUTF8StringEncoding
-                                                                error:&readErr];
-            if (!fcpxmlStr) {
-                SpliceKit_log(@"[OTIO] Import read error: %@", readErr.localizedDescription);
-                return;
-            }
-            NSDictionary *importResult = SpliceKit_handleFCPXMLImport(@{
-                @"xml": fcpxmlStr,
-                @"internal": @YES
-            });
-            if (importResult[@"error"]) {
-                SpliceKit_log(@"[OTIO] Import error: %@", importResult[@"error"]);
-            } else {
-                SpliceKit_log(@"[OTIO] Imported %@ from %@", ext.uppercaseString, inPath);
-            }
-        });
-        return;
-    }
-
-    // .otio files → native ObjC conversion to FCPXML, then direct import.
-    if ([ext isEqualToString:@"otio"]) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSString *fcpxmlStr = SpliceKit_otioToFCPXML(inPath);
-            if (!fcpxmlStr) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    NSAlert *alert = [[NSAlert alloc] init];
-                    alert.messageText = @"Import Failed";
-                    alert.informativeText = @"Could not convert .otio to FCPXML. Check the log for details.";
-                    alert.alertStyle = NSAlertStyleWarning;
-                    [alert addButtonWithTitle:@"OK"];
-                    [alert runModal];
-                });
-                return;
-            }
-
-            SpliceKit_log(@"[OTIO] Converted %@ → FCPXML (%lu bytes)",
-                          inPath.lastPathComponent, (unsigned long)fcpxmlStr.length);
-            NSDictionary *importResult = SpliceKit_handleFCPXMLImport(@{
-                @"xml": fcpxmlStr,
-                @"internal": @YES
-            });
-            if (importResult[@"error"]) {
-                SpliceKit_log(@"[OTIO] Import error: %@", importResult[@"error"]);
-            } else {
-                SpliceKit_log(@"[OTIO] Imported .otio from %@", inPath);
-            }
-        });
-        return;
-    }
-
-    // Convert other interchange formats with the user's optional adapter.
-    if ([ext isEqualToString:@"otioz"] ||
-        [ext isEqualToString:@"otiod"] ||
-        [ext isEqualToString:@"edl"] ||
-        [ext isEqualToString:@"aaf"]) {
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
-            NSString *error = SpliceKit_convertTimelineFile(@"import", inPath, tmpPath);
-            if (error) {
-                [NSFileManager.defaultManager removeItemAtPath:tmpPath error:nil];
-                SpliceKit_showTimelineConversionError(@"Import Failed", error);
-                return;
-            }
-
-            NSURL *fcpxmlURL = [NSURL fileURLWithPath:tmpPath];
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [[NSWorkspace sharedWorkspace] openURLs:@[fcpxmlURL]
-                               withApplicationAtURL:[[NSBundle mainBundle] bundleURL]
-                                      configuration:[NSWorkspaceOpenConfiguration configuration]
-                                  completionHandler:^(NSRunningApplication *app, NSError *openErr) {
-                    if (openErr) {
-                        SpliceKit_log(@"[OTIO] Import error: %@", openErr.localizedDescription);
-                    } else {
-                        SpliceKit_log(@"[OTIO] Imported %@ from %@", ext.uppercaseString, inPath);
-                    }
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
-                        dispatch_get_global_queue(QOS_CLASS_BACKGROUND, 0), ^{
-                        [[NSFileManager defaultManager] removeItemAtPath:tmpPath error:nil];
-                    });
-                }];
-            });
-        });
-        return;
-    }
-
-    // Unsupported format
-    SpliceKit_log(@"[OTIO] Unsupported format: .%@", ext);
+    });
 }
 
 - (BOOL)validateMenuItem:(NSMenuItem *)menuItem {
@@ -4134,3 +4000,4 @@ static void SpliceKit_init(void) {
 
     SpliceKit_log(@"Constructor complete. Waiting for app launch...");
 }
+#endif
