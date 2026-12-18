@@ -122,7 +122,7 @@ static id rbm_clipFor(id root, NSString *uuid) {
 }
 static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key] (loads the file on first use)
     NSString *key = seqKeyOf(root); if (!key) return nil;
-    savedBusses(key, seqNameOf(root));
+    if (!savedBusses(key, seqNameOf(root)) && [[NSFileManager defaultManager] fileExistsAtPath:key]) return nil;
     @synchronized (gStore) {
         id e = gStore[key];
         if (![e isKindOfClass:[NSMutableDictionary class]]) { if (!create) return nil; e = [NSMutableDictionary dictionary]; gStore[key] = e; }
@@ -160,6 +160,7 @@ static id rbm_stack(id root, NSString *uuid, BOOL create, BOOL *isClip) {
     NSMutableDictionary *ents = rbm_entries(root, create);
     id st = ents[uuid][@"stack"];
     if (st || !create) return st;
+    if (!ents) return nil;
     NSString *how = nil; st = rbm_newEmptyStack(root, &how);
     if (!st) { rb_log(@"rbm: could not create an empty stack for %@", uuid); return nil; }
     NSString *nm = rbm_nameOf(root, uuid) ?: @"?";
@@ -268,9 +269,14 @@ static NSString *rbm_saveNow(void) {
     id root = rbm_root(); NSString *key = seqKeyOf(root);
     if (!root || !key) return @"no project";
     NSMutableDictionary *ents = rbm_entries(root, NO);
-    if (!ents.count && ![[NSFileManager defaultManager] fileExistsAtPath:storePath(key)]) return @"nothing to save";
-    for (NSString *u in ents) { NSMutableDictionary *e = ents[u]; NSData *d = archive(e[@"stack"]); if (d) e[@"stackData"] = d; }
-    return writeStore(key, seqNameOf(root), ents ?: [NSMutableDictionary dictionary]) ? @"saved" : @"NOT saved";
+    if (!ents) return [[NSFileManager defaultManager] fileExistsAtPath:key] ? @"NOT saved" : @"nothing to save";
+    for (NSString *u in ents) {
+        NSMutableDictionary *e = ents[u];
+        NSData *d = archive(e[@"stack"]);
+        if (!d.length) return @"NOT saved";
+        e[@"stackData"] = d;
+    }
+    return writeStore(key, seqNameOf(root), ents) ? @"saved" : @"NOT saved";
 }
 static void rbm_notify(NSString *what, NSArray *uuids) {
     id root = rbm_root(); gBYTags = nil;

@@ -38,7 +38,8 @@ static BOOL rbsm_flagged(id root, NSString *uid) { NSString *k = root ? seqKeyOf
 static void rbsm_setFlag(id root, NSString *uid, BOOL on) {
     NSString *k = root ? seqKeyOf(root) : nil; if (!k || !uid) return; NSMutableSet *s = rbsm_flags(k); if (on) [s addObject:uid]; else [s removeObject:uid];
     NSString *libDir = [[k stringByDeletingLastPathComponent] stringByDeletingLastPathComponent]; BOOL isDir = NO; if (![[NSFileManager defaultManager] fileExistsAtPath:libDir isDirectory:&isDir] || !isDir) { rb_log(@"submix flag not saved: no library folder"); return; }
-    NSMutableDictionary *f = [[NSDictionary dictionaryWithContentsOfFile:storePath(k)] mutableCopy] ?: [@{ @"project": seqNameOf(root) ?: @"", @"id": k, @"busses": @{}, @"version": @2 } mutableCopy];
+    NSMutableDictionary *f = rb_storeForUpdate(k, seqNameOf(root));
+    if (!f) return;
     [[NSFileManager defaultManager] createDirectoryAtPath:[k stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     if (s.count) f[@"submix"] = s.allObjects; else [f removeObjectForKey:@"submix"]; [f writeToFile:storePath(k) atomically:YES]; rb_log(@"submix flag %@ = %d", uid, on);
 }

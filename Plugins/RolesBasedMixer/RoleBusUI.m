@@ -14,7 +14,8 @@ static NSMutableDictionary *rbui_state(NSString *key) {
 static void rbui_save(NSString *key) {
     if (!key) return; NSString *libDir = [[key stringByDeletingLastPathComponent] stringByDeletingLastPathComponent]; BOOL isDir = NO;
     if (![[NSFileManager defaultManager] fileExistsAtPath:libDir isDirectory:&isDir] || !isDir) { rb_log(@"ui state not saved: no library folder"); return; }
-    id root = rbm_root(); NSMutableDictionary *f = [[NSDictionary dictionaryWithContentsOfFile:storePath(key)] mutableCopy] ?: [@{ @"project": seqNameOf(root) ?: @"", @"id": key, @"busses": @{}, @"version": @2 } mutableCopy];
+    NSMutableDictionary *f = rb_storeForUpdate(key, seqNameOf(rbm_root()));
+    if (!f) return;
     [[NSFileManager defaultManager] createDirectoryAtPath:[key stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     NSMutableDictionary *s = rbui_state(key); NSMutableDictionary *o = [NSMutableDictionary dictionary];
     if ([s[@"hideClips"] boolValue]) o[@"hideClips"] = @YES; NSArray *hs = s[@"hiddenSubs"]; if (hs.count) o[@"hiddenSubs"] = hs; if (s[@"subsView"]) o[@"subsView"] = s[@"subsView"]; if ([s[@"bypass"] count]) o[@"bypass"] = s[@"bypass"]; if ([s[@"swShown"] count]) o[@"swShown"] = s[@"swShown"]; if ([s[@"swHidden"] count]) o[@"swHidden"] = s[@"swHidden"];      // sw*: Single Window style

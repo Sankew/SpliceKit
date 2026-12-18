@@ -7,7 +7,7 @@
 // Where the busses come from:
 //   SHOWN  : clips named "BUS · <role>" connected in the timeline. Their own (live) audio effect stack is the bus.
 //   HIDDEN : the clips are removed from the timeline; clip + stack are archived per project in
-//            ~/Library/Application Support/RoleBus/busses/<project id>.plist and the saved stack is the bus.
+//            <library>.fcpbundle/__RoleBus/<project id>.plist and the saved stack is the bus.
 // Bus clips are made from a silent file without ever being added to an event (not in the browser).
 //
 // Control (class methods on FFAnchoredSequenceAudioSource): rb_show, rb_hide, rb_toggle, rb_status,
@@ -236,7 +236,8 @@ static BOOL isBusClipSlow(id item) {
     if (c && [c[@"n"] isEqual:n]) return [c[@"r"] boolValue];
     BOOL r = rbMediaIsSilence(item);
     if (r) objc_setAssociatedObject(item, kMixCacheKey, @{ @"n": n, @"r": @YES }, OBJC_ASSOCIATION_RETAIN);
-    else if (!msg0(item, "assetRefs") || [msg0(item, "assetRefs") count]) objc_setAssociatedObject(item, kMixCacheKey, @{ @"n": n, @"r": @NO }, OBJC_ASSOCIATION_RETAIN);
+    // A project can expose the name and references before the media is ready.
+    // A negative result must not permanently hide the clip from the off sweep.
     return r;
 }
 static BOOL rbIsMixSubrole(id r);
@@ -282,7 +283,7 @@ static NSString *busKeyOfClip(id clip) {
 static BOOL rbIsMixSubrole(id r) { @try { if (!r || ![[r valueForKey:@"isSubRole"] boolValue]) return NO; NSString *mn = mainNameOfRole(r); return [nameOfRole(r) isEqual:[mn stringByAppendingString:@" Mix"]]; } @catch (id e) { return NO; } }
 static BOOL rbRoleInBus(id r, NSString *key, BOOL sub) { return sub ? [uidOfRole(r) isEqual:key] : [mainUUIDOfRole(r) isEqual:key]; }
 // -> @[ @{clip, parent} ]
-static NSArray *findBusClips(id root) {
+static NSArray *scanBusClips(id root) {
     NSMutableArray *out = [NSMutableArray array];
     if (!root) return out;      // v359: no open project (arrayWithObject:nil used to throw "attempt to insert nil object", a caught exception that makes FCP abort at quit)
     @try {
@@ -293,8 +294,23 @@ static NSArray *findBusClips(id root) {
             id anch = [msg0(p, "anchoredItems") copy];
             for (id a in anch) if (isBusClip(a)) [out addObject:@{ @"clip": a, @"parent": p }];
         }
-    } @catch (id e) { rb_log(@"findBusClips exception %@", e); }
+    } @catch (id e) { rb_log(@"findBusClips exception %@", e); return nil; }
     return out;
+}
+static NSArray *findBusClips(id root) { return scanBusClips(root) ?: @[]; }
+
+// A partial read, two clips for one bus, or a missing role is unsafe for a
+// destructive edit. Never choose one of two live stacks to overwrite the other.
+static NSDictionary *rb_liveByKey(NSArray *clips) {
+    if (!clips) return nil;
+    NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
+    for (NSDictionary *record in clips) {
+        id clip = record[@"clip"];
+        NSString *uid = busKeyOfClip(clip);
+        if (!uid.length || byKey[uid]) return nil;
+        byKey[uid] = clip;
+    }
+    return byKey;
 }
 
 // ---- saved busses (hidden state) ----
@@ -313,7 +329,7 @@ static void rbs_sync(NSString *key, id seq);
 static NSString *seqKeyOf(id obj) {
     id seq = msg0(obj, "sequence");
     NSString *sid = str(msg0(seq, "mediaIdentifier"));
-    if (!sid) return nil;
+    if (!sid.length) return nil;
     NSString *lib = libPathOfSeq(seq);
     if (!lib) {                                   // e.g. an export copy without a library: use the open project if it is the same one
         id act = activeSequence();
@@ -394,14 +410,16 @@ static BOOL rb_sanitizeStack(id st, NSString *why) {
 static NSMutableDictionary *loadStoreFile(NSString *path) {
     NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:path];
     if (![file[@"busses"] isKindOfClass:[NSDictionary class]]) return nil;
-    @synchronized (gStartRec) { gStartRec[path] = [file[@"startTC"] isKindOfClass:[NSNumber class]] ? file[@"startTC"] : (id)[NSNull null]; }   // v162
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
     [file[@"busses"] enumerateKeysAndObjectsUsingBlock:^(NSString *uuid, NSDictionary *e, BOOL *stop) {
+        if (![e isKindOfClass:[NSDictionary class]] || ![e[@"stackData"] isKindOfClass:[NSData class]]) return;
         id stack = unarchive(e[@"stackData"]);
         if (!stack) { rb_log(@"saved bus %@ could not be restored", e[@"name"]); return; }
         if (rb_sanitizeStack(stack, [NSString stringWithFormat:@"saved bus %@", e[@"name"]])) { NSData *nd = archive(stack); if (nd) { NSMutableDictionary *e2 = [e mutableCopy]; e2[@"stackData"] = nd; e = e2; } }   // v470
         NSMutableDictionary *me = [e mutableCopy]; me[@"stack"] = stack; m[uuid] = me;
     }];
+    if (m.count != [file[@"busses"] count]) return nil; // never cache or re-save a partial decode
+    @synchronized (gStartRec) { gStartRec[path] = [file[@"startTC"] isKindOfClass:[NSNumber class]] ? file[@"startTC"] : (id)[NSNull null]; }
     rb_log(@"loaded %lu saved busses from %@", (unsigned long)m.count, path.lastPathComponent);
     return m;
 }
@@ -443,7 +461,17 @@ static NSDictionary *savedBusses(NSString *seqID, NSString *seqName) {
         return e == [NSNull null] ? nil : [e copy];
     }
 }
-static BOOL writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries) {
+// Read-modify-write also preserves pending recovery, lane, focus and UI state.
+// An unreadable existing file is never equivalent to a new, empty one.
+static NSMutableDictionary *rb_storeForUpdate(NSString *key, NSString *name) {
+    if (!key.length) return nil;
+    NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
+    if (file) return [file mutableCopy];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:key]) return nil;
+    return [@{ @"project": name ?: @"", @"id": key, @"busses": @{}, @"version": @2 } mutableCopy];
+}
+static NSString *const kOffRecovery = @"offRecovery";
+static BOOL rb_writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys) {
     if (rbIsNative(seqID)) { rb_log(@"NOT saved: '%@' is a Native Mix project (its mix is in compound clips)", seqName); return NO; }
     // v14: never save outside an existing library (e.g. right after the library was renamed, or no library known)
     NSString *libDir = [[seqID stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
@@ -451,20 +479,39 @@ static BOOL writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries
     if (!seqID || ![[NSFileManager defaultManager] fileExistsAtPath:libDir isDirectory:&isDir] || !isDir) {
         rb_log(@"NOT saved: library folder missing for '%@' (%@)", seqName, libDir); return NO;
     }
+    NSMutableDictionary *outFile = rb_storeForUpdate(seqID, seqName);
+    if (!outFile || [outFile[@"native"] boolValue] || ![outFile[@"busses"] isKindOfClass:[NSDictionary class]]) return NO;
     NSMutableDictionary *b = [NSMutableDictionary dictionary];
     [entries enumerateKeysAndObjectsUsingBlock:^(NSString *uuid, NSDictionary *e, BOOL *stop) {
         NSMutableDictionary *pe = [NSMutableDictionary dictionary];
         for (NSString *k in @[@"clipData", @"stackData", @"name", @"enabled", @"subMix"]) if (e[k]) pe[k] = e[k];
         b[uuid] = pe;
     }];
-    [[NSFileManager defaultManager] createDirectoryAtPath:[seqID stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    if (!seqName.length) { id of0 = [NSDictionary dictionaryWithContentsOfFile:storePath(seqID)]; if ([of0 isKindOfClass:[NSDictionary class]]) seqName = of0[@"project"]; }   // v163
-    NSMutableDictionary *outFile = [@{ @"project": seqName ?: @"", @"id": seqID, @"busses": b, @"version": @2 } mutableCopy];
+    for (NSDictionary *entry in b.allValues) if (![entry[@"stackData"] isKindOfClass:[NSData class]]) return NO;
+    NSString *dir = [seqID stringByDeletingLastPathComponent];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:dir] &&
+        ![[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
+    if (seqName.length) outFile[@"project"] = seqName;
+    outFile[@"id"] = seqID;
+    outFile[@"busses"] = b;
+    outFile[@"version"] = @2;
+    if (offKeys) {
+        // Write the retry list in the *same atomic save* as all stacks, before
+        // removing anything. It survives partial removal and a process restart.
+        NSArray *pending = outFile[kOffRecovery] ?: @[];
+        if (![pending isKindOfClass:[NSArray class]]) return NO;
+        NSMutableOrderedSet *keys = [NSMutableOrderedSet orderedSetWithArray:pending];
+        [keys addObjectsFromArray:offKeys];
+        for (NSString *uid in keys) if (!b[uid]) return NO;
+        outFile[kOffRecovery] = keys.array;
+    }
     { NSNumber *st; @synchronized (gStartRec) { st = gStartRec[seqID]; } if ([st isKindOfClass:[NSNumber class]]) outFile[@"startTC"] = st; }   // v162: keys are stored for this project start
-    { id oldF = [NSDictionary dictionaryWithContentsOfFile:storePath(seqID)]; id lanes = [oldF isKindOfClass:[NSDictionary class]] ? oldF[@"lanes"] : nil; if (lanes) outFile[@"lanes"] = lanes; id sm = [oldF isKindOfClass:[NSDictionary class]] ? oldF[@"submix"] : nil; if (sm) outFile[@"submix"] = sm; id fo = [oldF isKindOfClass:[NSDictionary class]] ? oldF[@"focus"] : nil; if (fo) outFile[@"focus"] = fo;  id uiS = [oldF isKindOfClass:[NSDictionary class]] ? oldF[@"ui"] : nil; if (uiS) outFile[@"ui"] = uiS; }   // keep the lane state and the sub-mix flags
     BOOL ok = [outFile writeToFile:storePath(seqID) atomically:YES];
     rb_log(@"saved %lu busses for '%@' ok=%d", (unsigned long)b.count, seqName, ok);
     return ok;
+}
+static BOOL writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries) {
+    return rb_writeStore(seqID, seqName, entries, nil);
 }
 
 // ---- which busses apply to a root object right now ----
@@ -1229,7 +1276,8 @@ static void noteMedia(id clip) {
         if (added) { NSString *all; @synchronized (gSilenceIDs) { all = [[gSilenceIDs allObjects] componentsJoinedByString:@"\n"]; } [all writeToFile:silenceIDsPath() atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
     } @catch (id e) { rb_log(@"noteMedia exception %@", e); }
 }
-// true when the clip's media is the plugin's silent file: known media id, or (not yet known) the asset's file really is BusSilence.m4a
+static NSString *silenceFile(void);
+// A filename alone is not proof of ownership. Known media IDs also cover managed copies.
 static BOOL rbMediaIsSilence(id item) {
     @try {
         id refs = msg0(item, "assetRefs");
@@ -1241,7 +1289,7 @@ static BOOL rbMediaIsSilence(id item) {
         for (id a in [msg0(item, "assets") copy]) {
             id u = msg0(a, "originalMediaURL") ?: msg0(a, "fileURL") ?: msg0(a, "URL");
             NSString *p = [u isKindOfClass:[NSURL class]] ? [(NSURL *)u path] : nil;
-            if (p && [[p lastPathComponent] isEqual:@"BusSilence.m4a"]) {
+            if (p && [p.stringByStandardizingPath isEqual:silenceFile().stringByStandardizingPath]) {
                 noteMedia(item); return YES;
             }
         }
@@ -1333,8 +1381,9 @@ static void rb_makeSilence(void) {
     OSStatus e = ExtAudioFileCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:tmp], kAudioFileM4AType, &alac, NULL, kAudioFileFlags_EraseFile, &f);
     if (!e) e = ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof pcm, &pcm);
     const UInt32 chunk = 48000 * 10; void *buf = calloc(chunk, 4);
+    if (!buf && !e) e = memFullErr;
     for (int i = 0; !e && i < 720; i++) { AudioBufferList bl; bl.mNumberBuffers = 1; bl.mBuffers[0].mNumberChannels = 2; bl.mBuffers[0].mDataByteSize = chunk * 4; bl.mBuffers[0].mData = buf; e = ExtAudioFileWrite(f, chunk, &bl); }
-    free(buf); if (f) ExtAudioFileDispose(f);
+    free(buf); if (f) { OSStatus finish = ExtAudioFileDispose(f); if (!e) e = finish; }
     if (e || ![fm moveItemAtPath:tmp toPath:p error:nil]) { [fm removeItemAtPath:tmp error:nil]; rb_log(@"silent file: could not make it (status %d)", (int)e); return; }
     rb_log(@"silent file made in %.1f s: %@", CFAbsoluteTimeGetCurrent() - t0, p);
 }
@@ -1514,61 +1563,68 @@ static NSString *doShowCore(void) {
 static NSMutableArray *gGraveyard;
 static void rbGrave(NSArray *objs) { @synchronized ([NSNull null]) { if (!gGraveyard) gGraveyard = [NSMutableArray array]; for (id o in objs) { if (!o) continue; [gGraveyard addObject:o]; id c = msg0(o, "containedItems"); if ([c isKindOfClass:[NSArray class]]) [gGraveyard addObjectsFromArray:c]; } while (gGraveyard.count > 400) [gGraveyard removeObjectAtIndex:0]; } }
 static NSSet *gHideAllow;      // v321: the clips Hide is removing right now (the delete guard lets exactly these through even if gOwnEdit gets reset by a nested run loop)
-static NSString *hideClips(NSArray *clips) {      // v278: also used for subsets (the subrole mixes)
+// Only remove the exact anchored objects we inspected. A failed model edit must
+// never fall back to Delete on a selection that Final Cut might have changed.
+static BOOL rb_removable(id clip, id seq) {
+    NSString *cn = NSStringFromClass([clip class]);
+    return ([cn isEqual:@"FFAnchoredCollection"] || [cn isEqual:@"FFAnchoredClip"]) &&
+           msg0(clip, "sequence") == seq &&
+           [seq respondsToSelector:SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:")];
+}
+static BOOL rb_removeClips(id seq, id root, NSArray *items) {
+    if (!items.count || activeSequence() != seq || msg0(seq, "primaryObject") != root) return NO;
+    for (id item in items) if (!rb_removable(item, seq)) return NO;
+    BOOL prevOwn = gOwnEdit; NSSet *prevAllow = gHideAllow;
+    @try {
+        gOwnEdit = YES;
+        gHideAllow = [NSSet setWithArray:items];
+        rbGrave(items);
+        NSError *error = nil;
+        BOOL ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)
+            (seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), items, NO, 0, root, &error);
+        if (!ok || error) rb_log(@"model removal failed: %@", error);
+        return ok && !error;
+    } @catch (id e) { rb_log(@"model removal exception %@", e); return NO; }
+    @finally { gOwnEdit = prevOwn; gHideAllow = prevAllow; gRBGen++; }
+}
+static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
     if (!root) return @"no open project";
     if (!clips.count) return @"no busses shown";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
-    NSMutableDictionary *entries = [NSMutableDictionary dictionary];
-    [entries addEntriesFromDictionary:savedBusses(seqID, seqName) ?: @{}];     // keep saved busses that are not shown
-    for (NSDictionary *c in clips) {
-        id clip = c[@"clip"]; NSString *u = busKeyOfClip(clip);
-        noteMedia(clip);
-        if (!u) { rb_log(@"hide: %@ has no role, skipped", msg0(clip, "displayName")); continue; }
+    if (!seqID || msg0(root, "sequence") != seq || rbIsNative(seqID)) return @"project unavailable";
+    NSDictionary *requested = rb_liveByKey(clips);
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (!requested || !live) return @"missing or duplicate bus role";
+    NSDictionary *saved = savedBusses(seqID, seqName);
+    if (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) return @"saved busses unreadable";
+    NSMutableDictionary *entries = [saved mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSString *u in requested) {
+        id clip = requested[u];
+        if (live[u] != clip || !rb_removable(clip, seq) || ![clip respondsToSelector:SEL_("isPlaybackEnabled")])
+            return @"mix clip unavailable";
         id stack = msg0(clip, "localAudioEffects");
         NSData *sd = archive(stack), *cd = archive([clip copy]);
         id restored = unarchive(sd);
-        rb_log(@"hide: %@ stack %lu bytes, clip %lu bytes, fx=%lu vol=%.1f", msg0(clip, "displayName"), (unsigned long)sd.length, (unsigned long)cd.length,
-               (unsigned long)[msg0(stack, "effects") count], stackVolume(stack));
-        if (!sd || !restored) return [NSString stringWithFormat:@"could not save the bus '%@'; nothing was hidden", msg0(clip, "displayName")];
-        NSMutableDictionary *e = [@{ @"stackData": sd, @"stack": restored, @"name": str(msg0(clip, "displayName")) ?: @"" } mutableCopy];
-        if (cd) e[@"clipData"] = cd;
-        if (isSubMixClip(clip)) e[@"subMix"] = @YES;      // v383: a hidden subrole mix comes back with Show (no per-project flag)
-        e[@"enabled"] = @(clipOn(clip));      // v379: the bypass state travels with the saved bus
+        if (!msg0(restored, "audioLevelChannel") || !msg0(unarchive(cd), "localAudioEffects"))
+            return [NSString stringWithFormat:@"could not save the bus '%@'", msg0(clip, "displayName")];
+        NSMutableDictionary *e = [@{ @"stackData": sd, @"clipData": cd, @"stack": restored,
+                                     @"name": str(msg0(clip, "displayName")) ?: @"", @"enabled": @(clipOn(clip)) } mutableCopy];
+        if (isSubMixClip(clip)) e[@"subMix"] = @YES;
         entries[u] = e;
+        noteMedia(clip);
     }
-    if (!writeStore(seqID, seqName, entries))
-        return @"could not save the busses into the library (was it just moved or renamed?); nothing was hidden. Try again in a few seconds.";
-    @synchronized (gStore) { if (seqID) gStore[seqID] = entries; }
-    // Remove the clips the way a user would (select + Delete): keeps the timeline view and undo consistent.
-    NSUInteger left = clips.count;
-    BOOL prevOwn = gOwnEdit; NSSet *prevHideAllow = gHideAllow;
-    @try {
-        id tl = activeTimeline();
-        // v338: remove through the model action (what Delete itself calls) so the visible selection is never touched; select + delete: stays as the fallback
-        gOwnEdit = YES; gHideAllow = [NSSet setWithArray:[clips valueForKey:@"clip"]];
-        { NSError *rerr = nil; BOOL rok = NO;
-          // v359: only real anchored items go into the model action. A component object (e.g. FFSplitAudioTimelineComponent) in the list makes FCP send it createUsedRangesMediaIdentifier -> unrecognized selector (a caught exception poisons the quit); such a list takes the old select + delete: path instead, nothing is thrown.
-          rbGrave([clips valueForKey:@"clip"]);
-          NSMutableArray *rm = [NSMutableArray array]; BOOL allReal = YES; for (id c in [clips valueForKey:@"clip"]) { NSString *cn = NSStringFromClass([c class]); if (([cn isEqual:@"FFAnchoredCollection"] || [cn isEqual:@"FFAnchoredClip"]) && msg0(c, "sequence")) [rm addObject:c]; else { allReal = NO; rb_log(@"hide: %@ (%@) is not a plain anchored clip, using the Delete command for the whole list", str(msg0(c, "displayName")), cn); } }
-          if (allReal && rm.count) { rok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)(seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), rm, NO, 0, root, &rerr); }
-          NSArray *nowM = findBusClips(root); NSUInteger lm = 0; for (id c in clips) for (NSDictionary *d in nowM) if (d[@"clip"] == (([c isKindOfClass:[NSDictionary class]]) ? c[@"clip"] : c)) { lm++; break; }
-          rb_log(@"hide: model removal ok=%d err=%@ left=%lu", rok, rerr, (unsigned long)lm);
-          if (lm) {
-              gSelAllow++;
-              @try {
-                  ((void(*)(id,SEL,id))objc_msgSend)(tl, SEL_("setSelectedItems:"), [clips valueForKey:@"clip"]);
-                  if ([tl respondsToSelector:SEL_("delete:")]) ((void(*)(id,SEL,id))objc_msgSend)(tl, SEL_("delete:"), nil);
-                  else [NSApp sendAction:SEL_("delete:") to:nil from:nil];
-              } @finally { gSelAllow--; }
-          } }
-        { NSArray *nowAll = findBusClips(root); left = 0; for (id c in clips) for (NSDictionary *d in nowAll) if (d == c || d[@"clip"] == (([c isKindOfClass:[NSDictionary class]]) ? c[@"clip"] : c)) { left++; break; } }
-    } @catch (id e) { rb_log(@"hide exception %@", e); return [NSString stringWithFormat:@"exception %@", e]; }
-    @finally { gOwnEdit = prevOwn; gHideAllow = prevHideAllow; }
-    rb_log(@"hide: %lu clips, %lu left after delete", (unsigned long)clips.count, (unsigned long)left);
-    if (left) return @"busses saved, but the bus clips could not be removed";
+    if (activeSequence() != seq || ![seqID isEqual:seqKeyOf(root)] ||
+        !rb_writeStore(seqID, seqName, entries, switchingOff ? requested.allKeys : nil))
+        return @"could not save the busses into the library. Nothing was hidden.";
+    @synchronized (gStore) { gStore[seqID] = entries; }
+    if (!rb_removeClips(seq, root, [clips valueForKey:@"clip"])) return @"busses saved, removal incomplete";
+    NSDictionary *remaining = rb_liveByKey(scanBusClips(root));
+    if (!remaining || (switchingOff && remaining.count)) return @"busses saved, removal unconfirmed";
+    for (NSString *u in requested) if (remaining[u]) return @"busses saved, removal incomplete";
     return [NSString stringWithFormat:@"hidden: %lu busses saved", (unsigned long)entries.count];
 }
+static NSString *hideClips(NSArray *clips) { return rb_hideClips(clips, NO); }
 
 static NSString *doHide(void) { id root = msg0(activeSequence(), "primaryObject"); if (!gEnforcing) rbui_resetOnHide(); return hideClips(root ? findBusClips(root) : @[]); }
 

@@ -31,7 +31,8 @@ static NSString *rbfm_masterLaneUID(void) { id f = rbo_audioFolder(); for (id L 
 static NSDictionary *rbfm_read(id root) { NSString *k = root ? seqKeyOf(root) : nil; id f = k ? [NSDictionary dictionaryWithContentsOfFile:storePath(k)] : nil; id d = [f isKindOfClass:[NSDictionary class]] ? f[@"focus"] : nil; return [d isKindOfClass:[NSDictionary class]] ? d : @{}; }
 static void rbfm_write(id root, NSDictionary *d) {
     NSString *k = root ? seqKeyOf(root) : nil; if (!k) return; NSString *libDir = [[k stringByDeletingLastPathComponent] stringByDeletingLastPathComponent]; BOOL isDir = NO; if (![[NSFileManager defaultManager] fileExistsAtPath:libDir isDirectory:&isDir] || !isDir) return;
-    NSMutableDictionary *f = [[NSDictionary dictionaryWithContentsOfFile:storePath(k)] mutableCopy] ?: [@{ @"project": seqNameOf(root) ?: @"", @"id": k, @"busses": @{}, @"version": @2 } mutableCopy];
+    NSMutableDictionary *f = rb_storeForUpdate(k, seqNameOf(root));
+    if (!f) return;
     [[NSFileManager defaultManager] createDirectoryAtPath:[k stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     f[@"focus"] = d; [f writeToFile:storePath(k) atomically:YES];
 }

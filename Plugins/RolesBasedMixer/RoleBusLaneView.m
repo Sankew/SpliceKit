@@ -58,7 +58,8 @@ static void rbl2_writeLanes(NSString *key, NSSet *lanes) {
     NSDictionary *old = [NSDictionary dictionaryWithContentsOfFile:key];
     NSArray *arr = [[lanes allObjects] sortedArrayUsingSelector:@selector(compare:)];
     if (!old && !arr.count) return;
-    NSMutableDictionary *f = old ? [old mutableCopy] : [@{ @"project": str(msg0(msg0(rbm_root(), "sequence"), "displayName")) ?: @"", @"id": key, @"busses": @{} } mutableCopy];
+    NSMutableDictionary *f = rb_storeForUpdate(key, seqNameOf(rbm_root()));
+    if (!f) return;
     if (arr.count) f[@"lanes"] = arr; else [f removeObjectForKey:@"lanes"];
     [[NSFileManager defaultManager] createDirectoryAtPath:[key stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     BOOL ok = [f writeToFile:key atomically:YES]; rb_log(@"lane state saved %@ ok=%d (%@)", arr, ok, key.lastPathComponent);
