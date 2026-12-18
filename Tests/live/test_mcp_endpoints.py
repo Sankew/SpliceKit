@@ -9,13 +9,12 @@ Tests every JSON-RPC endpoint exposed by the ObjC server to verify:
 
 Usage:
     python3 Tests/live/test_mcp_endpoints.py              # run all tests
-    python3 Tests/live/test_mcp_endpoints.py --group debug # run only debug tests
+    python3 Tests/live/test_mcp_endpoints.py --group debug_config # run only debug configuration tests
     python3 Tests/live/test_mcp_endpoints.py --verbose     # show all responses
 
 Requires: FCP running with SpliceKit injected, bridge on 127.0.0.1:9876
 """
 
-import socket
 import json
 import sys
 import time
@@ -23,30 +22,10 @@ import argparse
 
 # ── Connection ──────────────────────────────────────────────
 
-HOST = "127.0.0.1"
-PORT = 9876
-_id = 0
-
-
-def rpc(method, params=None, timeout=10):
-    """Send a JSON-RPC request and return the parsed response."""
-    global _id
-    _id += 1
-    req = {"jsonrpc": "2.0", "method": method, "id": _id}
-    if params:
-        req["params"] = params
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect((HOST, PORT))
-    s.sendall((json.dumps(req) + "\n").encode())
-    data = b""
-    while b"\n" not in data:
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        data += chunk
-    s.close()
-    return json.loads(data.decode().strip())
+if __package__:
+    from .bridge_rpc import checked_result, rpc
+else:
+    from bridge_rpc import checked_result, rpc
 
 
 # ── Test helpers ────────────────────────────────────────────
@@ -658,16 +637,16 @@ def main():
     global VERBOSE
 
     parser = argparse.ArgumentParser(description="Test SpliceKit MCP endpoints")
-    parser.add_argument("--group", help="Run only this test group")
+    parser.add_argument("--group", choices=TEST_GROUPS, help="Run only this test group")
     parser.add_argument("--verbose", "-v", action="store_true", help="Show all responses")
     args = parser.parse_args()
     VERBOSE = args.verbose
 
     # Verify connection
     try:
-        r = rpc("system.version", timeout=3)
-        ver = _res(r).get("splicekit_version", "?")
-        pid = _res(r).get("pid", "?")
+        version = checked_result(rpc("system.version", timeout=3))
+        ver = version.get("splicekit_version", "?")
+        pid = version.get("pid", "?")
         print(f"Connected to SpliceKit {ver} (FCP pid {pid})")
     except Exception as e:
         print(f"Cannot connect to SpliceKit: {e}")
@@ -679,20 +658,15 @@ def main():
     print("=" * 60)
 
     if args.group:
-        if args.group in TEST_GROUPS:
-            TEST_GROUPS[args.group]()
-        else:
-            print(f"Unknown group: {args.group}")
-            print(f"Available: {', '.join(TEST_GROUPS.keys())}")
-            sys.exit(1)
+        TEST_GROUPS[args.group]()
     else:
         for group_fn in TEST_GROUPS.values():
             group_fn()
 
     print("\n" + "=" * 60)
-    total = PASSED + FAILED
+    total = PASSED + FAILED + SKIPPED
     print(f"Results: {PASSED} passed, {FAILED} failed, {SKIPPED} skipped, {total} total")
-    if FAILED == 0:
+    if FAILED == 0 and SKIPPED == 0 and PASSED:
         print("ALL TESTS PASSED")
     print("=" * 60)
     sys.exit(1 if FAILED > 0 else 0)

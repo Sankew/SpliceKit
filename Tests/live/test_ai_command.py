@@ -8,12 +8,12 @@ validates the returned action plans, and reports pass/fail with details.
 Usage:
     python3 Tests/live/test_ai_command.py              # run all tests
     python3 Tests/live/test_ai_command.py --group effects  # run one group
-    python3 Tests/live/test_ai_command.py --execute    # actually execute actions (will modify timeline!)
+    python3 Tests/live/test_ai_command.py --query "show markers"  # return an action plan
+    python3 Tests/live/test_ai_command.py --engine agentic --execute --query "add a marker"  # modifies timeline!
 
 Requires: FCP running with SpliceKit injected, bridge on 127.0.0.1:9876
 """
 
-import socket
 import json
 import sys
 import time
@@ -21,30 +21,10 @@ import argparse
 
 # ── Connection ──────────────────────────────────────────────
 
-HOST = "127.0.0.1"
-PORT = 9876
-_id = 0
-
-
-def rpc(method, params=None, timeout=90):
-    """Send a JSON-RPC request and return the parsed response."""
-    global _id
-    _id += 1
-    req = {"jsonrpc": "2.0", "method": method, "id": _id}
-    if params:
-        req["params"] = params
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(timeout)
-    s.connect((HOST, PORT))
-    s.sendall((json.dumps(req) + "\n").encode())
-    data = b""
-    while b"\n" not in data:
-        chunk = s.recv(65536)
-        if not chunk:
-            break
-        data += chunk
-    s.close()
-    return json.loads(data.decode().strip())
+if __package__:
+    from .bridge_rpc import checked_result, rpc
+else:
+    from bridge_rpc import checked_result, rpc
 
 
 # ── Test Framework ─────────────────────────────────────────
@@ -116,7 +96,7 @@ def run_test(query, validate_fn, description=""):
     label = description or query
 
     try:
-        r = rpc("command.ai", {"query": query, "engine": ENGINE})
+        r = rpc("command.ai", {"query": query, "engine": ENGINE}, timeout=90)
     except Exception as e:
         print(f"  ERROR {label}: {e}")
         ERRORS += 1
@@ -1877,19 +1857,24 @@ TESTS = {
 def main():
     global ENGINE
     parser = argparse.ArgumentParser(description="Test Apple Intelligence ai_command")
-    parser.add_argument("--group", help="Run only this test group")
-    parser.add_argument("--execute", action="store_true", help="Actually execute actions (modifies timeline!)")
+    parser.add_argument("--group", choices=TESTS, help="Run only this test group")
+    parser.add_argument("--execute", action="store_true", help="Allow an agentic or Gemma query to modify the timeline")
     parser.add_argument("--query", help="Run a single query")
     parser.add_argument("--engine", default="standard", choices=["standard", "agentic", "gemma"],
                         help="AI engine to use (default: standard)")
     args = parser.parse_args()
     ENGINE = args.engine
+    if args.group and args.query:
+        parser.error("Use either --group or --query")
+    if ENGINE != "standard" and not (args.execute and args.query):
+        parser.error("Agentic and Gemma engines can perform edits. Use --query and --execute together.")
+    if ENGINE == "standard" and args.execute:
+        parser.error("The standard engine only returns an action plan")
 
     # Check bridge
     print("Checking bridge connection...")
     try:
-        r = rpc("bridge.status")
-        res = r.get("result", r)
+        res = checked_result(rpc("system.version", timeout=3))
         print(f"Connected: FCP {res.get('fcp_version', '?')} / SpliceKit {res.get('splicekit_version', '?')}\n")
     except Exception as e:
         print(f"Cannot connect to bridge: {e}")
@@ -1898,22 +1883,22 @@ def main():
     # Single query mode
     if args.query:
         print(f"Testing: {args.query}")
-        r = rpc("command.ai", {"query": args.query})
-        result = r.get("result", r)
+        try:
+            result = checked_result(rpc("command.ai", {"query": args.query, "engine": ENGINE},
+                                        timeout=90 if ENGINE == "standard" else 310))
+        except Exception as exc:
+            sys.exit(f"Query failed: {exc}")
         print(json.dumps(result, indent=2))
         return
 
     start = time.time()
 
     # Run tests
-    groups = TESTS if not args.group else {args.group: TESTS.get(args.group, [])}
+    groups = TESTS if not args.group else {args.group: TESTS[args.group]}
     total_tests = sum(len(tests) for tests in groups.values())
     print(f"Running {total_tests} tests across {len(groups)} groups...\n")
 
     for group_name, tests in groups.items():
-        if not tests:
-            print(f"Unknown group: {group_name}")
-            continue
         print(f"[{group_name}] ({len(tests)} tests)")
         for query, validator, desc in tests:
             run_test(query, validator, desc)
