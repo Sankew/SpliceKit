@@ -11,7 +11,7 @@ CC = clang
 ARCHS = -arch arm64 -arch x86_64
 MACOSX_DEPLOYMENT_TARGET = 14.0
 MIN_VERSION = -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
-FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -framework Speech -framework CoreServices -framework CoreImage -framework Metal -framework MetalKit -framework QuartzCore -framework Vision -framework ScreenCaptureKit
+FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -framework CoreMedia -framework Speech -framework CoreServices -framework CoreImage -framework Metal -framework MetalKit -framework QuartzCore -framework Vision -framework ScreenCaptureKit
 MODULE_CACHE_DIR = $(BUILD_DIR)/ModuleCache
 OBJC_FLAGS = -fobjc-arc -fmodules -fmodules-cache-path="$(abspath $(MODULE_CACHE_DIR))"
 OBJCXX_FLAGS = $(OBJC_FLAGS) -std=c++17
@@ -303,6 +303,8 @@ $(LUA_LICENSE): $(LUA_DIR)/lua.h
 
 $(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitDebugUI.o: Sources/SpliceKitMenuResolver.h
 $(BUILD_DIR)/obj/SpliceKitLua.o: $(LUA_DIR)/lua.h
+$(BUILD_DIR)/obj/SpliceKitTimelineEdits.o $(BUILD_DIR)/obj/SpliceKitServer.o \
+$(BUILD_DIR)/obj/SpliceKitCommandPalette.o $(BUILD_DIR)/obj/SpliceKitTranscriptPanel.o: Sources/SpliceKitTimelineEdits.h
 $(BUILD_DIR)/obj/SpliceKitCommandPalette.o: Sources/SpliceKitSilenceDetector.h Sources/SpliceKitTaskOutput.h
 $(BUILD_DIR)/obj/SpliceKitTranscriptPanel.o $(BUILD_DIR)/obj/SpliceKitTranscriptDiagnostics.o: Sources/SpliceKitTaskOutput.h
 $(BUILD_DIR)/obj/SpliceKitURLImport.o: Sources/SpliceKitTaskOutput.h
@@ -320,10 +322,10 @@ $(OUTPUT): $(OBJS) $(LUA_LIB) Sources | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(FRAMEWORKS) $(LINKER_FLAGS) \
 		$(INSTALL_NAME) $(OBJS) $(LUA_LIB) $(CPP_LIBS) -o $(OUTPUT)
 	@# -undefined dynamic_lookup lets calls into FCP internals resolve at load time,
-	@# but unresolved SpliceKit_* symbols can crash FCP during initialization.
-	@undef="$$(nm -u $(OUTPUT) | awk '/^_SpliceKit_/ {print $$NF}' | sort -u)"; \
+	@# but unresolved bridge and timeline helpers can crash FCP during initialization.
+	@undef="$$(nm -u $(OUTPUT) | awk '/^_(SpliceKit_|SKEdit|SKBatchSummary)/ {print $$NF}' | sort -u)"; \
 	if [ -n "$$undef" ]; then \
-		echo "ERROR: undefined SpliceKit_* symbols in $(OUTPUT):" >&2; \
+		echo "ERROR: undefined SpliceKit symbols in $(OUTPUT):" >&2; \
 		echo "$$undef" | sed 's/^/  /' >&2; \
 		echo "Check the implementations in Sources/." >&2; \
 		rm -f $(OUTPUT); \
