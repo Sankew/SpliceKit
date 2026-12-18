@@ -93,3 +93,90 @@ static void checkXMLExports(void) {
     CHECK([files removeItemAtPath:folder error:nil]);
     puts("PASS concurrent pathless XML exports have independent staging and published files");
 }
+
+@interface TestMusicSource : NSObject
+@property (strong) NSURL *sourceURL;
+@end
+@implementation TestMusicSource
+- (id)renditionForDuration:(SpliceKit_CMTime)time { return self; }
+- (id)avComposition { return self; }
+- (CMTime)duration { return CMTimeMake(1, 1); }
+- (NSArray *)tracks { return @[self]; }
+- (NSArray *)segments { return @[self]; }
+@end
+
+static NSString *musicMode;
+static dispatch_block_t lateCompletion;
+static BOOL cancelledMusic;
+@interface TestMusicSession : NSObject
+@property (copy) NSURL *outputURL;
+@property (copy) AVFileType outputFileType;
+@end
+@implementation TestMusicSession
++ (instancetype)exportSessionWithAsset:(AVAsset *)asset presetName:(NSString *)preset {
+    return [musicMode isEqual:@"no session"] ? nil : [self new];
+}
+- (NSArray *)supportedFileTypes { return @[AVFileTypeWAVE]; }
+- (NSError *)error { return nil; }
+- (AVAssetExportSessionStatus)status {
+    return [musicMode isEqual:@"failed"] ? AVAssetExportSessionStatusFailed : AVAssetExportSessionStatusCompleted;
+}
+- (void)cancelExport { cancelledMusic = YES; }
+- (void)exportAsynchronouslyWithCompletionHandler:(dispatch_block_t)completion {
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:self.outputURL.path]);
+    if ([musicMode isEqual:@"valid"]) {
+        // One second of unsigned PCM at 8000 Hz. Exercise the real decoder.
+        const uint8_t header[] = {
+            'R','I','F','F', 0x64,0x1f,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
+            1,0,1,0, 0x40,0x1f,0,0, 0x40,0x1f,0,0, 1,0,8,0, 'd','a','t','a', 0x40,0x1f,0,0
+        };
+        NSMutableData *wav = [NSMutableData dataWithLength:sizeof(header) + 8000];
+        memcpy(wav.mutableBytes, header, sizeof(header));
+        memset((uint8_t *)wav.mutableBytes + sizeof(header), 128, 8000);
+        CHECK([wav writeToURL:self.outputURL atomically:NO]);
+    } else if (![musicMode isEqual:@"missing"]) {
+        CHECK([@"partial" writeToURL:self.outputURL atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    }
+    if ([musicMode isEqual:@"late"]) lateCompletion = completion;
+    else completion();
+}
+@end
+
+static void checkMusicExports(void) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *folder = testExportFolder();
+    NSString *path = [folder stringByAppendingPathComponent:@"render.wav"];
+    TestMusicSource *song = [TestMusicSource new];
+    NSString *handle = SpliceKit_storeHandle(song);
+    NSMutableDictionary *params = [@{@"handle": handle, @"durationSeconds": @1, @"outputPath": path,
+                                     @"format": @"wav"} mutableCopy];
+    CHECK([@"old" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    musicMode = @"valid";
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    params[@"replaceExisting"] = @"true";
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    params[@"replaceExisting"] = @YES;
+    params[@"outputPath"] = folder;
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    params[@"outputPath"] = path;
+    song.sourceURL = [NSURL fileURLWithPath:path];
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    song.sourceURL = nil;
+    CHECK([readExport(path) isEqual:@"old"]);
+    for (NSString *mode in @[@"no session", @"failed", @"missing", @"invalid", @"late"]) {
+        musicMode = mode;
+        CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 0.25)[@"error"]);
+        CHECK([readExport(path) isEqual:@"old"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 1);
+    }
+    CHECK(cancelledMusic && lateCompletion);
+    lateCompletion();
+    lateCompletion = nil;
+    CHECK([readExport(path) isEqual:@"old"]);
+    musicMode = @"valid";
+    NSDictionary *result = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
+    CHECK([result[@"status"] isEqual:@"ok"] && [result[@"fileSizeBytes"] isEqual:@8044]);
+    CHECK([[NSData dataWithContentsOfFile:path] length] == 8044);
+    SpliceKit_releaseHandle(handle);
+    CHECK([files removeItemAtPath:folder error:nil]);
+    puts("PASS FlexMusic protects existing files, rejects source media, cancels timeout and publishes valid WAV");
+}

@@ -247,6 +247,7 @@ static void checkImports(void) {
     checkRangeEnds();
     timeline = [TestTimeline new];
     checkXMLExports();
+    checkMusicExports();
     NSDictionary *input = @{@"xml": @"<fcpxml><library><event><asset-clip/><project name='Edit'><sequence><spine>"
         "<asset-clip name='Other'><adjust-volume amount='-6dB'/><adjust-blend amount='0.4'/></asset-clip>"
         "</spine></sequence></project></event></library></fcpxml>"};

@@ -23306,7 +23306,42 @@ static NSDictionary *SpliceKit_handleFlexMusicGetTiming(NSDictionary *params) {
 
 // ---------- 4. flexmusic.renderToFile ----------
 
-static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
+static BOOL SpliceKit_musicSourceMatches(NSURL *url, const struct stat *destination) {
+    struct stat media;
+    return url.isFileURL && stat(url.fileSystemRepresentation, &media) == 0 &&
+        media.st_dev == destination->st_dev && media.st_ino == destination->st_ino;
+}
+
+static BOOL SpliceKit_musicUsesDestination(AVAsset *asset, NSString *path) {
+    struct stat destination;
+    if (stat(path.fileSystemRepresentation, &destination)) return NO;
+    if ([asset isKindOfClass:AVURLAsset.class] &&
+        SpliceKit_musicSourceMatches(((AVURLAsset *)asset).URL, &destination)) return YES;
+    for (AVAssetTrack *track in asset.tracks) {
+        for (AVCompositionTrackSegment *segment in track.segments) {
+            if ([segment respondsToSelector:@selector(sourceURL)] &&
+                SpliceKit_musicSourceMatches(segment.sourceURL, &destination)) return YES;
+        }
+    }
+    return NO;
+}
+
+static NSString *SpliceKit_checkRenderedMusic(NSString *stage, double compositionSeconds) {
+    NSError *error = nil;
+    AVAudioFile *file = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:stage] error:&error];
+    if (!file || file.length <= 0 || !(file.processingFormat.sampleRate > 0))
+        return error.localizedDescription ?: @"The rendered file contains no audio";
+    double seconds = file.length / file.processingFormat.sampleRate;
+    // AAC packet padding can differ slightly from the fitted composition.
+    if (!isfinite(seconds) || fabs(seconds - compositionSeconds) > 0.1)
+        return @"Rendered audio length does not match the fitted composition";
+    AVAudioPCMBuffer *sample = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:1];
+    if (!sample || ![file readIntoBuffer:sample frameCount:1 error:&error] || !sample.frameLength)
+        return error.localizedDescription ?: @"Cannot decode the rendered audio";
+    return nil;
+}
+
+static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportClass, NSTimeInterval timeout) {
     NSString *songUID = params[@"songUID"];
     NSString *handle = params[@"handle"];
     NSNumber *durationSecondsNum = params[@"durationSeconds"];
@@ -23314,9 +23349,13 @@ static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
     NSString *format = params[@"format"] ?: @"m4a";
 
     if (!songUID && !handle) return @{@"error": @"songUID or handle parameter required"};
-    if (!durationSecondsNum) return @{@"error": @"durationSeconds parameter required"};
-
-    double durationSeconds = [durationSecondsNum doubleValue];
+    if (![durationSecondsNum isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)durationSecondsNum) == CFBooleanGetTypeID())
+        return @{@"error": @"durationSeconds must be a number"};
+    double durationSeconds = durationSecondsNum.doubleValue;
+    if (!isfinite(durationSeconds) || durationSeconds * 600 < 1 || durationSeconds * 600 >= (double)INT64_MAX)
+        return @{@"error": @"durationSeconds is outside the supported range"};
+    if (![@[@"m4a", @"wav"] containsObject:format]) return @{@"error": @"Use m4a or wav"};
 
     // Generate output path if not provided
     if (!outputPath) {
@@ -23326,8 +23365,14 @@ static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
              [[NSUUID UUID] UUIDString], ext]];
     }
 
+    if (!SpliceKit_validOutputPath(outputPath)) return @{@"error": @"Invalid FlexMusic output filename"};
+    if (outputPath.pathExtension.length && ![outputPath.pathExtension.lowercaseString isEqual:format])
+        return @{@"error": @"Output filename extension must match the audio format"};
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeout;
+    __block AVAsset *asset = nil;
+    __block AVAudioMix *mix = nil;
     __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
+    BOOL prepared = SpliceKit_interchangeOnMain(^{
         @try {
             // Resolve song
             id song = nil;
@@ -23406,83 +23451,59 @@ static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
                 return;
             }
 
-            // Remove existing file if any
-            [[NSFileManager defaultManager] removeItemAtPath:outputPath error:nil];
-
-            // Create AVAssetExportSession
-            Class exportClass = objc_getClass("AVAssetExportSession");
-            SEL exportInitSel = NSSelectorFromString(@"exportSessionWithAsset:presetName:");
-            NSString *preset = @"AVAssetExportPresetAppleM4A";
-            if ([format isEqualToString:@"wav"]) {
-                preset = @"AVAssetExportPresetPassthrough";
-            }
-
-            id exportSession = ((id (*)(id, SEL, id, id))objc_msgSend)(
-                (id)exportClass, exportInitSel, composition, preset);
-            if (!exportSession) {
-                result = @{@"error": @"Could not create AVAssetExportSession"};
-                return;
-            }
-
-            // Configure export session
-            NSURL *outputURL = [NSURL fileURLWithPath:outputPath];
-            ((void (*)(id, SEL, id))objc_msgSend)(exportSession,
-                @selector(setOutputURL:), outputURL);
-
-            NSString *fileType = [format isEqualToString:@"wav"]
-                ? @"com.microsoft.waveform-audio"
-                : @"com.apple.m4a-audio";
-            ((void (*)(id, SEL, id))objc_msgSend)(exportSession,
-                NSSelectorFromString(@"setOutputFileType:"), fileType);
-
-            if (audioMix) {
-                ((void (*)(id, SEL, id))objc_msgSend)(exportSession,
-                    NSSelectorFromString(@"setAudioMix:"), audioMix);
-            }
-
-            // Export synchronously
-            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-            __block BOOL exportOK = NO;
-            __block NSString *exportError = nil;
-
-            ((void (*)(id, SEL, void(^)(void)))objc_msgSend)(exportSession,
-                NSSelectorFromString(@"exportAsynchronouslyWithCompletionHandler:"),
-                ^{
-                    NSInteger status = ((NSInteger (*)(id, SEL))objc_msgSend)(
-                        exportSession, NSSelectorFromString(@"status"));
-                    // AVAssetExportSessionStatusCompleted = 3
-                    exportOK = (status == 3);
-                    if (!exportOK) {
-                        id err = ((id (*)(id, SEL))objc_msgSend)(
-                            exportSession, @selector(error));
-                        exportError = err ? [err description] : @"Export failed with unknown error";
-                    }
-                    dispatch_semaphore_signal(sem);
-                });
-
-            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
-
-            if (exportOK) {
-                // Get actual file size
-                NSDictionary *attrs = [[NSFileManager defaultManager]
-                    attributesOfItemAtPath:outputPath error:nil];
-                NSNumber *fileSize = attrs[NSFileSize] ?: @0;
-
-                result = @{
-                    @"status": @"ok",
-                    @"path": outputPath,
-                    @"format": format,
-                    @"durationSeconds": durationSecondsNum,
-                    @"fileSizeBytes": fileSize
-                };
-            } else {
-                result = @{@"error": exportError ?: @"Export timed out"};
-            }
+            asset = composition;
+            mix = audioMix;
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
     });
-    return result ?: @{@"error": @"Failed to render song"};
+    if (!prepared) return @{@"error": @"FlexMusic preparation timed out"};
+    if (result) return result;
+
+    // AVFoundation does its own asynchronous work. Wait on the request thread
+    // after the main-thread handoff. Only a completed, on-time request proceeds
+    // to validation and publication. A late callback only signals its semaphore.
+    __block double fitted = 0;
+    NSDictionary *published = SpliceKit_exportFile(outputPath, format, params[@"replaceExisting"] ?: @NO,
+        deadline, ^NSString *(NSString *stage) {
+            if (SpliceKit_musicUsesDestination(asset, outputPath))
+                return @"Cannot render over source media. Choose a different filename.";
+            fitted = CMTimeGetSeconds(asset.duration);
+            if (!isfinite(fitted) || fitted <= 0) return @"Invalid FlexMusic composition duration";
+
+            BOOL wav = [format isEqual:@"wav"];
+            NSString *preset = wav ? AVAssetExportPresetPassthrough : AVAssetExportPresetAppleM4A;
+            AVFileType type = wav ? AVFileTypeWAVE : AVFileTypeAppleM4A;
+            AVAssetExportSession *session = [exportClass exportSessionWithAsset:asset presetName:preset];
+            if (!session) return @"Could not create AVAssetExportSession";
+            if (![session.supportedFileTypes containsObject:type])
+                return @"The composition cannot be exported in the requested audio format";
+            session.outputURL = [NSURL fileURLWithPath:stage];
+            session.outputFileType = type;
+            if (mix) session.audioMix = mix;
+
+            NSTimeInterval remaining = deadline - NSProcessInfo.processInfo.systemUptime;
+            if (remaining <= 0) return @"FlexMusic export timed out";
+            dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+            dispatch_time_t limit = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(remaining * NSEC_PER_SEC));
+            [session exportAsynchronouslyWithCompletionHandler:^{ dispatch_semaphore_signal(finished); }];
+            if (dispatch_semaphore_wait(finished, limit)) {
+                [session cancelExport];
+                return @"FlexMusic export timed out and was cancelled";
+            }
+            if (session.status != AVAssetExportSessionStatusCompleted || session.error)
+                return session.error.localizedDescription ?: @"FlexMusic export failed or was cancelled";
+            return nil;
+        }, ^NSString *(NSString *stage) {
+            return SpliceKit_checkRenderedMusic(stage, fitted);
+        });
+    if (published[@"error"]) return published;
+    return @{@"status": @"ok", @"path": outputPath, @"format": format,
+             @"durationSeconds": durationSecondsNum, @"fileSizeBytes": published[@"bytes"]};
+}
+
+static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
+    return SpliceKit_renderMusic(params, AVAssetExportSession.class, 20);
 }
 
 // ---------- 5. flexmusic.addToTimeline ----------
