@@ -2,9 +2,9 @@
 """
 splicekit-watchdog.py — FCP+SpliceKit crash watchdog.
 
-Runs outside FCP. Heartbeats `bridge.alive`, subscribes to `command.*` events,
-and watches ~/Library/Logs/DiagnosticReports for fresh Final Cut Pro .ips files.
-When FCP dies or the bridge goes silent, it correlates the crash with the last
+Runs outside FCP. Polls bridge.alive and async.status and watches
+~/Library/Logs/DiagnosticReports for fresh Final Cut Pro .ips files.
+When FCP dies, it correlates the crash with the last
 in-flight RPC and writes a structured crash report.
 
     ./splicekit-watchdog.py                     # run forever, crash reports to ~/Library/Logs/SpliceKit/watchdog/
@@ -15,9 +15,8 @@ in-flight RPC and writes a structured crash report.
 Design:
 - Connects to 127.0.0.1:9876 persistently
 - Every N seconds, calls `bridge.alive` with short timeout
-- Also subscribes to events (command.completed, crash.*) and tracks in-flight RPCs
-- On heartbeat miss: assume FCP is either in a long main-thread block or crashed;
-  look for a .ips dated in the last 60s. If found, write a correlated crash report.
+- Track in-flight RPCs on each successful heartbeat.
+- After three missed heartbeats, require a fresh crash report for the monitored PID.
 - Relaunch logic is optional and conservative — user must opt in.
 """
 
@@ -25,8 +24,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import plistlib
+import math
 import socket
 import subprocess
 import sys
@@ -54,9 +52,7 @@ class BridgeClient:
 
     def connect(self) -> bool:
         try:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(self.timeout)
-            self.sock.connect((HOST, PORT))
+            self.sock = socket.create_connection((HOST, PORT), self.timeout)
             self._buf = b""
             return True
         except OSError:
@@ -78,18 +74,24 @@ class BridgeClient:
         try:
             assert self.sock
             self.sock.sendall(req.encode())
-            while b"\n" not in self._buf:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    self.close()
-                    return {"error": "connection closed"}
-                self._buf += chunk
-            line, self._buf = self._buf.split(b"\n", 1)
-            resp = json.loads(line)
-            if "error" in resp:
-                return {"error": resp["error"]}
-            return resp.get("result", {})
-        except (OSError, socket.timeout) as exc:
+            while True:
+                while b"\n" not in self._buf:
+                    chunk = self.sock.recv(65536)
+                    if not chunk:
+                        raise ConnectionError("connection closed")
+                    self._buf += chunk
+                line, self._buf = self._buf.split(b"\n", 1)
+                resp = json.loads(line)
+                if not isinstance(resp, dict):
+                    raise ValueError("invalid bridge response")
+                if resp.get("id") != self._id:
+                    continue
+                if "error" in resp:
+                    return {"error": resp["error"]}
+                if not isinstance(resp.get("result"), dict):
+                    raise ValueError("missing bridge result")
+                return resp["result"]
+        except (OSError, ValueError) as exc:
             self.close()
             return {"error": f"bridge io: {exc}"}
 
@@ -132,6 +134,8 @@ def parse_ips_summary(path: Path) -> dict[str, Any]:
         body = json.loads(lines[1])
     except json.JSONDecodeError as exc:
         return {"error": f"parse: {exc}"}
+    if not isinstance(header, dict) or not isinstance(body, dict):
+        return {"error": "malformed ips"}
     exc_info = body.get("exception", {})
     faulting_thread_idx = body.get("faultingThread")
     threads = body.get("threads", [])
@@ -147,6 +151,7 @@ def parse_ips_summary(path: Path) -> dict[str, Any]:
             top_frames.append(f"{image_name}`{symbol}+{offset}")
     return {
         "path": str(path),
+        "pid": body.get("pid"),
         "timestamp": header.get("timestamp") or header.get("captureTime"),
         "app_version": header.get("app_version"),
         "os_version": header.get("os_version"),
@@ -178,9 +183,8 @@ def relaunch_fcp() -> bool:
     for app in candidates:
         if app.exists():
             try:
-                subprocess.Popen(["open", str(app)])
-                return True
-            except OSError:
+                return subprocess.run(["open", str(app)], timeout=10).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
                 return False
     return False
 
@@ -213,34 +217,36 @@ def run(args: argparse.Namespace) -> int:
     ensure_report_dir()
     client = BridgeClient(timeout=3.0)
     in_flight: dict[str, Any] | None = None
-    last_alive = time.time()
+    last_alive = None
+    pid = None
     print(f"[watchdog] heartbeat={args.heartbeat}s reports={REPORT_DIR}")
 
     while True:
         try:
             status = client.call("bridge.alive")
-            async_state = client.call("async.status")
-            if "error" in status:
-                print(f"[watchdog] bridge.alive error: {status['error']}")
+            if status.get("alive") is not True or type(status.get("pid")) is not int:
+                print(f"[watchdog] bridge.alive error: {status.get('error', 'invalid heartbeat')}")
                 # Give FCP a grace window — maybe it's restarting or briefly stalled.
-                if time.time() - last_alive > args.heartbeat * 3:
+                if last_alive is not None and time.time() - last_alive >= args.heartbeat * 3:
                     ips = find_recent_fcp_crash()
-                    report: dict[str, Any] = {
-                        "watchdog_detected_at": datetime.now().isoformat(),
-                        "in_flight_at_miss": in_flight,
-                        "last_alive_ago_sec": round(time.time() - last_alive, 1),
-                        "crash": parse_ips_summary(ips) if ips else None,
-                    }
-                    dest = write_crash_report(report)
-                    print(f"[watchdog] wrote crash report: {dest}")
-                    if args.relaunch_fcp:
-                        print("[watchdog] relaunching FCP...")
-                        relaunch_fcp()
-                    # Reset tracking
-                    in_flight = None
-                    last_alive = time.time()
+                    crash = parse_ips_summary(ips) if ips and ips.stat().st_mtime >= last_alive else None
+                    if crash and crash.get("pid") == pid:
+                        dest = write_crash_report({
+                            "watchdog_detected_at": datetime.now().isoformat(),
+                            "in_flight_at_miss": in_flight,
+                            "last_alive_ago_sec": round(time.time() - last_alive, 1),
+                            "crash": crash,
+                        })
+                        # Require a new successful heartbeat before reporting again.
+                        last_alive = None
+                        in_flight = None
+                        print(f"[watchdog] wrote crash report: {dest}")
+                        if args.relaunch_fcp and not relaunch_fcp():
+                            print("[watchdog] failed to relaunch FCP")
             else:
                 last_alive = time.time()
+                pid = status["pid"]
+                async_state = client.call("async.status")
                 ops = async_state.get("in_flight") or []
                 in_flight = ops[0] if ops else None
         except Exception as exc:
@@ -257,6 +263,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--history", action="store_true",
                         help="print past crash reports and exit")
     args = parser.parse_args(argv)
+    if not math.isfinite(args.heartbeat) or args.heartbeat <= 0:
+        parser.error("--heartbeat must be a finite, positive number")
     try:
         return run(args)
     except KeyboardInterrupt:
