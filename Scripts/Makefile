@@ -104,8 +104,13 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
-.PHONY: test-native test-plugins test-runtime test-bridge
-test-native: test-plugins test-runtime test-bridge
+.PHONY: test-native test-plugins test-runtime test-bridge test-lua
+test-native: test-plugins test-runtime test-bridge test-lua
+
+test-lua: $(LUA_LIB)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit -framework CoreServices \
+		-undefined dynamic_lookup -I $(LUA_DIR) Tests/lua_lifecycle.m $(LUA_LIB) -o "$(BUILD_DIR)/test-lua"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-lua"
 
 # Include the handlers without the dylib's launch constructor or UI modules.
 test-bridge: | $(BUILD_DIR)
