@@ -1,0 +1,178 @@
+"""Exercise the real installer control flow without running a system installer."""
+import os
+from pathlib import Path
+import pty
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MIXER = Path("Plugins/RolesBasedMixer/tools/install.sh")
+TOOLKIT = Path("Plugins/EditorToolkit/install.sh")
+CHECK = Path("Scripts/developer-tools.sh")
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS shell installers")
+class InstallerToolsTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="SpliceKit tools ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.events = self.root / "calls"
+        self.env = dict(PATH="/usr/bin:/bin:/usr/sbin:/sbin", HOME=str(self.root),
+                        TMPDIR=str(self.root), EVENTS=str(self.events))
+        # Only the disposable copies can call the fixtures. Never issue an
+        # installer request on the host, even if it happens to have no CLT.
+        for path in (CHECK, MIXER, TOOLKIT):
+            script = (ROOT / path).read_text()
+            for name in ("xcode-select", "xcrun"):
+                script = script.replace("/usr/bin/" + name, '"$HOME/' + name + '"')
+            self.assertNotIn("/usr/bin/xcode-select", script)
+            self.write(path, script)
+        self.write("xcode-select", """#!/bin/bash
+echo "select $*" >> "$EVENTS"
+case "$1" in
+    --print-path) [ -n "$DEV" ] || exit 1; echo "$DEV" ;;
+    --install) exit "$INSTALL_RESULT" ;;
+    *) exit 64 ;;
+esac
+""")
+        self.write("xcrun", """#!/bin/bash
+echo "xcrun $*" >> "$EVENTS"
+case " $* " in
+    *" clang "*)
+        if [ -n "$CLANG_ERROR" ]; then echo "$CLANG_ERROR" >&2; exit 1; fi
+        while [ "$1" != -o ]; do shift || exit 2; done
+        touch "$2" ;;
+    *" nm "*) [ -z "$NM_ERROR" ] || exit 1 ;;
+    *) exit 64 ;;
+esac
+""")
+        plugin = Path("Plugins/EditorToolkit/plugins/flip")
+        shutil.copytree(ROOT / plugin, self.root / plugin)
+
+    def write(self, path, contents):
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(contents)
+        target.chmod(0o755)
+
+    def developer(self, xcode=False):
+        dev = self.root / ("My Xcode.app/Contents/Developer" if xcode else "CommandLineTools")
+        self.env["DEV"] = str(dev)
+        tools = dev / "Toolchains/XcodeDefault.xctoolchain" if xcode else dev
+        self.write(tools / "usr/bin/clang", "#!/bin/bash\nexit 64\n")
+
+    def run_script(self, path, *args, answer=None):
+        command = ["/bin/bash", self.root / path, *args]
+        if answer is None:
+            result = subprocess.run(command, env=self.env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, timeout=10)
+            return result.returncode, result.stdout + result.stderr
+        master, slave = pty.openpty()
+        try:
+            with subprocess.Popen(command, env=self.env, stdin=slave, stderr=slave,
+                                  stdout=subprocess.PIPE) as process:
+                os.write(master, (answer + "\n").encode())
+                try:
+                    stdout, _ = process.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    raise
+                return process.returncode, (stdout + os.read(master, 8192)).decode()
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def calls(self):
+        return self.events.read_text() if self.events.exists() else ""
+
+    def test_clt_mixer_checks_compiler_and_nm_without_installing(self):
+        self.developer()
+        status, output = self.run_script(MIXER, "--check-tools")
+        self.assertEqual(status, 0, output)
+        self.assertIn("Developer tools ready", output)
+        self.assertIn("clang -arch arm64", self.calls())
+        self.assertIn("nm -gU", self.calls())
+        self.assertNotIn("--install", self.calls())
+        self.assertFalse((self.root / "Plugins/RolesBasedMixer/build").exists())
+
+    def test_xcode_toolkit_and_patcher_do_not_require_nm(self):
+        self.developer(xcode=True)
+        self.env["NM_ERROR"] = "yes"
+        for command in [(TOOLKIT, "--check-tools"), (CHECK, "patcher")]:
+            status, output = self.run_script(*command)
+            self.assertEqual(status, 0, output)
+        self.assertIn("My Xcode.app", output)
+        self.assertNotIn("nm -gU", self.calls())
+        self.assertNotIn("--install", self.calls())
+
+    def test_broken_selection_never_invokes_a_stub(self):
+        self.env["DEV"] = str(self.root)
+        status, output = self.run_script(MIXER, "build")
+        self.assertNotEqual(status, 0)
+        self.assertIn("Locations", output)
+        self.assertEqual(self.calls(), "select --print-path\n")
+
+    def test_broken_compiler_or_sdk_with_license_message(self):
+        self.developer(xcode=True)
+        self.env["CLANG_ERROR"] = "Review the Xcode license"
+        status, output = self.run_script(TOOLKIT, "flip")
+        self.assertNotEqual(status, 0)
+        self.assertIn("license", output)
+        self.assertIn("Software Update", output)
+        self.assertNotIn("--install", self.calls())
+        self.assertFalse((self.root / "Plugins/EditorToolkit/build").exists())
+
+    def test_missing_nm_stops_before_mixer_build(self):
+        self.developer()
+        self.env["NM_ERROR"] = "yes"
+        self.assertNotEqual(self.run_script(MIXER, "build")[0], 0)
+        self.assertFalse((self.root / "Plugins/RolesBasedMixer/build").exists())
+
+    def test_noninteractive_users_get_manual_help_without_prompt(self):
+        for command in [(MIXER, "build"), (TOOLKIT, "flip"), (CHECK, "patcher")]:
+            status, output = self.run_script(*command)
+            self.assertNotEqual(status, 0)
+            self.assertIn("xcode-select", output)
+            self.assertNotIn("[y/N]", output)
+        self.assertNotIn("--install", self.calls())
+        self.assertNotIn("xcrun", self.calls())
+
+    def test_decline_leaves_mixer_untouched(self):
+        status, output = self.run_script(MIXER, "build", answer="")
+        self.assertNotEqual(status, 0)
+        self.assertIn("[y/N]", output)
+        self.assertNotIn("--install", self.calls())
+
+    def test_request_pending_cancel_then_retry_with_installed_tools(self):
+        self.env["INSTALL_RESULT"] = "0"
+        status, output = self.run_script(MIXER, "build", answer="y")
+        self.assertNotEqual(status, 0)
+        self.assertIn("Installation requested", output)
+        self.assertIn("Done", output)
+        self.assertNotEqual(self.run_script(MIXER, "build", answer="n")[0], 0)
+        self.assertFalse((self.root / "Plugins/RolesBasedMixer/build").exists())
+        self.developer()
+        self.assertEqual(self.run_script(MIXER, "--check-tools")[0], 0)
+        self.assertEqual(self.calls().count("--install"), 1)
+
+    def test_unavailable_installer_never_reports_success(self):
+        self.env["INSTALL_RESULT"] = "1"
+        status, output = self.run_script(TOOLKIT, "flip", answer="yes")
+        self.assertNotEqual(status, 0)
+        self.assertIn("couldn’t start", output)
+        self.assertNotIn("Installation requested", output)
+        self.assertIn("developer.apple.com", output)
+        self.assertEqual(self.calls().count("--install"), 1)
+
+    def test_list_help_and_uninstall_do_not_probe_developer_tools(self):
+        for args in [("--list",), ("--help",), ("--uninstall", "flip")]:
+            status, output = self.run_script(TOOLKIT, *args)
+            self.assertEqual(status, 0, output)
+            if len(args) == 1:
+                self.assertIn("Horizontal and vertical", output)
+        self.assertEqual(self.calls(), "")

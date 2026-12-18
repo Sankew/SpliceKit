@@ -2,17 +2,22 @@
 # Build the RoleBus release dylib and install it as a SpliceKit plugin.
 #   tools/install.sh          build + install (refuses to REPLACE an installed dylib while Final Cut Pro is running; a first install is fine)
 #   tools/install.sh build    build only (safe any time) -> build/release/RoleBus.dylib
+#   tools/install.sh --check-tools    check the compiler, SDK and nm without installing
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+check="$ROOT/../../Scripts/developer-tools.sh"
+[ -f "$check" ] || { echo "Open the full SpliceKit source folder so Scripts/developer-tools.sh is available." >&2; exit 1; }
+if [ "${1:-}" = --check-tools ]; then exec /bin/bash "$check" mixer; fi
+/bin/bash "$check" mixer install
 DEST="$HOME/Library/Application Support/SpliceKit/plugins/com.innerparakeet.rolebus"
 R=rel
 mkdir -p build/release
-clang -arch arm64 -mmacosx-version-min=14.0 -dynamiclib -fobjc-arc -framework Foundation -framework CoreMedia -framework AudioToolbox -framework AppKit -framework QuartzCore \
+/usr/bin/xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -dynamiclib -fobjc-arc -framework Foundation -framework CoreMedia -framework AudioToolbox -framework AppKit -framework QuartzCore \
   -DRBBus=RBBus_$R -DRBBusModel=RBBusModel_$R -DRBLane=RBLane_$R -DRBLaneView=RBLaneView_$R -DRBLaneTip=RBLaneTip_$R -DRBMixerView=RBMixerView_$R -DRBMixerListView=RBMixerListView_$R \
   -DRBMixerStrip=RBMixerStrip_$R -DRBMixerFxVC=RBMixerFxVC_$R -DRBMixerCtl=RBMixerCtl_$R -DRBMixerDoc=RBMixerDoc_$R -DRBFxWatch=RBFxWatch_$R -DRBRoleAcc=RBRoleAcc_$R -DRBRoleCtl=RBRoleCtl_$R -DRBRoleTip=RBRoleTip_$R -DRBPassView=RBPassView_$R \
   -Wl,-undefined,dynamic_lookup -install_name @rpath/RoleBus.dylib -o build/release/RoleBus.dylib RoleBus.m
 codesign -s - -f build/release/RoleBus.dylib
-nm -gU build/release/RoleBus.dylib | grep -q SpliceKitPlugin_init || { echo "ERROR: SpliceKitPlugin_init not exported"; exit 1; }
+/usr/bin/xcrun --sdk macosx nm -gU build/release/RoleBus.dylib | grep -q SpliceKitPlugin_init || { echo "ERROR: SpliceKitPlugin_init not exported"; exit 1; }
 echo "built build/release/RoleBus.dylib"
 [ "$1" = "build" ] && exit 0
 if pgrep -x "Final Cut Pro" >/dev/null && [ -e "$DEST/RoleBus.dylib" ]; then
