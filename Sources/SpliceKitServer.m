@@ -4968,7 +4968,7 @@ static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *t
         @try {
             failure = edit ? [edit bladeAt:[edit align:time.doubleValue direction:0]] : @"Cannot verify timeline layout";
         } @catch (NSException *e) { failure = e.reason ?: @"Split not confirmed"; }
-        NSMutableDictionary *entry = [@{@"index":index, @"time":time, @"success":@(!failure)} mutableCopy];
+        NSMutableDictionary *entry = [@{@"index":index, @"time":time, @"success":failure ? @NO : @YES} mutableCopy];
         [results addObject:entry];
         if (failure) { entry[@"error"] = failure; break; }
         ++applied;
@@ -6383,7 +6383,7 @@ static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *
     }
     NSMutableDictionary *result = [SKBatchSummary(entries, clips.count, @"queued") mutableCopy];
     [result addEntriesFromDictionary:@{@"folder":folder.path, @"exported":@(submitted), @"total":@(clips.count),
-        @"clips":entries, @"queueConfirmed":@(confirmed && submitted == clips.count)}];
+        @"clips":entries, @"queueConfirmed":(confirmed && submitted == clips.count) ? @YES : @NO}];
     return result;
 }
 
@@ -15586,7 +15586,7 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double g
     BOOL restored = SpliceKit_restoreGain(channel, before);
     return @{@"error": restored ? @"Constant gain rejected. Original curve retained."
                                 : @"Constant gain failed and recovery is unconfirmed. Inspect the curve.",
-             @"partial": @(!restored)};
+             @"partial": restored ? @NO : @YES};
 }
 
 // A timed RPC must never substitute the first child, the previous clip, a
@@ -17585,7 +17585,7 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                 BOOL roleSoloed = SpliceKit_mixerSetIntersectsObjects(soloedObjects, roleObjects);
                 fader[@"soloed"] = @(roleSoloed);
                 fader[@"soloActive"] = @(soloActive);
-                fader[@"soloMuted"] = @(soloActive && !roleSoloed);
+                fader[@"soloMuted"] = (soloActive && !roleSoloed) ? @YES : @NO;
                 fader[@"soloObjectCount"] = @(roleObjects.count);
 
                 NSArray<NSDictionary *> *busTargets = SpliceKit_mixerBusTargetsForRoleObjects(roleObjects, NO);
@@ -17650,8 +17650,8 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                 NSArray<NSString *> *roleUIDs = SpliceKit_mixerRoleUIDsForRole(allClips, role);
                 NSUInteger mutedUIDCount = SpliceKit_mixerCountDisabledRoleUIDs(roleUIDs, disabledAudioRoleUIDs);
                 fader[@"roleUIDs"] = roleUIDs;
-                fader[@"muted"] = @(roleUIDs.count > 0 && mutedUIDCount == roleUIDs.count);
-                fader[@"muteMixed"] = @(mutedUIDCount > 0 && mutedUIDCount < roleUIDs.count);
+                fader[@"muted"] = (roleUIDs.count > 0 && mutedUIDCount == roleUIDs.count) ? @YES : @NO;
+                fader[@"muteMixed"] = (mutedUIDCount > 0 && mutedUIDCount < roleUIDs.count) ? @YES : @NO;
                 fader[@"mutedRoleUIDCount"] = @(mutedUIDCount);
                 fader[@"roleUIDCount"] = @(roleUIDs.count);
 
@@ -17700,7 +17700,7 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                     }
                 }
 
-                fader[@"volumeAvailable"] = @(fader[@"volumeChannelHandle"] != nil);
+                fader[@"volumeAvailable"] = fader[@"volumeChannelHandle"] ? @YES : @NO;
                 [indexed addObject:fader];
                 faderIdx++;
             }
@@ -20114,7 +20114,7 @@ static NSString *SpliceKit_writeProjectXML(NSString *outputPath) {
 NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
     NSString *path = params[@"path"] ?: [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
-    return SpliceKit_exportXMLFile(path, params[@"replaceExisting"] ?: @(params[@"path"] != nil),
+    return SpliceKit_exportXMLFile(path, params[@"replaceExisting"] ?: (params[@"path"] ? @YES : @NO),
         ^NSString *(NSString *stage) { return SpliceKit_writeProjectXML(stage); });
 }
 

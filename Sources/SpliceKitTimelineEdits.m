@@ -578,7 +578,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         double end = [self align:[range[@"end"] doubleValue] direction:-1];
         @try { failure = [self editFrom:start to:end moveTo:nil]; }
         @catch (NSException *e) { failure = e.reason ?: @"Removal unconfirmed. Inspect the timeline"; }
-        NSMutableDictionary *entry = [@{@"index":@(entries.count), @"success":@(!failure)} mutableCopy];
+        NSMutableDictionary *entry = [@{@"index":@(entries.count), @"success":failure ? @NO : @YES} mutableCopy];
         [entries addObject:entry];
         if (failure) { entry[@"error"] = failure; break; }
         [removed addObject:@{@"start":@(start), @"end":@(end)}];

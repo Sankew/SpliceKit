@@ -44,6 +44,8 @@ static void checkXMLExports(void) {
     xmlWriter = ^BOOL(NSURL *url) {
         return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
     };
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @1})[@"error"]);
+    CHECK([readExport(info) isEqual:@"previous"]);
     timeoutMain = YES;
     CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info})[@"error"]);
     timeoutMain = NO;

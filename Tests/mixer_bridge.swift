@@ -186,11 +186,13 @@ private struct MixerBridgeTests {
         missingChannel.removeValue(forKey: "volumeChannelHandle")
         var badRange = strip()
         badRange["minDB"] = 20
+        var numericFlag = strip()
+        numericFlag["volumeAvailable"] = 1
         var missingProject = state()
         missingProject.removeValue(forKey: "sequenceHandle")
         let malformed: [[String: Any]] = [[:], ["error": "No timeline"], ["faders": [strip()]], missingProject,
                                           state(strips: [strip(), strip("Effects")]), state(strips: [missingChannel]),
-                                          state(strips: [badRange])]
+                                          state(strips: [badRange]), state(strips: [numericFlag])]
         for bad in malformed {
             await poll(model, socket, state())
             await poll(model, socket, bad)
