@@ -25,6 +25,7 @@ class PatcherSetupTests(unittest.TestCase):
                         "-module-cache-path", directory / "modules",
                         "-import-objc-header", MODELS / "Patcher-Bridging-Header.h",
                         MODELS / "PatcherSetup.swift", MODELS / "ShellHelpers.swift",
+                        MODELS / "PatchInstallation.swift",
                         ROOT / "Tests/PatcherSetupProbe.swift", "-o", cls.probe], check=True)
         source = directory / "fixture.c"
         source.write_text("int main(void) { return 0; }\n")
@@ -56,6 +57,108 @@ class PatcherSetupTests(unittest.TestCase):
                 "CFBundleName": "Final Cut Pro", "CFBundleShortVersionString": "13.0"}
         (self.root / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
         return executable
+
+    def fixture(self):
+        self.bundle(self.stock)
+        self.original = self.root / "Original/FCP.app"
+        self.destination = self.root / "Applications/SpliceKit/FCP.app"
+        self.payload = self.root / "payload"
+        (self.original / "Contents").parent.mkdir(parents=True)
+        (self.root / "Contents").rename(self.original / "Contents")
+        (self.original / "Contents/Frameworks").mkdir()
+        (self.original / "Contents/Resources").mkdir()
+        (self.original / "Contents/Resources/fixture.txt").write_text("original")
+        (self.payload / "tools").mkdir(parents=True)
+        (self.payload / "Scripts/lua").mkdir(parents=True)
+        (self.payload / "Scripts/lua/example.lua").write_text("example")
+        (self.payload / "Lua-LICENSE.txt").write_text("license fixture")
+        shutil.copy2(ROOT / "Patcher/SpliceKit/Resources/entitlements.plist", self.payload)
+        shutil.copy2(self.library, self.payload / "SpliceKit")
+        shutil.copy2(self.linked, self.root / "linked")
+        for name in ("insert_dylib", "beat-detector", "silence-detector", "structure-analyzer",
+                     "SpliceKitMixer", "parakeet-transcriber", "whisper-transcriber"):
+            shutil.copy2(self.stock, self.payload / "tools" / name)
+
+    def test_install_then_update_without_helper_or_developer_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.assertEqual((self.original / "Contents/MacOS/Final Cut Pro").read_bytes(), self.stock.read_bytes())
+        scripts = self.root / "Library/Application Support/SpliceKit/lua"
+        self.assertEqual((scripts / "example.lua").read_text(), "example")
+        (scripts / "example.lua").write_text("custom")
+        tools = self.destination.parent / "tools"
+        (tools / "ffmpeg").write_text("custom")
+        other = self.destination.parent / "Other.app"
+        other.mkdir()
+        (self.payload / "tools/insert_dylib").unlink()
+        self.original.rename(self.root / "Moved.app")
+        self.invoke("update", "ok")
+        self.assertTrue(other.is_dir())
+        self.assertEqual((scripts / "example.lua").read_text(), "custom")
+        self.assertEqual((tools / "ffmpeg").read_text(), "custom")
+        framework = self.destination / "Contents/Frameworks/SpliceKit.framework"
+        self.assertEqual((framework / "Resources/Lua-LICENSE.txt").read_text(), "license fixture")
+        info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
+        self.assertEqual((info["CFBundleShortVersionString"], info["CFBundleVersion"]), ("1.2.3", "7"))
+        subprocess.run(["/usr/bin/codesign", "--verify", self.destination], check=True)
+
+    def test_failed_and_cancelled_rebuilds_preserve_copy_and_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        existing = self.destination / "Contents/Resources/fixture.txt"
+        (self.original / "Contents/Resources/fixture.txt").write_text("new")
+        tool = self.destination.parent / "tools/beat-detector"
+        tool.write_text("old tool")
+        for reason in ("invalid", "cancel", "unchanged", "running"):
+            with self.subTest(reason=reason):
+                self.invoke("rebuild", reason, success=False)
+                self.assertEqual(existing.read_text(), "original")
+                self.assertEqual(tool.read_text(), "old tool")
+                self.assertFalse(list(self.destination.parent.glob(".SpliceKit-*")))
+        self.invoke("rebuild", "ok")
+        self.assertEqual(existing.read_text(), "new")
+
+    def test_update_validates_an_actual_signature_and_entitlements(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        old = self.destination / "Contents/MacOS/Final Cut Pro"
+        contents = old.read_bytes()
+        self.assertIn("invalid signature", self.invoke("update", "invalid", success=False))
+        (self.payload / "entitlements.plist").write_bytes(plistlib.dumps({"test-only": True}))
+        self.assertIn("entitlement", self.invoke("update", "ok", success=False))
+        self.assertEqual(old.read_bytes(), contents)
+
+    def test_unavailable_setup_prerequisites_do_not_discard_an_installation(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.assertIn("Command Line Tools", self.invoke("rebuild", "missing", success=False))
+        self.assertTrue(self.destination.is_dir())
+        (self.payload / "tools/SpliceKitMixer").unlink()
+        self.assertIn("SpliceKitMixer", self.invoke("update", "ok", success=False))
+        self.assertTrue(self.destination.is_dir())
+
+    def test_refuse_unrelated_existing_destination(self):
+        self.fixture()
+        self.destination.mkdir(parents=True)
+        (self.destination / "personal").write_text("keep")
+        for operation in ("install", "rebuild", "update"):
+            self.invoke(operation, "ok", success=False)
+            self.assertEqual((self.destination / "personal").read_text(), "keep")
+
+    def test_too_new_source_stops_before_copy(self):
+        self.fixture()
+        plist = self.original / "Contents/Info.plist"
+        info = plistlib.loads(plist.read_bytes())
+        info["LSMinimumSystemVersion"] = "99.0"
+        plist.write_bytes(plistlib.dumps(info))
+        self.assertIn("99.0", self.invoke("install", "ok", success=False))
+        self.assertFalse(self.destination.exists())
+
+    def test_revert_published_item_if_next_rename_fails(self):
+        (self.root / "old").write_text("old")
+        self.assertIn("preserved", self.invoke("rollback", success=False))
+        self.assertEqual((self.root / "old").read_text(), "old")
 
     def test_both_editions_and_lookalike(self):
         self.bundle(self.stock)

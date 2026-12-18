@@ -10,6 +10,56 @@ struct PatcherSetupProbe {
             switch args[1] {
             case "inspect":
                 print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
+            case "rollback":
+                var transaction = try PatchTransaction(in: root)
+                defer { try? transaction.cleanUp() }
+                let staged = transaction.directory.appendingPathComponent("replacement")
+                try Data("new".utf8).write(to: staged)
+                transaction.add(staged, to: root.appendingPathComponent("old"), replacing: true)
+                transaction.add(transaction.directory.appendingPathComponent("missing"),
+                                to: root.appendingPathComponent("second"), replacing: false)
+                try transaction.publish()
+            case "install", "rebuild", "update":
+                let operation: PatchOperation = args[1] == "install" ? .install :
+                    (args[1] == "update" ? .update : .rebuild)
+                let scenario = args[3]
+                let payload = root.appendingPathComponent("payload")
+                let installation = PatchInstallation(
+                    operation: operation, source: root.appendingPathComponent("Original/FCP.app"),
+                    home: root, resources: payload, version: "1.2.3", build: "7",
+                    run: { program, arguments in
+                        if program == "/bin/bash" && scenario == "missing" { return ("no tools", 1) }
+                        let staged = root.appendingPathComponent("Applications/SpliceKit").path + "/.SpliceKit-"
+                        precondition(arguments.last!.hasPrefix(staged))
+                        if program == payload.appendingPathComponent("tools/insert_dylib").path {
+                            precondition(operation != .update)
+                            // Model the helper's output with an already-linked test fixture.
+                            if scenario != "unchanged" {
+                                do {
+                                    let binary = URL(fileURLWithPath: arguments.last!)
+                                    try FileManager.default.removeItem(at: binary)
+                                    try FileManager.default.copyItem(at: root.appendingPathComponent("linked"), to: binary)
+                                } catch { return (error.localizedDescription, 1) }
+                            }
+                            return ("", 0)
+                        }
+                        precondition(program == "/usr/bin/codesign" || program == "/usr/bin/xattr")
+                        if scenario == "invalid" && arguments.first == "--verify" {
+                            return ("invalid signature", 1)
+                        }
+                        if program == "/usr/bin/codesign" && arguments.first != "--verify" {
+                            precondition(arguments.contains("-"))
+                        }
+                        return runCommand(program, arguments)
+                    },
+                    signingIdentity: { nil }, locateTool: { _ in nil })
+                try await installation.install(step: { step in
+                    if scenario == "cancel", step == .verifyApp {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }, log: { print($0) }, checkRunning: {
+                    if scenario == "running" { throw PatchError.msg("copy is running") }
+                })
             case "request":
                 let result = DeveloperToolsIssue.requestInstaller { program, arguments in
                     precondition(program == "/usr/bin/xcode-select" && arguments == ["--install"])

@@ -54,38 +54,24 @@ struct PatchingPanel: View {
                 Spacer()
             }
 
-            // Action bar
             HStack {
                 if model.errorMessage != nil || model.toolsIssue != nil {
-                    Button("Back") {
-                        model.currentPanel = model.isUpdateMode ? .complete : .welcome
-                        model.errorMessage = nil
-                        model.isUpdateMode = false
-                    }
-                }
-                Spacer()
-                if model.errorMessage != nil || model.toolsIssue != nil {
+                    Button("Back", action: model.goBack)
+                    Spacer()
                     if case .missing = model.toolsIssue {
                         Button("Open Installer…", action: model.requestDeveloperTools)
                     }
-                    Button("Retry") {
-                        if model.isUpdateMode {
-                            model.updateSpliceKit()
-                        } else {
-                            model.patch()
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
+                    Button("Retry") { model.start(model.operation) }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Spacer()
+                    Button(model.isCancelling ? "Cancelling…" : "Cancel", action: model.cancel)
+                        .disabled(model.isCancelling || model.currentStep == .publish || model.currentStep == .done)
                 }
             }
-            .disabled(model.isRequestingTools || model.isPatching)
+            .disabled(model.isRequestingTools)
         }
         .padding(24)
-        .onChange(of: model.isPatchComplete) { _, complete in
-            if complete {
-                model.currentPanel = .complete
-            }
-        }
     }
 
     @ViewBuilder

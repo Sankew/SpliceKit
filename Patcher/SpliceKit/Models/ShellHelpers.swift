@@ -24,16 +24,6 @@ func runCommand(_ path: String, _ arguments: [String]) -> CommandResult {
     return (String(decoding: data, as: UTF8.self), process.terminationStatus)
 }
 
-func shellResult(_ command: String) -> CommandResult {
-    runCommand("/bin/zsh", ["-c", command])
-}
-
-/// Run a shell command synchronously, returning output.
-@discardableResult
-func shell(_ command: String) -> String {
-    shellResult(command).output
-}
-
 /// Single-quote a string for safe shell interpolation.
 func shellQuote(_ value: String) -> String {
     "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"

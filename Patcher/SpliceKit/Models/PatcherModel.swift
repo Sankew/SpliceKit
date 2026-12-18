@@ -16,18 +16,6 @@ enum InstallState: Equatable {
     case unknown
 }
 
-enum PatchStep: String, CaseIterable {
-    case checkPrereqs = "Checking prerequisites"
-    case copyApp = "Copying Final Cut Pro"
-    case buildDylib = "Building SpliceKit dylib"
-    case installFramework = "Installing framework"
-    case injectDylib = "Injecting into binary"
-    case signApp = "Re-signing application"
-    case configureDefaults = "Configuring defaults"
-    case setupMCP = "Setting up MCP server"
-    case done = "Done"
-}
-
 /// The three panels of the wizard-style patcher UI.
 enum WizardPanel: Int {
     case welcome
@@ -57,9 +45,13 @@ private func patcherLogWrite(_ text: String) {
     let timestamp = ISO8601DateFormatter().string(from: Date())
     let line = "[\(timestamp)] \(text)\n"
     if let handle = try? FileHandle(forWritingTo: patcherLogURL) {
-        handle.seekToEndOfFile()
-        handle.write(line.data(using: .utf8) ?? Data())
-        handle.closeFile()
+        defer { try? handle.close() }
+        do {
+            try handle.seekToEnd()
+            try handle.write(contentsOf: Data(line.utf8))
+        } catch {
+            // Keep the in-window log usable when the log volume is full.
+        }
     }
 }
 
@@ -72,14 +64,16 @@ class PatcherModel: ObservableObject {
     @Published var completedSteps: Set<PatchStep> = []
     @Published var log: String = ""
     @Published var isPatching = false
-    @Published var isPatchComplete = false
+    @Published private(set) var isCancelling = false
+    private var patchTask: Task<Void, Never>?
     @Published private(set) var toolsIssue: DeveloperToolsIssue?
     @Published private(set) var isRequestingTools = false
     @Published var errorMessage: String?
     @Published var fcpVersion: String = ""
     @Published var stockFcpVersion: String = ""
     @Published var bridgeConnected = false
-    @Published var isUpdateMode = false
+    @Published private(set) var operation: PatchOperation = .install
+    var isUpdateMode: Bool { operation == .update }
     @Published var currentPanel: WizardPanel = .welcome
     @Published var isSharingCrashLog = false
     @Published var crashShareMessage: String?
@@ -132,9 +126,12 @@ class PatcherModel: ObservableObject {
     }
 
     func switchEdition(to path: String) {
+        guard !isPatching, !isLaunchInProgress else { return }
         sourceApp = path
-        fcpVersion = ""
+        bridgeConnected = false
+        errorMessage = nil
         checkStatus()
+        currentPanel = status == .notInstalled ? .welcome : .complete
     }
 
     func setUpMCPProject() {
@@ -179,10 +176,7 @@ class PatcherModel: ObservableObject {
             return
         }
 
-        errorMessage = nil
-        sourceApp = url.path
-        fcpVersion = ""
-        checkStatus()
+        switchEdition(to: url.path)
     }
 
     private func discoverFinalCut() -> String? {
@@ -256,67 +250,6 @@ class PatcherModel: ObservableObject {
         }
     }
 
-    /// SpliceKit no longer ships BRAW support (BRAW Toolbox covers it). Older
-    /// SpliceKit versions installed their own BRAW decoder, format reader and RAW
-    /// processor into the modded app; remove them so they can't compete with
-    /// third-party BRAW Media Extensions.
-    private nonisolated func removeLegacyBRAWBundles(from moddedApp: String) async {
-        let legacyBundles = [
-            moddedApp + "/Contents/PlugIns/Codecs/SpliceKitBRAWDecoder.bundle",
-            moddedApp + "/Contents/PlugIns/FormatReaders/SpliceKitBRAWImport.bundle",
-            moddedApp + "/Contents/Extensions/SpliceKitBRAWRAWProcessor.appex",
-        ]
-        for path in legacyBundles where FileManager.default.fileExists(atPath: path) {
-            shell("rm -rf \(shellQuote(path))")
-            await logAsync("Removed legacy \((path as NSString).lastPathComponent)")
-        }
-    }
-
-    private nonisolated func installCompanionResources(from resources: String) async throws {
-        let files = FileManager.default
-        let toolsDir = NSHomeDirectory() + "/Applications/SpliceKit/tools"
-        try files.createDirectory(atPath: toolsDir, withIntermediateDirectories: true)
-        let bundledTools = resources + "/tools"
-        for name in try files.contentsOfDirectory(atPath: bundledTools) where name.hasSuffix(".bundle") {
-            let copy = shellResult("/usr/bin/rsync -a \(shellQuote(bundledTools + "/" + name)) \(shellQuote(toolsDir + "/"))")
-            guard copy.status == 0 else { throw PatchError.msg(copy.output) }
-        }
-        for name in ["silence-detector", "structure-analyzer", "beat-detector", "SpliceKitMixer",
-                     "parakeet-transcriber", "whisper-transcriber"] {
-            let source = resources + "/tools/" + name
-            var isDirectory: ObjCBool = false
-            guard files.fileExists(atPath: source, isDirectory: &isDirectory) else {
-                await logAsync("Missing bundled tool: \(name)")
-                continue
-            }
-            if isDirectory.boolValue {
-                // A developer build can carry the Swift package for a first-use or manual build.
-                let cache = NSHomeDirectory() + "/Library/Caches/SpliceKit/tools/" + name
-                try files.createDirectory(atPath: cache, withIntermediateDirectories: true)
-                let result = shellResult("/usr/bin/rsync -rt \(shellQuote(source + "/")) \(shellQuote(cache + "/"))")
-                guard result.status == 0 else { throw PatchError.msg(result.output) }
-                await logAsync("Installed \(name) sources in \(cache)")
-            } else {
-                let result = shellResult("/bin/cp -f \(shellQuote(source)) \(shellQuote(toolsDir + "/" + name))")
-                guard result.status == 0 else { throw PatchError.msg(result.output) }
-            }
-        }
-
-        let luaDir = NSHomeDirectory() + "/Library/Application Support/SpliceKit/lua"
-        try files.createDirectory(atPath: luaDir + "/auto", withIntermediateDirectories: true)
-        let scripts = shellResult("/usr/bin/rsync -r --ignore-existing \(shellQuote(resources + "/Scripts/lua/")) \(shellQuote(luaDir + "/"))")
-        guard scripts.status == 0 else { throw PatchError.msg(scripts.output) }
-
-        for toolName in ["yt-dlp", "ffmpeg"] {
-            if let resolved = resolveExecutable(named: toolName) {
-                shell("ln -sf \(shellQuote(resolved)) \(shellQuote(toolsDir + "/\(toolName)"))")
-                await logAsync("Linked \(toolName) -> \(resolved)")
-            } else {
-                await logAsync("WARNING: \(toolName) not found. URL import for hosted video may need it linked manually later.")
-            }
-        }
-    }
-
     func requestDeveloperTools() {
         guard case .missing = toolsIssue, !isRequestingTools, !isPatching else { return }
         isRequestingTools = true
@@ -334,7 +267,7 @@ class PatcherModel: ObservableObject {
         let installedFramework = app.appendingPathComponent(FinalCutBundle.framework).path
         stockFcpVersion = readBundleVersion(sourceApp)
         fcpVersion = stockFcpVersion
-        guard FinalCutBundle.isFinalCut(app), FinalCutBundle.linkage(of: app) == .installed else {
+        guard PatchInstallation.isManagedCopy(app) else {
             status = .notInstalled
             bridgeConnected = false
             if currentPanel == .complete { currentPanel = .welcome }
@@ -360,7 +293,8 @@ class PatcherModel: ObservableObject {
         let patcherVersion = currentSpliceKitVersion()
         if !patcherVersion.isEmpty {
             if installedFrameworkVersion.isEmpty || installedFrameworkVersion != patcherVersion ||
-                !FileManager.default.fileExists(atPath: installedFramework + "/Versions/A/SpliceKit") {
+                readBundleValue("CFBundleVersion", bundlePath: installedFramework) != currentBuild ||
+                macho_best_slice(installedFramework + "/Versions/A/SpliceKit", nil) != 0 {
                 status = .updateAvailable
                 return
             }
@@ -374,15 +308,21 @@ class PatcherModel: ObservableObject {
     /// changes, so the StatusPanel's indicator light reflects FCP's live state
     /// without the user having to hit Refresh.
     func pollBridgeStatus() async {
-        let connected: Bool = await Task.detached {
-            let r = shell("lsof -i :9876 2>/dev/null | grep LISTEN")
-            return !r.isEmpty
+        syncModdedFCPRunningState()
+        let path = normalizedAppPath(moddedApp)
+        guard let pid = NSWorkspace.shared.runningApplications.first(where: {
+            guard let url = $0.bundleURL else { return false }
+            return normalizedAppPath(url.path) == path
+        })?.processIdentifier else {
+            if bridgeConnected { bridgeConnected = false }
+            return
+        }
+        let connected = await Task.detached {
+            runCommand("/usr/sbin/lsof", ["-nP", "-a", "-p", String(pid), "-iTCP:9876", "-sTCP:LISTEN"]).status == 0
         }.value
-
-        if connected != bridgeConnected {
+        if !Task.isCancelled, normalizedAppPath(moddedApp) == path, connected != bridgeConnected {
             bridgeConnected = connected
         }
-        syncModdedFCPRunningState()
     }
 
     /// Bundle the newest Final Cut Pro crash report together with SpliceKit's
@@ -525,39 +465,75 @@ class PatcherModel: ObservableObject {
         return id
     }
 
-    func patch() {
-        guard !isPatching else { return }
+    private var currentBuild: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? currentSpliceKitVersion()
+    }
+
+    private func requireClosedCopies() throws {
+        let directory = normalizedAppPath(destDir) + "/"
+        let running = NSWorkspace.shared.runningApplications.contains { app in
+            guard let path = app.bundleURL?.path else { return false }
+            return normalizedAppPath(path).hasPrefix(directory)
+        }
+        if isLaunchInProgress || running {
+            throw PatchError.msg("Quit the SpliceKit copy of Final Cut Pro, then try again.")
+        }
+    }
+
+    func start(_ operation: PatchOperation) {
+        guard !isPatching, !isRequestingTools else { return }
+        self.operation = operation
         isPatching = true
-        isUpdateMode = false
         toolsIssue = nil
-        isPatchComplete = false
         errorMessage = nil
         log = ""
+        currentStep = nil
         completedSteps = []
         currentPanel = .patching
-
-        Task.detached { [self] in
-            do {
-                try await self.runPatch()
-                await MainActor.run {
-                    self.isPatchComplete = true
-                    self.status = .current
-                }
-            } catch let issue as DeveloperToolsIssue {
-                await MainActor.run {
-                    self.toolsIssue = issue
-                    self.appendLog(issue.localizedDescription)
-                }
-            } catch {
-                await MainActor.run {
-                    self.errorMessage = error.localizedDescription
-                    self.appendLog("ERROR: \(error.localizedDescription)")
-                }
+        let installation = PatchInstallation(
+            operation: operation, source: URL(fileURLWithPath: sourceApp),
+            home: FileManager.default.homeDirectoryForCurrentUser,
+            resources: URL(fileURLWithPath: repoDir),
+            version: currentSpliceKitVersion(), build: currentBuild
+        )
+        patchTask = Task {
+            defer {
+                isPatching = false
+                isCancelling = false
+                patchTask = nil
             }
-            await MainActor.run {
-                self.isPatching = false
+            do {
+                try await installation.install(step: { [self] step in
+                    if let currentStep { completedSteps.insert(currentStep) }
+                    currentStep = step
+                }, log: appendLog, checkRunning: requireClosedCopies)
+                let snapshot = configureCloudContentDefaults(for: moddedApp)
+                appendLog("CloudContent defaults: \(snapshot)")
+                checkStatus()
+                currentPanel = status == .notInstalled ? .welcome : .complete
+            } catch let issue as DeveloperToolsIssue {
+                toolsIssue = issue
+                appendLog(issue.localizedDescription)
+            } catch is CancellationError {
+                errorMessage = "Setup cancelled. You can retry when you’re ready."
+            } catch {
+                errorMessage = error.localizedDescription
+                appendLog("ERROR: \(error.localizedDescription)")
             }
         }
+    }
+
+    func cancel() {
+        guard isPatching, currentStep != .publish, currentStep != .done else { return }
+        isCancelling = true
+        patchTask?.cancel()
+    }
+
+    func goBack() {
+        toolsIssue = nil
+        errorMessage = nil
+        checkStatus()
+        currentPanel = status == .notInstalled ? .welcome : .complete
     }
 
     func launch() {
@@ -565,15 +541,9 @@ class PatcherModel: ObservableObject {
 
         let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
 
-        // Pre-flight existence check. canLaunchFCP only inspects patcher state
-        // (not patching, not launching, not running) — it does not verify the
-        // modded bundle is still on disk. If the user deleted it or the patch
-        // never completed, NSWorkspace.openApplication surfaces this as a raw
-        // NSCocoaErrorDomain Code 4 ("file doesn't exist") with no actionable
-        // message. Catch it early with a clear log line instead.
-        guard FileManager.default.fileExists(atPath: binary) else {
-            appendLog("Cannot launch: modded Final Cut Pro is missing at \(moddedApp). Run the patch again from the Welcome panel.")
-            syncModdedFCPRunningState()
+        checkStatus()
+        guard canLaunchFCP else {
+            errorMessage = "The Final Cut Pro copy changed. Check your installation before launching."
             return
         }
         let launchTime = Date()
@@ -623,6 +593,7 @@ class PatcherModel: ObservableObject {
                     self.launchedFCPRunningApp = nil
                     self.isLaunchInProgress = false
                     self.syncModdedFCPRunningState()
+                    self.errorMessage = error.localizedDescription
                     self.appendLog("Failed to launch Final Cut Pro: \(error.localizedDescription)")
                     return
                 }
@@ -674,498 +645,22 @@ class PatcherModel: ObservableObject {
     }
 
     func uninstall() {
-        appendLog("Removing modded FCP...")
-        shell("pkill -f 'Applications/SpliceKit' 2>/dev/null; sleep 1")
+        guard !isPatching else { return }
         do {
-            try FileManager.default.removeItem(atPath: destDir)
-            appendLog("Removed \(destDir)")
-            status = .notInstalled
-            bridgeConnected = false
-            isLaunchRequestPending = false
-            isLaunchInProgress = false
-            isModdedFCPRunning = false
-            launchedFCPRunningApp = nil
-            if let observer = launchedFCPTerminationObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(observer)
-                launchedFCPTerminationObserver = nil
+            try requireClosedCopies()
+            let selected = URL(fileURLWithPath: moddedApp)
+            guard PatchInstallation.isManagedCopy(selected) else {
+                throw PatchError.msg("The selected copy changed. Refresh and check the installation.")
             }
-            launchMonitorTask?.cancel()
-            launchMonitorTask = nil
-            currentPanel = .welcome
+            try FileManager.default.trashItem(at: selected, resultingItemURL: nil)
+            appendLog("Moved \(selected.path) to the Trash.")
+            errorMessage = nil
+            checkStatus()
         } catch {
+            errorMessage = error.localizedDescription
             appendLog("Error: \(error.localizedDescription)")
         }
     }
-
-    /// In-place framework update: rebuild dylib + tools, re-sign. No FCP re-copy needed.
-    func updateSpliceKit() {
-        guard !isPatching else { return }
-        isPatching = true
-        isUpdateMode = true
-        isPatchComplete = false
-        errorMessage = nil
-        log = ""
-        completedSteps = []
-        currentPanel = .patching
-
-        Task.detached { [self] in
-            do {
-                try await self.runUpdate()
-                await MainActor.run {
-                    self.isPatchComplete = true
-                    self.status = .current
-                }
-            } catch {
-                await MainActor.run {
-                    self.errorMessage = error.localizedDescription
-                    self.appendLog("ERROR: \(error.localizedDescription)")
-                }
-            }
-            await MainActor.run {
-                self.isPatching = false
-                self.isUpdateMode = false
-            }
-        }
-    }
-
-    /// Delete the modded FCP and re-patch from the current stock FCP.
-    func rebuildModdedApp() {
-        guard !isPatching else { return }
-        appendLog("Removing old modded FCP for rebuild...")
-        shell("pkill -f 'Applications/SpliceKit' 2>/dev/null; sleep 1")
-        try? FileManager.default.removeItem(atPath: moddedApp)
-        bridgeConnected = false
-        isLaunchRequestPending = false
-        isLaunchInProgress = false
-        isModdedFCPRunning = false
-        launchedFCPRunningApp = nil
-        if let observer = launchedFCPTerminationObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(observer)
-            launchedFCPTerminationObserver = nil
-        }
-        launchMonitorTask?.cancel()
-        launchMonitorTask = nil
-        patch()
-    }
-
-    // MARK: - Patch Steps
-
-    private nonisolated func runPatch() async throws {
-        // Step 1: Prerequisites
-        await setStepAsync(.checkPrereqs)
-
-        let sourceApp = await MainActor.run { self.sourceApp }
-        let fcpVersion = await MainActor.run { self.fcpVersion }
-        let repoDir = await MainActor.run { self.repoDir }
-        let destDir = await MainActor.run { self.destDir }
-        let moddedApp = await MainActor.run { self.moddedApp }
-
-        guard FileManager.default.fileExists(atPath: sourceApp) else {
-            throw PatchError.msg("Final Cut Pro not found at \(sourceApp)")
-        }
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        let helper = SetupHelper(resources: URL(fileURLWithPath: repoDir))
-        let insertDylib = try helper.prepare(in: scratch)
-        await logAsync("FCP \(fcpVersion): OK")
-
-        await completeStepAsync(.checkPrereqs)
-
-        // Step 2: Copy FCP bundle, preserve MAS receipt, strip quarantine xattrs
-        await setStepAsync(.copyApp)
-        if !FileManager.default.fileExists(atPath: moddedApp) {
-            let home = FileManager.default.homeDirectoryForCurrentUser
-            if let bytes = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage,
-               bytes < 8 * 1024 * 1024 * 1024 {
-                await logAsync("Less than 8 GB is available for the Final Cut Pro copy.")
-            }
-            await logAsync("Copying FCP (~6GB, please wait)...")
-            let r = shell("mkdir -p '\(destDir)' && cp -R '\(sourceApp)' '\(moddedApp)' 2>&1")
-            if !FileManager.default.fileExists(atPath: moddedApp) {
-                throw PatchError.msg("Copy failed: \(r)")
-            }
-            shell("mkdir -p '\(moddedApp)/Contents/_MASReceipt' && cp '\(sourceApp)/Contents/_MASReceipt/receipt' '\(moddedApp)/Contents/_MASReceipt/' 2>/dev/null")
-            shell("xattr -cr '\(moddedApp)' 2>/dev/null")
-            await logAsync("Copied to \(destDir)")
-        } else {
-            await logAsync("Using existing copy")
-        }
-        await completeStepAsync(.copyApp)
-
-        // Step 3: Build dylib and companion tools (prefers pre-built from app bundle)
-        await setStepAsync(.buildDylib)
-        let buildDir = NSTemporaryDirectory() + "SpliceKit_build"
-        shell("mkdir -p '\(buildDir)'")
-
-        // Use pre-built dylib from app bundle
-        let bundledDylib = (Bundle.main.resourcePath ?? "") + "/SpliceKit"
-        guard FileManager.default.fileExists(atPath: bundledDylib) else {
-            throw PatchError.msg("Pre-built SpliceKit dylib not found in app bundle. Please re-download the patcher app.")
-        }
-        await logAsync("Using pre-built SpliceKit dylib")
-        shell("cp '\(bundledDylib)' '\(buildDir)/SpliceKit'")
-
-        await completeStepAsync(.buildDylib)
-
-        // Step 4: Create macOS framework bundle (Versions/A + symlinks)
-        await setStepAsync(.installFramework)
-        let fwDir = moddedApp + "/Contents/Frameworks/SpliceKit.framework"
-        let resourcesDir = fwDir + "/Versions/A/Resources"
-        shell("""
-            rm -rf '\(fwDir)'
-            mkdir -p '\(resourcesDir)'
-            cp '\(buildDir)/SpliceKit' '\(fwDir)/Versions/A/SpliceKit'
-            cd '\(fwDir)/Versions' && ln -sfn A Current
-            cd '\(fwDir)' && ln -sfn Versions/Current/SpliceKit SpliceKit
-            cd '\(fwDir)' && ln -sfn Versions/Current/Resources Resources
-            """)
-        // Belt-and-suspenders: shell mkdir occasionally fails silently (sandbox,
-        // permissions, weird path), and the plist.write below then fails with
-        // NSCocoaErrorDomain Code 4 (no such file or directory) — see APPLE-MACOS-18.
-        // Re-create with FileManager so we get a clear, throwable error if it
-        // genuinely can't be created.
-        if !FileManager.default.fileExists(atPath: resourcesDir) {
-            try FileManager.default.createDirectory(atPath: resourcesDir,
-                                                     withIntermediateDirectories: true)
-        }
-        let currentVersion = currentSpliceKitVersion()
-        let patcherVersion = currentVersion.isEmpty ? "0.0.0" : currentVersion
-        let plist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0"><dict>
-            <key>CFBundleIdentifier</key><string>com.splicekit.SpliceKit</string>
-            <key>CFBundleName</key><string>SpliceKit</string>
-            <key>CFBundleShortVersionString</key><string>\(patcherVersion)</string>
-            <key>CFBundleVersion</key><string>\(patcherVersion)</string>
-            <key>CFBundlePackageType</key><string>FMWK</string>
-            <key>CFBundleExecutable</key><string>SpliceKit</string>
-            </dict></plist>
-            """
-        try plist.write(toFile: resourcesDir + "/Info.plist", atomically: true, encoding: .utf8)
-
-        await removeLegacyBRAWBundles(from: moddedApp)
-
-        try await installCompanionResources(from: repoDir)
-
-        await logAsync("Framework installed")
-        await completeStepAsync(.installFramework)
-
-        // Step 5: Patch the Mach-O binary so dyld loads SpliceKit on launch
-        await setStepAsync(.injectDylib)
-        let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
-        let app = URL(fileURLWithPath: moddedApp)
-        if FinalCutBundle.linkage(of: app) != .installed {
-            let result = runCommand(insertDylib.path, ["--inplace", "--all-yes", FinalCutBundle.dependency, binary])
-            guard result.status == 0, FinalCutBundle.linkage(of: app) == .installed else {
-                throw PatchError.msg("Setup helper failed to add SpliceKit to the Final Cut Pro copy.\n\(result.output)")
-            }
-        }
-        await completeStepAsync(.injectDylib)
-
-        // Step 6: Re-sign the wrapper and SpliceKit.framework only.
-        // Apple frameworks keep their original signatures to avoid integrity check failures.
-        await setStepAsync(.signApp)
-        var signIdentity = preferredSigningIdentity() ?? "-"
-        if signIdentity == "-" {
-            await logAsync("No local codesigning identity found; using ad-hoc signature (higher risk of macOS launch/security blocks)")
-        } else {
-            await logAsync("Using signing identity: \(signIdentity)")
-        }
-        let quotedEntitlements = shellQuote(repoDir + "/entitlements.plist")
-
-        shell("/usr/libexec/PlistBuddy -c \"Set :NSSpeechRecognitionUsageDescription 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'\" '\(moddedApp)/Contents/Info.plist' 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :NSSpeechRecognitionUsageDescription string 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'\" '\(moddedApp)/Contents/Info.plist' 2>/dev/null")
-        shell("/usr/libexec/PlistBuddy -c \"Set :NSCameraUsageDescription 'SpliceKit LiveCam uses the camera for native webcam recording inside Final Cut Pro.'\" '\(moddedApp)/Contents/Info.plist' 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :NSCameraUsageDescription string 'SpliceKit LiveCam uses the camera for native webcam recording inside Final Cut Pro.'\" '\(moddedApp)/Contents/Info.plist' 2>/dev/null")
-        shell("/usr/libexec/PlistBuddy -c \"Set :NSMicrophoneUsageDescription 'SpliceKit uses the microphone for LiveCam capture and command palette voice dictation inside Final Cut Pro.'\" '\(moddedApp)/Contents/Info.plist' 2>/dev/null || /usr/libexec/PlistBuddy -c \"Add :NSMicrophoneUsageDescription string 'SpliceKit uses the microphone for LiveCam capture and command palette voice dictation inside Final Cut Pro.'\" '\(moddedApp)/Contents/Info.plist' 2>/dev/null")
-
-        let quotedIdentity = shellQuote(signIdentity)
-        // Sign inside-out: any nested SpliceKit plug-in bundles → framework → app.
-        let signSpliceKitBundles: (String) -> String = { ident in
-            let bundlePaths = [
-                moddedApp + "/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle",
-                moddedApp + "/Contents/PlugIns/FormatReaders/SpliceKitMKVImport.bundle"
-            ]
-            let parts = bundlePaths
-                .filter { FileManager.default.fileExists(atPath: $0) }
-                .map { "codesign --force --options runtime --sign \(ident) '\($0)' 2>&1" }
-            return parts.isEmpty ? "true" : parts.joined(separator: " && ")
-        }
-        // Strip extended attributes immediately before signing. Steps between
-        // bundle copy and sign — insert_dylib rewriting the Mach-O, PlistBuddy
-        // edits to Info.plist, file copies from quarantined sources — can leave
-        // com.apple.FinderInfo or resource forks behind that trigger codesign's
-        // "resource fork, Finder information, or similar detritus not allowed"
-        // rejection.
-        var signResult = shellResult("""
-            (xattr -cr '\(moddedApp)' 2>/dev/null || true) && \
-            \(signSpliceKitBundles(quotedIdentity)) && \
-            codesign --force --options runtime --sign \(quotedIdentity) '\(moddedApp)/Contents/Frameworks/SpliceKit.framework' 2>&1 && \
-            codesign --force --options runtime --sign \(quotedIdentity) --entitlements \(quotedEntitlements) '\(moddedApp)' 2>&1
-            """)
-        if signResult.status != 0 && signIdentity != "-" {
-            await logAsync("Developer signing failed; retrying with ad-hoc signature (higher risk of macOS launch/security blocks)")
-            if !signResult.output.isEmpty {
-                await logAsync(String(signResult.output.suffix(400)))
-            }
-            signIdentity = "-"
-            signResult = shellResult("""
-                (xattr -cr '\(moddedApp)' 2>/dev/null || true) && \
-                \(signSpliceKitBundles("-")) && \
-                codesign --force --options runtime --sign - '\(moddedApp)/Contents/Frameworks/SpliceKit.framework' 2>&1 && \
-                codesign --force --options runtime --sign - --entitlements \(quotedEntitlements) '\(moddedApp)' 2>&1
-                """)
-        }
-        guard signResult.status == 0 else {
-            throw PatchError.msg("Signing failed:\n\(signResult.output)")
-        }
-        if signIdentity == "-" {
-            await logAsync("Applied ad-hoc signature")
-        } else {
-            await logAsync("Applied signature: \(signIdentity)")
-        }
-
-        let verify = shell("codesign --verify --verbose '\(moddedApp)' 2>&1")
-        if verify.contains("valid") || verify.contains("satisfies") {
-            await logAsync("Signature verified")
-        } else {
-            await logAsync("Signature note: \(verify)")
-        }
-        try await verifySignedEntitlements(of: moddedApp)
-        await completeStepAsync(.signApp)
-
-        // Step 7: Skip FCP's first-launch cloud content download dialog
-        await setStepAsync(.configureDefaults)
-        let cloudContentSnapshot = configureCloudContentDefaults(for: moddedApp)
-        await logAsync("CloudContent defaults configured: \(cloudContentSnapshot)")
-        await completeStepAsync(.configureDefaults)
-
-        // Step 8: MCP
-        await setStepAsync(.setupMCP)
-        let mcpServer = repoDir + "/mcp/splicekit-mcp"
-        if FileManager.default.fileExists(atPath: mcpServer) {
-            await logAsync("MCP server: \(mcpServer)")
-        }
-        await completeStepAsync(.setupMCP)
-
-        // Post-patch diagnostics — verify everything a user would need for bug reports
-        await logAsync("\n--- Post-Patch Diagnostics ---")
-        let osv = ProcessInfo.processInfo.operatingSystemVersion
-        await logAsync("macOS: \(osv.majorVersion).\(osv.minorVersion).\(osv.patchVersion)")
-        let fcpInfo = NSDictionary(contentsOfFile: moddedApp + "/Contents/Info.plist")
-        await logAsync("FCP: \(fcpInfo?["CFBundleShortVersionString"] ?? "?") (build \(fcpInfo?["CFBundleVersion"] ?? "?"))")
-        await logAsync("SpliceKit patcher: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")")
-        await logAsync("Signing identity used: \(signIdentity)")
-
-        // Verify load command injection
-        guard FinalCutBundle.linkage(of: URL(fileURLWithPath: moddedApp)) == .installed else {
-            throw PatchError.msg("SpliceKit is missing from the Final Cut Pro copy.")
-        }
-
-        // Verify framework binary exists
-        let fwBinary = moddedApp + "/Contents/Frameworks/SpliceKit.framework/Versions/A/SpliceKit"
-        if FileManager.default.fileExists(atPath: fwBinary) {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: fwBinary)
-            let size = (attrs?[.size] as? Int) ?? 0
-            await logAsync("Framework binary: exists (\(size) bytes)")
-        } else {
-            await logAsync("WARNING: Framework binary NOT found at \(fwBinary)")
-        }
-
-        // Verify framework signature
-        let fwVerify = shell("codesign -dvv '\(moddedApp)/Contents/Frameworks/SpliceKit.framework' 2>&1")
-        for line in fwVerify.components(separatedBy: "\n") where line.contains("Authority=") || line.contains("TeamIdentifier=") || line.contains("Signature=") {
-            await logAsync("Framework signing: \(line.trimmingCharacters(in: .whitespaces))")
-        }
-
-        await logAsync("Log saved to: ~/Library/Logs/SpliceKit/patcher.log")
-        await logAsync("--- End Diagnostics ---")
-
-        await setStepAsync(.done)
-        await logAsync("\nSetup complete! You can now launch the enhanced Final Cut Pro.")
-    }
-
-    /// Update path: rebuild framework + tools, re-sign. Skips FCP copy and dylib injection.
-    private nonisolated func runUpdate() async throws {
-        let repoDir = await MainActor.run { self.repoDir }
-        let moddedApp = await MainActor.run { self.moddedApp }
-
-        // Mark skipped steps as complete
-        await completeStepAsync(.checkPrereqs)
-        await completeStepAsync(.copyApp)
-
-        // Build dylib
-        await setStepAsync(.buildDylib)
-        let buildDir = NSTemporaryDirectory() + "SpliceKit_build"
-        shell("mkdir -p '\(buildDir)'")
-
-        // Use pre-built dylib from app bundle
-        let bundledDylib = (Bundle.main.resourcePath ?? "") + "/SpliceKit"
-        guard FileManager.default.fileExists(atPath: bundledDylib) else {
-            throw PatchError.msg("Pre-built SpliceKit dylib not found in app bundle. Please re-download the patcher app.")
-        }
-        await logAsync("Using pre-built SpliceKit dylib")
-        shell("cp '\(bundledDylib)' '\(buildDir)/SpliceKit'")
-
-        await completeStepAsync(.buildDylib)
-
-        // Install framework (overwrite existing binary)
-        await setStepAsync(.installFramework)
-        let fwDir = moddedApp + "/Contents/Frameworks/SpliceKit.framework"
-        let resourcesDir = fwDir + "/Versions/A/Resources"
-        shell("""
-            rm -rf '\(fwDir)'
-            mkdir -p '\(resourcesDir)'
-            cp '\(buildDir)/SpliceKit' '\(fwDir)/Versions/A/SpliceKit'
-            cd '\(fwDir)/Versions' && ln -sfn A Current
-            cd '\(fwDir)' && ln -sfn Versions/Current/SpliceKit SpliceKit
-            cd '\(fwDir)' && ln -sfn Versions/Current/Resources Resources
-            """)
-        if !FileManager.default.fileExists(atPath: resourcesDir) {
-            try FileManager.default.createDirectory(atPath: resourcesDir,
-                                                     withIntermediateDirectories: true)
-        }
-
-        let currentVersion = currentSpliceKitVersion()
-        let patcherVersion = currentVersion.isEmpty ? "0.0.0" : currentVersion
-        let plist = """
-            <?xml version="1.0" encoding="UTF-8"?>
-            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            <plist version="1.0"><dict>
-            <key>CFBundleIdentifier</key><string>com.splicekit.SpliceKit</string>
-            <key>CFBundleName</key><string>SpliceKit</string>
-            <key>CFBundleShortVersionString</key><string>\(patcherVersion)</string>
-            <key>CFBundleVersion</key><string>\(patcherVersion)</string>
-            <key>CFBundlePackageType</key><string>FMWK</string>
-            <key>CFBundleExecutable</key><string>SpliceKit</string>
-            </dict></plist>
-            """
-        try plist.write(toFile: resourcesDir + "/Info.plist", atomically: true, encoding: .utf8)
-
-        await removeLegacyBRAWBundles(from: moddedApp)
-
-        try await installCompanionResources(from: repoDir)
-
-        await logAsync("Framework updated")
-        await completeStepAsync(.installFramework)
-
-        // Skip inject (load command already present)
-        await completeStepAsync(.injectDylib)
-
-        // Re-sign
-        await setStepAsync(.signApp)
-        var signIdentity = preferredSigningIdentity() ?? "-"
-        if signIdentity == "-" {
-            await logAsync("No local codesigning identity found; using ad-hoc signature (higher risk of macOS launch/security blocks)")
-        } else {
-            await logAsync("Using signing identity: \(signIdentity)")
-        }
-        let quotedEntitlements = shellQuote(repoDir + "/entitlements.plist")
-
-        let quotedIdentity = shellQuote(signIdentity)
-        // Sign inside-out: any nested SpliceKit plug-in bundles → framework → app.
-        let signSpliceKitBundles: (String) -> String = { ident in
-            let bundlePaths = [
-                moddedApp + "/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle",
-                moddedApp + "/Contents/PlugIns/FormatReaders/SpliceKitMKVImport.bundle"
-            ]
-            let parts = bundlePaths
-                .filter { FileManager.default.fileExists(atPath: $0) }
-                .map { "codesign --force --options runtime --sign \(ident) '\($0)' 2>&1" }
-            return parts.isEmpty ? "true" : parts.joined(separator: " && ")
-        }
-        // Strip extended attributes immediately before signing. Steps between
-        // bundle copy and sign — insert_dylib rewriting the Mach-O, PlistBuddy
-        // edits to Info.plist, file copies from quarantined sources — can leave
-        // com.apple.FinderInfo or resource forks behind that trigger codesign's
-        // "resource fork, Finder information, or similar detritus not allowed"
-        // rejection.
-        var signResult = shellResult("""
-            (xattr -cr '\(moddedApp)' 2>/dev/null || true) && \
-            \(signSpliceKitBundles(quotedIdentity)) && \
-            codesign --force --options runtime --sign \(quotedIdentity) '\(moddedApp)/Contents/Frameworks/SpliceKit.framework' 2>&1 && \
-            codesign --force --options runtime --sign \(quotedIdentity) --entitlements \(quotedEntitlements) '\(moddedApp)' 2>&1
-            """)
-        if signResult.status != 0 && signIdentity != "-" {
-            await logAsync("Developer signing failed; retrying with ad-hoc signature (higher risk of macOS launch/security blocks)")
-            if !signResult.output.isEmpty {
-                await logAsync(String(signResult.output.suffix(400)))
-            }
-            signIdentity = "-"
-            signResult = shellResult("""
-                (xattr -cr '\(moddedApp)' 2>/dev/null || true) && \
-                \(signSpliceKitBundles("-")) && \
-                codesign --force --options runtime --sign - '\(moddedApp)/Contents/Frameworks/SpliceKit.framework' 2>&1 && \
-                codesign --force --options runtime --sign - --entitlements \(quotedEntitlements) '\(moddedApp)' 2>&1
-                """)
-        }
-        guard signResult.status == 0 else {
-            throw PatchError.msg("Signing failed:\n\(signResult.output)")
-        }
-        if signIdentity == "-" {
-            await logAsync("Applied ad-hoc signature")
-        } else {
-            await logAsync("Applied signature: \(signIdentity)")
-        }
-
-        let verify = shell("codesign --verify --verbose '\(moddedApp)' 2>&1")
-        if verify.contains("valid") || verify.contains("satisfies") {
-            await logAsync("Signature verified")
-        } else {
-            await logAsync("Signature note: \(verify)")
-        }
-        try await verifySignedEntitlements(of: moddedApp)
-        await completeStepAsync(.signApp)
-
-        await setStepAsync(.configureDefaults)
-        let cloudContentSnapshot = configureCloudContentDefaults(for: moddedApp)
-        await logAsync("CloudContent defaults configured: \(cloudContentSnapshot)")
-        await completeStepAsync(.configureDefaults)
-        await completeStepAsync(.setupMCP)
-
-        // Post-update diagnostics
-        await logAsync("\n--- Post-Update Diagnostics ---")
-        let osv = ProcessInfo.processInfo.operatingSystemVersion
-        await logAsync("macOS: \(osv.majorVersion).\(osv.minorVersion).\(osv.patchVersion)")
-        let fcpInfo = NSDictionary(contentsOfFile: moddedApp + "/Contents/Info.plist")
-        await logAsync("FCP: \(fcpInfo?["CFBundleShortVersionString"] ?? "?") (build \(fcpInfo?["CFBundleVersion"] ?? "?"))")
-        await logAsync("SpliceKit patcher: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")")
-        await logAsync("Signing identity used: \(signIdentity)")
-
-        guard FinalCutBundle.linkage(of: URL(fileURLWithPath: moddedApp)) == .installed else {
-            throw PatchError.msg("SpliceKit is missing from the Final Cut Pro copy.")
-        }
-
-        let fwBinary = moddedApp + "/Contents/Frameworks/SpliceKit.framework/Versions/A/SpliceKit"
-        if FileManager.default.fileExists(atPath: fwBinary) {
-            let attrs = try? FileManager.default.attributesOfItem(atPath: fwBinary)
-            let size = (attrs?[.size] as? Int) ?? 0
-            await logAsync("Framework binary: exists (\(size) bytes)")
-        } else {
-            await logAsync("WARNING: Framework binary NOT found")
-        }
-
-        await logAsync("Log saved to: ~/Library/Logs/SpliceKit/patcher.log")
-        await logAsync("--- End Diagnostics ---")
-
-        await setStepAsync(.done)
-        await logAsync("\nSpliceKit updated! You can now launch Final Cut Pro.")
-    }
-
-    // MARK: - Helpers
-
-    private nonisolated func verifySignedEntitlements(of appPath: String) async throws {
-        guard let entitlements = PatcherEntitlements.read(from: URL(fileURLWithPath: appPath)) else {
-            throw PatchError.msg("Unable to read the signed application entitlements.")
-        }
-        for line in entitlements.diagnosticLines { await logAsync(line) }
-        if let key = entitlements.missingRequiredKey {
-            throw PatchError.msg("Required entitlement missing or disabled: \(key)")
-        }
-    }
-
-    // Shell helpers, bundle reading, and signing identity are in ShellHelpers.swift
 
     private nonisolated func cloudContentDefaultsDomain(for bundlePath: String) -> String {
         let bundleID = readBundleIdentifier(bundlePath)
@@ -1405,18 +900,5 @@ class PatcherModel: ObservableObject {
     func appendLog(_ text: String) {
         log += text + "\n"
         patcherLogWrite(text)
-    }
-
-    private nonisolated func logAsync(_ text: String) async {
-        patcherLogWrite(text)
-        await MainActor.run { self.log += text + "\n" }
-    }
-
-    private nonisolated func setStepAsync(_ step: PatchStep) async {
-        await MainActor.run { self.currentStep = step }
-    }
-
-    private nonisolated func completeStepAsync(_ step: PatchStep) async {
-        await MainActor.run { _ = self.completedSteps.insert(step) }
     }
 }

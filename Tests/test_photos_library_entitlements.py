@@ -16,14 +16,11 @@ VALIDATION = "com.apple.security.cs.disable-library-validation"
 
 
 class PatcherConfigurationTests(unittest.TestCase):
-    def test_configured_entitlements_and_both_signing_paths(self):
+    def test_configured_entitlements(self):
         resource = ROOT / "Patcher/SpliceKit/Resources/entitlements.plist"
         values = plistlib.loads(resource.read_bytes())
         for key in (PHOTOS, VALIDATION):
             self.assertIs(values.get(key), True)
-        model = (ROOT / "Patcher/SpliceKit/Models/PatcherModel.swift").read_text()
-        self.assertEqual(model.count('shellQuote(repoDir + "/entitlements.plist")'), 2)
-        self.assertEqual(model.count("try await verifySignedEntitlements(of: moddedApp)"), 2)
 
 
 @unittest.skipUnless(sys.platform == "darwin", "Patcher tests use macOS Security and Foundation")
