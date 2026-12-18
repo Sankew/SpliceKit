@@ -12,7 +12,7 @@ struct PatchRecovery: Codable, Equatable, Sendable {
     let transaction: UUID
     let incomingInode: ino_t
 
-    private static func record(for app: URL) -> URL {
+    static func record(for app: URL) -> URL {
         // A case-only difference must not allow another edition to claim a
         // temporarily missing name on a case-insensitive volume.
         let bytes = app.lastPathComponent.precomposedStringWithCanonicalMapping.lowercased().utf8
@@ -43,11 +43,10 @@ struct PatchRecovery: Codable, Equatable, Sendable {
         let descriptor = open(file.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard descriptor >= 0 else { throw problem }
         defer { close(descriptor) }
+        let identity = try InstallationFile(descriptor, at: file)
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-              info.st_size > 0, info.st_size <= 4096,
-              let data = try handle.read(upToCount: Int(info.st_size)), data.count == info.st_size,
+        guard identity.size > 0, identity.size <= 4096,
+              let data = try handle.read(upToCount: Int(identity.size)), data.count == identity.size,
               let value = try? JSONDecoder().decode(Self.self, from: data),
               FinalCutBundle.identifiers.contains(value.edition),
               !value.name.contains("/"), !value.name.contains("\0"),
@@ -60,7 +59,7 @@ struct PatchRecovery: Codable, Equatable, Sendable {
 
     static func read(for app: URL) throws -> Self? {
         let url = record(for: app)
-        guard fileType(url) != nil else { return nil }
+        guard try hasInstallationEntry(url) else { return nil }
         let value = try decode(url)
         guard value.name == app.lastPathComponent else {
             throw PatchError.msg("The recovery record at \(url.path) belongs to a different copy. Keep it and contact support.")

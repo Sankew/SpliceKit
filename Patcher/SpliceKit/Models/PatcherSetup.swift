@@ -186,6 +186,7 @@ struct PatchStatus {
     var state: InstallState = .unknown
     var copy: ManagedCopy?
     var recovery: PatchRecovery?
+    var pending: InstallationFile?
     var canRestore: Bool { recovery != nil && copy == nil && selectionIssue == nil }
     var selectionIssue: String?
     var needsRepair = false
@@ -197,10 +198,13 @@ struct PatchStatus {
     static func inspect(source: URL, app: URL, edition: String?, version: String, build: String) -> Self {
         var result = Self()
         result.state = .notInstalled
-        result.needsRepair = PatchTransaction.needsRepair(in: app.deletingLastPathComponent())
         result.stockVersion = readBundleVersion(source.path)
         result.fcpVersion = result.stockVersion
         do {
+            let parent = app.deletingLastPathComponent()
+            try InstallationLock.checkForDeployment(in: parent)
+            result.pending = try PatchTransaction.pending(in: parent)
+            result.needsRepair = result.pending != nil
             result.recovery = try PatchRecovery.read(for: app)
             if let recovery = result.recovery {
                 result.needsRepair = true

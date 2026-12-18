@@ -1,7 +1,10 @@
 """Test the patcher's production setup code using disposable bundles only."""
+from contextlib import contextmanager
+import hashlib
 import os
 from pathlib import Path
 import plistlib
+import select
 import shutil
 import subprocess
 import sys
@@ -49,6 +52,40 @@ class PatcherSetupTests(unittest.TestCase):
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return result.stdout.strip()
+
+    @contextmanager
+    def paused(self, command, error=None):
+        # Both probes signal only when the requested production boundary is reached.
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={**os.environ, "HOME": str(self.root)}, text=True) as child:
+            try:
+                ready, _, _ = select.select([child.stdout], [], [], 20)
+                self.assertTrue(ready, f"No readiness signal from {command}")
+                self.assertEqual(child.stdout.readline(), "ready\n", command)
+                yield
+            finally:
+                try:
+                    out, err = child.communicate("resume\n", timeout=20)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                    raise
+            self.assertEqual(child.returncode, 1 if error else 0, out + err)
+            if error:
+                self.assertIn(error, out + err)
+
+    def snapshot(self):
+        """Include hidden files, directory entries, symlink targets and identities."""
+        result = {}
+        for item in self.root.rglob("*"):
+            info = item.lstat()
+            content = None
+            if item.is_symlink():
+                content = os.readlink(item)
+            elif item.is_file():
+                content = hashlib.sha256(item.read_bytes()).hexdigest()
+            result[item.relative_to(self.root)] = (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, content)
+        return result
 
     def interrupt(self, operation, target):
         result = subprocess.run([self.probe, operation, self.root, "interrupt-" + target],
@@ -333,10 +370,107 @@ class PatcherSetupTests(unittest.TestCase):
     def test_unrecognized_pending_file_is_never_overwritten(self):
         self.fixture()
         self.invoke("install", "ok")
+        for name in (".SpliceKit-install-pending", self.invoke("record", "FCP.app"), ".SpliceKit-deploy-pending"):
+            marker = self.destination.parent / name
+            for dangling in (False, True):
+                with self.subTest(name=name, dangling=dangling):
+                    if dangling:
+                        marker.symlink_to(self.root / "missing")
+                    else:
+                        marker.write_text("personal")
+                    before = self.snapshot()
+                    self.invoke("access", success=False)
+                    self.invoke("update", "ok", success=False)
+                    self.assertEqual(self.snapshot(), before)
+                    marker.unlink()
+        self.invoke("access")
+
+    def test_lock_rejects_links_and_directories_without_replacing_or_truncating(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        lock = self.destination.parent / ".splicekit-install.lock"
+        personal = self.root / "personal"
+        personal.write_text("keep")
+        for kind in ("link", "hardlink", "directory"):
+            with self.subTest(kind=kind):
+                if kind == "link":
+                    lock.symlink_to(personal)
+                elif kind == "hardlink":
+                    os.link(personal, lock)
+                else:
+                    lock.mkdir()
+                before = self.snapshot()
+                self.invoke("install", "ok", success=False)
+                self.assertEqual(self.snapshot(), before)
+                if kind == "directory":
+                    lock.rmdir()
+                else:
+                    lock.unlink()
+        lock.write_text("keep")
+        identity = lock.stat()
+        self.invoke("install", "ok")
+        self.invoke("access")
+        self.assertTrue(os.path.samestat(identity, lock.stat()))
+        self.assertEqual(lock.read_text(), "keep")
+
+    def test_stale_selection_cannot_clear_new_or_replaced_shared_marker(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        original = self.destination.stat()
         marker = self.destination.parent / ".SpliceKit-install-pending"
-        marker.write_text("personal")
-        self.invoke("update", "ok", success=False)
-        self.assertEqual(marker.read_text(), "personal")
+        for phase in ("hold-selection", "hold-publish"):
+            with self.paused([self.probe, "update", self.root, phase], "pending installation changed"):
+                if marker.exists():
+                    marker.rename(self.root / "previous marker")
+                marker.write_bytes(b"SpliceKit installation pending v1\n")
+                saved = marker.stat()
+            self.assertTrue(os.path.samestat(original, self.destination.stat()))
+            self.assertTrue(os.path.samestat(saved, marker.stat()))
+            self.assertIn("Finish repairing", self.invoke("access", success=False))
+        self.invoke("update", "ok")
+        self.assertFalse(marker.exists())
+        self.invoke("access")
+
+    def test_unfinished_developer_deployment_blocks_changes_and_launch_until_resolved(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        original = self.destination.stat()
+        pending = self.destination.parent / ".SpliceKit-deploy-pending"
+        with self.paused([self.probe, "update", self.root, "hold-publish"], "developer deployment"):
+            pending.mkdir()
+            (pending / "backup").write_text("keep")
+        self.assertTrue(os.path.samestat(original, self.destination.stat()))
+        before = self.snapshot()
+        for action in ("install", "update", "rebuild", "restore", "access"):
+            with self.subTest(action=action):
+                self.assertIn("developer deployment", self.invoke(action, "ok", success=False))
+        self.assertEqual(self.invoke("status"), "notInstalled false false false")
+        self.assertEqual(self.snapshot(), before)
+        pending.rename(self.root / "resolved")
+        self.invoke("update", "ok")
+        self.invoke("access")
+        self.assertEqual((self.root / "resolved/backup").read_text(), "keep")
+
+    def test_recheck_running_consumers_and_lock_identity_before_publication(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        original = self.destination.stat()
+        tool = self.destination.parent / "tools/beat-detector"
+        tool.write_text("old tool")
+        running = self.root / "running"
+        lock = self.destination.parent / ".splicekit-install.lock"
+        with self.paused([self.probe, "update", self.root, "hold-publish"], "copy is running"):
+            running.touch()
+        running.unlink()
+        with self.paused([self.probe, "update", self.root, "hold-publish"], "Can’t verify"):
+            lock.rename(self.root / "prior lock")
+            lock.write_text("different inode")
+        self.assertEqual(lock.read_text(), "different inode")
+        self.assertTrue(os.path.samestat(original, self.destination.stat()))
+        self.assertEqual(tool.read_text(), "old tool")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.invoke("update", "ok")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
 
     def two_offline_copies(self):
         self.fixture()
@@ -357,11 +491,15 @@ class PatcherSetupTests(unittest.TestCase):
         original = self.destination.stat().st_ino
         self.interrupt("update", "fallback-incoming")
         self.assertEqual(self.destination.stat().st_ino, original)
+        self.assertIn("Finish repairing", self.invoke("access", "other-ok", success=False))
         self.invoke("update", "other-ok")
         self.assertEqual(self.invoke("pending"), "false")
+        self.invoke("access", "other-ok")
+        self.assertIn("Finish repairing", self.invoke("access", success=False))
         self.assertEqual(self.invoke("status"), "updateAvailable false false true")
         self.assertEqual(self.invoke("recovery"), "false FCP.app")
         self.invoke("update", "missing")
+        self.invoke("access")
         self.assertEqual(self.invoke("status"), "current true false false")
         self.assertEqual((other / "Contents/Resources/fixture.txt").read_text(), "other edition")
         self.assertEqual(self.script.read_text(), "custom")

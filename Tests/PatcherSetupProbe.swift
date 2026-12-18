@@ -4,6 +4,11 @@ import Foundation
 
 @main
 struct PatcherSetupProbe {
+    static func awaitResume() {
+        FileHandle.standardOutput.write(Data("ready\n".utf8))
+        guard readLine() == "resume" else { exit(2) }
+    }
+
     static func main() async {
         let args = CommandLine.arguments
         let root = URL(fileURLWithPath: args[2])
@@ -16,7 +21,9 @@ struct PatcherSetupProbe {
             case "inspect":
                 print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
             case "pending":
-                print(PatchTransaction.needsRepair(in: root.appendingPathComponent("Applications/SpliceKit")))
+                print(try PatchTransaction.pending(in: parent) != nil)
+            case "record":
+                print(PatchRecovery.record(for: parent.appendingPathComponent(args[3])).lastPathComponent)
             case "status", "recovery":
                 let result = PatchStatus.inspect(source: sourceApp, app: destination,
                                                  edition: FinalCutBundle.identifier(of: sourceApp),
@@ -26,19 +33,24 @@ struct PatcherSetupProbe {
                 } else {
                     print(result.canRestore, PatchRecovery.pending(in: parent)?.name ?? "none")
                 }
-            case "selection", "changed-after-confirmation":
+            case "selection", "changed-after-confirmation", "access":
                 let edition = FinalCutBundle.identifier(of: sourceApp)
                 let copy = try ManagedCopy.selected(at: destination, source: sourceApp, edition: edition)
                 if args[1] == "changed-after-confirmation" {
                     let prior = root.appendingPathComponent("Prior.app")
                     try FileManager.default.moveItem(at: destination, to: prior)
                     try FileManager.default.copyItem(at: prior, to: destination)
-                    // Same gate used immediately before moving an app to Trash.
-                    _ = try ManagedCopy.selected(at: destination, source: sourceApp, edition: edition, matching: copy)
+                }
+                if args[1] != "selection" {
+                    // Exercise the launch and removal gate without opening or trashing an app.
+                    let lock = try InstallationLock(in: parent)
+                    defer { withExtendedLifetime(lock) {} }
+                    try lock.checkAccess(to: destination, source: sourceApp, confirmed: copy)
+                    if args.last == "hold-access" { awaitResume() }
                 }
                 print(copy.edition)
             case "rollback":
-                var transaction = try PatchTransaction(in: root)
+                var transaction = try PatchTransaction(lock: InstallationLock(in: root))
                 defer { try? transaction.cleanUp() }
                 let staged = transaction.directory.appendingPathComponent("replacement")
                 try Data("new".utf8).write(to: staged)
@@ -60,11 +72,13 @@ struct PatcherSetupProbe {
                 let edition = FinalCutBundle.identifier(of: sourceApp)
                 let inspection = PatchStatus.inspect(source: sourceApp, app: destination, edition: edition,
                                                      version: "1.2.3", build: "7")
+                if scenario == "hold-selection" { awaitResume() }
                 let installation = PatchInstallation(
                     operation: operation, source: sourceApp,
                     home: root, resources: payload, version: "1.2.3", build: "7",
                     selectedEdition: edition ?? inspection.copy?.edition ?? inspection.recovery?.edition,
                     selectedCopy: inspection.copy, selectedRecovery: inspection.recovery,
+                    selectedPending: inspection.pending,
                     run: { program, arguments in
                         if program == "/bin/bash" && scenario == "missing" { return ("no tools", 1) }
                         let staged = root.appendingPathComponent("Applications/SpliceKit").path + "/.SpliceKit-"
@@ -155,11 +169,16 @@ struct PatcherSetupProbe {
                         return try PatchTransaction.device(folder)
                     })
                 try await installation.install(step: { step in
+                    if (scenario == "hold-staging" && step == .copyApp) ||
+                       (scenario == "hold-publish" && step == .publish) ||
+                       (scenario == "hold-cleanup" && step == .done) { awaitResume() }
                     if scenario == "cancel", step == .verifyApp {
                         withUnsafeCurrentTask { $0?.cancel() }
                     }
-                }, log: { print($0) }, checkRunning: {
-                    if scenario == "running" { throw PatchError.msg("copy is running") }
+                }, log: { if !scenario.hasPrefix("hold-") { print($0) } }, checkRunning: {
+                    if scenario == "running" || FileManager.default.fileExists(atPath: root.appendingPathComponent("running").path) {
+                        throw PatchError.msg("copy is running")
+                    }
                 })
             case "request":
                 let result = DeveloperToolsIssue.requestInstaller { program, arguments in

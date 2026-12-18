@@ -23,6 +23,92 @@ func fileType(_ url: URL) -> FileAttributeType? {
     (try? FileManager.default.attributesOfItem(atPath: url.path)[.type]) as? FileAttributeType
 }
 
+/// Dangling links and inaccessible recovery state must never count as absent.
+func hasInstallationEntry(_ url: URL) throws -> Bool {
+    var info = stat()
+    if lstat(url.path, &info) == 0 { return true }
+    if errno == ENOENT { return false }
+    throw PatchError.msg("Can’t check \(url.path). Check your access to this folder and retry.")
+}
+
+struct InstallationFile: Equatable, Sendable {
+    private let device: dev_t
+    private let inode: ino_t
+    let size: off_t
+
+    init(_ descriptor: Int32, at url: URL) throws {
+        var opened = stat()
+        var named = stat()
+        guard fstat(descriptor, &opened) == 0, lstat(url.path, &named) == 0,
+              opened.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
+              opened.st_nlink == 1, named.st_nlink == 1,
+              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else {
+            throw PatchError.msg("Can’t verify \(url.path). Keep the files in place and check the installation.")
+        }
+        device = opened.st_dev
+        inode = opened.st_ino
+        size = opened.st_size
+    }
+}
+
+/// Shared with Scripts/deploy.py across both editions and their companion tools.
+/// Keep this inode in place even after successful publication or removal.
+final class InstallationLock: Sendable {
+    let parent: URL
+    private let descriptor: Int32
+    private let path: URL
+
+    init(in parent: URL) throws {
+        guard fileType(parent) == .typeDirectory else {
+            throw PatchError.msg("Please check the SpliceKit folder at \(parent.path).")
+        }
+        let path = parent.appendingPathComponent(".splicekit-install.lock")
+        let fd = open(path.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw PatchError.msg("Can’t open \(path.path). Check your access to the installation folder and retry.")
+        }
+        do {
+            _ = try InstallationFile(fd, at: path)
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                throw PatchError.msg("Can’t lock the SpliceKit installation. Wait for any other setup, deployment or launch to finish, then retry.")
+            }
+            _ = try InstallationFile(fd, at: path)
+            try Self.checkForDeployment(in: parent)
+        } catch {
+            close(fd)
+            throw error
+        }
+        self.parent = parent
+        self.path = path
+        descriptor = fd
+    }
+
+    deinit { close(descriptor) }
+
+    static func checkForDeployment(in parent: URL) throws {
+        let pending = parent.appendingPathComponent(".SpliceKit-deploy-pending")
+        if try hasInstallationEntry(pending) {
+            throw PatchError.msg("A developer deployment is unfinished. Keep \(pending.path) and the recovery files. Finish recovery with the developer who deployed SpliceKit, then reopen SpliceKit.")
+        }
+    }
+
+    func verify() throws {
+        _ = try InstallationFile(descriptor, at: path)
+        try Self.checkForDeployment(in: parent)
+    }
+
+    /// Launch and Trash cannot repair or retire any pending installation.
+    func checkAccess(to app: URL, source: URL, confirmed: ManagedCopy) throws {
+        try verify()
+        guard app.deletingLastPathComponent().path == parent.path,
+              try PatchTransaction.pending(in: parent) == nil,
+              try PatchRecovery.read(for: app) == nil else {
+            throw PatchError.msg("Finish repairing this copy in SpliceKit before launching it or moving it to the Trash.")
+        }
+        _ = try ManagedCopy.selected(at: app, source: source, edition: confirmed.edition, matching: confirmed)
+    }
+}
+
 /// Bind a choice to the actual edition and directory, even when a second
 /// original or a different enhanced copy has the same filename.
 struct ManagedCopy: Equatable, Sendable {
@@ -61,6 +147,8 @@ struct ManagedCopy: Equatable, Sendable {
 /// Keep the originals in staging until every replacement succeeds.
 struct PatchTransaction {
     private let identifier = UUID()
+    private let lock: InstallationLock
+    private let selectedPending: InstallationFile?
     let directory: URL
     typealias Move = @Sendable (URL, URL, UInt32) -> Int32
     typealias Volume = @Sendable (URL) throws -> dev_t
@@ -85,14 +173,44 @@ struct PatchTransaction {
     private static let marker = ".SpliceKit-install-pending"
     private static let markerData = Data("SpliceKit installation pending v1\n".utf8)
 
-    static func needsRepair(in parent: URL) -> Bool {
-        fileType(parent.appendingPathComponent(marker)) != nil
+    private static func readMarker(_ url: URL, locking: Bool) throws -> (FileHandle, InstallationFile) {
+        let problem = PatchError.msg("Can’t verify \(url.path). Keep the file and contact support before retrying.")
+        guard fileType(url) == .typeRegular else { throw problem }
+        // Older Patchers lock this transient file only while publishing.
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (locking ? O_EXLOCK : 0)
+        let fd = open(url.path, flags)
+        guard fd >= 0 else {
+            throw PatchError.msg("Can’t open \(url.path). Close any other patchers and retry.")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let identity = try InstallationFile(fd, at: url)
+        guard identity.size == markerData.count,
+              try handle.read(upToCount: markerData.count) == markerData else { throw problem }
+        return (handle, identity)
+    }
+
+    static func pending(in parent: URL) throws -> InstallationFile? {
+        let url = parent.appendingPathComponent(marker)
+        guard try hasInstallationEntry(url) else { return nil }
+        let (handle, identity) = try readMarker(url, locking: false)
+        try handle.close()
+        return identity
+    }
+
+    static func checkPending(in parent: URL, matching selection: InstallationFile?) throws {
+        guard try pending(in: parent) == selection else {
+            throw PatchError.msg("The pending installation changed. Go back and check the installation before retrying.")
+        }
     }
 
     private var changes: [(source: URL, target: URL, replacing: Bool)] = []
     private(set) var needsRecovery = false
 
-    init(in parent: URL, volume: @escaping Volume = PatchTransaction.device) throws {
+    init(lock: InstallationLock, pending: InstallationFile? = nil,
+         volume: @escaping Volume = PatchTransaction.device) throws {
+        self.lock = lock
+        selectedPending = pending
+        let parent = lock.parent
         self.volume = volume
         directory = parent.appendingPathComponent(".SpliceKit-\(identifier.uuidString)")
         staging = [try volume(parent): directory]
@@ -155,36 +273,27 @@ struct PatchTransaction {
 
     mutating func publish(using move: Move = PatchTransaction.move, app: ManagedCopy? = nil,
                           prior: PatchRecovery? = nil, beforeLast: () throws -> Void = {}) throws {
-        let parent = directory.deletingLastPathComponent()
+        try lock.verify()
+        let parent = lock.parent
+        try Self.checkPending(in: parent, matching: selectedPending)
         let pending = parent.appendingPathComponent(Self.marker)
-        let repairing = Self.needsRepair(in: parent)
+        let repairing = selectedPending != nil
+        let markerSource = repairing ? pending : directory.appendingPathComponent(Self.marker)
         if !repairing {
-            let staged = directory.appendingPathComponent(Self.marker)
-            try Self.markerData.write(to: staged)
-            guard Self.move(staged, pending, UInt32(RENAME_EXCL)) == 0 else {
-                throw PatchError.msg("Couldn’t start saving the installation. Check \(parent.path) and retry.")
-            }
+            try Self.markerData.write(to: markerSource, options: .withoutOverwriting)
         }
-        // Lock only for the short publication phase. A crash releases the lock
-        // but leaves the marker, including during a failed repair attempt.
-        guard fileType(pending) == .typeRegular else {
-            throw PatchError.msg("Unexpected item at \(pending.path). Move it aside in Finder and retry.")
+        let (handle, original) = try Self.readMarker(markerSource, locking: true)
+        defer { try? handle.close() }
+        if !repairing, Self.move(markerSource, pending, UInt32(RENAME_EXCL)) != 0 {
+            throw PatchError.msg("Couldn’t start saving the installation. Check \(parent.path) and retry.")
         }
-        let lock = open(pending.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK | O_CLOEXEC)
-        guard lock >= 0 else {
-            throw PatchError.msg("Can’t lock \(pending.path). Close any other patchers and retry.")
-        }
-        defer { close(lock) }
-        var original = stat()
-        let handle = FileHandle(fileDescriptor: lock, closeOnDealloc: false)
-        guard fstat(lock, &original) == 0, original.st_size == Self.markerData.count,
-              try handle.read(upToCount: Self.markerData.count) == Self.markerData else {
-            throw PatchError.msg("Unexpected item at \(pending.path). Move it aside in Finder and retry.")
+        guard selectedPending == nil || selectedPending == original,
+              try InstallationFile(handle.fileDescriptor, at: pending) == original else {
+            throw PatchError.msg("The pending installation changed. Go back and check the installation.")
         }
         func clearMarker() throws {
-            var current = stat()
-            guard lstat(pending.path, &current) == 0, current.st_ino == original.st_ino,
-                  current.st_dev == original.st_dev, unlink(pending.path) == 0 else {
+            try lock.verify()
+            guard try InstallationFile(handle.fileDescriptor, at: pending) == original, unlink(pending.path) == 0 else {
                 throw PatchError.msg("Couldn’t clear \(pending.path). Go back and repair the installation.")
             }
         }
@@ -255,6 +364,7 @@ struct PatchInstallation: Sendable {
     var selectedEdition: String?
     var selectedCopy: ManagedCopy?
     var selectedRecovery: PatchRecovery?
+    var selectedPending: InstallationFile?
     var run: CommandRunner = runCommand
     var signingIdentity: @Sendable () -> String? = preferredSigningIdentity
     var locateTool: @Sendable (String) -> String? = resolveExecutable(named:)
@@ -280,9 +390,6 @@ struct PatchInstallation: Sendable {
               macho_best_slice(resources.appendingPathComponent("SpliceKit").path, nil) == 0,
               fileType(resources.appendingPathComponent("entitlements.plist")) == .typeRegular else {
             throw PatchError.msg("The patcher is incomplete. Download SpliceKit again.")
-        }
-        if let type = fileType(folder), type != .typeDirectory {
-            throw PatchError.msg("Please check the SpliceKit folder at \(folder.path).")
         }
         let copy = try checkDestination(matching: selectedCopy)
         let recovery = try PatchRecovery.read(for: destination)
@@ -333,11 +440,15 @@ struct PatchInstallation: Sendable {
                  checkRunning: @MainActor () throws -> Void) async throws {
         let files = FileManager.default
         await step(.checkPrereqs)
+        try Task.checkCancellation()
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let lock = try InstallationLock(in: folder)
+        defer { withExtendedLifetime(lock) {} }
         try await checkRunning()
+        try PatchTransaction.checkPending(in: folder, matching: selectedPending)
         let selection = try validate()
         let input = selection.input
-        try files.createDirectory(at: folder, withIntermediateDirectories: true)
-        var transaction = try PatchTransaction(in: folder, volume: volume)
+        var transaction = try PatchTransaction(lock: lock, pending: selectedPending, volume: volume)
         defer {
             let path = transaction.recoveryPaths
             do { try transaction.cleanUp() } catch {
@@ -389,19 +500,21 @@ struct PatchInstallation: Sendable {
         try Task.checkCancellation()
         await step(.installTools)
         try stageCompanions(in: &transaction)
-        try await checkRunning()
-        _ = try checkDestination(matching: selection.copy)
         try Task.checkCancellation()
         await step(.publish)
+        try await checkRunning()
         try Task.checkCancellation()
-        transaction.add(app, to: destination, replacing: operation.replacesCopy)
-        try transaction.publish(using: move, app: prepared, prior: selection.recovery) {
+        func checkSelection() throws {
+            try lock.verify()
             _ = try checkDestination(matching: selection.copy)
             guard try PatchRecovery.read(for: destination) == selection.recovery else {
                 throw PatchError.msg("Recovery information changed. Go back and check the installation.")
             }
             try selection.recovery?.requireEdition(FinalCutBundle.identifier(of: source))
         }
+        try checkSelection()
+        transaction.add(app, to: destination, replacing: operation.replacesCopy)
+        try transaction.publish(using: move, app: prepared, prior: selection.recovery, beforeLast: checkSelection)
         await log("Installed SpliceKit \(version) (build \(build)) for Final Cut Pro \(readBundleVersion(destination.path)).")
         await step(.done)
     }

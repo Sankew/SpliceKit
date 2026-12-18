@@ -494,7 +494,7 @@ class PatcherModel: ObservableObject {
             resources: URL(fileURLWithPath: repoDir),
             version: currentSpliceKitVersion(), build: currentBuild,
             selectedEdition: selectedEdition, selectedCopy: installedCopy,
-            selectedRecovery: inspection.recovery
+            selectedRecovery: inspection.recovery, selectedPending: inspection.pending
         )
         patchTask = Task {
             defer {
@@ -538,24 +538,25 @@ class PatcherModel: ObservableObject {
 
     func launch() {
         guard canLaunchFCP, let selected = installedCopy else { return }
-
-        let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
-
-        checkStatus()
-        guard canLaunchFCP, installedCopy == selected else {
-            errorMessage = "The Final Cut Pro copy changed. Check your installation before launching."
+        let appURL = URL(fileURLWithPath: moddedApp)
+        let lock: InstallationLock
+        do {
+            lock = try InstallationLock(in: appURL.deletingLastPathComponent())
+            checkStatus()
+            guard canLaunchFCP, installedCopy == selected else {
+                throw PatchError.msg(selectionIssue ?? "The Final Cut Pro copy changed. Check your installation before launching.")
+            }
+            try requireClosedCopies()
+        } catch {
+            errorMessage = error.localizedDescription
             return
         }
+        let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
         let launchTime = Date()
         let spliceKitLogURL = runtimeLogURL(named: "splicekit.log")
         let spliceKitLogDateBeforeLaunch = fileModificationDate(at: spliceKitLogURL)
         let cloudContentSnapshot = configureCloudContentDefaults(for: moddedApp)
 
-        launchMonitorTask?.cancel()
-        launchMonitorTask = nil
-        isLaunchRequestPending = true
-        isLaunchInProgress = true
-        appendLog("Launching modded FCP...")
         appendLog("Launch binary: \(binary)")
         appendLog("CloudContent defaults: \(cloudContentSnapshot)")
         if let previousLogDate = spliceKitLogDateBeforeLaunch {
@@ -577,16 +578,29 @@ class PatcherModel: ObservableObject {
         // openApplication(at:) routes through launchd so FCP becomes its own top-level
         // process with no parent responsibility attribution. FCP's own entitlements
         // (added during re-signing) are then what TCC evaluates.
-        let appURL = URL(fileURLWithPath: moddedApp)
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
         config.activates = true
 
+        do {
+            try requireClosedCopies()
+            try lock.checkAccess(to: appURL, source: URL(fileURLWithPath: sourceApp), confirmed: selected)
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+        launchMonitorTask?.cancel()
+        launchMonitorTask = nil
+        isLaunchRequestPending = true
         isModdedFCPRunning = false
         isLaunchInProgress = true
+        appendLog("Launching modded FCP...")
 
         NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] runningApp, error in
             Task { @MainActor in
+                // Hold the shared lock until LaunchServices completes the handoff,
+                // even if the window closes or the request fails.
+                defer { withExtendedLifetime(lock) {} }
                 guard let self else { return }
                 if let error = error {
                     self.isLaunchRequestPending = false
@@ -647,13 +661,11 @@ class PatcherModel: ObservableObject {
     func uninstall(_ confirmed: ManagedCopy) {
         guard !isPatching else { return }
         do {
-            try requireClosedCopies()
             let selected = URL(fileURLWithPath: moddedApp)
-            guard try PatchRecovery.read(for: selected) == nil else {
-                throw PatchError.msg("Finish repairing this copy before moving it to the Trash.")
-            }
-            _ = try ManagedCopy.selected(at: selected, source: URL(fileURLWithPath: sourceApp),
-                                         edition: selectedEdition, matching: confirmed)
+            let lock = try InstallationLock(in: selected.deletingLastPathComponent())
+            defer { withExtendedLifetime(lock) {} }
+            try requireClosedCopies()
+            try lock.checkAccess(to: selected, source: URL(fileURLWithPath: sourceApp), confirmed: confirmed)
             try FileManager.default.trashItem(at: selected, resultingItemURL: nil)
             appendLog("Moved \(selected.path) to the Trash.")
             errorMessage = nil
