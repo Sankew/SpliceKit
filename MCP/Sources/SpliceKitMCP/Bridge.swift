@@ -85,9 +85,16 @@ actor Bridge {
                         throw RPCFailure(message: error.objectValue?["message"]?.stringValue ?? error.description)
                     }
                     guard let result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
-                    if let error = result.objectValue?["error"]?.stringValue { throw RPCFailure(message: error) }
+                    if let error = result.objectValue?["error"], !error.isNull {
+                        let detail = result.fields.count == 1 ? error.stringValue : nil
+                        throw RPCFailure(message: try detail ?? result.json())
+                    }
                     if result["status"] == "failed" {
                         throw RPCFailure(message: result["message"].stringValue ?? "Bridge request failed.")
+                    }
+                    if result["status"] == "partial" || result["status"] == "error" || result["ok"] == false ||
+                        !request.confirms(result) {
+                        throw RPCFailure(message: "Unconfirmed or incomplete \(request.method): \(try result.json())")
                     }
                     return result
                 }
@@ -109,4 +116,53 @@ actor Bridge {
     }
 
     private struct RPCFailure: Error { let message: String }
+}
+
+extension Value {
+    var isFiniteNumber: Bool {
+        (intValue != nil || doubleValue != nil) && number.isFinite
+    }
+}
+
+private extension BridgeRequest {
+    /// Validate a native result before any workflow can treat it as a prerequisite.
+    func confirms(_ result: Value) -> Bool {
+        switch method {
+        case "playback.seekToTime":
+            let live = result["time"]["seconds"]
+            let actual = result["actualTime"]
+            return result["status"] == "ok" && result["verified"] == true && result["seconds"].isFiniteNumber &&
+                actual.isFiniteNumber && live.isFiniteNumber && abs(actual.number - live.number) <= 0.000001
+        case "timeline.action", "playback.action":
+            if parameters["dry_run"] == true { return true }
+            return result["status"] == "ok" && !result["warning"].truthy && result["success"] != false &&
+                (result["action"].isNull || result["action"] == parameters["action"])
+        case "effects.apply":
+            return result["status"] == "ok"
+        case "timeline.setRange":
+            return result["rangeStartSet"] == true && result["rangeEndSet"] == true
+        case "timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport":
+            let share = method == "timeline.batchExport"
+            let marker = method == "timeline.addMarkers"
+            let items = result[share ? "clips" : marker ? "markers" : "cuts"].list
+            guard result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
+                  !result["warning"].truthy, result["skippedIndices"].arrayValue == [],
+                  let count = result[share ? "total" : "count"].intValue, count > 0, items.count == count,
+                  share || parameters[marker ? "markers" : "times"]?.arrayValue?.count == count,
+                  result[share ? "exported" : "applied"].intValue == count,
+                  result["completedIndices"].list.count == count,
+                  result["completedIndices"].list.compactMap(\.intValue).sorted() == Array(0..<count) else { return false }
+            return items.allSatisfy { item in
+                !item["error"].truthy && !item["warning"].truthy &&
+                    (share ? item["status"] == "queued" : item["success"] == true)
+            }
+        case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
+            return result["ok"] == true
+        case "mixer.setAllVolumes":
+            return result["ok"] == true && result["results"].arrayValue?.count == parameters["volumes"]?.list.count &&
+                result["results"].list.allSatisfy { $0["ok"] == true && !$0["error"].truthy }
+        default:
+            return true
+        }
+    }
 }

@@ -107,7 +107,9 @@ class BridgeTests(unittest.TestCase):
         position = {"frameRate": 30000 / 1001, "seconds": 4, "duration": {"seconds": 20}}
         for ai in (False, True):
             with self.subTest(ai=ai):
-                responses = ([{"actions": actions}] if ai else []) + [position, {}, position, {}]
+                def seek(t):
+                    return {"status": "ok", "verified": True, "actualTime": t, "seconds": t, "time": {"seconds": t}}
+                responses = ([{"actions": actions}] if ai else []) + [position, seek(5.001), position, seek(0)]
                 with patch.object(self.bridge, "call", side_effect=responses) as call:
                     if ai:
                         self.server.ai_command("move playhead")
@@ -124,10 +126,71 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("FAILED: lost reply", result)
         call.assert_called_once()
 
+    def test_invalid_tail_is_rejected_before_first_edit(self):
+        for tail in (None, {"type": "wait", "seconds": -1}, {"type": "unknown"}, {"action": "cut", "repeat": True}):
+            with patch.object(self.bridge, "call") as call:
+                self.assertIn("Error:", self.server.batch_timeline_actions(json.dumps([{"action": "blade"}, tail])))
+                call.assert_not_called()
+
+    def test_unconfirmed_prerequisite_never_reaches_delete(self):
+        seek = {"type": "playback", "action": "nextFrame", "repeat": 10}
+        select = {"action": "selectClipAtPlayhead"}
+        position = {"seconds": 0, "frameRate": 25}
+        for actions, replies in (
+            ([select], [{}]), ([select], [{"error": "No selection"}]),
+            ([seek, select], [position, {"status": "ok", "seconds": 0.4, "time": {"seconds": 0.4}}]),
+            ([seek, select], [position, {"status": "ok", "seconds": 0.4, "verified": True,
+                                         "actualTime": 0.4, "time": {"seconds": 0}}]),
+        ):
+            with patch.object(self.bridge, "call", side_effect=replies) as call:
+                report = self.server.batch_timeline_actions(json.dumps(actions + [{"action": "delete"}]))
+            self.assertIsInstance(report, self.server.FailedResult)
+            self.assertEqual(json.loads(report)["skippedIndices"], list(range(1, len(actions) + 1)))
+            self.assertEqual(call.call_count, len(replies))
+        with patch.object(self.bridge, "call", side_effect=[
+                {"actions": [{"type": "seek", "seconds": 4}, {"action": "delete"}]}, {"status": "ok"}]) as call:
+            self.assertIsInstance(self.server.ai_command("edit"), self.server.FailedResult)
+            self.assertEqual(call.call_count, 2)
+
+    def test_batch_diagnostics_include_unconfirmed_names_failed_cuts_and_partial_queue(self):
+        warning = {"status": "partial", "applied": 1, "count": 1, "failedIndex": 0, "completedIndices": [],
+                   "skippedIndices": [], "markers": [{"success": True, "warning": "name unverified", "time": 1}]}
+        cases = [(self.server.add_markers_at_times, '[{"time":1,"name":"A"}]', warning),
+                 (self.server.import_srt_as_markers, "1\n00:00:01,000 --> 00:00:02,000\nA", warning),
+                 (self.server.blade_at_times, "[1]", {"status": "ok", "applied": 0, "count": 1,
+                                                      "cuts": [{"success": False, "error": "no blade"}]}),
+                 (self.server.batch_export, "all", {"status": "partial", "total": 2, "exported": 1,
+                                                    "clips": [{"status": "queued"}, {"error": "bad range"}]}),
+                 (self.server.mixer_set_all_volumes, [{"handle": "h", "volumeDB": -6}],
+                  {"ok": True, "results": [{"error": "missing handle"}]})]
+        for method, arg, reply in cases:
+            with self.subTest(method=method.__name__), patch.object(self.bridge, "call", return_value=reply) as call:
+                report = method(arg)
+                self.assertIsInstance(report, self.server.FailedResult)
+                self.assertEqual(json.loads(report), reply)
+                call.assert_called_once()
+        queued = {"status": "queued", "total": 1, "exported": 1, "completedIndices": [0], "skippedIndices": [],
+                  "clips": [{"status": "queued"}]}
+        with patch.object(self.bridge, "call", return_value=queued):
+            report = self.server.batch_export()
+            self.assertNotIsInstance(report, self.server.FailedResult)
+            self.assertEqual(json.loads(report)["status"], "queued")
+
+    def test_batch_effects_stop_when_selection_fails(self):
+        replies = [{"seconds": 1}, {"status": "ok"}, {"status": "ok", "effect": "Blur"},
+                   {"status": "ok"}, {"seconds": 2}, {"error": "No selection"}]
+        with patch.object(self.bridge, "call", side_effect=replies) as call:
+            report = self.server.batch_apply_effect("Blur", clip_count=3)
+        self.assertIsInstance(report, self.server.FailedResult)
+        self.assertEqual(json.loads(report)["completedIndices"], [0])
+        self.assertEqual(sum(c.args[0] == "effects.apply" for c in call.call_args_list), 1)
+
     def test_beat_cuts_use_project_fps_and_respect_range_after_shift(self):
         with patch.object(self.server, "_run_structure_analyzer", return_value={"bars": [1, 2]}), \
-                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50}, {"applied": 1}]) as call:
-            self.server.beat_sync_blade("音楽.wav", offset_frames=5, range_end=2)
+                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50}, {
+                    "status": "ok", "applied": 1, "count": 1, "cuts": [{"success": True}],
+                    "completedIndices": [0], "skippedIndices": []}]) as call:
+            self.assertIn("Applied 1/1", self.server.beat_sync_blade("音楽.wav", offset_frames=5, range_end=2))
         self.assertEqual(call.call_args_list[0].args, ("playback.getPosition",))
         call.assert_called_with("timeline.bladeAtTimes", times=[1.1])
 

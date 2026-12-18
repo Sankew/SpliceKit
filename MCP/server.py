@@ -18,6 +18,7 @@ import json
 import sys
 import time
 import functools
+import math
 import threading
 from pathlib import Path
 import shlex
@@ -763,6 +764,9 @@ class BridgeConnection:
                 if "result" not in resp:
                     return {"error": "Missing bridge result"}
                 result = resp["result"]
+                if (isinstance(result, dict) and method.startswith(("scene.", "transcript."))
+                        and result.get("status") in ("partial", "error")):
+                    return {**result, "error": _fmt(result)}
                 if isinstance(result, dict) and result.get("status") == "failed" and "error" not in result:
                     return {**result, "error": result.get("message") or "Bridge request failed"}
                 return result
@@ -1205,7 +1209,10 @@ def seek_to_time(seconds: float) -> str:
     This is much faster than stepping frames. Use this for all
     time-based positioning before blade, marker, or other operations.
     """
-    return _call_or_error("playback.seekToTime", seconds=seconds)
+    try:
+        return _fmt(_seek(seconds))
+    except BridgeError as exc:
+        return f"Error: {exc}"
 
 
 # ============================================================
@@ -1293,8 +1300,8 @@ def set_timeline_range(start_seconds: float, end_seconds: float) -> str:
     Useful for defining export ranges or reviewing specific sections.
     """
     r = bridge.call("timeline.setRange", startSeconds=start_seconds, endSeconds=end_seconds)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
+    if not isinstance(r, dict) or _err(r) or r.get("rangeStartSet") is not True or r.get("rangeEndSet") is not True:
+        return FailedResult(_fmt(r))
     return (
         f"Range set: {r.get('startSeconds', 0):.3f}s - {r.get('endSeconds', 0):.3f}s\n"
         f"Mark in: {'OK' if r.get('rangeStartSet') else 'FAILED'}\n"
@@ -1305,8 +1312,8 @@ def set_timeline_range(start_seconds: float, end_seconds: float) -> str:
 @mcp.tool(annotations=_tool_annotations("batch_export"))
 def batch_export(scope: str = "all", folder: str = "") -> str:
     """Batch export every clip from the active timeline as individual files.
-    A folder picker appears once, then all clips are exported automatically
-    with effects/color grading baked in. No further interaction needed.
+    A folder picker appears once. A queued share still needs to finish in
+    Final Cut Pro. Inspect any partial results before trying again.
 
     Args:
         scope: "all" exports every clip, "selected" exports only selected clips
@@ -1315,23 +1322,7 @@ def batch_export(scope: str = "all", folder: str = "") -> str:
     params = {"scope": scope}
     if folder:
         params["folder"] = folder
-    r = bridge.call("timeline.batchExport", **params)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    if r.get("status") == "cancelled":
-        return "Batch export cancelled by user."
-
-    lines = [
-        f"Batch export: {r.get('exported', 0)}/{r.get('total', 0)} clips queued",
-        f"Folder: {r.get('folder', '?')}",
-    ]
-    clips = r.get("clips", [])
-    for c in clips:
-        start = c.get("startTime", {}).get("seconds", 0)
-        end = c.get("endTime", {}).get("seconds", 0)
-        lines.append(f"  [{c.get('status', '?')}] {c.get('name', '?')} ({start:.2f}s - {end:.2f}s)")
-    return "\n".join(lines)
+    return _batch_result(bridge.call("timeline.batchExport", **params), "clips")
 
 
 @mcp.tool(annotations=_tool_annotations("verify_action"))
@@ -1745,24 +1736,80 @@ def get_clip_effects(handle: str = "") -> str:
 # Lets the AI chain many small edits in one round-trip instead
 # of making a separate tool call for each step.
 
+def _finite(value):
+    return type(value) in (float, int) and math.isfinite(value)
+
+
+def _confirmed_object(method, **params):
+    r = bridge.call(method, **params)
+    if not isinstance(r, dict):
+        raise BridgeError(f"Unconfirmed {method}: {_fmt(r)}")
+    if _err(r):
+        raise BridgeError(r["error"])
+    return r
+
+
+def _seek(seconds):
+    if not _finite(seconds):
+        raise BridgeError("Expected finite seconds")
+    r = _confirmed_object("playback.seekToTime", seconds=seconds)
+    actual = r.get("actualTime")
+    live = r.get("time")
+    if (r.get("status") != "ok" or r.get("verified") is not True or not _finite(actual)
+            or not _finite(r.get("seconds")) or not isinstance(live, dict) or not _finite(live.get("seconds"))
+            or abs(actual - live["seconds"]) > 1e-6):
+        raise BridgeError(f"Unconfirmed playhead position: {_fmt(r)}")
+    return r
+
+
+def _dispatch(action_type, action):
+    r = _confirmed_object(f"{action_type}.action", action=action)
+    if (r.get("status") != "ok" or r.get("warning") or r.get("success") is False
+            or r.get("action", action) != action):
+        raise BridgeError(f"Unconfirmed {action}: {_fmt(r)}")
+    return r
+
+
+def _batch_result(r, key, expected=None):
+    """Keep per-item diagnostics intact, including applied but unnamed markers."""
+    share = key == "clips"
+    if not isinstance(r, dict):
+        return FailedResult(f"Unconfirmed batch: {_fmt(r)}")
+    total = r.get("total" if share else "count")
+    applied = r.get("exported" if share else "applied")
+    items = r.get(key)
+    completed = r.get("completedIndices")
+    if (r.get("status") != ("queued" if share else "ok") or r.get("error") or r.get("warning")
+            or r.get("failedIndex") is not None or r.get("skippedIndices") != []
+            or type(total) is not int or total <= 0 or type(applied) is not int or applied != total
+            or (expected is not None and total != expected) or not isinstance(items, list) or len(items) != total
+            or not isinstance(completed, list) or len(completed) != total
+            or not all(type(i) is int for i in completed) or sorted(completed) != list(range(total))
+            or any(not isinstance(item, dict) or item.get("warning") or item.get("error")
+                   or (item.get("status") != "queued" if share else item.get("success") is not True)
+                   for item in items)):
+        return FailedResult(_fmt(r))
+    return _fmt(r)
+
+
 def _perform_action(action_type, action, repeat):
-    if type(repeat) is not int or repeat < 0:
-        raise BridgeError("Expected a non-negative integer repeat count")
+    if type(repeat) is not int or repeat <= 0 or action_type not in ("playback", "timeline"):
+        raise BridgeError("Expected a timeline or playback action and a positive integer repeat count")
     steps = {"nextFrame": 1, "prevFrame": -1, "nextFrame10": 10, "prevFrame10": -10}
     if action_type == "playback" and repeat > 1 and action in steps:
         position = _call("playback.getPosition")
         rate = position.get("frameRate", 0)
-        if not rate or rate <= 0 or position.get("seconds") is None:
+        if not _finite(rate) or rate <= 0 or not _finite(position.get("seconds")):
             raise BridgeError("Cannot seek without the timeline position and frame rate")
         target = max(0, position["seconds"] + repeat * steps[action] / rate)
         duration = (position.get("duration") or {}).get("seconds", 0)
         if duration > 0:
             target = min(duration, target)
-        _call("playback.seekToTime", seconds=target)
+        _seek(target)
         return
 
     for _ in range(repeat):
-        _call(f"{action_type}.action", action=action)
+        _dispatch(action_type, action)
 
 
 @mcp.tool(annotations=_tool_annotations("batch_timeline_actions"))
@@ -1783,34 +1830,40 @@ def batch_timeline_actions(actions: str) -> str:
     except json.JSONDecodeError as e:
         return f"Invalid JSON: {e}"
 
-    results = []
-    errors = 0
+    if not isinstance(action_list, list) or not action_list:
+        return "Error: expected a nonempty array of actions"
     for i, act in enumerate(action_list):
-        act_type = act.get("type", "timeline")
-        action_name = act.get("action", "")
-        repeat = act.get("repeat", 1)
-
-        if act_type == "wait":
+        if not isinstance(act, dict):
+            return f"Error: invalid action at index {i}"
+        kind = act.get("type", "timeline")
+        if kind == "wait":
             secs = act.get("seconds", 0.5)
-            time.sleep(secs)
-            results.append(f"[{i}] wait {secs}s -> OK")
-        elif act_type in ("playback", "timeline"):
-            label = f"[{i}] {act_type}.{action_name}"
-            try:
-                _perform_action(act_type, action_name, repeat)
-                results.append(label + (f" x{repeat}" if repeat > 1 else "") + " -> OK")
-            except BridgeError as exc:
-                errors += 1
-                results.append(f"{label} -> FAILED: {exc}")
-        else:
-            errors += 1
-            results.append(f"[{i}] unknown type: {act_type} -> SKIPPED")
+            if not _finite(secs) or not 0 <= secs <= threading.TIMEOUT_MAX:
+                return f"Error: invalid wait at index {i}"
+        elif (kind not in ("playback", "timeline") or not isinstance(act.get("action"), str)
+              or not act["action"].strip() or type(act.get("repeat", 1)) is not int or act.get("repeat", 1) <= 0):
+            return f"Error: invalid action at index {i}"
 
-    summary = f"Executed {len(action_list)} actions"
-    if errors:
-        summary += f" ({errors} failed)"
-    report = summary + ":\n" + "\n".join(results)
-    return FailedResult(report) if errors else report
+    results = []
+    for i, act in enumerate(action_list):
+        kind = act.get("type", "timeline")
+        name = act.get("action", "")
+        repeat = act.get("repeat", 1)
+        label = f"[{i}] {kind}.{name}" + (f" x{repeat}" if repeat > 1 else "")
+        try:
+            if kind == "wait":
+                time.sleep(act.get("seconds", 0.5))
+            else:
+                _perform_action(kind, name, repeat)
+            results.append(label + " -> OK")
+        except (BridgeError, OverflowError, OSError) as exc:
+            results.append(f"{label} -> FAILED: {exc}")
+            return FailedResult(_fmt({
+                "status": "partial" if i else "error", "results": results,
+                "completedIndices": list(range(i)), "failedIndex": i,
+                "skippedIndices": list(range(i + 1, len(action_list))),
+            }))
+    return f"Executed {len(results)} actions:\n" + "\n".join(results)
 
 
 # ============================================================
@@ -1917,15 +1970,9 @@ def add_markers_at_times(markers: str) -> str:
     except json.JSONDecodeError as e:
         return f"Invalid JSON: {e}"
 
-    r = bridge.call("timeline.addMarkers", markers=marker_list)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    lines = [f"Added {r.get('applied', 0)}/{r.get('count', 0)} markers"]
-    for m in r.get("markers", []):
-        status = "OK" if m.get("success") else f"FAILED: {m.get('error', '?')}"
-        lines.append(f"  {m['time']:.2f}s -> {status}")
-    return "\n".join(lines)
+    if not isinstance(marker_list, list) or not marker_list:
+        return "Error: expected a nonempty array of markers"
+    return _batch_result(bridge.call("timeline.addMarkers", markers=marker_list), "markers", len(marker_list))
 
 
 @mcp.tool(annotations=_tool_annotations("blade_at_times"))
@@ -1947,15 +1994,9 @@ def blade_at_times(times: str) -> str:
     except json.JSONDecodeError as e:
         return f"Invalid JSON: {e}"
 
-    r = bridge.call("timeline.bladeAtTimes", times=time_list)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    lines = [f"Applied {r.get('applied', 0)}/{r.get('count', 0)} cuts"]
-    for c in r.get("cuts", []):
-        status = "OK" if c.get("success") else f"FAILED: {c.get('error', '?')}"
-        lines.append(f"  {c['time']:.2f}s -> {status}")
-    return "\n".join(lines)
+    if not isinstance(time_list, list) or not time_list or not all(_finite(t) for t in time_list):
+        return "Error: expected a nonempty array of finite cut times"
+    return _batch_result(bridge.call("timeline.bladeAtTimes", times=time_list), "cuts", len(time_list))
 
 
 @mcp.tool(annotations=_tool_annotations("trim_clips_to_beats"))
@@ -2421,21 +2462,12 @@ def import_srt_as_markers(srt_content: str) -> str:
         marker_list.append({"time": total_seconds, "name": text, "kind": "standard"})
 
     if not marker_list:
-        return "No valid SRT entries found"
+        return "Error: No valid SRT entries found"
 
-    # Single batch call to add all markers at once (no playhead movement needed)
-    r = bridge.call("timeline.addMarkers", markers=marker_list)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    applied = r.get("applied", 0)
-    result = f"Imported {applied}/{len(marker_list)} markers from SRT"
-    failed = [m for m in r.get("markers", []) if not m.get("success")]
-    if failed:
-        result += f"\nFailed: {len(failed)}"
-        for m in failed[:5]:
-            result += f"\n  - {m['time']:.1f}s: {m.get('error', '?')}"
-    return result
+    result = _batch_result(bridge.call("timeline.addMarkers", markers=marker_list), "markers", len(marker_list))
+    if isinstance(result, FailedResult):
+        return result
+    return f"Imported {len(marker_list)}/{len(marker_list)} markers from SRT"
 
 
 # ============================================================
@@ -3168,27 +3200,23 @@ def ai_command(query: str) -> str:
 
         if act_type == "seek":
             secs = act.get("seconds", 0)
-            er = bridge.call("playback.seekToTime", seconds=secs)
-            if _err(er):
-                return f"Error on seek({secs}s): {er.get('error', er)}"
-            return f"seek -> {secs}s"
+            actual = _seek(secs)["actualTime"]
+            return f"seek -> {actual}s"
 
         if act_type == "effect":
             eff_name = act.get("name", "")
             # Auto-select clip at playhead first
-            selection = bridge.call("timeline.action", action="selectClipAtPlayhead")
-            if _err(selection):
-                return f"Error selecting clip: {selection['error']}"
+            _dispatch("timeline", "selectClipAtPlayhead")
             er = bridge.call("effects.apply", name=eff_name)
-            if _err(er):
-                return f"Error on effect '{eff_name}': {er.get('error', er)}"
+            if _err(er) or er.get("status") != "ok":
+                raise BridgeError(f"Error on effect '{eff_name}': {er.get('error', er)}")
             return f"effect '{eff_name}' -> ok"
 
         if act_type == "transition":
             tr_name = act.get("name", "")
             er = bridge.call("transitions.apply", name=tr_name, freezeExtend=True)
             if _err(er):
-                return f"Error on transition '{tr_name}': {er.get('error', er)}"
+                raise BridgeError(f"Error on transition '{tr_name}': {er.get('error', er)}")
             return f"transition '{tr_name}' -> ok"
 
         if act_type == "repeat_pattern":
@@ -3203,26 +3231,27 @@ def ai_command(query: str) -> str:
         if act_type == "scene_detect":
             er = bridge.call("scene.detect", threshold=0.35, action="detect", sampleInterval=0.1)
             if _err(er):
-                return f"Error on scene_detect: {er.get('error', er)}"
+                raise BridgeError(f"Error on scene_detect: {er.get('error', er)}")
             return f"scene_detect -> {er.get('count', 0)} changes"
 
         if act_type == "scene_markers":
             er = bridge.call("scene.detect", threshold=0.35, action="markers", sampleInterval=0.1)
             if _err(er):
-                return f"Error on scene_markers: {er.get('error', er)}"
+                raise BridgeError(f"Error on scene_markers: {er.get('error', er)}")
             return f"scene_markers -> {er.get('count', 0)} markers"
 
         # timeline, playback, or any other type with an action field
-        try:
-            _perform_action(act_type, action_name, repeat)
-        except BridgeError as exc:
-            return f"Error on {act_type}.{action_name}: {exc}"
+        _perform_action(act_type, action_name, repeat)
         return f"{act_type}.{action_name}" + (f" x{repeat}" if repeat > 1 else "") + " -> ok"
 
     # Apple Intelligence returns a list of FCP actions — execute them in order
     results = []
-    for act in actions:
-        results.append(_exec_one(act))
+    for i, act in enumerate(actions):
+        try:
+            results.append(_exec_one(act))
+        except BridgeError as exc:
+            return FailedResult(_fmt({"error": str(exc), "results": results, "completedIndices": list(range(i)),
+                                      "failedIndex": i, "skippedIndices": list(range(i + 1, len(actions)))}))
 
     return f"AI executed {len(actions)} action(s):\n" + "\n".join(results)
 
@@ -3568,8 +3597,8 @@ def mixer_set_volume(handle: str, volume_db: float = None,
     else:
         return "Error: provide either volume_db or volume_linear"
     r = bridge.call("mixer.setVolume", **params)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
+    if _err(r) or r.get("ok") is not True or not _finite(r.get("volumeLinear")):
+        return FailedResult(_fmt(r))
     db = r.get("volumeDB", 0)
     db_str = f"-inf" if db == float("-inf") else f"{db:.1f}"
     return f"Volume set: {db_str} dB (linear: {r.get('volumeLinear', 0):.3f})"
@@ -3799,8 +3828,8 @@ def mixer_volume_begin(effect_stack_handle: str) -> str:
         effect_stack_handle: The effectStackHandle from mixer_get_state()
     """
     r = bridge.call("mixer.volumeBegin", effectStackHandle=effect_stack_handle)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
+    if _err(r) or r.get("ok") is not True:
+        return FailedResult(_fmt(r))
     return "Undo transaction opened for volume adjustment"
 
 
@@ -3814,8 +3843,8 @@ def mixer_volume_end(effect_stack_handle: str) -> str:
         effect_stack_handle: The effectStackHandle used in mixer_volume_begin()
     """
     r = bridge.call("mixer.volumeEnd", effectStackHandle=effect_stack_handle)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
+    if _err(r) or r.get("ok") is not True:
+        return FailedResult(_fmt(r))
     return "Undo transaction closed"
 
 
@@ -3830,9 +3859,11 @@ def mixer_set_all_volumes(volumes: list) -> str:
                   {"handle": "obj_43", "volumeDB": -3.0}]
     """
     r = bridge.call("mixer.setAllVolumes", volumes=volumes)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    results = r.get("results", [])
+    results = r.get("results")
+    if (_err(r) or r.get("ok") is not True or not isinstance(results, list) or len(results) != len(volumes)
+            or any(not isinstance(item, dict) or item.get("ok") is not True or item.get("error")
+                   for item in results)):
+        return FailedResult(_fmt(r))
     lines = [f"Set {len(results)} volumes:"]
     for res in results:
         if res.get("ok"):
@@ -4929,22 +4960,10 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
         lines.append(f"\nShortest clip: {min(times[i] - (times[i-1] if i > 0 else 0) for i in range(len(times))):.2f}s")
         return "\n".join(lines)
 
-    # Execute the blade
-    r = bridge.call("timeline.bladeAtTimes", times=times)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    applied = r.get("applied", 0)
-    total = r.get("count", len(times))
-    lines = [header + f"Applied {applied}/{total} cuts"]
-
-    failures = [c for c in r.get("cuts", []) if not c.get("success")]
-    if failures:
-        lines.append(f"\nFailed cuts ({len(failures)}):")
-        for c in failures[:10]:
-            lines.append(f"  {c['time']:.2f}s: {c.get('error', '?')}")
-
-    return "\n".join(lines)
+    result = _batch_result(bridge.call("timeline.bladeAtTimes", times=times), "cuts", len(times))
+    if isinstance(result, FailedResult):
+        return result
+    return header + f"Applied {len(times)}/{len(times)} cuts"
 
 
 # ============================================================
@@ -7280,48 +7299,7 @@ def batch_apply_effect(name: str = "", effectID: str = "", clip_count: int = 0) 
     """
     if not name and not effectID:
         return "Error: provide either name or effectID"
-
-    results = []
-    applied = 0
-    errors = 0
-    i = 0
-
-    # Select clip at current position
-    r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-    if _err(r):
-        return f"Error selecting initial clip: {r.get('error', r)}"
-
-    while clip_count == 0 or i < clip_count:
-        # Apply effect to current selection
-        params = {}
-        if effectID:
-            params["effectID"] = effectID
-        if name:
-            params["name"] = name
-        r = bridge.call("effects.apply", **params)
-        if _err(r):
-            errors += 1
-            results.append({"clip": i, "success": False, "error": r.get("error", str(r))})
-        else:
-            applied += 1
-            results.append({"clip": i, "success": True, "effect": r.get("effect", "?")})
-
-        i += 1
-
-        # Move to next edit and select
-        r = bridge.call("timeline.action", action="nextEdit")
-        if _err(r):
-            break  # No more edit points
-        r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-        if _err(r):
-            break  # No clip at this position
-
-    return json.dumps({
-        "applied": applied,
-        "errors": errors,
-        "total": i,
-        "results": results,
-    }, indent=2, default=str)
+    return _batch_effects(clip_count, {k: v for k, v in {"name": name, "effectID": effectID}.items() if v})
 
 
 @mcp.tool(annotations=_tool_annotations("batch_color_correct"))
@@ -7345,41 +7323,48 @@ def batch_color_correct(correction: str = "addColorBoard", clip_count: int = 0) 
     }
     if correction not in valid_corrections:
         return f"Error: correction must be one of: {', '.join(sorted(valid_corrections))}"
+    return _batch_effects(clip_count, {"action": correction})
 
+
+def _batch_effects(clip_count, params):
+    if clip_count < 0:
+        return "Error: clip_count must be zero or positive"
+    correction = params.get("action")
     results = []
-    applied = 0
-    errors = 0
-    i = 0
-
-    r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-    if _err(r):
-        return f"Error selecting initial clip: {r.get('error', r)}"
-
-    while clip_count == 0 or i < clip_count:
-        r = bridge.call("timeline.action", action=correction)
-        if _err(r):
-            errors += 1
-            results.append({"clip": i, "success": False, "error": r.get("error", str(r))})
-        else:
-            applied += 1
-            results.append({"clip": i, "success": True, "correction": correction})
-
-        i += 1
-
-        r = bridge.call("timeline.action", action="nextEdit")
-        if _err(r):
-            break
-        r = bridge.call("timeline.action", action="selectClipAtPlayhead")
-        if _err(r):
-            break
-
-    return json.dumps({
-        "applied": applied,
-        "errors": errors,
-        "total": i,
-        "correction": correction,
-        "results": results,
-    }, indent=2, default=str)
+    report = {"applied": 0, "errors": 0, "results": results}
+    if correction:
+        report["correction"] = correction
+    previous = None
+    while not clip_count or len(results) < clip_count:
+        i = len(results)
+        try:
+            if i:
+                _dispatch("timeline", "nextEdit")
+            position = _confirmed_object("playback.getPosition").get("seconds")
+            if not _finite(position):
+                raise BridgeError("Cannot verify the playhead")
+            if previous is not None and position <= previous:
+                if position == previous and not clip_count:
+                    break
+                raise BridgeError("The playhead did not advance")
+            previous = position
+            _dispatch("timeline", "selectClipAtPlayhead")
+            if correction:
+                _dispatch("timeline", correction)
+                results.append({"clip": i, "success": True, "correction": correction})
+            else:
+                r = _confirmed_object("effects.apply", **params)
+                if r.get("status") != "ok":
+                    raise BridgeError(f"Effect unconfirmed: {_fmt(r)}")
+                results.append({"clip": i, "success": True, "effect": r.get("effect")})
+            report["applied"] += 1
+        except BridgeError as exc:
+            results.append({"clip": i, "success": False, "error": str(exc)})
+            report.update(status="partial" if i else "error", total=len(results), errors=1,
+                          completedIndices=list(range(i)), failedIndex=i,
+                          skippedIndices=list(range(i + 1, clip_count)))
+            return FailedResult(_fmt(report))
+    return _fmt(dict(report, total=len(results)))
 
 
 # ============================================================

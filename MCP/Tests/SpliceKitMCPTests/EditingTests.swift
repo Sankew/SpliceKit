@@ -101,17 +101,68 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
 }
 
 @Test func failedBatchReportsCompletedEditsAndDoesNotReplayTheFailedAction() async throws {
-    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2}]"#])
-    let requests = try await recordedRequests(replies: [reply(1, [:]), reply(2, ["error": "Rejected"])]) { bridge in
+    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2},{"action":"delete"}]"#])
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"]), reply(2, ["error": "Rejected"])]) { bridge in
         do {
             _ = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
             Issue.record("Expected a partial failure")
         } catch let failure as ToolFailure {
             #expect(failure.message.contains("blade -> OK"))
             #expect(failure.message.contains("FAILED: Rejected"))
+            let report = try Value.string(failure.message).decodedJSON()
+            #expect(report["skippedIndices"] == [2])
         }
     }
     #expect(requests.count == 2)
+}
+
+@Test func batchPreflightsTailAndStopsBeforeDependentEdits() async throws {
+    let cases: [(String, [Value])] = [
+        (#"[{"action":"blade"},{"action":"delete","repeat":false}]"#, []),
+        (#"[{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#, [reply(1, [:])]),
+        (#"[{"type":"playback","action":"nextFrame","repeat":10},{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#,
+         [reply(1, ["frameRate": 25, "seconds": 0]), reply(2, ["status": "ok", "seconds": 0.4, "time": ["seconds": 0.4]])])
+    ]
+    for (actions, replies) in cases {
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let args = try arguments("batch_timeline_actions", ["actions": .string(actions)])
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args) }
+        }
+        #expect(requests.count == replies.count)
+        #expect(!requests.contains { $0["params"]["action"] == "delete" })
+    }
+}
+
+@Test func partialEditsKeepWarningsAndDoNotConfirmCompletion() async throws {
+    let cases: [(String, [String: Value], Value, String)] = [
+        ("import_srt_as_markers", ["srt_content": "1\n00:00:01,000 --> 00:00:02,000\nName"],
+         ["status": "partial", "applied": 1, "count": 1, "failedIndex": 0, "completedIndices": [], "skippedIndices": [],
+          "markers": [["success": true, "warning": "name unverified"]]], "name unverified"),
+        ("batch_export", [:], ["status": "partial", "exported": 1, "total": 2,
+                              "clips": [["status": "queued"], ["error": "bad range"]]], "bad range"),
+        ("blade_at_times", ["times": "[1]"], ["status": "ok", "count": 1, "applied": 0,
+                                              "cuts": [["success": false, "error": "no blade"]]], "no blade"),
+        ("mixer_set_all_volumes", ["volumes": [["handle": "h", "volumeDB": -6]]],
+         ["ok": true, "results": [["error": "bad handle"]]], "bad handle")
+    ]
+    for (name, input, result, detail) in cases {
+        let requests = try await recordedRequests(replies: [reply(1, result)]) { bridge in
+            let args = try arguments(name, input)
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call(name, args)
+                Issue.record("Unexpected success for \(name)")
+            } catch let error as ToolFailure {
+                #expect(error.message.contains(detail))
+            }
+        }
+        #expect(requests.count == 1)
+    }
+    let queued: Value = ["status": "queued", "total": 1, "exported": 1, "clips": [["status": "queued"]],
+                         "completedIndices": [0], "skippedIndices": []]
+    _ = try await recordedRequests(replies: [reply(1, queued)]) { bridge in
+        let result = try await EditingWorkflows(bridge: bridge).call("batch_export", arguments("batch_export"))
+        #expect(try Value.string(result).decodedJSON() == queued)
+    }
 }
 
 @Test func generatedXMLPreservesProjectNamesAndClipRelativeMarkerTimes() throws {
@@ -262,7 +313,10 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     let actions: Value = [["type": "playback", "action": "nextFrame", "repeat": 30],
                           ["type": "playback", "action": "prevFrame10", "repeat": 100]]
     let state: Value = ["seconds": 4, "frameRate": .double(30000.0 / 1001), "duration": ["seconds": 20]]
-    let requests = try await recordedRequests(replies: [reply(1, state), reply(2, [:]), reply(3, state), reply(4, [:])]) { bridge in
+    func seek(_ seconds: Value) -> Value {
+        ["status": "ok", "verified": true, "actualTime": seconds, "seconds": seconds, "time": ["seconds": seconds]]
+    }
+    let requests = try await recordedRequests(replies: [reply(1, state), reply(2, seek(5.001)), reply(3, state), reply(4, seek(0))]) { bridge in
         let args = try arguments("batch_timeline_actions", ["actions": .string(try actions.json())])
         let summary = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
         #expect(!summary.contains("FAILED"))
@@ -273,7 +327,7 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
 }
 
 @Test func shiftedBeatsRespectProjectRateAndRequestedRange() async throws {
-    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50]), reply(2, ["applied": 1])]) { bridge in
+    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50]), reply(2, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [], "cuts": [["success": true]]])]) { bridge in
         let args = try arguments("beat_sync_blade", ["file_path": "音楽.wav", "offset_frames": 5, "range_end": 2])
         _ = try await AudioWorkflows(bridge: bridge).blade(args, ["bars": [1, 2]], "音楽")
     }

@@ -867,7 +867,7 @@
     },
     {
       "name": "batch_export",
-      "description": "Batch export every clip from the active timeline as individual files.\nA folder picker appears once, then all clips are exported automatically\nwith effects/color grading baked in. No further interaction needed.\n\nArgs:\n    scope: \"all\" exports every clip, \"selected\" exports only selected clips\n    folder: Optional output folder path. If empty, a folder picker dialog appears.\n",
+      "description": "Batch export every clip from the active timeline as individual files.\nA folder picker appears once. A queued share still needs to finish in\nFinal Cut Pro. Inspect any partial results before trying again.\n\nArgs:\n    scope: \"all\" exports every clip, \"selected\" exports only selected clips\n    folder: Optional output folder path. If empty, a folder picker dialog appears.\n",
       "inputSchema": {
         "properties": {
           "scope": {

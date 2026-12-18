@@ -70,7 +70,7 @@ struct EditingWorkflows {
             return try await songEdit(name, a)
         case "import_srt_as_markers":
             let markers = TimelineXML.subtitleMarkers(a["srt_content"].text)
-            guard !markers.isEmpty else { return "No valid SRT entries found" }
+            guard !markers.isEmpty else { throw ToolFailure("No valid SRT entries found") }
             let result = try await rpc("timeline.addMarkers", ["markers": .array(markers)])
             return "Imported \(result["applied"].intValue ?? 0)/\(markers.count) markers from SRT"
         case "ai_command": return try await aiCommand(a["query"].text)
@@ -101,12 +101,12 @@ struct EditingWorkflows {
     }
 
     func performAction(type: String, name: String, count: Int) async throws {
-        guard count >= 0 else { throw ToolFailure("Negative repeat count.") }
+        guard count > 0 else { throw ToolFailure("A positive repeat count is required.") }
         let frameSteps = ["nextFrame": 1, "prevFrame": -1, "nextFrame10": 10, "prevFrame10": -10]
         if type == "playback", count > 1, let step = frameSteps[name] {
             let position = try await rpc("playback.getPosition")
             let frameRate = position["frameRate"].number
-            guard let seconds = position.fields["seconds"], !seconds.isNull, frameRate > 0 else {
+            guard let seconds = position.fields["seconds"], seconds.isFiniteNumber, position["frameRate"].isFiniteNumber, frameRate > 0 else {
                 throw ToolFailure("Cannot seek by frames without the timeline's playhead position and frame rate.")
             }
             var target = max(0, seconds.number + Double(step) * Double(count) / frameRate)
@@ -124,8 +124,23 @@ struct EditingWorkflows {
 
     private func batchActions(_ a: Arguments) async throws -> String {
         guard let actions = try a["actions"].decodedJSON().arrayValue else { throw ToolFailure("Expected an array of actions.") }
+        guard !actions.isEmpty else { throw ToolFailure("Expected a nonempty array of actions.") }
+        for (index, entry) in actions.enumerated() {
+            let kind = entry.fields["type"] ?? "timeline"
+            if kind == "wait" {
+                let value = entry.fields["seconds"] ?? 0.5
+                guard value.isFiniteNumber, value.number >= 0, value.number < Double(Int64.max) else {
+                    throw ToolFailure("Invalid wait at index \(index).")
+                }
+            } else {
+                guard kind == "timeline" || kind == "playback",
+                      !entry["action"].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      let count = (entry.fields["repeat"] ?? 1).intValue, count > 0 else {
+                    throw ToolFailure("Invalid action at index \(index).")
+                }
+            }
+        }
         var lines: [String] = []
-        var failures = 0
         for (index, entry) in actions.enumerated() {
             try Task.checkCancellation()
             let type = entry["type"].stringValue ?? "timeline"
@@ -144,12 +159,16 @@ struct EditingWorkflows {
                 }
                 lines.append("\(label) -> OK")
             } catch is CancellationError { throw CancellationError() }
-            catch { failures += 1; lines.append("\(label) -> FAILED: \(error.localizedDescription)") }
+            catch {
+                lines.append("\(label) -> FAILED: \(error.localizedDescription)")
+                let report: Value = ["status": index == 0 ? "error" : "partial",
+                                     "results": .array(lines.map(Value.string)), "failedIndex": .int(index),
+                                     "completedIndices": .array((0..<index).map(Value.int)),
+                                     "skippedIndices": .array(((index + 1)..<actions.count).map(Value.int))]
+                throw ToolFailure(try report.json())
+            }
         }
-        let failed = failures == 0 ? "" : " (\(failures) failed)"
-        let report = (["Executed \(actions.count) actions\(failed):"] + lines).joined(separator: "\n")
-        if failures > 0 { throw ToolFailure(report) }
-        return report
+        return (["Executed \(actions.count) actions:"] + lines).joined(separator: "\n")
     }
 
     private func batchEffects(_ name: String, _ a: Arguments) async throws -> String {
@@ -166,34 +185,36 @@ struct EditingWorkflows {
         }
         let count = a["clip_count"].intValue ?? 0
         guard count >= 0 else { throw ToolFailure("clip_count must be zero or positive.") }
-        _ = try await rpc("timeline.action", ["action": "selectClipAtPlayhead"])
         var summary: [Value] = []
-        var applied = 0
-        var previousPosition: Value?
+        var previous: Double?
         while count == 0 || summary.count < count {
             try Task.checkCancellation()
-            if count == 0 {
-                let current = try await rpc("playback.getPosition")
-                guard let position = current.fields["seconds"] ?? current.fields["playheadTime"] ?? current.fields["currentTime"],
-                      !position.isNull else { throw ToolFailure("Cannot advance effects without a playhead position.") }
-                if position == previousPosition { break }
-                previousPosition = position
-            }
-            var entry: [String: Value] = ["clip": .int(summary.count)]
+            let index = summary.count
             do {
-                let response = try await rpc(correction ? "timeline.action" : "effects.apply", p)
-                entry["success"] = true
-                entry[correction ? "correction" : "effect"] = correction ? a["correction"] : response["effect"]
-                applied += 1
-            } catch { entry["success"] = false; entry["error"] = .string(error.localizedDescription) }
-            summary.append(.object(entry))
-            if count > 0 && summary.count >= count { break }
-            do {
-                _ = try await rpc("timeline.action", ["action": "nextEdit"])
+                if index > 0 { _ = try await rpc("timeline.action", ["action": "nextEdit"]) }
+                let current = try await rpc("playback.getPosition")["seconds"]
+                guard current.isFiniteNumber else { throw ToolFailure("Cannot verify the playhead.") }
+                if let previous, current.number <= previous {
+                    if count == 0 && current.number == previous { break }
+                    throw ToolFailure("The playhead did not advance.")
+                }
+                previous = current.number
                 _ = try await rpc("timeline.action", ["action": "selectClipAtPlayhead"])
-            } catch { break }
+                let response = try await rpc(correction ? "timeline.action" : "effects.apply", p)
+                var entry: [String: Value] = ["clip": .int(index), "success": true]
+                entry[correction ? "correction" : "effect"] = correction ? a["correction"] : response["effect"]
+                summary.append(.object(entry))
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                summary.append(["clip": .int(index), "success": false, "error": .string(error.localizedDescription)])
+                let report: Value = ["status": index == 0 ? "error" : "partial", "results": .array(summary),
+                                     "applied": .int(index), "total": .int(summary.count), "errors": 1,
+                                     "completedIndices": .array((0..<index).map(Value.int)), "failedIndex": .int(index),
+                                     "skippedIndices": .array((min(count, index + 1)..<count).map(Value.int))]
+                throw ToolFailure(try report.json())
+            }
         }
-        var result: [String: Value] = ["applied": .int(applied), "errors": .int(summary.count - applied),
+        var result: [String: Value] = ["applied": .int(summary.count), "errors": 0,
                                        "total": .int(summary.count), "results": .array(summary)]
         if correction { result["correction"] = a["correction"] }
         return try Value.object(result).json()
