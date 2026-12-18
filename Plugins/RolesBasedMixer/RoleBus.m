@@ -2036,7 +2036,6 @@ static void rb_startWantPoll(void) {
         @try {
             BOOL want = gEnabled && ([[RBMixerCtl shared] mixerOn] || (rbRowFaderOn() && [[RBRoleCtl shared] all].count > 0) || [RBLane shownRoles].count > 0);
             if (want != gWantMeters) { gWantMeters = want; rb_log(@"wantMeters=%d", want); if (rbm_root()) rbm_rebuild(); }
-            if (gEnabled) rbdup_samePoll();      // before the idle check: a moved Native Mix copy only becomes "native" once its file is there
             static BOOL idleWas; BOOL idle = gEnabled && rb_idleHere(); if (idle != idleWas) { idleWas = idle; rb_log(@"poll: %@", idle ? @"idle (Native Mix project or inside a compound clip)" : @"active again"); }
             if (gEnabled && !idle) { id r0 = rbm_root(); if (r0) (void)seqKeyOf(r0); rbRefreshLiveMix();
 #define RBT(call) { double t0_ = CACurrentMediaTime(); call; if (gPollLog) { double d_ = (CACurrentMediaTime() - t0_) * 1000; gPollAcc[gPollIdx] += d_; if (d_ > gPollMax[gPollIdx]) gPollMax[gPollIdx] = d_; } gPollIdx++; }

@@ -2,10 +2,10 @@
 NSString *kFFAudioClipPrimaryComponentsLayoutKey = @"primary";
 
 @interface FixtureLayout : NSObject
-@property long long layoutMode;
+@property (nonatomic) long long layoutMode;
 @property NSString *roleUID;
 @property FixtureStack *effectStack;
-@property BOOL enabled, refuseMode, refuseMute, throwOnChange;
+@property (nonatomic) BOOL enabled, refuseMode, refuseMute, throwOnChange;
 @property NSInteger begins, ends;
 @property BOOL invalidFlags;
 @end

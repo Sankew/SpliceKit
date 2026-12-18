@@ -153,6 +153,27 @@ static void switchTests(void) {
         host = a; rb_restoreOnOpen(); if (!intact(0.5)) return NO;
         host = b; rb_restoreOnOpen(); return intact(0.75);
     });
+    test("an explicit copy keeps the mix but leaves the source recovery journal behind", ^BOOL{
+        project(YES); toggle();
+        NSString *source = storeFile();
+        NSDictionary *saved = file()[@"busses"];
+        project(NO);
+        if (rbdup_findSrc(host.URL.path, host.mediaIdentifier)) return NO;
+        rbdup_copyFile(source, storeFile(), host);
+        return saved.count == 3 && [saved isEqual:file()[@"busses"]] && !file()[@"offRecovery"];
+    });
+    test("copy retries never overwrite an edited destination or an unreadable file", ^BOOL{
+        project(YES); toggle();
+        NSString *source = storeFile();
+        project(NO); showFixture(0.75); rb_sweepWhileOff();
+        NSDictionary *saved = file();
+        rbdup_copyFile(source, storeFile(), host);
+        if (![saved isEqual:file()]) return NO;
+        NSData *invalid = [@"invalid" dataUsingEncoding:NSUTF8StringEncoding];
+        [invalid writeToFile:storeFile() atomically:YES];
+        rbdup_copyFile(source, storeFile(), host);
+        return [invalid isEqual:[NSData dataWithContentsOfFile:storeFile()]];
+    });
     test("no host or undo manager defers cleanup", ^BOOL{
         toggle(); rb_sweepWhileOff(); project(YES); host.undoManager = nil; rb_sweepWhileOff();
         if (!intact(0.5) || host.removeCalls) return NO;

@@ -53,56 +53,56 @@ static BOOL rbdup_isNativeFile(NSString *path) {
     NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:path];
     return [o isKindOfClass:[NSDictionary class]] && [o[@"native"] boolValue];
 }
-static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq) {
+static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOOL move, BOOL *copied) {
+    if (copied) *copied = NO;
     if (!src || !dst) return [NSString stringWithFormat:@"no path (src=%@ dst=%@)", src, dst];
     if ([src isEqual:dst]) return @"same project id";
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:src]) return [NSString stringWithFormat:@"source has no saved busses (%@)", src.lastPathComponent];
     if (rbdup_isNativeFile(dst)) return @"target is a Native Mix copy, kept without busses";
+    if ([fm fileExistsAtPath:dst] && ![NSDictionary dictionaryWithContentsOfFile:dst]) return @"target unreadable, kept";
     if (rbdup_hasPopulatedBusses(dst)) {       // only a file that already holds populated busses is kept (view-state-only or empty files are filled)
         return [NSString stringWithFormat:@"target already has busses, kept (%@)", dst.lastPathComponent];
     }
     NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:src] mutableCopy];
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
     d[@"id"] = dst;
-    [d removeObjectForKey:kOffRecovery]; // the source project's off/on transaction stays there
+    if (!move) [d removeObjectForKey:kOffRecovery]; // only the original project's off/on transaction
     NSString *nm = str(msg0(newSeq, "displayName")); if (nm.length) d[@"project"] = nm;
     d[@"copiedFrom"] = src;
     [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
     BOOL ok = [d writeToFile:dst atomically:YES];
     if (ok) {
+        if (copied) *copied = YES;
         @synchronized (gStore) { [gStore removeObjectForKey:dst]; }
         @synchronized (gStartRec) { [gStartRec removeObjectForKey:dst]; }
+        rbNativeForget(dst);
         gRBGen++;
         if ([rbdup_storeFile(activeSequence()) isEqual:dst]) rbm_rebuild();      // the duplicate is already open
     }
     return [NSString stringWithFormat:@"copied %lu bus(ses) %@ -> %@ ok=%d", (unsigned long)[d[@"busses"] count], src.lastPathComponent, dst.lastPathComponent, ok];
 }
+static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq) {
+    return rbdup_transferFile(src, dst, newSeq, NO, NULL);
+}
 // 2026-11-30: the copy starts with the ORIGINAL's project id and gets its own later, always through
 // -[FFAnchoredSequence resetMediaIdentifier:] (Duplicate, Duplicate As, Snapshot, copy to another library). That moment is the trigger.
 static void (*gRBResetOrig)(id, SEL, id);
-static NSString *gDupSrcLib;                   // library of the last copied project (for copies into another library)
 static NSString *rbdup_path(NSString *lib, NSString *sid) {
     if (!lib.length || !sid.length) return nil;
     NSString *safe = [[sid stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@":" withString:@"_"];
     return [[[lib stringByAppendingPathComponent:@"__RoleBus"] stringByAppendingPathComponent:safe] stringByAppendingPathExtension:@"plist"];
 }
-static NSString *gDupDstLib;                   // library the last copy went to (the reset runs on a temporary object in a throwaway library)
 static BOOL rbdup_isTmp(NSString *path) { return [path.lastPathComponent hasPrefix:@"com.apple.flexo-tmp"]; }      // FCP copies through a temporary library
-static NSArray *rbdup_openLibs(void) {
-    NSMutableArray *libs = [NSMutableArray array];
-    @try { for (id doc in ((id(*)(id,SEL))objc_msgSend)(objc_getClass("FFLibraryDocument"), SEL_("copyActiveLibraries"))) {
-        id lib = [doc respondsToSelector:SEL_("library")] ? msg0(doc, "library") : doc; id u = msg0(lib, "URL"); if ([u isKindOfClass:[NSURL class]] && !rbdup_isTmp([(NSURL *)u path])) [libs addObject:[[(NSURL *)u path] stringByStandardizingPath]]; } } @catch (id e) {}
-    return libs;
-}
-static NSString *rbdup_findSrc(NSString *firstLib, NSString *oldID) {
-    NSMutableArray *libs = [NSMutableArray array];
-    if (gDupSrcLib) [libs addObject:gDupSrcLib];
-    if (firstLib) [libs addObject:firstLib];
-    [libs addObjectsFromArray:rbdup_openLibs()];
-    NSString *sid = oldID; int n = 0;
-    while (sid && n++ < 4) {                    // an id that was reset twice: walk back
-        for (NSString *l in libs) { NSString *f = rbdup_path(l, sid); if (f && [[NSFileManager defaultManager] fileExistsAtPath:f]) return f; }
+// A copied library can have identical project IDs with different mixes.
+// Resolve an ID reset only in its own library. Cross-library transfers have
+// explicit source and destination paths captured by prepareMove below.
+static NSString *rbdup_findSrc(NSString *lib, NSString *oldID) {
+    if (!lib.length || rbdup_isTmp(lib)) return nil;
+    NSString *sid = oldID;
+    for (int i = 0; i < 4 && sid; i++) {
+        NSString *path = rbdup_path(lib, sid);
+        if (path && [[NSFileManager defaultManager] fileExistsAtPath:path]) return path;
         @synchronized (gDupOrigin) { sid = gDupOrigin[sid]; }
     }
     return nil;
@@ -114,7 +114,6 @@ static void rbdup_process(id seq, NSString *oldID, int tries) {
         BOOL proj = [seq respondsToSelector:SEL_("isProject")] && bool0(seq, "isProject");
         if (lib && sid && proj && ![sid isEqual:oldID]) {
             NSString *real = lib;
-            if (![rbdup_openLibs() containsObject:[lib stringByStandardizingPath]]) real = gDupDstLib ?: gDupSrcLib;      // throwaway library
             NSString *src = rbdup_findSrc(lib, oldID), *dst = rbdup_path(real, sid);
             rb_log(@"dup (new id): '%@' %@ -> %@ (library %@ -> %@): %@", str(msg0(seq, "displayName")), oldID, sid, lib.lastPathComponent, real.lastPathComponent, !src ? @"original has no saved busses" : !dst ? @"no library" : rbdup_copyFile(src, dst, seq));
             return;
@@ -128,20 +127,18 @@ static void rbdup_poll(void) {
     static NSString *done;
     @try {
         id seq = activeSequence(); NSString *sid = str(msg0(seq, "mediaIdentifier"));
-        if (!sid || [sid isEqual:done]) return;
+        NSString *dst = rbdup_storeFile(seq);
+        if (!sid || !dst || [dst isEqual:done]) return;
         NSString *old; @synchronized (gDupOrigin) { old = gDupOrigin[sid]; }
-        if (!old) { done = [sid copy]; return; }
-        NSString *dst = rbdup_storeFile(seq); if (!dst) return;
-        if (rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) { done = [sid copy]; return; }
+        if (!old) return;
+        if (rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) { done = dst; return; }
         NSString *src = rbdup_findSrc(libPathOfSeq(seq), old); if (!src) return;
         NSString *res = rbdup_copyFile(src, dst, seq);
-        if ([res containsString:@"ok=1"] || rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) done = [sid copy];
+        if ([res containsString:@"ok=1"] || rbdup_hasPopulatedBusses(dst) || rbdup_isNativeFile(dst)) done = dst;
         rb_log(@"dup (opened): '%@' %@ -> %@: %@", str(msg0(seq, "displayName")), old, sid, res);
     } @catch (id e) { rb_log(@"dup: poll exception %@", e); }
 }
-// 2026-12-16: a project copied or moved into ANOTHER library keeps its project id (Copy/Move Project to Library, drag between libraries;
-// FCP goes through a temporary copy with a throwaway id, which the pairing above cannot match). Rule: a project whose library has no
-// plugin file, while another open library has one under the same id, gets that file (busses, Native Mix mark, view state). Never overwrites.
+// Same-ID cross-library transfers can finish well after the move dialog.
 static NSArray *rbdup_libObjs(void) {
     NSMutableArray *a = [NSMutableArray array];
     @try { for (id doc in ((id(*)(id,SEL))objc_msgSend)(objc_getClass("FFLibraryDocument"), SEL_("copyActiveLibraries"))) {
@@ -156,44 +153,31 @@ static BOOL rbdup_libHasProject(NSString *libPath, NSString *sid) {
         return NO; } } @catch (id e) {}
     return YES;      // library not open or unreadable: assume it still has it (never retire on doubt)
 }
-static NSString *rbdup_fillFromOthers(id seq, NSString *why) {
-    NSString *lib = [libPathOfSeq(seq) stringByStandardizingPath], *sid = str(msg0(seq, "mediaIdentifier"));
-    if (!lib || !sid || rbdup_isTmp(lib)) return nil;
-    NSString *dst = rbdup_path(lib, sid); NSFileManager *fm = [NSFileManager defaultManager]; if (!dst) return nil;
-    BOOL moved = [why hasPrefix:@"moved"]; NSString *r = nil;
-    for (NSString *other in rbdup_openLibs()) {
-        if ([other isEqual:lib]) continue;
-        NSString *src = rbdup_path(other, sid); if (![fm fileExistsAtPath:src]) continue;
-        if (!rbdup_hasPopulatedBusses(dst) && !rbdup_isNativeFile(dst)) {
-            r = rbdup_copyFile(src, dst, seq); rbNativeForget(dst);
-            rb_log(@"dup (%@): '%@' %@ -> %@: %@", why, str(msg0(seq, "displayName")), other.lastPathComponent, lib.lastPathComponent, r);
+static void rbdup_finishTransfer(NSString *target, NSDictionary *sources, BOOL move) {
+    @try {
+        for (id lib in rbdup_libObjs()) {
+            NSString *path = [[(NSURL *)msg0(lib, "URL") path] stringByStandardizingPath];
+            if (![path isEqual:target]) continue;
+            for (id ev in msg0(lib, "events")) for (id project in msg0(ev, "projects")) {
+                id seq = msg0(project, "sequence");
+                NSString *sid = str(msg0(seq, "mediaIdentifier"));
+                NSString *src = sid.length ? str(sources[sid]) : nil;
+                NSString *dst = rbdup_storeFile(seq);
+                if (!src || !dst || [src isEqual:dst]) continue;
+                BOOL copied = NO;
+                NSString *result = rbdup_transferFile(src, dst, seq, move, &copied);
+                rb_log(@"dup: transfer %@ -> %@ (%@)", src, dst, result);
+                NSString *from = src.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+                if (move && copied && !rbdup_libHasProject(from, sid)) {
+                    NSString *bak = [src stringByAppendingFormat:@".moved-%ld", (long)time(NULL)];
+                    if ([[NSFileManager defaultManager] moveItemAtPath:src toPath:bak error:nil]) {
+                        @synchronized (gStore) { [gStore removeObjectForKey:src]; }
+                        rbNativeForget(src);
+                    }
+                }
+            }
         }
-        // after a MOVE the source library no longer holds the project: retire its file there (renamed, never deleted), so a later
-        // move back takes the current file instead of this old one
-        if (moved && [fm fileExistsAtPath:dst] && !rbdup_libHasProject(other, sid)) {
-            NSString *bak = [src stringByAppendingFormat:@".moved-%ld", (long)time(NULL)]; NSError *me = nil;
-            BOOL ok = [fm moveItemAtPath:src toPath:bak error:&me];
-            @synchronized (gStore) { [gStore removeObjectForKey:src]; } rbNativeForget(src);
-            rb_log(@"dup: '%@' moved, its old file in %@ retired as %@ ok=%d %@", str(msg0(seq, "displayName")), other.lastPathComponent, bak.lastPathComponent, ok, me ?: @"");
-            if (!r) r = @"retired";
-        }
-        if (r) return r;
-    }
-    return r;
-}
-static void rbdup_sweepLib(NSString *libPath, NSString *why) {
-    int n = 0;
-    @try { for (id lib in rbdup_libObjs()) {
-        NSString *p = [[(NSURL *)msg0(lib, "URL") path] stringByStandardizingPath]; if (libPath && ![p isEqual:[libPath stringByStandardizingPath]]) continue;
-        for (id ev in msg0(lib, "events")) for (id pr in msg0(ev, "projects")) { id seq = msg0(pr, "sequence"); if (seq && rbdup_fillFromOthers(seq, why)) n++; } } }
-    @catch (id e) { rb_log(@"dup: sweep exception %@", e); }
-    if (n) rb_log(@"dup: %@ sweep of %@ filled %d project(s)", why, libPath.lastPathComponent ?: @"all libraries", n);
-}
-// poll: the open project's library lacks its file but another open library has it (copies made before this fix, drag and drop)
-static void rbdup_samePoll(void) {
-    static NSMutableSet *done; if (!done) done = [NSMutableSet set];
-    @try { id seq = activeSequence(); NSString *k = [NSString stringWithFormat:@"%@|%@", libPathOfSeq(seq), str(msg0(seq, "mediaIdentifier"))];
-        if (!seq || [done containsObject:k]) return; [done addObject:k]; rbdup_fillFromOthers(seq, @"opened, same id"); } @catch (id e) {}
+    } @catch (id e) { rb_log(@"dup: transfer exception %@", e); }
 }
 static void rbdup_reset(id self, SEL _cmd, id newID) {
     NSString *oldID = nil;
@@ -203,22 +187,21 @@ static void rbdup_reset(id self, SEL _cmd, id newID) {
         NSString *nid = [str(msg0(self, "mediaIdentifier")) copy];
         if (!oldID || !nid || [oldID isEqual:nid]) return;
         @synchronized (gDupOrigin) { gDupOrigin[nid] = oldID; }
-        if (!rbdup_findSrc(libPathOfSeq(self), oldID)) return;      // nothing saved under the old id: not one of ours
         id seq = self; dispatch_async(dispatch_get_main_queue(), ^{ rbdup_process(seq, oldID, 0); });
     } @catch (id e) { rb_log(@"dup: reset exception %@", e); }
 }
 static id rbdup_prepareMove(id cls, SEL sel, id move, id to, id options, BOOL copy, BOOL isSnapshot, BOOL moveLibrary, id *err) {
     NSMutableArray *olds = [NSMutableArray array]; NSMutableDictionary *byPID = [NSMutableDictionary dictionary];
-    if (copy) @try {
+    NSMutableDictionary *sources = [NSMutableDictionary dictionary];
+    @try {
         rbdup_collect(move, olds, 0);
-        { id t = to; for (int i = 0; i < 2 && t && ![t respondsToSelector:SEL_("library")]; i++) t = msg0(t, "libraryItem");
-          id u = t ? msg0([t respondsToSelector:SEL_("library")] ? msg0(t, "library") : t, "URL") : nil; if (![u isKindOfClass:[NSURL class]] && [to isKindOfClass:[NSURL class]]) u = to;
-          NSString *up = [u isKindOfClass:[NSURL class]] ? [(NSURL *)u path] : nil;
-          if ([up hasSuffix:@".fcpbundle"] && !rbdup_isTmp(up)) gDupDstLib = [up copy];
-          rb_log(@"dup: copy starts, %lu object(s) -> %@ (%@), source library %@", (unsigned long)olds.count, up.lastPathComponent, [to class], gDupSrcLib.lastPathComponent); }
         for (id o in olds) {
             id seq = rbdup_seqOf(o); if (!seq) continue;
-            { NSString *l = libPathOfSeq(seq); if (l && !rbdup_isTmp(l)) gDupSrcLib = [l copy]; }
+            NSString *sid = str(msg0(seq, "mediaIdentifier")), *src = rbdup_storeFile(seq);
+            if (sid.length && src && !rbdup_isTmp(libPathOfSeq(seq))) {
+                if (sources[sid] && ![sources[sid] isEqual:src]) sources[sid] = [NSNull null];
+                else sources[sid] = src;
+            }
             id pid = [o respondsToSelector:SEL_("persistentID")] ? msg0(o, "persistentID") : nil;
             if (pid) byPID[pid] = seq;
             id spid = [seq respondsToSelector:SEL_("persistentID")] ? msg0(seq, "persistentID") : nil;
@@ -230,9 +213,11 @@ static id rbdup_prepareMove(id cls, SEL sel, id move, id to, id options, BOOL co
         id t = to; for (int i = 0; i < 2 && t && ![t respondsToSelector:SEL_("library")] && ![t respondsToSelector:SEL_("URL")]; i++) t = msg0(t, "libraryItem");
         id u = t ? msg0([t respondsToSelector:SEL_("library")] ? msg0(t, "library") : t, "URL") : nil;
         NSString *dl = [u isKindOfClass:[NSURL class]] ? [(NSURL *)u path] : nil;
-        if ([dl hasSuffix:@".fcpbundle"] && !rbdup_isTmp(dl)) { NSString *dlc = [dl copy];
+        if (!dl && [to isKindOfClass:[NSURL class]]) dl = [to path];
+        if (task && sources.count && [dl hasSuffix:@".fcpbundle"] && !rbdup_isTmp(dl)) {
+            NSString *dlc = dl.stringByStandardizingPath;
             static const double waits[] = { 2, 6, 15, 40, 120 };
-            for (int i = 0; i < 5; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waits[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbdup_sweepLib(dlc, copy ? @"copied to library" : @"moved to library"); }); }
+            for (int i = 0; i < 5; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(waits[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbdup_finishTransfer(dlc, sources, !copy); }); }
     } @catch (id e) { rb_log(@"dup: sweep schedule exception %@", e); }
     if (!copy || !task || !byPID.count) return task;
     @try {
