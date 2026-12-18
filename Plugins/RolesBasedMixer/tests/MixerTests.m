@@ -255,6 +255,22 @@ static void switchTests(void) {
         toggle();
         return !host.allAudioLanes && host.expanded && host.focus == 2;
     });
+    test("empty lanes, ignored settings and thrown focus keep only pending fields", ^BOOL{
+        project(NO); host.focus = 2; host.expanded = YES;
+        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.delayLanes = YES;
+        toggle();
+        if (!file()[@"focus"][@"focusBefore"] || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return NO;
+        host.delayLanes = NO; host.rejectComponents = YES; rb_sweepWhileOff();
+        if (host.allAudioLanes || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return NO;
+        host.allAudioLanes = YES; // user changed a confirmed field
+        host.rejectComponents = NO; host.throwFocus = YES; rb_sweepWhileOff();
+        if (!host.allAudioLanes || !host.expanded || !file()[@"focus"][@"focusBefore"]) return NO;
+        host.throwFocus = NO; host.rejectFocus = YES; rb_sweepWhileOff();
+        if (rb_flagged(storeFile()) || !file()[@"focus"][@"focusBefore"]) return NO;
+        host.rejectFocus = NO; rb_sweepWhileOff();
+        return rb_flagged(storeFile()) && host.focus == 2 && host.allAudioLanes && host.expanded;
+    });
     test("same filename and Mix title cannot classify user media as silence", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);

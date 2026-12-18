@@ -63,7 +63,7 @@ static void rb_flagShown(NSString *key, BOOL on) {
     [[NSUserDefaults standardUserDefaults] setObject:a forKey:kShownWhenOff];
 }
 static BOOL rb_flagged(NSString *key) { return key && [[[NSUserDefaults standardUserDefaults] arrayForKey:kShownWhenOff] containsObject:key]; }
-static void rbln_restore(void);
+static BOOL rbln_restore(void);
 static BOOL gSwitchBusy;
 static __weak id gRestoredRoot;
 static NSString *gRestoreKey;
@@ -113,11 +113,8 @@ static void rb_hideIfShown(id root) {
             if ((focus[@"lanesBefore"] || focus[@"focusBefore"] || focus[@"before"]) &&
                 (!rbl2_laneMgr() || !rbo_audioFolder())) return; // presentation still loading
             rbui_resetOnHide();
-            rbfm_onHide(root);
-            rbln_restore();
-            id pref = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBRestoreLanes"];
-            if ((!pref || [pref boolValue]) && [focus[@"lanesBefore"] count] &&
-                [NSDictionary dictionaryWithContentsOfFile:key][@"focus"][@"lanesBefore"]) return;
+            if (!rbln_restore() || !rbfm_onHide(root) || rbm_root() != root ||
+                ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
             rb_flagShown(key, YES);
         });
     } @finally { gSwitchBusy = NO; }
@@ -158,6 +155,7 @@ static void rb_restoreIfFlagged(id root) {
     @try {
         rb_quiet(^{
             if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
+            if (!live.count && !rb_flagged(key) && file[@"focus"] && (!rbln_restore() || !rbfm_onHide(root))) return;
             if (![expected isSubsetOfSet:[NSSet setWithArray:live.allKeys]]) {
                 // Persist the difference between an independent survivor and a
                 // newly restored anchor before the host can partially commit.
