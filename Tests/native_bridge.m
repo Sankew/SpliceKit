@@ -216,11 +216,41 @@ static void checkTimedEdits(void) {
     puts("PASS valid edits and fractional frame-rate tick rounding");
 }
 
+static void checkRegistries(void) {
+    SpliceKitMethodHandler handler = ^NSDictionary *(NSDictionary *params) { return params; };
+    SpliceKit_registerPluginMethod(@"test", handler, @{@"description": @"old"});
+    SpliceKit_registerPluginMethod(@"test", handler, nil);
+    CHECK(!SpliceKit_getPluginMetadataSnapshot()[@"test"]);
+    SpliceKit_unregisterPluginMethod(@"test");
+    NSDictionary *snapshot = SpliceKit_handlePluginList(@{});
+    SpliceKit_registerPluginManifest(@"fixture", @{@"version": @"1"});
+    CHECK(!snapshot[@"plugins"][@"fixture"]);
+    puts("PASS plug-in metadata replacement and immutable list snapshots");
+
+    SpliceKit_releaseAllHandles();
+    dispatch_apply(100, DISPATCH_APPLY_AUTO, ^(size_t index) {
+        @autoreleasepool {
+            NSObject *obj = [NSObject new];
+            NSString *key = SpliceKit_storeHandle(obj);
+            CHECK([key isEqual:SpliceKit_storeHandle(obj)] && SpliceKit_resolveHandle(key) == obj);
+            SpliceKit_registerPluginMethod(key, handler, @{@"test": @YES});
+            NSDictionary *list = SpliceKit_handlePluginListMethods(@{});
+            CHECK([list[@"methods"] count] == [list[@"count"] unsignedIntegerValue]);
+            SpliceKit_unregisterPluginMethod(key);
+            SpliceKit_releaseHandle(key);
+        }
+    });
+    CHECK([SpliceKit_listHandles()[@"count"] isEqual:@0]);
+    CHECK([SpliceKit_handlePluginListMethods(@{})[@"count"] isEqual:@0]);
+    puts("PASS concurrent handle and plug-in registry churn");
+}
+
 int main(void) {
     @autoreleasepool {
         checkImports();
         checkMenuDispatch();
         checkFraming();
         checkTimedEdits();
+        checkRegistries();
     }
 }

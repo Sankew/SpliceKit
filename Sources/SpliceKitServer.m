@@ -132,68 +132,101 @@ static NSString *SpliceKit_handlePointerKey(id object) {
     return [NSString stringWithFormat:@"%p", (__bridge void *)object];
 }
 
+// Client threads, plug-ins and the main thread all share these two maps.
+static NSMutableDictionary *SpliceKit_handles(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sHandleMap = [NSMutableDictionary dictionary];
+        sHandlePointerMap = [NSMutableDictionary dictionary];
+    });
+    return sHandleMap;
+}
+
+static NSUInteger SpliceKit_handleCount(void) {
+    @synchronized (SpliceKit_handles()) { return sHandleMap.count; }
+}
+
 NSString *SpliceKit_storeHandle(id object) {
     if (!object) return nil;
-    if (!sHandleMap) sHandleMap = [NSMutableDictionary dictionary];
-    if (!sHandlePointerMap) sHandlePointerMap = [NSMutableDictionary dictionary];
-
-    NSString *pointerKey = SpliceKit_handlePointerKey(object);
-    NSString *existingHandle = pointerKey ? sHandlePointerMap[pointerKey] : nil;
-    if (existingHandle) {
-        id existingObject = sHandleMap[existingHandle];
-        if (existingObject == object) {
-            return existingHandle;
+    @synchronized (SpliceKit_handles()) {
+        NSString *pointerKey = SpliceKit_handlePointerKey(object);
+        NSString *existingHandle = pointerKey ? sHandlePointerMap[pointerKey] : nil;
+        if (existingHandle) {
+            id existingObject = sHandleMap[existingHandle];
+            if (existingObject == object) {
+                return existingHandle;
+            }
+            if (!existingObject && pointerKey) {
+                [sHandlePointerMap removeObjectForKey:pointerKey];
+            }
         }
-        if (!existingObject && pointerKey) {
-            [sHandlePointerMap removeObjectForKey:pointerKey];
-        }
-    }
 
-    if (sHandleMap.count >= SPLICEKIT_MAX_HANDLES) {
-        SpliceKit_log(@"Handle limit reached (%d), clearing old handles", SPLICEKIT_MAX_HANDLES);
-        [sHandleMap removeAllObjects];
-        [sHandlePointerMap removeAllObjects];
+        if (sHandleMap.count >= SPLICEKIT_MAX_HANDLES) {
+            SpliceKit_log(@"Handle limit reached (%d), clearing old handles", SPLICEKIT_MAX_HANDLES);
+            [sHandleMap removeAllObjects];
+            [sHandlePointerMap removeAllObjects];
+        }
+        sHandleCounter++;
+        NSString *handle = [NSString stringWithFormat:@"obj_%llu", sHandleCounter];
+        sHandleMap[handle] = object;
+        if (pointerKey) {
+            sHandlePointerMap[pointerKey] = handle;
+        }
+        return handle;
     }
-    sHandleCounter++;
-    NSString *handle = [NSString stringWithFormat:@"obj_%llu", sHandleCounter];
-    sHandleMap[handle] = object;
-    if (pointerKey) {
-        sHandlePointerMap[pointerKey] = handle;
-    }
-    return handle;
 }
 
 id SpliceKit_resolveHandle(NSString *handleId) {
-    if (!handleId || !sHandleMap) return nil;
-    return sHandleMap[handleId];
+    if (!handleId) return nil;
+    @synchronized (SpliceKit_handles()) { return sHandleMap[handleId]; }
+}
+
+static BOOL SpliceKit_removeHandle(NSString *handleId) {
+    if (!handleId) return NO;
+    @synchronized (SpliceKit_handles()) {
+        id object = sHandleMap[handleId];
+        if (!object) return NO;
+        NSString *pointerKey = SpliceKit_handlePointerKey(object);
+        if ([sHandlePointerMap[pointerKey] isEqualToString:handleId]) {
+            [sHandlePointerMap removeObjectForKey:pointerKey];
+        }
+        [sHandleMap removeObjectForKey:handleId];
+        return YES;
+    }
 }
 
 void SpliceKit_releaseHandle(NSString *handleId) {
-    id object = sHandleMap[handleId];
-    NSString *pointerKey = SpliceKit_handlePointerKey(object);
-    if (pointerKey && [sHandlePointerMap[pointerKey] isEqualToString:handleId]) {
-        [sHandlePointerMap removeObjectForKey:pointerKey];
+    SpliceKit_removeHandle(handleId);
+}
+
+static NSUInteger SpliceKit_clearHandles(void) {
+    @synchronized (SpliceKit_handles()) {
+        NSUInteger count = sHandleMap.count;
+        [sHandleMap removeAllObjects];
+        [sHandlePointerMap removeAllObjects];
+        return count;
     }
-    [sHandleMap removeObjectForKey:handleId];
 }
 
 void SpliceKit_releaseAllHandles(void) {
-    [sHandleMap removeAllObjects];
-    [sHandlePointerMap removeAllObjects];
+    SpliceKit_clearHandles();
 }
 
 NSDictionary *SpliceKit_listHandles(void) {
+    NSDictionary *snapshot;
+    @synchronized (SpliceKit_handles()) { snapshot = [sHandleMap copy]; }
+    // Host descriptions may call back into the bridge. Never hold the lock here.
     NSMutableArray *entries = [NSMutableArray array];
-    for (NSString *key in sHandleMap) {
-        id obj = sHandleMap[key];
+    for (NSString *key in snapshot) {
+        id obj = snapshot[key];
+        NSString *description = [obj description] ?: @"";
         [entries addObject:@{
             @"handle": key,
             @"class": NSStringFromClass([obj class]) ?: @"<unknown>",
-            @"description": [[obj description] substringToIndex:
-                MIN((NSUInteger)200, [[obj description] length])]
+            @"description": [description substringToIndex:MIN((NSUInteger)200, description.length)]
         }];
     }
-    return @{@"handles": entries, @"count": @(sHandleMap.count)};
+    return @{@"handles": entries, @"count": @(entries.count)};
 }
 
 #pragma mark - Type Helpers
@@ -1001,14 +1034,12 @@ static NSDictionary *SpliceKit_handleObjectGet(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_handleObjectRelease(NSDictionary *params) {
     if ([params[@"all"] boolValue]) {
-        NSUInteger count = sHandleMap.count;
-        SpliceKit_releaseAllHandles();
+        NSUInteger count = SpliceKit_clearHandles();
         return @{@"released": @(count)};
     }
     NSString *handle = params[@"handle"];
     if (!handle) return @{@"error": @"handle or all:true required"};
-    BOOL existed = (SpliceKit_resolveHandle(handle) != nil);
-    SpliceKit_releaseHandle(handle);
+    BOOL existed = SpliceKit_removeHandle(handle);
     return @{@"handle": handle, @"released": @(existed)};
 }
 
@@ -17712,7 +17743,7 @@ NSDictionary *SpliceKit_handleMixerGetState(NSDictionary *params) {
             NSMutableDictionary *debugPayload = [@{
                 @"buildStamp": [NSString stringWithFormat:@"%s %s", __DATE__, __TIME__],
                 @"maxFaders": @(maxFaders),
-                @"handleCount": @(sHandleMap.count),
+                @"handleCount": @(SpliceKit_handleCount()),
                 @"resolvedClipCount": @(allClips.count),
                 @"resolvedClipPreview": resolvedClipPreview,
                 @"toolSkimming": @(toolSkimming),
@@ -26409,50 +26440,57 @@ void SpliceKit_registerPluginMethod(NSString *fullMethod,
                                      SpliceKitMethodHandler handler,
                                      NSDictionary *metadata) {
     SpliceKit_ensurePluginRegistryInit();
-    sPluginHandlers[fullMethod] = [handler copy];
-    if (metadata) sPluginMethodMeta[fullMethod] = metadata;
+    @synchronized (sPluginHandlers) {
+        sPluginHandlers[fullMethod] = [handler copy];
+        sPluginMethodMeta[fullMethod] = [metadata copy];
+    }
     SpliceKit_log(@"[Plugin] Registered method: %@", fullMethod);
 }
 
 void SpliceKit_unregisterPluginMethod(NSString *method) {
-    [sPluginHandlers removeObjectForKey:method];
-    [sPluginMethodMeta removeObjectForKey:method];
+    SpliceKit_ensurePluginRegistryInit();
+    @synchronized (sPluginHandlers) {
+        [sPluginHandlers removeObjectForKey:method];
+        [sPluginMethodMeta removeObjectForKey:method];
+    }
 }
 
 void SpliceKit_registerPluginManifest(NSString *pluginId, NSDictionary *manifest) {
     SpliceKit_ensurePluginRegistryInit();
-    sPluginManifests[pluginId] = manifest;
+    @synchronized (sPluginHandlers) { sPluginManifests[pluginId] = [manifest copy]; }
 }
 
 // Exposed to SpliceKitBridgeMetadata.m so bridge.describe can merge plugin
 // metadata with the built-in catalog.
 NSDictionary *SpliceKit_getPluginMetadataSnapshot(void) {
     SpliceKit_ensurePluginRegistryInit();
-    return [sPluginMethodMeta copy] ?: @{};
+    @synchronized (sPluginHandlers) { return [sPluginMethodMeta copy]; }
 }
 
 // plugin.listMethods — returns all registered plugin methods + metadata
 static NSDictionary *SpliceKit_handlePluginListMethods(NSDictionary *params) {
     SpliceKit_ensurePluginRegistryInit();
+    NSArray *names;
+    NSDictionary *metadata;
+    @synchronized (sPluginHandlers) {
+        names = sPluginHandlers.allKeys;
+        metadata = [sPluginMethodMeta copy];
+    }
     NSMutableArray *methods = [NSMutableArray array];
-    for (NSString *name in sPluginMethodMeta) {
-        NSMutableDictionary *entry = [sPluginMethodMeta[name] mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSString *name in names) {
+        NSMutableDictionary *entry = [metadata[name] mutableCopy] ?: [NSMutableDictionary dictionary];
         entry[@"name"] = name;
         [methods addObject:entry];
     }
-    // Also include methods registered without metadata
-    for (NSString *name in sPluginHandlers) {
-        if (!sPluginMethodMeta[name]) {
-            [methods addObject:@{@"name": name}];
-        }
-    }
-    return @{@"methods": methods, @"count": @(sPluginHandlers.count)};
+    return @{@"methods": methods, @"count": @(methods.count)};
 }
 
 // plugin.list — returns all loaded plugin manifests
 static NSDictionary *SpliceKit_handlePluginList(NSDictionary *params) {
     SpliceKit_ensurePluginRegistryInit();
-    return @{@"plugins": sPluginManifests ?: @{}, @"count": @(sPluginManifests.count)};
+    @synchronized (sPluginHandlers) {
+        return @{@"plugins": [sPluginManifests copy], @"count": @(sPluginManifests.count)};
+    }
 }
 
 #pragma mark - Debug: Hot Plugin Loading
@@ -27693,7 +27731,8 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
     // Fallthrough: check plugin handler registry before returning "method not found"
     else {
         SpliceKit_ensurePluginRegistryInit();
-        SpliceKitMethodHandler pluginHandler = sPluginHandlers[method];
+        SpliceKitMethodHandler pluginHandler;
+        @synchronized (sPluginHandlers) { pluginHandler = sPluginHandlers[method]; }
         if (pluginHandler) {
             result = pluginHandler(params);
         } else {
