@@ -8,11 +8,14 @@ Per-role and master effect busses for Final Cut Pro without compound clips. Load
 - Tested with Final Cut Pro 12.4 and 13.0. The plugin reaches deep into Final Cut's internals, so a new Final Cut version can break it.
 
 ## Build and install from source
-Needs the Xcode command line tools (`xcode-select --install`). Quit Final Cut Pro first, then:
 
-```
-tools/install.sh
-```
+1. Download the full [SpliceKit source](https://github.com/latenitefilms/SpliceKit) with **Code → Download ZIP** and open the ZIP. Keep the folders together. Quit Final Cut Pro.
+2. Open **Terminal** using Spotlight. Type `cd` followed by a space, drag the **Plugins → RolesBasedMixer** folder from Finder into Terminal, and press Return.
+3. Enter `tools/install.sh`. The mixer builds locally using Apple’s free Command Line Tools or the tools included in Xcode.
+4. If asked to open Apple’s installer, type **y** and press Return. Click **Install**, review the license, and agree if you accept it. Wait for **Done** and click it. Return to Terminal and run `tools/install.sh` again. Requesting installation doesn’t complete it. You can decline or cancel and try again later.
+5. After the script reports that the mixer is installed, launch the SpliceKit copy of Final Cut Pro and open **Splices → Roles Based Mixer**.
+
+To check readiness without installing, run `tools/install.sh --check-tools`. Look for **Developer tools ready**. If no installer appears, run `/usr/bin/xcode-select --install` in Terminal. If the tools are installed but unavailable, see [setup and repair steps](../../README.md#apple-command-line-tools) or [Apple’s installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools). Noninteractive runs print instructions and exit when tools are unavailable.
 
 This builds `build/release/RoleBus.dylib` and copies it, `plugin.json`, this README and the manual into `~/Library/Application Support/SpliceKit/plugins/com.innerparakeet.rolebus/`. `tools/install.sh build` only builds.
 

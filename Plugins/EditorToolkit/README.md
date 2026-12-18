@@ -36,11 +36,14 @@ Each folder has its own README covering what the plugin does, why it exists, how
 
 ## Install
 
-Requirements: Apple Silicon Mac, Final Cut Pro with SpliceKit running, and Apple's command line tools (`xcode-select --install`).
+Use an Apple silicon Mac with macOS 14 or later and Final Cut Pro with SpliceKit. Start from the full SpliceKit source folder. Building a plug-in uses Apple’s free Command Line Tools or Xcode. Listing and removing plug-ins work without them.
+
+If asked to open Apple’s installer, type **y** and press Return. Click **Install**, review the license, and agree if you accept it. Wait for **Done**, click it and rerun the command. If you cancel, you can retry later. To request installation manually, run `/usr/bin/xcode-select --install` in Terminal. See [setup and repair steps](../../README.md#apple-command-line-tools) if the tools are unavailable. Noninteractive runs print instructions and exit.
 
 ```sh
 cd Plugins/EditorToolkit
 ./install.sh --list            # see everything
+./install.sh --check-tools     # check readiness without installing
 ./install.sh --all             # install every plugin
 ./install.sh @raw              # install a preset
 ./install.sh raw-tab flip      # install individual plugins

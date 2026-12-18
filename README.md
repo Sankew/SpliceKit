@@ -133,23 +133,40 @@ For Blackmagic RAW (`.braw`), use [BRAW Toolbox](https://brawtoolbox.io) — Spl
 
 ---
 
-## Install in 60 Seconds
+## Install SpliceKit
+
+The patcher runs on macOS 14 or later on Apple silicon and Intel. Your Mac must also meet the requirements for your version of Final Cut Pro. Open the original Final Cut Pro once, finish setup and quit it. Back up your libraries before editing.
 
 The SpliceKit patcher requires a paid LateNite app, such as BRAW Toolbox or Marker Toolbox, installed from the Mac App Store. If you need to install one, the patcher shows the list of eligible apps. Return to the patcher after installation or click **Check Again** to continue. [Browse LateNite apps on the Mac App Store](https://apps.apple.com/au/developer/latenite-films-pty-ltd/id1652018641).
 
 [![Installation Guide](https://img.youtube.com/vi/NxbInKlXQVs/maxresdefault.jpg)](https://www.youtube.com/watch?v=NxbInKlXQVs)
 
-1. Download **SpliceKit** from the [latest release](https://github.com/latenitefilms/SpliceKit/releases/latest)
-2. Open the DMG, drag **SpliceKit** to **Applications**, and open the app
-3. Select your Final Cut Pro installation and click **Continue**
+1. Download **SpliceKit** from the [latest release](https://github.com/latenitefilms/SpliceKit/releases/latest). Choose the app download. The source code is for building from source and installing [optional plug-ins](#optional-plug-ins).
+2. Open the ZIP or disk image, drag **SpliceKit** to **Applications** and open it there. Keep the app there if you use its built-in MCP server.
+3. Select your original Final Cut Pro or Final Cut Pro Creator Studio app and click **Continue**. Use **Browse for Final Cut Pro…** if necessary.
+4. If the patcher asks for [Command Line Tools](#apple-command-line-tools), follow the steps below. Wait for setup to finish, then click **Launch FCP**.
 
-The patcher copies Final Cut Pro to `~/Applications/SpliceKit/` and installs SpliceKit in that copy. The MCP server ships inside the patcher app.
+SpliceKit creates a separate copy in `~/Applications/SpliceKit/`. You can also open that copy in Finder. Press **Cmd+Shift+P** in it to open the Command Palette.
 
-Once done, click **Launch FCP** in the patcher, or open the new copy from `~/Applications/SpliceKit/`. Press **Cmd+Shift+P** to open the Command Palette and you're off.
+### Apple Command Line Tools
 
-From a source checkout, open `Patcher/SpliceKit.xcodeproj` and run the **SpliceKit** scheme. The same Swift app handles installation, updates, rebuilds, and removal.
+These free Apple tools build a small setup helper when the patcher doesn’t include one. This requires an internet connection. They also build optional plug-ins from source. A working copy of Xcode includes the tools. Launching an installed copy, updating SpliceKit in it and setting up the bundled MCP server don’t require a compiler.
 
-**Updating SpliceKit.** Choose **SpliceKit → View Releases on GitHub** to find new versions. Download the new DMG, quit the patcher and replace `SpliceKit.app` in Applications. Open the new patcher and choose **Update SpliceKit** if it offers to update your Final Cut Pro copy. [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases)
+1. In SpliceKit, click **Open Installer…**. When installing a plug-in in Terminal, type **y** and press Return if asked. To start the same Apple installer manually, open **Terminal** with Spotlight and enter `/usr/bin/xcode-select --install`.
+2. In Apple’s window, click **Install**. Review the license and agree if you accept it. Wait for the installation to finish and click **Done**. A message that installation was requested only means macOS received the request.
+3. Return to SpliceKit and click **Retry**. For a plug-in, run the same command again. Both check that the tools can build a program before proceeding. You can cancel and try again later.
+
+If the installer is already open, finish it first. If no window appears or macOS says the tools are already installed, check **System Settings → General → Software Update**. If you use Xcode, open it to finish setup and check **Xcode → Settings → Locations → Command Line Tools**. See [Apple’s installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools) for other download options and [Apple’s selection guide](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings) for an incorrect or missing developer directory.
+
+### Optional plug-ins
+
+[Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Download and expand this repository’s **Code → Download ZIP** to keep the shared build scripts together. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
+
+### Updating or removing SpliceKit
+
+Quit the enhanced Final Cut Pro copies. Choose **SpliceKit → View Releases on GitHub**, download the new app, quit the patcher and replace `SpliceKit.app` in Applications. Open it and click **Update SpliceKit** if offered. After updating Final Cut Pro, choose **Rebuild** to make a fresh copy from the original. Allow room for a temporary copy during either operation. If setup stops, resolve the reported issue and click **Retry**.
+
+**Uninstall** moves only the selected enhanced Final Cut Pro copy to the Trash. Your original app, other editions, libraries, scripts and shared tools stay in place.
 
 ---
 
@@ -252,6 +269,8 @@ SpliceKit injects a dynamic library into a re-signed copy of Final Cut Pro. Once
 | IX | Interchange — FCPXML import/export | 155 |
 
 ### Build from source
+
+Install full Xcode and open it once to finish setup. Building the patcher uses Xcode’s project build tools. The [standalone Command Line Tools](#apple-command-line-tools) are enough for the optional source plug-ins.
 
 ```bash
 git clone https://github.com/latenitefilms/SpliceKit.git
