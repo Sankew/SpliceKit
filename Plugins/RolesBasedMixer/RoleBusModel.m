@@ -32,19 +32,33 @@ static long rbm_keyCount(id stack) {
     id ch = rbm_levelCh(stack);
     return (ch && [ch respondsToSelector:SEL_("keyframeCount")]) ? ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount")) : 0;
 }
-// -> @[ @{seconds, dB} ]
-static NSArray *rbm_keys(id stack) {
-    id ch = rbm_levelCh(stack); NSMutableArray *out = [NSMutableArray array]; if (!ch) return out;
-    CMTime t = kCMTimeZero; double v = 0;
-    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v);
-    int n = 0;
-    while (ok && n++ < 500) {
-        [out addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"dB": @(rbm_dB(v)), @"linear": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }];
-        CMTime a = t;
-        ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), a, &t, &v);
-    }
-    return out;
+static CMTime rbm_pointTime(NSDictionary *point) {
+    CMTime t = kCMTimeInvalid;
+    [point[@"t"] getValue:&t size:sizeof t];
+    return t;
 }
+// A complete, ordered enumeration, also used for persistence and readback.
+// Refuse a truncated, repeating, non-numeric or self-contradictory curve.
+static NSArray *rbm_points(id ch) {
+    if (![ch respondsToSelector:SEL_("keyframeCount")] ||
+        ![ch respondsToSelector:SEL_("getFirstKeyframeTime:curveDoubleValue:")]) return nil;
+    long count = ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount"));
+    if (count < 0 || (count && ![ch respondsToSelector:SEL_("getKeyframeAfterTime:time:curveDoubleValue:")])) return nil;
+    CMTime t = kCMTimeInvalid, prev = kCMTimeInvalid;
+    double v = NAN;
+    NSMutableArray *points = [NSMutableArray array];
+    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v);
+    while (ok) {
+        if (points.count >= (NSUInteger)count || !isfinite(v) || !CMTIME_IS_NUMERIC(t) ||
+            (points.count && CMTimeCompare(t, prev) <= 0)) return nil;
+        [points addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"dB": @(rbm_dB(v)),
+                             @"linear": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }];
+        prev = t;
+        ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), prev, &t, &v);
+    }
+    return points.count == (NSUInteger)count ? [points copy] : nil;
+}
+static NSArray *rbm_keys(id stack) { return rbm_points(rbm_levelCh(stack)) ?: @[]; }
 static NSString *rbm_keysStr(id stack) {
     NSMutableString *s = [NSMutableString string];
     for (NSDictionary *k in rbm_keys(stack)) [s appendFormat:@"%.3f=%.3f ", [k[@"seconds"] doubleValue], [k[@"linear"] doubleValue]];
@@ -118,10 +132,13 @@ static id rbm_clipFor(id root, NSString *uuid) {
         m = [mm copy];
         @synchronized (lock) { cMap = m; cRoot = root; cGen = gRBGen; cAt = now; }
     }
-    return m[uuid];
+    id clip = m[uuid];
+    return isBusClip(clip) && msg0(clip, "sequence") == msg0(root, "sequence") &&
+        [busKeyOfClip(clip) isEqual:uuid] ? clip : nil;
 }
 static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key] (loads the file on first use)
     NSString *key = seqKeyOf(root); if (!key) return nil;
+    if (![NSThread isMainThread]) return create ? nil : loadStoreFile(key);
     if (!savedBusses(key, seqNameOf(root)) && [[NSFileManager defaultManager] fileExistsAtPath:key]) return nil;
     @synchronized (gStore) {
         id e = gStore[key];
@@ -132,7 +149,7 @@ static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key]
 static BOOL rbm_stackOK(id st) {
     if (!st || !rbm_levelCh(st)) return NO;
     NSData *d = archive(st); id back = unarchive(d);
-    return d.length > 0 && back && rbm_levelCh(back);
+    return d.length > 0 && rbm_channelsMatch(back, st);
 }
 // A valid empty stack. Preferred: a fresh unattached FFEffectStack. Fallback: copy of another bus/clip stack, emptied.
 static id rbm_newEmptyStack(id root, NSString **how) {
@@ -166,25 +183,77 @@ static id rbm_stack(id root, NSString *uuid, BOOL create, BOOL *isClip) {
     NSString *nm = rbm_nameOf(root, uuid) ?: @"?";
     NSMutableDictionary *e = [@{ @"stack": st, @"name": [kBusPrefix stringByAppendingString:nm] } mutableCopy];
     e[@"stackData"] = archive(st) ?: [NSData data];
+    if (subRoleMap(root)[uuid]) e[@"subMix"] = @YES;
     ents[uuid] = e;
     rb_log(@"rbm: created empty stack for %@ (%@)", nm, how);
     return st;
 }
-// Make dst carry exactly src's effects + level curve (used when a restored bus clip must show the edited stack).
-// 2026-12-11: configureWithChannelState: does not remove keyframes the channel already has, so an in-place restore (undo of an
-// armed ride on a shown mix) left the ride's keys behind. Clear the destination's keys first, then configure.
-static void rbm_chSync(id dc, id sc) {
-    if (!dc || !sc || dc == sc) return; id st = msg0(sc, "channelState"); if (!st) return;
-    for (int g = 0; g < 2000; g++) { CMTime t = kCMTimeZero; double v = 0;
-        if (!((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(dc, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v)) break;
-        if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(dc, SEL_("removeKeyframeAtTime:"), t)) break; }
-    ((void(*)(id,SEL,id))objc_msgSend)(dc, SEL_("configureWithChannelState:"), st);
+// Retain the serialized channel state (interpolation and effect parameters)
+// as well as actual values. Acknowledged setters can leave stale points.
+static NSDictionary *rbm_curveState(id ch) {
+    NSArray *points = rbm_points(ch);
+    id state = [msg0(ch, "channelState") copy];
+    if (!points || !state || ![ch respondsToSelector:SEL_("initialCurveDoubleValue")] ||
+        ![ch respondsToSelector:SEL_("curveDoubleValueAtTime:")]) return nil;
+    double initial = ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("initialCurveDoubleValue"));
+    double zero = ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), kCMTimeZero);
+    if (!isfinite(initial) || !isfinite(zero)) return nil;
+    return @{@"initial": @(initial), @"zero": @(zero), @"points": points, @"state": state};
+}
+static NSArray *rbm_effectState(id effect) {
+    NSString *identifier = str(msg0(effect, "effectID"));
+    id parameters = [msg0(msg0(effect, "channelFolder"), "channelState") copy];
+    const char *enabled = [effect respondsToSelector:SEL_("enabled")] ? "enabled" : "isEnabled";
+    if (!identifier.length || !parameters || ![effect respondsToSelector:SEL_(enabled)]) return nil;
+    return @[[identifier copy], @(bool0(effect, enabled)), parameters];
+}
+static NSDictionary *rbm_stackState(id stack) {
+    @try {
+        NSDictionary *level = rbm_curveState(rbm_levelCh(stack));
+        NSArray *effects = [msg0(stack, "effects") copy];
+        if (!level || ![effects isKindOfClass:[NSArray class]]) return nil;
+        NSMutableArray *states = [NSMutableArray array];
+        for (id effect in effects) {
+            NSArray *state = rbm_effectState(effect);
+            if (!state) return nil;
+            [states addObject:state];
+        }
+        id pan = msg0(stack, "surroundPannerEffect");
+        NSDictionary *amount = pan ? rbm_curveState(rbn_panCh(stack)) : @{};
+        NSArray *panner = pan ? rbm_effectState(pan) : @[];
+        if (!amount || !panner) return nil;
+        return @{@"level": level, @"pan": amount, @"panner": panner, @"effects": [states copy]};
+    } @catch (id e) { return nil; }
+}
+static BOOL rbm_channelsMatch(id dst, id src) {
+    return [rbm_stackState(dst) isEqual:rbm_stackState(src)];
+}
+static BOOL rbm_clearChannel(id ch) {
+    NSArray *points = rbm_points(ch);
+    if (!points) return NO;
+    for (NSDictionary *point in points) {
+        CMTime t = rbm_pointTime(point);
+        if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), t)) return NO;
+    }
+    return ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount")) == 0;
+}
+static BOOL rbm_chSync(id dc, id sc) {
+    id state = msg0(sc, "channelState");
+    if (!dc || !state) return NO;
+    if (dc == sc) return YES;
+    if (!rbm_clearChannel(dc)) return NO;
+    ((void(*)(id,SEL,id))objc_msgSend)(dc, SEL_("configureWithChannelState:"), state);
+    return YES;
 }
 static void rbm_syncPan(id dst, id src) {
     if (!dst || !src || dst == src) return;
     id spSrc = msg0(src, "surroundPannerEffect"), spDst = msg0(dst, "surroundPannerEffect");
     if (spSrc) {
         if (!spDst) ((id(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addSurroundPannerEffectWithPanMode:"), @1);
+        id panner = msg0(dst, "surroundPannerEffect");
+        id folder = msg0(panner, "channelFolder");
+        id state = msg0(msg0(spSrc, "channelFolder"), "channelState");
+        if (folder && state) ((void(*)(id,SEL,id))objc_msgSend)(folder, SEL_("configureWithChannelState:"), state);
         rbm_chSync(rbn_panCh(dst), rbn_panCh(src));
     } else if (spDst) {
         id c0 = rbn_panCh(dst);
@@ -195,15 +264,10 @@ static void rbm_syncPan(id dst, id src) {
         ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeSurroundPannerEffect"));
     }
 }
-// These host setters return void and can silently reject a channel state.
-static BOOL rbm_channelsMatch(id dst, id src) {
-    return rbm_levelCh(dst) && rbm_levelCh(src) &&
-        fabs(stackVolume(dst) - stackVolume(src)) < 1e-5 && rbm_keyCount(dst) == rbm_keyCount(src) &&
-        fabs(rbn_panOf(dst) - rbn_panOf(src)) < 1e-4 && rbn_panKeyCount(dst) == rbn_panKeyCount(src);
-}
 static BOOL rbm_syncStack(id dst, id src) {
-    if (!rbm_levelCh(dst) || !rbm_levelCh(src)) return NO;
-    if (dst == src) return YES;
+    NSDictionary *expected = rbm_stackState(src);
+    if (!expected || !rbm_levelCh(dst)) return NO;
+    if ([expected isEqual:rbm_stackState(dst)]) return YES;
     @try {
         // v587: same effects in the same order -> put the parameters back on the EXISTING effect objects (open editor windows and
         // FCP's own undo entries keep pointing at live effects); only a changed effect list replaces objects
@@ -215,42 +279,39 @@ static BOOL rbm_syncStack(id dst, id src) {
                 if (cs && df) ((void(*)(id,SEL,id))objc_msgSend)(df, SEL_("configureWithChannelState:"), cs);
                 BOOL en = [se[i] respondsToSelector:SEL_("enabled")] ? bool0(se[i], "enabled") : bool0(se[i], "isEnabled"); BOOL den = [de[i] respondsToSelector:SEL_("enabled")] ? bool0(de[i], "enabled") : bool0(de[i], "isEnabled"); if (den != en) ((void(*)(id,SEL,BOOL))objc_msgSend)(de[i], SEL_("setEnabled:"), en);
             }
-            rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
-            rb_sanitizeStack(dst, @"synced stack (in place)");
-            return rbm_channelsMatch(dst, src);
+        } else {
+            ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
+            for (id fx in se) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
         }
-        ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
-        for (id fx in [msg0(src, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
-        rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
-        rb_sanitizeStack(dst, @"synced stack");      // v470
-        return [msg0(dst, "effects") count] == se.count && rbm_channelsMatch(dst, src);
+        if (!rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src))) return NO;
+        rbm_syncPan(dst, src);
+        return [expected isEqual:rbm_stackState(dst)];
     } @catch (id e) { rb_log(@"rbm: sync exception %@", e); return NO; }
 }
 // Put a snapshot back: plugin-owned stack -> replace or remove the stack entry; shown clip -> sync in place.
-static void rbm_restore(id root, NSString *uuid, id snapObj) {
+static BOOL rbm_restore(id root, NSString *uuid, id snapObj) {
     NSData *snap = [snapObj isKindOfClass:[NSData class]] ? (NSData *)snapObj : nil;
     BOOL isClip = NO; id cur = rbm_stack(root, uuid, NO, &isClip);
     if (!snap || !snap.length) {
-        if (isClip) return;
+        if (isClip) return NO;
         rbf_closeEditorsFor(uuid);
         NSMutableDictionary *ents = rbm_entries(root, NO);
         if ([ents isKindOfClass:[NSMutableDictionary class]]) [ents removeObjectForKey:uuid];
-        return;
+        return !ents[uuid];
     }
-    id tmp = unarchive(snap); if (!tmp) { rb_log(@"rbm: restore failed to unarchive"); return; }
+    id tmp = unarchive(snap); if (!tmp) { rb_log(@"rbm: restore failed to unarchive"); return NO; }
     if (isClip) {           // v587: windows stay open when the effect list is unchanged (sync is in place then)
         NSArray *de = [msg0(cur, "effects") copy], *se = [msg0(tmp, "effects") copy]; BOOL same = de.count == se.count;
         for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
         if (!same) rbf_closeEditorsFor(uuid);
-        rbm_syncStack(cur, tmp); if (same) rbf_rebaseline(uuid); return;
+        BOOL ok = rbm_syncStack(cur, tmp); if (same) rbf_rebaseline(uuid); return ok;
     }
     if (cur) {              // v631: hidden bus, same effect list -> restore in place too (open window stays, stack keeps its owner)
         NSArray *de = [msg0(cur, "effects") copy], *se = [msg0(tmp, "effects") copy]; BOOL same = de.count == se.count;
         for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
-        if (same) {
-            rbm_syncStack(cur, tmp);
+        if (same && rbm_syncStack(cur, tmp)) {
             NSMutableDictionary *e0 = rbm_entries(root, YES)[uuid];
-            if ([e0 isKindOfClass:[NSMutableDictionary class]]) { e0[@"stackData"] = archive(cur) ?: snap; rbf_rebaseline(uuid); return; }
+            if ([e0 isKindOfClass:[NSMutableDictionary class]]) { e0[@"stackData"] = snap; rbf_rebaseline(uuid); return YES; }
         }
     }
     rbf_closeEditorsFor(uuid);          // effect windows hold the old effect objects
@@ -258,6 +319,7 @@ static void rbm_restore(id root, NSString *uuid, id snapObj) {
     NSMutableDictionary *e = ents[uuid];
     if (!e) { e = [@{ @"name": [kBusPrefix stringByAppendingString:rbm_nameOf(root, uuid) ?: @"?"] } mutableCopy]; ents[uuid] = e; }
     e[@"stack"] = tmp; e[@"stackData"] = snap;
+    return ents[uuid] == e && e != nil;
 }
 
 // ---------- rebuild, save, notify ----------
@@ -278,13 +340,17 @@ static NSString *rbm_saveRoot(id root) {
     if (!root || !key) return @"no project";
     NSMutableDictionary *ents = rbm_entries(root, NO);
     if (!ents) return [[NSFileManager defaultManager] fileExistsAtPath:key] ? @"NOT saved" : @"nothing to save";
+    NSMutableDictionary *prepared = [NSMutableDictionary dictionary];
     for (NSString *u in ents) {
-        NSMutableDictionary *e = ents[u];
-        NSData *d = archive(e[@"stack"]);
-        if (!d.length) return @"NOT saved";
-        e[@"stackData"] = d;
+        NSMutableDictionary *entry = [ents[u] mutableCopy];
+        NSData *data = archive(entry[@"stack"]);
+        if (!data.length || !rbm_channelsMatch(unarchive(data), entry[@"stack"])) return @"NOT saved";
+        entry[@"stackData"] = data;
+        prepared[u] = entry;
     }
-    return writeStore(key, seqNameOf(root), ents) ? @"saved" : @"NOT saved";
+    if (![seqKeyOf(root) isEqual:key] || !writeStore(key, seqNameOf(root), prepared)) return @"NOT saved";
+    for (NSString *u in ents) ents[u][@"stackData"] = prepared[u][@"stackData"];
+    return @"saved";
 }
 static NSString *rbm_saveNow(void) { return rbm_saveRoot(rbm_root()); }
 static void rbm_notify(NSString *what, NSArray *uuids) {
@@ -326,7 +392,11 @@ static void rbm_flushDeferredDirty(void) {
     for (id st in stacks) rbm_markDirty(st);
     rb_log(@"rbm: playback stopped, deferred save mark applied to %lu bus(ses)", (unsigned long)stacks.count);
 }
-static void rbm_afterChange(NSArray *uuids, NSString *what) {
+static BOOL rbm_afterChange(NSArray *uuids, NSString *what) {
+    id owner = rbm_root();
+    BOOL hidden = NO;
+    for (NSString *uid in uuids) if (!rbm_clipFor(owner, uid)) hidden = YES;
+    if (hidden && ![rbm_saveRoot(owner) isEqual:@"saved"]) return NO;
     BOOL defer = gRBSkipRebuild && !gRBDeferOff && rbm_isPlayingNow();
     { id root = rbm_root(); for (NSString *u in uuids) { BOOL isClip = NO; id st = rbm_stack(root, u, NO, &isClip); if (!isClip) continue;
         if (defer) {
@@ -337,10 +407,26 @@ static void rbm_afterChange(NSArray *uuids, NSString *what) {
     if (defer && gRBDeferDirty.count) { rb_log(@"rbm: parameter-only change during playback, save mark deferred until stop (no stream rebuild)");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbm_flushDeferredDirty(); }); }
     rbRefreshLiveMix();
-    NSString *saved = rbm_saveNow();
     BOOL rb = rbm_rebuild();
     rbm_notify(what, uuids);
-    rb_log(@"rbm: %@ %@ -> %@, rebuild=%d", what, uuids, saved, rb);
+    rb_log(@"rbm: %@ %@ committed, rebuild=%d", what, uuids, rb);
+    return YES;
+}
+// Do not create an undo step or publish playback for a failed disk edit.
+static NSString *rbm_revert(id root, NSDictionary *before) {
+    BOOL restored = YES;
+    for (NSString *u in before) if (!rbm_restore(root, u, before[u])) restored = NO;
+    if (root == rbm_root()) {
+        rbRefreshLiveMix();
+        BOOL skip = gRBSkipRebuild; gRBSkipRebuild = NO;
+        @try { rbm_rebuild(); } @finally { gRBSkipRebuild = skip; }
+        rbm_notify(@"save failed", before.allKeys);
+    }
+    NSString *message = restored ? @"ERR Mix not saved. The previous settings were restored." :
+        @"ERR Mix not saved. Could not confirm rollback. Reopen the project and check the mix.";
+    rb_log(@"%@ %@", seqKeyOf(root), message);
+    if (NSApp) NSBeep();
+    return message;
 }
 
 // ---------- undo ----------
@@ -357,23 +443,28 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
             if (st && !d) return;
             cur[u] = d ?: [NSNull null];
         }
-        for (NSString *u in states) rbm_restore(root, u, states[u]);
-        rbm_registerUndo(manager, cur, name);               // the inverse (undo <-> redo)
-        rbm_afterChange(states.allKeys, @"undo");
+        BOOL ok = YES;
+        for (NSString *u in states) if (!rbm_restore(root, u, states[u])) ok = NO;
+        if (!ok || !rbm_afterChange(states.allKeys, @"undo")) { rbm_revert(root, cur); return; }
+        rbm_registerUndo(manager, cur, name);
     }];
     [um setActionName:name];
 }
-static void rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
+static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
+    id root = rbm_root();
     NSUndoManager *um = seqUndoManager();
+    if (!rbm_afterChange(before.allKeys, what)) return rbm_revert(root, before);
+    if (root != rbm_root() || um != seqUndoManager()) return @"ERR Project changed after saving. Undo unavailable.";
     if (um) { [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name); } @finally { [um endUndoGrouping]; } }
-    rbm_afterChange(before.allKeys, what);
+    return nil;
 }
 
 // ---------- edit grouping ----------
 static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
 static id gEditRoot;
+static NSString *gEditKey;
 static NSString *rbm_begin(NSString *name) {
-    if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
+    if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditKey = seqKeyOf(gEditRoot); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
 static NSString *rbm_end(void) {
@@ -381,22 +472,36 @@ static NSString *rbm_end(void) {
     if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
     NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
     id root = gEditRoot; gEditRoot = nil;
+    NSString *key = gEditKey; gEditKey = nil;
+    if (b.count && ![seqKeyOf(root) isEqual:key]) {
+        @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
+        return @"ERR Project location changed. Edit cancelled.";
+    }
     if (b.count && root != rbm_root()) {
+        BOOL hidden = NO;
         for (NSString *u in b) {
             BOOL clip = NO;
             id st = rbm_stack(root, u, NO, &clip);
-            if (clip) rbm_markDirty(st);
+            if (clip) rbm_markDirty(st); else hidden = YES;
         }
-        return [NSString stringWithFormat:@"edit finished after switching projects: %@", rbm_saveRoot(root)];
+        if (hidden && ![rbm_saveRoot(root) isEqual:@"saved"]) {
+            // No editor or undo calls against the newly active project.
+            @synchronized (gStore) { [gStore removeObjectForKey:key]; }
+            return @"ERR Hidden changes could not be saved to the previous library.";
+        }
+        return @"edit finished after switching projects";
     }
-    if (b.count) rbm_commit(b, n, w);
+    NSString *error = b.count ? rbm_commit(b, n, w) : nil;
+    if (error) return error;
     return [NSString stringWithFormat:@"edit ended: %lu busses, one undo step '%@'", (unsigned long)b.count, n];
 }
 // run a mutation on a role's bus. blk returns nil on success or an error string.
 static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
     id root = rbm_root(); if (!root) return @"ERR no open project";
-    if (gEditDepth && root != gEditRoot) return @"ERR project changed during the edit";
+    if (gEditDepth && (root != gEditRoot || ![gEditKey isEqual:seqKeyOf(root)])) return @"ERR project changed during the edit";
     NSString *u = rbm_resolve(root, roleArg); if (!u) return [NSString stringWithFormat:@"ERR no audio role '%@' in this project", roleArg];
+    NSString *key = seqKeyOf(root);
+    if (!rbm_clipFor(root, u) && !rbs_sync(key, activeSequence())) return @"ERR Could not verify the saved mix timecode.";
     id existing = rbm_stack(root, u, NO, NULL);
     id callBefore = existing ? archive(existing) : [NSNull null];
     if (!callBefore) return @"ERR could not snapshot the bus";
@@ -417,7 +522,15 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
         if (addedEditEntry) [gEditBefore removeObjectForKey:u];
         return [@"ERR " stringByAppendingString:err];
     }
-    if (gEditDepth == 0) rbm_commit(@{ u: callBefore }, action, what);
+    if (root != rbm_root() || ![key isEqual:seqKeyOf(root)]) {
+        @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
+        return @"ERR Project changed during edit";
+    }
+    if (gEditDepth == 0) {
+        NSString *failure = rbm_commit(@{ u: callBefore }, action, what);
+        if (failure) return failure;
+    } else return @"edit pending";
+
     return [NSString stringWithFormat:@"%@ ok: fx=%lu lvl0=%.2fdB keys=%@", rbm_nameOf(root, u), (unsigned long)[msg0(st, "effects") count], rbm_dB(rbm_levelAt(st, 0)), rbm_keysStr(st)];
 }
 
@@ -432,39 +545,47 @@ static NSString *rbm_setConstant(id st, double dB) {
       if (!isfinite(rawAfter) || !isfinite(rawBefore)) rb_log(@"rbm_setConstant DIAG: ch=%@ set %.5f lin: raw before=%f after=%f init=%f keys=%ld", [ch class], lin, rawBefore, rawAfter, ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("initialCurveDoubleValue")), rbm_keyCount(st)); }
     if (fabs(rbm_levelAt(st, 0) - lin) > 1e-4 || fabs(rbm_levelAt(st, 5) - lin) > 1e-4)      // fall back to a plain set
         ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), lin, rbm_t(0), 0u);
-    if (fabs(rbm_levelAt(st, 0) - lin) > 1e-4) return @"constant level did not stick";
+    if (rbm_keyCount(st) || fabs(rbm_levelAt(st, 0) - lin) > 1e-4 ||
+        fabs(rbm_levelAt(st, 5) - lin) > 1e-4) return @"constant level did not stick";
     return nil;
 }
 static NSString *rbm_setKey(id st, double t, double dB) {
     dB = rb_clampDB(dB); if (isnan(dB) || !isfinite(t)) { rb_log(@"rbm_setKey: NaN input skipped"); return @"NaN level/time skipped"; }
     id ch = rbm_levelCh(st);
-    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), rbm_lin(dB), rbm_t(t), 1u);   // 1 = add keyframe (0 shifts the curve while playing)
-    return nil;
+    double value = rbm_lin(dB);
+    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), value, rbm_t(t), 1u);
+    for (NSDictionary *point in rbm_points(ch))
+        if (CMTimeCompare(rbm_pointTime(point), rbm_t(t)) == 0 &&
+            fabs([point[@"linear"] doubleValue] - value) < 1e-5) return nil;
+    return @"keyframe was not saved";
+}
+static BOOL rbm_deletePoint(id ch, CMTime time) {
+    NSArray *before = rbm_points(ch);
+    if (!before.count || !((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), time)) return NO;
+    NSMutableArray *remaining = [NSMutableArray array];
+    for (NSDictionary *point in before) if (CMTimeCompare(rbm_pointTime(point), time)) [remaining addObject:point];
+    return remaining.count + 1 == before.count && [remaining isEqual:rbm_points(ch)];
 }
 static NSString *rbm_moveKey(id st, double t0, double t1, double dB /* NAN = keep */) {
     id ch = rbm_levelCh(st);
     CMTime ex; if (!rbm_keyTime(st, t0, &ex)) return [NSString stringWithFormat:@"no keyframe at %.3f", t0];
-    double v = rbm_levelAt(st, CMTimeGetSeconds(ex));
+    double v = NAN;
+    for (NSDictionary *point in rbm_points(ch)) if (!CMTimeCompare(rbm_pointTime(point), ex))
+        v = [point[@"linear"] doubleValue];
+    if (!isfinite(v)) return @"could not read the keyframe";
     if (!isnan(dB)) v = rbm_lin(rb_clampDB(dB));
     if (!isfinite(t1)) return @"NaN time skipped";
-    ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
-    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), v, rbm_t(t1), 1u);
-    return nil;
+    if (!rbm_deletePoint(ch, ex)) return @"could not remove keyframe";
+    return rbm_setKey(st, t1, rbm_dB(v));
 }
 static NSString *rbm_removeKey(id st, double t) {
     id ch = rbm_levelCh(st);
     CMTime ex; if (!rbm_keyTime(st, t, &ex)) return [NSString stringWithFormat:@"no keyframe at %.3f", t];
-    ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
-    return nil;
+    return rbm_deletePoint(ch, ex) ? nil : @"could not remove keyframe";
 }
 static NSString *rbm_clearKeys(id st) {
     id ch = rbm_levelCh(st);
-    for (int guard = 0; guard < 500 && rbm_keyCount(st) > 0; guard++) {
-        NSArray *k = rbm_keys(st); if (!k.count) break;
-        CMTime ex; [k[0][@"t"] getValue:&ex size:sizeof(CMTime)];
-        ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
-    }
-    if (rbm_keyCount(st) > 0) return @"could not remove all keyframes";
+    if (!rbm_clearChannel(ch)) return @"could not remove all keyframes";
     return nil;
 }
 // v596: an Effects Preset (FCP "Save Audio Effects Preset") holds a whole stack; FFEffect newEffectWithID: on its ID
@@ -494,35 +615,52 @@ static NSArray *rbm_presetEffects(NSString *effectID) {
     } @catch (id e) { rb_log(@"preset: exception %@", e); return @[]; }
 }
 static NSString *rbm_addEffect(id st, NSString *effectID) {
-    NSUInteger n0 = [msg0(st, "effects") count];
+    NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
+    if (!expected) return @"could not read the effect stack";
     Class ek = objc_getClass("FFEffect");
     NSArray *pfx = rbm_presetEffects(effectID);
     if (pfx) {
         if (!pfx.count) return @"effects preset holds no audio effects (or could not be read)";
-        for (id f in pfx) { id c = [f copy]; if (c) ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), c); }
-        if ([msg0(st, "effects") count] <= n0) return @"addEffect: did not add the preset's effects";
+        for (id f in pfx) {
+            id c = [f copy];
+            NSArray *state = rbm_effectState(f);
+            if (!c || !state) return @"could not copy every preset effect";
+            [expected addObject:state];
+            ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), c);
+        }
+        if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"the applied preset differs";
         return nil;
     }
     id fx = nil;
     if ([ek respondsToSelector:SEL_("newEffectWithID:")]) fx = (__bridge_transfer id)((void *(*)(id,SEL,id))objc_msgSend)(ek, SEL_("newEffectWithID:"), effectID);
     if (!fx) return [NSString stringWithFormat:@"unknown effect ID '%@'", effectID];
+    NSArray *state = rbm_effectState(fx);
+    if (!state || ![state.firstObject isEqual:effectID]) return @"could not identify the new effect";
+    [expected addObject:state];
     ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), fx);
-    if ([msg0(st, "effects") count] <= n0) return @"addEffect: did not add the effect";
+    if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"the added effect differs";
     return nil;
 }
 static NSString *rbm_removeEffect(id st, NSUInteger i) {
     NSArray *fx = [msg0(st, "effects") copy];
     if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
+    NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
+    if (i >= expected.count) return @"could not read the effect stack";
+    [expected removeObjectAtIndex:i];
     rbf_closeEffectWindow(fx[i]);
     ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("removeEffect:"), fx[i]);
-    if ([msg0(st, "effects") count] >= fx.count) return @"removeEffect: did not remove it";
+    if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"could not confirm effect removal";
     return nil;
 }
 static NSString *rbm_enableEffect(id st, NSUInteger i, BOOL on) {
     NSArray *fx = [msg0(st, "effects") copy];
     if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
+    NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
+    if (i >= expected.count) return @"could not read the effect stack";
+    NSMutableArray *effect = [expected[i] mutableCopy];
+    effect[1] = @(on); expected[i] = effect;
     ((void(*)(id,SEL,BOOL))objc_msgSend)(fx[i], SEL_("setEnabled:"), on);
-    return nil;
+    return [expected isEqual:rbm_stackState(st)[@"effects"]] ? nil : @"could not confirm effect bypass";
 }
 
 
@@ -556,7 +694,7 @@ static NSString *rbm_meterKey(id root, NSString *uuid) {
     return [NSString stringWithFormat:@"%@|%@|%@", lib, sid, uuid];
 }
 typedef struct { void *sl; long gen; float cur; } RBMeterRef;
-#define RB_SLOTS 40
+#define RB_SLOTS 128
 static os_unfair_lock gSlotRolesLock = OS_UNFAIR_LOCK_INIT;
 static RBMeterSlot gSlots[RB_SLOTS]; static NSMutableArray *gSlotRoles; static _Atomic(BOOL) gBusMeter = YES;
 static inline void rbm_trimBuf(float *x, UInt32 m, UInt32 stride, float *cur, float tgt) {
@@ -564,7 +702,7 @@ static inline void rbm_trimBuf(float *x, UInt32 m, UInt32 stride, float *cur, fl
     for (UInt32 i = 0; i < m; i++) { if (i % stride == 0 && c != tgt) { c += (tgt - c) * k; if (fabsf(tgt - c) < 1e-5f) c = tgt; } x[i] *= c; }
     *cur = c;
 }
-static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
+static OSStatus rbm_renderSamples(void *refp, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
     if (!gEnabled || !n || !refp || !flags || !(*flags & kAudioUnitRenderAction_PostRender) ||
         (*flags & (kAudioUnitRenderAction_PostRenderError | kAudioUnitRenderAction_OutputIsSilence)) ||
         !io || !io->mNumberBuffers) return noErr;
@@ -602,37 +740,109 @@ static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, c
     sl->stamp = CFAbsoluteTimeGetCurrent(); sl->blocks++;
     return noErr;
 }
-static void rbm_attachMeterAU(AudioUnit au, NSString *uuid) {
-    if (!uuid) return;
-    RBMeterSlot *slot = NULL; long gen = 0;
+// AudioUnit may call back after the stream releases its last reference.
+// Pass only an opaque integer to the AU. All storage reachable from the
+// render thread has process lifetime. A late callback must match the exact
+// registration both before and after acquiring its single-render guard.
+#define RB_REGISTRATIONS 2048
+typedef struct {
+    _Atomic(uintptr_t) cookie;
+    _Atomic(unsigned) rendering;
+    unsigned long epoch;
+    RBMeterRef ref;
+} RBMeterRegistration;
+static RBMeterRegistration gRegistrations[RB_REGISTRATIONS];
+static unsigned gSlotUsers[RB_SLOTS]; // under gSlotRolesLock, includes draining callbacks
+static uintptr_t gNextRegistration;
+static RBMeterRegistration *rbm_registration(uintptr_t cookie) {
+    return &gRegistrations[cookie % RB_REGISTRATIONS];
+}
+static RBMeterRef *rbm_enterRender(uintptr_t cookie) {
+    RBMeterRegistration *r = rbm_registration(cookie);
+    if (!cookie || r->cookie != cookie || atomic_exchange(&r->rendering, 1)) return NULL;
+    if (r->cookie != cookie || !gEnabled || r->epoch != gStreamEpoch) {
+        r->rendering = 0;
+        return NULL;
+    }
+    return &r->ref;
+}
+static OSStatus rbm_meterNotify(void *opaque, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
+                                UInt32 bus, UInt32 n, AudioBufferList *io) {
+    uintptr_t cookie = (uintptr_t)opaque;
+    RBMeterRef *ref = rbm_enterRender(cookie);
+    if (!ref) return noErr;
+    OSStatus result = rbm_renderSamples(ref, flags, ts, bus, n, io);
+    rbm_registration(cookie)->rendering = 0;
+    return result;
+}
+static void rbm_retire(uintptr_t cookie) {
+    if (cookie) atomic_compare_exchange_strong(&rbm_registration(cookie)->cookie, &cookie, 0);
+}
+// A stream's destruction is a revocation point, not evidence that its
+// underlying AU is safe to message. Never dereference a stale unit here.
+#define RB_LEASE_CLASS_(x) x##MeterLease
+#define RB_LEASE_CLASS(x) RB_LEASE_CLASS_(x)
+#define RBMeterLease RB_LEASE_CLASS(RBBus)
+@interface RBMeterLease : NSObject
+@property (nonatomic) uintptr_t cookie;
+@end
+@implementation RBMeterLease
+- (void)dealloc { rbm_retire(_cookie); }
+@end
+static uintptr_t rbm_reserveMeter(NSString *uuid, unsigned long epoch) {
+    if (!uuid.length || !gEnabled || epoch != gStreamEpoch) return 0;
     os_unfair_lock_lock(&gSlotRolesLock);
-    if (!gSlotRoles) gSlotRoles = [NSMutableArray array];
-    NSUInteger i = [gSlotRoles indexOfObject:uuid];
-    if (i == NSNotFound) {
-        if (gSlotRoles.count < RB_SLOTS) { [gSlotRoles addObject:uuid]; i = gSlotRoles.count - 1; }
-        else {
-            // Recycle only idle slots. Old callbacks cannot take a new project's trim.
-            double oldest = CFAbsoluteTimeGetCurrent() - 2;
-            for (NSUInteger j = 0; j < RB_SLOTS; j++) {
-                double stamp = gSlots[j].stamp;
-                if (stamp < oldest) { oldest = stamp; i = j; }
+    @try {
+        RBMeterRegistration *freeEntry = NULL;
+        for (NSUInteger j = 0; j < RB_REGISTRATIONS; ++j) {
+            RBMeterRegistration *r = &gRegistrations[j];
+            if (r->cookie || r->rendering) continue;
+            if (r->ref.sl) {
+                --gSlotUsers[(RBMeterSlot *)r->ref.sl - gSlots];
+                r->ref.sl = NULL;
             }
-            if (i != NSNotFound) {
-                RBMeterSlot *sl = &gSlots[i];
-                sl->firstGen = sl->gen + 1; sl->trimGen = 0; sl->trim = 1;
-                sl->pkL = sl->pkR = sl->rmsL = sl->rmsR = 0;
-                sl->stamp = 0;
-                gSlotRoles[i] = uuid;
+            if (!freeEntry) freeEntry = r;
+        }
+        if (!freeEntry || gNextRegistration >= UINTPTR_MAX / RB_REGISTRATIONS) return 0;
+        if (!gSlotRoles) gSlotRoles = [NSMutableArray array];
+        NSUInteger i = [gSlotRoles indexOfObject:uuid];
+        if (i == NSNotFound) {
+            if (gSlotRoles.count < RB_SLOTS) {
+                i = gSlotRoles.count;
+                [gSlotRoles addObject:[uuid copy]];
+            } else {
+                for (i = 0; i < RB_SLOTS && gSlotUsers[i]; ++i) {}
+                if (i == RB_SLOTS) return 0;
+                gSlotRoles[i] = [uuid copy];
             }
         }
+        RBMeterSlot *slot = &gSlots[i];
+        if (!gSlotUsers[i]++) {
+            slot->firstGen = slot->gen + 1;
+            slot->trimGen = 0; slot->trim = 1;
+            slot->pkL = slot->pkR = slot->rmsL = slot->rmsR = 0;
+            slot->stamp = 0; slot->blocks = 0;
+        }
+        uintptr_t cookie = ++gNextRegistration * RB_REGISTRATIONS + (freeEntry - gRegistrations);
+        freeEntry->ref = (RBMeterRef){slot, ++slot->gen, 1.0f};
+        freeEntry->epoch = epoch;
+        freeEntry->cookie = cookie; // publish after initialization
+        return cookie;
+    } @finally { os_unfair_lock_unlock(&gSlotRolesLock); }
+}
+static void rbm_attachMeterAU(AudioUnit au, NSString *uuid, id stream, unsigned long epoch) {
+    static char leaseTag;
+    if (!au || !stream || !uuid) return;
+    RBMeterLease *lease = [RBMeterLease new];
+    lease.cookie = rbm_reserveMeter(uuid, epoch);
+    if (!lease.cookie) { rb_log(@"rbm: meter unavailable for %@", uuid); return; }
+    OSStatus error = AudioUnitAddRenderNotify(au, rbm_meterNotify, (void *)lease.cookie);
+    if (error) {
+        rbm_retire(lease.cookie);
+        rb_log(@"rbm: bus meter AddRenderNotify err=%d", (int)error);
+        return;
     }
-    if (i != NSNotFound) { slot = &gSlots[i]; gen = ++gSlots[i].gen; }
-    os_unfair_lock_unlock(&gSlotRolesLock);
-    if (!slot) return;
-    RBMeterRef *ref = calloc(1, sizeof(RBMeterRef)); if (!ref) return;      // one small ref per stream (never freed: the AU may render until it is torn down)
-    ref->sl = slot; ref->gen = gen; ref->cur = 1.0f;
-    OSStatus e = AudioUnitAddRenderNotify(au, rbm_meterNotify, ref);
-    if (e) { rb_log(@"rbm: bus meter AddRenderNotify err=%d", (int)e); free(ref); }
+    objc_setAssociatedObject(stream, &leaseTag, lease, OBJC_ASSOCIATION_RETAIN);
 }
 // live trim API (main thread). begin: streams alive now take the trim; set: linear ratio new/old; end: nothing to undo,
 // later-built streams ignore it, and the next begin resets it.
@@ -663,11 +873,11 @@ static void rbm_trimClear(NSString *uuid) {
     os_unfair_lock_unlock(&gSlotRolesLock);
 }
 // called from buildMix for each bus child
-static void rbm_attachMeter(id child, NSString *uuid) {
+static void rbm_attachMeter(id child, NSString *uuid, unsigned long epoch) {
     @try {
         AudioUnit au = G_GetAU(ptr0(child, "graph"), ptr0(child, "pullNode"));
         if (!au) { rb_log(@"rbm: no AudioUnit for bus child meter"); return; }
-        rbm_attachMeterAU(au, uuid);
+        rbm_attachMeterAU(au, uuid, child, epoch);
     } @catch (id e) { rb_log(@"rbm: attachMeter exception %@", e); }
 }
 static BOOL rbm_meterReadLR(NSString *uuid, double *rmsL, double *rmsR, double *pkL, double *pkR) {   // linear; 0 when no audio was rendered in the last 0.3 s
@@ -816,10 +1026,9 @@ static NSMutableDictionary *gBusObjs;
 }
 + (NSString *)setLevelDB:(double)dB atSeconds:(double)t forRole:(NSString *)role {
     if (isnan(dB) || !isfinite(t)) { rb_log(@"setLevelDB:atSeconds: NaN skipped (%@)", role); return @"ERR NaN level/time skipped"; }
-    BOOL had = NO;
-    { id st = [[RBBusModel busForRoleName:role] stack]; CMTime ex; had = st && rbm_keyTime(st, t, &ex); }
-    return RBM_ON_MAIN(rbm_mutate(role, had ? @"Move Bus Keyframe" : @"Add Bus Keyframe", @"keyframe", ^NSString *(id st) {
-        if (had) { rbm_removeKey(st, t); }
+    return RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Keyframe", @"keyframe", ^NSString *(id st) {
+        CMTime ex;
+        if (rbm_keyTime(st, t, &ex)) { NSString *err = rbm_removeKey(st, t); if (err) return err; }
         return rbm_setKey(st, t, dB); }));
 }
 + (NSString *)moveKeyFrom:(double)t0 to:(double)t1 toDB:(double)dB forRole:(NSString *)role {
@@ -896,7 +1105,11 @@ static NSString *m_forget(id s, SEL c, NSString *role) {
     return RBM_ON_MAIN(({
         id root = rbm_root(); NSString *u = rbm_resolve(root, role); NSMutableDictionary *ents = rbm_entries(root, NO);
         NSString *r = @"nothing to forget";
-        if (u && ents[u]) { [ents removeObjectForKey:u]; rbm_saveNow(); r = @"forgot (saved entry removed)"; }
+        if (u && ents[u]) {
+            id was = ents[u]; [ents removeObjectForKey:u];
+            if ([rbm_saveNow() isEqual:@"saved"]) r = @"forgot (saved entry removed)";
+            else { ents[u] = was; r = @"ERR not saved"; }
+        }
         r; }));
 }
 static NSString *m_meter(id s, SEL c) {

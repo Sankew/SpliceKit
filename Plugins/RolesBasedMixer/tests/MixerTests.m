@@ -8,7 +8,6 @@ static void test(const char *name, BOOL (^body)(void)) {
         gEnabled = YES; gOwnEdit = NO; gRBNBusy = NO; gEnforcing = NO;
         gStore = [NSMutableDictionary dictionary]; gStartRec = [NSMutableDictionary dictionary];
         gSilenceIDs = [NSMutableSet setWithObject:@"silence"];
-        gMasterPending = [NSMutableDictionary dictionary]; gSubPending = [NSMutableDictionary dictionary];
         gSMExpandedAt = 0; gSWOn = 0;
         host = nil;
         BOOL ok = NO;
@@ -129,6 +128,14 @@ static void switchTests(void) {
         host.rejectAnchor = nil; rb_restoreOnOpen();
         return intact(0.5) && !rb_flagged(storeFile());
     });
+    test("a confirmed main can be edited while its subrole waits for a retry", ^BOOL{
+        project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
+        FFAnchoredClip *main = rbm_clipFor(rbm_root(), @"dialogue");
+        if (!main || countMixes() != 2 || !file()[kOffRecovery]) return NO;
+        main.localAudioEffects.gain = 0.7;
+        host.rejectAnchor = nil; rb_restoreOnOpen();
+        return intact(0.7) && !file()[kOffRecovery];
+    });
     test("failed role assignment rolls back only its own new clip", ^BOOL{
         project(YES); toggle(); host.rejectRole = @"mix"; toggle();
         if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
@@ -140,6 +147,45 @@ static void switchTests(void) {
         if (countMixes() || !rb_flagged(storeFile())) return NO;
         host.undoManager = [NSUndoManager new]; rb_restoreOnOpen();
         return intact(0.5) && !host.editsWithUndo;
+    });
+    test("rejected mute plus failed removal preserves the muted archive across retries", ^BOOL{
+        project(YES); toggle();
+        // Restore a hidden mute added after the enabled clip was archived.
+        NSMutableDictionary *entry = rbm_entries(rbm_root(), NO)[@"dialogue"];
+        entry[@"enabled"] = @NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        host.rejectToggle = YES; host.removalLimit = 0; toggle();
+        if (!file()[@"offRecovery"] || countMixes() != 3 || !rb_flagged(storeFile())) return NO;
+        [gUnconfirmedShows removeAllObjects]; [gStore removeAllObjects];
+        rb_restoreOnOpen(); toggle();
+        return file()[@"offRecovery"] && ![file()[@"busses"][@"dialogue"][@"enabled"] boolValue] &&
+            host.primaryObject.anchoredItems.count == 3;
+    });
+    test("the group save must preserve the actual new stack", ^BOOL{
+        project(YES); toggle(); host.loseLevelOnSave = YES; toggle();
+        return countMixes() == 3 && file()[@"offRecovery"] && rb_flagged(storeFile());
+    });
+    test("a rejected subrole save has one recovery owner until delayed rollback", ^BOOL{
+        project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
+        host.rejectAnchor = nil; host.rejectSave = YES;
+        rbsm_reconcile();
+        if (countMixes() != 2) return NO;
+        rb_restoreOnOpen(); rb_restoreOnOpen();
+        if (!file()[@"offRecovery"] || countMixes() != 3 || host.openEdits) return NO;
+        [host.primaryObject.anchoredItems removeLastObject]; gRBGen++; host.rejectSave = NO;
+        rb_restoreOnOpen();
+        return !file()[@"offRecovery"] && intact(0.5);
+    });
+    test("unreadable mute or live stack never consumes the journal", ^BOOL{
+        project(YES);
+        FFAnchoredClip *sub = host.primaryObject.anchoredItems.lastObject;
+        sub.throwPlayback = YES; toggle();
+        if (host.removeCalls || !countMixes()) return NO;
+        sub.throwPlayback = NO; host.removalLimit = 0; rb_sweepWhileOff();
+        FixtureStack *stack = sub.localAudioEffects; sub.localAudioEffects = nil;
+        toggle(); if (!file()[@"offRecovery"]) return NO;
+        sub.localAudioEffects = stack; rb_restoreOnOpen();
+        return !file()[@"offRecovery"] && intact(0.5);
     });
     test("explicit Hide during interrupted restore overrides the retry", ^BOOL{
         project(YES); toggle(); host.rejectAnchor = kRoleMixName; toggle();
@@ -166,7 +212,7 @@ static void switchTests(void) {
         NSString *source = storeFile();
         NSDictionary *saved = file()[@"busses"];
         project(NO);
-        if (rbdup_findSrc(host.URL.path, host.mediaIdentifier)) return NO;
+        if (file()) return NO;
         rbdup_copyFile(source, storeFile(), host);
         return saved.count == 3 && [saved isEqual:file()[@"busses"]] && !file()[@"offRecovery"];
     });
@@ -216,6 +262,22 @@ static void switchTests(void) {
         toggle();
         return !host.allAudioLanes && host.expanded && host.focus == 2;
     });
+    test("empty lanes, ignored settings and thrown focus keep only pending fields", ^BOOL{
+        project(NO); host.focus = 2; host.expanded = YES;
+        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.delayLanes = YES;
+        toggle();
+        if (!file()[@"focus"][@"focusBefore"] || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return NO;
+        host.delayLanes = NO; host.rejectComponents = YES; rb_sweepWhileOff();
+        if (host.allAudioLanes || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return NO;
+        host.allAudioLanes = YES; // user changed a confirmed field
+        host.rejectComponents = NO; host.throwFocus = YES; rb_sweepWhileOff();
+        if (!host.allAudioLanes || !host.expanded || !file()[@"focus"][@"focusBefore"]) return NO;
+        host.throwFocus = NO; host.rejectFocus = YES; rb_sweepWhileOff();
+        if (rb_flagged(storeFile()) || !file()[@"focus"][@"focusBefore"]) return NO;
+        host.rejectFocus = NO; rb_sweepWhileOff();
+        return rb_flagged(storeFile()) && host.focus == 2 && host.allAudioLanes && host.expanded;
+    });
     test("same filename and Mix title cannot classify user media as silence", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
@@ -224,6 +286,83 @@ static void switchTests(void) {
         [host.primaryObject.anchoredItems addObject:clip];
         toggle();
         return host.primaryObject.anchoredItems.count == 1 && !host.removeCalls;
+    });
+    test("legacy or reused silence IDs cannot hide a conflicting or unresolved source", ^BOOL{
+        project(NO);
+        FFAnchoredClip *clip = makeClip(@"Mix", @"mix", 1);
+        clip.fileURL = [NSURL fileURLWithPath:@"/Rushes/BusSilence.m4a"];
+        [host.primaryObject.anchoredItems addObject:clip];
+        toggle();
+        clip.fileURL = nil; rb_sweepWhileOff();
+        if (host.removeCalls || file()) return NO;
+        clip.fileURL = [NSURL fileURLWithPath:silenceFile()]; rb_sweepWhileOff();
+        return host.removeCalls == 1 && host.primaryObject.anchoredItems.count == 0;
+    });
+    test("mixed assets, unresolved references and connected user edits survive off", ^BOOL{
+        project(NO);
+        FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
+        FFAnchoredClip *real = host.primaryObject.containedItems.firstObject;
+        [host.primaryObject.anchoredItems addObject:mix];
+        mix.sources = @[mix, real]; mix.refs = @[mix, real];
+        toggle(); noteMedia(mix);
+        if ([gSilenceIDs containsObject:real.mediaIdentifier]) return NO;
+        mix.sources = nil; rb_sweepWhileOff();
+        mix.refs = nil; mix.anchoredItems = @[real]; rb_sweepWhileOff();
+        mix.anchoredItems = @[]; mix.containedItems = @[real]; rb_sweepWhileOff();
+        mix.containedItems = @[]; mix.roles = real.roles; rb_sweepWhileOff();
+        return !host.removeCalls && host.primaryObject.anchoredItems.firstObject == mix;
+    });
+    test("a collection must contain only the template component with no independent attachments", ^BOOL{
+        project(NO);
+        FFAnchoredCollection *mix = [FFAnchoredCollection new];
+        FFAnchoredClip *silent = makeClip(@"Mix", @"mix", 1);
+        FFAnchoredClip *real = host.primaryObject.containedItems.firstObject;
+        mix.sequence = host; mix.displayName = @"Mix"; mix.roles = silent.roles; mix.localAudioEffects = silent.localAudioEffects;
+        mix.mediaIdentifier = silent.mediaIdentifier; mix.fileURL = silent.fileURL; mix.isPlaybackEnabled = YES;
+        mix.anchoredItems = @[]; mix.containedItems = @[real]; mix.refs = @[silent, real]; mix.sources = @[silent, real];
+        [host.primaryObject.anchoredItems addObject:mix]; toggle();
+        if (host.removeCalls || [gSilenceIDs containsObject:@"recording"]) return NO;
+        mix.refs = @[real]; mix.sources = @[silent]; rb_sweepWhileOff();
+        mix.refs = @[silent]; rb_sweepWhileOff();
+        FFAnchoredMediaComponent *component = [FFAnchoredMediaComponent new];
+        component.mediaIdentifier = silent.mediaIdentifier; component.fileURL = silent.fileURL;
+        component.anchoredItems = @[real]; component.containedItems = @[];
+        mix.containedItems = @[component]; rb_sweepWhileOff();
+        component.anchoredItems = @[]; component.actualAnchoredLane = -1; rb_sweepWhileOff();
+        if (host.removeCalls || file()) return NO;
+        component.actualAnchoredLane = 0; rb_sweepWhileOff();
+        return host.removeCalls == 1 && !host.primaryObject.anchoredItems.count && host.sawSnapshot;
+    });
+    test("role healing cannot turn an ambiguous edit into a removable bus", ^BOOL{
+        project(NO);
+        FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
+        [host.primaryObject.anchoredItems addObject:clip];
+        rbrg_heal(); toggle();
+        return !host.removeCalls && [clip.roles containsObject:host.roleMap[@"alice"]];
+    });
+    test("a changed reference or stack during the save invalidates the removal", ^BOOL{
+        project(NO);
+        FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
+        [host.primaryObject.anchoredItems addObject:mix];
+        if (!isBusClip(mix)) return NO;
+        mix.mediaIdentifier = @"replacement"; toggle();
+        if (host.removeCalls || file()) return NO;
+        mix.mediaIdentifier = @"silence"; mix.changeLevelOnCopy = YES;
+        rb_sweepWhileOff();
+        if (host.removeCalls || file()) return NO;
+        mix.changeLevelOnCopy = NO; rb_sweepWhileOff();
+        return host.removeCalls == 1 && stackVolume(unarchive(file()[@"busses"][@"dialogue"][@"stackData"])) == 1.25;
+    });
+    test("a media replacement after discovery and during archival blocks removal", ^BOOL{
+        project(NO);
+        FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
+        [host.primaryObject.anchoredItems addObject:mix];
+        if (rbm_clipFor(rbm_root(), @"dialogue") != mix) return NO;
+        mix.fileURL = [NSURL fileURLWithPath:@"/Rushes/live.wav"];
+        if (isBusClip(mix) || rbm_clipFor(rbm_root(), @"dialogue")) return NO;
+        mix.fileURL = [NSURL fileURLWithPath:silenceFile()];
+        mix.relinkOnCopy = YES; toggle();
+        return !host.removeCalls && host.primaryObject.anchoredItems.firstObject == mix;
     });
     test("edit guard protects only mixer clips in a mixed selection", ^BOOL{
         project(YES);

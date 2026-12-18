@@ -5,10 +5,189 @@ static void render(RBMeterSlot *slot, float *samples, UInt32 count, UInt32 chann
     AudioBufferList list = { .mNumberBuffers = 1, .mBuffers = {{channels, count * sizeof(float), samples}} };
     RBMeterRef ref = {slot, gen, 1};
     AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender | extra;
-    rbm_meterNotify(&ref, &flags, NULL, 0, frames, &list);
+    rbm_renderSamples(&ref, &flags, NULL, 0, frames, &list);
 }
 static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", NO, NULL); }
+@interface FixtureGraph : NSObject
+@property (copy) NSSet *playRoles;
+@property id audioEffects;
+@end
+@implementation FixtureGraph
+- (void)addStreamAudioFlags:(int)flags {}
+- (void *)graph { return NULL; }
+- (void *)pullNode { return NULL; }
+- (unsigned)pullElem { return 0; }
+@end
+static NSMutableArray *fixtureChildren;
+static int fixtureFailAt;
+static void *fixtureAdjust(id src, SEL sel, id opts) { return (__bridge void *)opts; }
+static void *fixtureStream(id src, SEL sel, void *ctx, id opts) {
+    FixtureGraph *graph = [FixtureGraph new];
+    rb_adjust(src, sel, graph);
+    [fixtureChildren addObject:graph];
+    return (__bridge_retained void *)graph;
+}
+static int fixtureConnect(void *g, void *node, void *other, void *otherNode, unsigned index, unsigned element) {
+    return (int)index == fixtureFailAt ? -1 : 0;
+}
+static FixtureStack *playDialogue(NSDictionary *plan) {
+    for (NSDictionary *bus in plan[@"busses"])
+        if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"]) return bus[@"stack"];
+    return nil;
+}
 static void audioTests(void) {
+    test("a proven same-library export uses a private snapshot and keeps it after a project switch", ^BOOL{
+        FixtureProject *src = project(YES);
+        rbRefreshLiveMix();
+        FixtureProject *copy = project(NO); copy.URL = src.URL;
+        NSDictionary *plan = rbPlaybackPlan(copy.primaryObject);
+        FixtureStack *stack = playDialogue(plan);
+        host = src;
+        if (stack == dialogue() || stack.gain != 0.5) return NO;
+        dialogue().gain = 0.75;
+        FixtureProject *other = project(NO); showFixture(0.9); rbRefreshLiveMix();
+        return stack.gain == 0.5 && !playDialogue(rbPlaybackPlan(copy.primaryObject)) &&
+            playDialogue(rbPlaybackPlan(other.primaryObject)).gain == 0.9;
+    });
+    test("graph builders see private whole saved revisions while the editor commits and undoes", ^BOOL{
+        project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
+        FixtureRoot *root = host.primaryObject; FixtureStack *editor = dialogue();
+        NSDictionary *first = rbPlaybackPlan(root);
+        FixtureStack *a = playDialogue(first), *b = playDialogue(rbPlaybackPlan(root));
+        if (!a || a == b || a == editor || b == editor || a.gain != 0.5) return NO;
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_semaphore_t started = dispatch_semaphore_create(0);
+        __block BOOL valid = YES;
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            dispatch_semaphore_signal(started);
+            for (int i = 0; i < 32; i++) @autoreleasepool {
+                NSDictionary *plan = rbPlaybackPlan(root);
+                FixtureStack *bus = playDialogue(plan);
+                if (!bus || bus == editor || (bus.gain != 0.5 && bus.gain != 0.75) ||
+                    stackVolume(plan[@"master"]) != 0.8) valid = NO;
+            }
+        });
+        dispatch_semaphore_wait(started, DISPATCH_TIME_FOREVER);
+        BOOL wrote = YES;
+        for (int i = 0; i < 4; i++) {
+            NSData *before = archive(dialogue()); dialogue().gain = 0.75;
+            if (rbm_commit(@{@"dialogue":before}, @"Level", @"level")) { wrote = NO; break; }
+            [host.undoManager undo];
+        }
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        return valid && wrote && a.gain == 0.5 && dialogue().gain == 0.5;
+    });
+    test("detached and inactive same-ID copies cannot read or retime the active library", ^BOOL{
+        FixtureProject *a = project(YES); toggle();
+        gEnabled = YES;
+        NSString *key = storeFile();
+        FixtureProject *b = project(YES); b.start = CMTimeMake(30, 1);
+        rbRefreshLiveMix();
+        if (rbs_sync(key, a)) return NO;
+        a.URL = nil; a.start = kCMTimeInvalid;
+        if (seqKeyOf(a.primaryObject) || [rbPlaybackPlan(a.primaryObject)[@"busses"] count] || rbs_sync(storeFile(), a)) return NO;
+        return !file() && [gStartRec[key] doubleValue] == 0;
+    });
+    test("failed timecode persistence never publishes the shifted cache", ^BOOL{
+        project(YES); [dialogue().points addObject:@[@0,@24,@1]];
+        doHideUser();
+        NSString *key = storeFile(), *backup = [key stringByAppendingString:@".before"];
+        FixtureStack *old = dialogue(); host.start = CMTimeMake(1,24);
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm moveItemAtPath:key toPath:backup error:nil] ||
+            ![fm createDirectoryAtPath:key withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
+        if (rbs_sync(key, host) || old != dialogue() || [gStartRec[key] doubleValue] != 0) return NO;
+        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return NO;
+        return rbs_sync(key, host) && [dialogue().points.firstObject[0] intValue] == 1;
+    });
+    test("a rational one-frame start change keeps all 2001 keys and survives cache eviction", ^BOOL{
+        project(YES);
+        for (int i = 0; i <= 2000; i++) [dialogue().points addObject:@[@(i), @24, @(i * 0.001)]];
+        doHideUser();
+        FixtureStack *old = dialogue();
+        host.start = CMTimeMake(1, 24);
+        if (!rbs_sync(storeFile(), host) || dialogue() == old || [old.points.firstObject[0] intValue]) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        NSArray *points = rbm_points(dialogue());
+        if (points.count != 2001) return NO;
+        for (int i = 0; i <= 2000; i++) if (CMTimeCompare(rbm_pointTime(points[i]), CMTimeMake(i+1,24)) ||
+            [points[i][@"linear"] doubleValue] != i * 0.001) return NO;
+        return CMTimeCompare(rbs_time(file()[@"startTime"]), host.start) == 0;
+    });
+    test("a missing start, refused removal, lost insert or throwing pan keeps both originals", ^BOOL{
+        project(YES);
+        FixtureStack *source = dialogue();
+        source.points = [@[@[@1,@24,@0.5], @[@2,@24,@0.8]] mutableCopy];
+        source.surroundPannerEffect = [FixtureStack new];
+        source.surroundPannerEffect.points = [source.points mutableCopy];
+        doHideUser();
+        FixtureStack *old = dialogue(); NSDictionary *before = file();
+        host.start = kCMTimeInvalid;
+        if (rbs_sync(storeFile(), host)) return NO;
+        host.start = CMTimeMake(1,24); old.refuseRemoval = YES;
+        if (rbs_sync(storeFile(), host)) return NO;
+        old.refuseRemoval = NO; old.dropInsert = 2;
+        if (rbs_sync(storeFile(), host)) return NO;
+        old.dropInsert = 0; old.surroundPannerEffect.throwOnInsert = YES;
+        if (rbs_sync(storeFile(), host) || ![file() isEqual:before] || dialogue() != old ||
+            !rbm_channelsMatch(old, source) || [gStartRec[storeFile()] doubleValue] != 0) return NO;
+        old.surroundPannerEffect.throwOnInsert = NO;
+        return rbs_sync(storeFile(), host) && [dialogue().points.firstObject[0] intValue] == 2;
+    });
+    test("paused and newly attached meters remain reserved through exhaustion and a draining render", ^BOOL{
+        uintptr_t handles[RB_SLOTS] = {0};
+        uintptr_t first = 0, second = 0;
+        BOOL draining = NO;
+        @try {
+            for (unsigned i = 0; i < RB_SLOTS; ++i) {
+                handles[i] = rbm_reserveMeter([NSString stringWithFormat:@"role-%u", i], gStreamEpoch);
+                if (!handles[i]) return NO;
+            }
+            if (rbm_reserveMeter(@"extra", gStreamEpoch)) return NO;
+            RBMeterRef *old = rbm_enterRender(handles[0]);
+            if (!old) return NO;
+            draining = YES;
+            RBMeterSlot *slot = old->sl; slot->stamp = CFAbsoluteTimeGetCurrent() - 10;
+            rbm_retire(handles[0]);
+            if (rbm_reserveMeter(@"while-draining", gStreamEpoch)) return NO;
+            rbm_retire(handles[1]); rbm_retire(handles[2]);
+            first = rbm_reserveMeter(@"first-new", gStreamEpoch);
+            second = rbm_reserveMeter(@"second-new", gStreamEpoch);
+            if (!first || !second || rbm_registration(first)->ref.sl == rbm_registration(second)->ref.sl ||
+                rbm_registration(first)->ref.sl == slot || rbm_registration(second)->ref.sl == slot) return NO;
+            slot->pkL = 1; slot->stamp = CFAbsoluteTimeGetCurrent();
+            rbm_registration(handles[0])->rendering = 0; draining = NO;
+            uintptr_t next = rbm_reserveMeter(@"recycled", gStreamEpoch);
+            BOOL ok = next && rbm_registration(next)->ref.sl == slot && slot->pkL == 0 && !slot->stamp;
+            float data = 1;
+            AudioBufferList list = {.mNumberBuffers = 1, .mBuffers = {{1, sizeof(float), &data}}};
+            AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
+            rbm_meterNotify((void *)handles[0], &flags, NULL, 0, 1, &list);
+            ok = ok && !slot->blocks && !slot->pkL;
+            rbm_meterNotify((void *)next, &flags, NULL, 0, 1, &list);
+            rbm_retire(next);
+            return ok && slot->blocks == 1 && slot->pkL == 1;
+        } @finally {
+            if (draining) rbm_registration(handles[0])->rendering = 0;
+            for (unsigned i = 0; i < RB_SLOTS; ++i) rbm_retire(handles[i]);
+            rbm_retire(first); rbm_retire(second);
+        }
+    });
+    test("stream teardown and failed attachment release reservations without freeing callback memory", ^BOOL{
+        static char tag;
+        for (int i = 0; i < RB_REGISTRATIONS + 1; ++i) {
+            uintptr_t cookie = rbm_reserveMeter(@"same-role", gStreamEpoch);
+            if (!cookie) return NO;
+            @autoreleasepool {
+                NSObject *stream = [NSObject new];
+                RBMeterLease *lease = [RBMeterLease new]; lease.cookie = cookie;
+                objc_setAssociatedObject(stream, &tag, lease, OBJC_ASSOCIATION_RETAIN);
+                if (i % 2) rbm_retire(cookie);
+            }
+            if (rbm_enterRender(cookie)) return NO;
+        }
+        return YES;
+    });
     test("a zero-frame render never changes spare buffer capacity", ^BOOL{
         RBMeterSlot slot = {0}; slot.trimGen = 1;
         float data[] = {1, -1};
@@ -41,22 +220,115 @@ static void audioTests(void) {
         render(&slot, data, 4, 2, 2, 1, 0);
         return slot.pkL == 0.5 && slot.pkR == 0.5 && slot.rmsL == 0.25 && slot.rmsR == 0.25;
     });
-    test("disabling bypasses live trim and drops pending master and subrole answers", ^BOOL{
+    test("disabling bypasses trim and rejects pending and late requests across re-enable", ^BOOL{
         RBMeterSlot slot = {0}; slot.trimGen = 1;
         float data[] = {1};
-        rbSPAdd(@"sub", @{@"stale": @YES}); rbMPAdd(@1, @"main");
+        NSObject *src = [NSObject new]; NSSet *roles = [NSSet setWithObject:@"r"];
+        unsigned long epoch = gStreamEpoch;
+        NSSet *sub = rbRequestRoles(src, roles, @{@"sub":@{}}, epoch);
+        NSSet *master = rbRequestRoles(src, roles, @{@"master":@{}}, epoch);
         toggle();
         render(&slot, data, 1, 1, 1, 1, 0);
         toggle();
-        return data[0] == 1 && !slot.blocks && !rbSPTake(@"sub", NULL) && !rbMPTake(@1, @"main");
+        return sub && master && data[0] == 1 && !slot.blocks && !rbTakeAnswer(src, sub, gStreamEpoch) &&
+            !rbTakeAnswer(src, master, gStreamEpoch) && !rbRequestRoles(src, roles, @{}, epoch);
     });
-    test("pending handoff matches the exact source and role set once", ^BOOL{
-        FixtureProject *a = project(YES), *b = project(YES);
-        NSSet *roles = [NSSet setWithObject:a.roleMap[@"alice"]];
-        NSDictionary *cfg = @{@"gain": @0.5};
-        rbSPAdd(subKey(a, roles), cfg);
-        return !rbSPTake(subKey(b, roles), NULL) && !rbSPTake(subKey(a, [NSSet set]), NULL) &&
-               rbSPTake(subKey(a, roles), NULL) == cfg && !rbSPTake(subKey(a, roles), NULL);
+    test("overlapping same-source requests follow their own options once in either order", ^BOOL{
+        NSObject *src = [NSObject new]; NSSet *roles = [NSSet setWithObject:@"r"];
+        for (int reverse = 0; reverse < 2; reverse++) {
+            NSSet *a = rbRequestRoles(src, roles, @{@"mute":@YES}, gStreamEpoch);
+            NSSet *b = rbRequestRoles(src, roles, @{@"mute":@NO}, gStreamEpoch);
+            if (!a || !b || a == b || rbTakeAnswer([NSObject new], a, gStreamEpoch) ||
+                rbTakeAnswer(src, roles, gStreamEpoch)) return NO;
+            NSDictionary *first = rbTakeAnswer(src, [(reverse ? b : a) copy], gStreamEpoch);
+            NSDictionary *last = rbTakeAnswer(src, [(reverse ? a : b) copy], gStreamEpoch);
+            if (!first || !last || [first[@"mute"] boolValue] != !reverse ||
+                [last[@"mute"] boolValue] != reverse || rbTakeAnswer(src, a, gStreamEpoch)) return NO;
+        }
+        return YES;
+    });
+    test("connection failure on this or any later child cancels every unused answer", ^BOOL{
+        __typeof__(gOrigNew) oldNew = gOrigNew;
+        __typeof__(gOrigAdjust) oldAdjust = gOrigAdjust;
+        __typeof__(G_ConnectExt) oldConnect = G_ConnectExt;
+        gOrigNew = fixtureStream; gOrigAdjust = fixtureAdjust; G_ConnectExt = fixtureConnect;
+        NSObject *src = [NSObject new];
+        NSDictionary *cfg = @{@"roles":[NSSet setWithObject:@"a"], @"subs":@[@{@"silent":@YES}], @"stack":[FixtureStack new]};
+        @try {
+            for (fixtureFailAt = 0; fixtureFailAt <= 2; fixtureFailAt++) {
+                fixtureChildren = [NSMutableArray array];
+                id mix = (__bridge_transfer id)rbConnectChildren(src, NULL, NULL, nil, @[cfg, cfg], @"fixture",
+                    gStreamEpoch, [NSObject new], NULL, NULL, 2, 48000);
+                BOOL success = fixtureFailAt == 2;
+                if (!!mix != success || fixtureChildren.count != MIN(fixtureFailAt + 1, 2)) return NO;
+                for (FixtureGraph *child in fixtureChildren) {
+                    NSDictionary *answer = rbTakeAnswer(src, child.playRoles, gStreamEpoch);
+                    if (!child.playRoles || (success ? answer[@"sub"] != cfg : answer != nil)) return NO;
+                }
+            }
+        } @finally {
+            fixtureChildren = nil; gOrigNew = oldNew; gOrigAdjust = oldAdjust; G_ConnectExt = oldConnect;
+        }
+        return YES;
+    });
+    test("equal counts and initial levels cannot conceal different automation or missing state", ^BOOL{
+        FixtureStack *src = [FixtureStack new], *dst = [FixtureStack new];
+        src.points = [@[@[@0,@24,@1], @[@120,@24,@0.6]] mutableCopy];
+        dst.points = [@[@[@0,@24,@1], @[@120,@24,@0.7]] mutableCopy];
+        if (rbm_channelsMatch(dst, src)) return NO;
+        dst.points[1] = @[@121,@24,@0.6];
+        if (rbm_channelsMatch(dst, src)) return NO;
+        src.noState = YES;
+        if (rbm_syncStack(dst, src) || [dst.points[1][0] intValue] != 121) return NO;
+        src.noState = NO; src.truncate = YES;
+        if (rbm_stackState(src)) return NO;
+        src.truncate = NO;
+        return rbm_syncStack(dst, src) && rbm_channelsMatch(dst, src);
+    });
+    test("effect order, bypass, parameters and pan are checked after sync", ^BOOL{
+        FixtureEffect *fx = [FixtureEffect new];
+        fx.enabled = YES; fx.parameter = @4; fx.effectID = @"EQ";
+        FixtureStack *src = [FixtureStack new]; src.effects = @[fx];
+        src.surroundPannerEffect = [FixtureStack new];
+        src.surroundPannerEffect.points = [@[@[@0,@1,@0], @[@3,@1,@10]] mutableCopy];
+        FixtureStack *dst = unarchive(archive(src));
+        FixtureEffect *copy = dst.effects.firstObject;
+        copy.parameter = @5; copy.reject = YES;
+        if (rbm_syncStack(dst, src)) return NO;
+        copy.reject = NO; if (!rbm_syncStack(dst, src)) return NO;
+        copy.enabled = NO; if (rbm_channelsMatch(dst, src)) return NO;
+        copy.enabled = YES;
+        dst.surroundPannerEffect.points[1] = @[@3,@1,@20];
+        return !rbm_channelsMatch(dst, src) && rbm_syncStack(dst, src);
+    });
+    test("a dropped pan insert cannot pass on an equal constant or erase its nearby neighbour", ^BOOL{
+        project(YES);
+        FixtureStack *pan = [FixtureStack new]; pan.gain = 4;
+        [pan.points addObject:@[@23999,@24000,@2]];
+        dialogue().surroundPannerEffect = pan;
+        pan.dropInsert = 2;
+        if (![[RBBusModel setPan:4 atSeconds:1 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            pan.points.count != 1 || host.undoManager.canUndo) return NO;
+        pan.dropInsert = 0;
+        return [[RBBusModel setPan:4 atSeconds:1 forRole:@"dialogue"] containsString:@" ok"] &&
+            pan.points.count == 2 && [pan.points.firstObject[0] integerValue] == 23999;
+    });
+    test("a refused effect bypass does not publish a change or undo entry", ^BOOL{
+        project(YES);
+        FixtureEffect *fx = [FixtureEffect new];
+        fx.effectID = @"EQ"; fx.parameter = @3; fx.enabled = YES; fx.reject = YES;
+        dialogue().effects = @[fx];
+        if (![[RBBusModel setEffectAt:0 enabled:NO forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            !fx.enabled || host.undoManager.canUndo) return NO;
+        fx.reject = NO;
+        return [[RBBusModel setEffectAt:0 enabled:NO forRole:@"dialogue"] containsString:@" ok"] && !fx.enabled;
+    });
+    test("an unreadable survivor leaves the last committed playback stack available", ^BOOL{
+        project(YES); host.removalLimit = 0; toggle(); toggle();
+        FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+        clip.localAudioEffects = nil;
+        NSDictionary *plan = rbPlaybackPlan(rbm_root());
+        return playDialogue(plan).gain == 0.5 && stackVolume(plan[@"master"]) == 0.8;
     });
     test("deferred saving marks the edited stack after switching projects", ^BOOL{
         project(YES); host.isPlaying = YES;
@@ -67,6 +339,40 @@ static void audioTests(void) {
         if (!edited || edited.dirty) return NO;
         project(YES); rbm_flushDeferredDirty();
         return edited.dirty && !dialogue().dirty;
+    });
+    test("hidden levels, mute and grouped edits roll back when the library disappears", ^BOOL{
+        project(YES); doHideUser();
+        host.undoManager.groupsByEvent = NO;
+        NSString *library = host.URL.path, *moved = [library stringByAppendingString:@".moved"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSDictionary *disk = file();
+        if (![fm moveItemAtPath:library toPath:moved error:nil]) return NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            dialogue().gain != 0.5 || rbx_setMuted(@"dialogue", YES) || !rbsm_busEnabled(rbm_root(), @"dialogue")) return NO;
+        rbm_begin(@"Two buses");
+        [RBBusModel setLevelDB:-9 forRole:@"dialogue"]; [RBBusModel setLevelDB:-11 forRole:kMasterUID];
+        NSString *result = rbm_end();
+        if (![result hasPrefix:@"ERR"] || dialogue().gain != 0.5 || host.undoManager.canUndo ||
+            ![fm moveItemAtPath:moved toPath:library error:nil]) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        return [disk isEqual:file()] && dialogue().gain == 0.5 &&
+            stackVolume(rbm_stack(rbm_root(), kMasterUID, NO, NULL)) == 0.8 && rbsm_busEnabled(rbm_root(), @"dialogue");
+    });
+    test("successful hidden edit persists and failed undo retains its committed value", ^BOOL{
+        project(YES); doHideUser();
+        host.undoManager.groupsByEvent = NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"] ||
+            !rbx_setMuted(@"dialogue", YES)) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        double gain = dialogue().gain;
+        if (fabs(gain - rbm_lin(-12)) > 1e-6 || rbsm_busEnabled(rbm_root(), @"dialogue")) return NO;
+        NSString *library = host.URL.path, *moved = [library stringByAppendingString:@".moved"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm moveItemAtPath:library toPath:moved error:nil]) return NO;
+        [host.undoManager undo];
+        if (dialogue().gain != gain || ![fm moveItemAtPath:moved toPath:library error:nil]) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        return dialogue().gain == gain && !rbsm_busEnabled(rbm_root(), @"dialogue");
     });
     test("a delayed fader mutation cannot enter a different project", ^BOOL{
         project(YES); rbm_begin(@"Level"); project(YES);

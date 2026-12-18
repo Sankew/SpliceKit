@@ -82,7 +82,7 @@ static void rbf_commit(NSString *uuid) {
     [gFxLast removeObjectForKey:uuid];
     if (!st || !before || !now) return;
     if (rbf_fnv(before) == rbf_fnv(now)) { gFxNote = @"commit skipped: no net change"; return; }
-    gFxCommits++; gFxNote = [NSString stringWithFormat:@"committed %@", rbm_nameOf(root, uuid)];
+    NSString *failure = nil;
     BOOL isClip = NO; rbm_stack(root, uuid, NO, &isClip);
     // v604 (2026-11-23): an edit in the effect window changes the RUNNING audio unit directly, so a parameter-only change needs no
     // stream rebuild. The rebuild (seek +0.05 s while playing) made FCP build two root streams in a big project (a long test project) and, with a
@@ -96,15 +96,17 @@ static void rbf_commit(NSString *uuid) {
             paramOnly = [str(msg0(a[i], "effectID")) isEqual:str(msg0(b[i], "effectID"))] && rbf_fxOn(a[i]) == rbf_fxOn(b[i]);   // 2026-12-06: audio unit effects answer "enabled", not "isEnabled" (bypass in the window counted as parameter-only, no rebuild)
         if (paramOnly) { NSData *la = archive(msg0(rbm_levelCh(old), "channelState")), *lb = archive(msg0(rbm_levelCh(st), "channelState")); paramOnly = la && lb && [la isEqual:lb]; }
     } @catch (id e) { paramOnly = NO; }
-    if (paramOnly && !isClip && !gRBNoPlayCopy && rbStackHasEditor(st)) { paramOnly = NO; rb_log(@"fx commit: hidden bus plays a private copy (v625), rebuilding so the change is heard"); }
+    if (!isClip) paramOnly = NO; // Hidden playback uses a private stack for the life of the graph.
     gRBSkipRebuild = paramOnly;
     if (paramOnly) rb_log(@"fx commit: parameter-only change on %@, no stream rebuild", rbm_nameOf(root, uuid));
     BOOL customEdit = [gFxCustomRoles containsObject:uuid];
     [gFxCustomRoles removeObject:uuid];
     @try {
     if (isClip && !customEdit) rbm_afterChange(@[uuid], @"effects (clip, FCP's own undo)");   // v587: a shown mix clip's stack is FCP's model; FCP records the native AU editor's undo itself
-    else rbm_commit(@{ uuid: before }, @"Edit Bus Effect", @"effects");            // undo step + save + rebuild + notification
+    else failure = rbm_commit(@{ uuid: before }, @"Edit Bus Effect", @"effects");            // undo step + save + rebuild + notification
     } @finally { gRBSkipRebuild = NO; }
+    if (failure) { gFxNote = failure; rbf_rebaseline(uuid); return; }
+    gFxCommits++; gFxNote = [NSString stringWithFormat:@"committed %@", rbm_nameOf(root, uuid)];
     if (rbf_windowOpenFor(st)) { gFxSnap[uuid] = now; gFxHash[uuid] = @(rbf_fnv(now)); } else { [gFxSnap removeObjectForKey:uuid]; [gFxHash removeObjectForKey:uuid]; [gFxWindowRoles removeObject:uuid]; }
 }
 static BOOL gFxWatchOff;   // v624 test switch: pause the effect-window watcher (rb_f_watchOff:)

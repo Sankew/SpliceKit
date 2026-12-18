@@ -80,6 +80,7 @@ static void rbsm_setLane(id s, SEL c, int l) { gSMLane = l; }
 static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {role, name, main}}
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !want.count) return @"";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
+    if (!rbs_sync(seqID, seq)) return @"Cannot confirm project start time.";
     NSDictionary *saved = savedBusses(seqID, seqName);
     if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];
@@ -87,12 +88,13 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
     int made = 0, restored = 0, failed = 0; NSString *actName = gSMActName ?: @"Show Subrole Mixes"; BOOL grouped = NO;
     if (!gSMInGroup) @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), actName); grouped = YES; } @catch (id e) {}      // v512: inside Show's own group no group of its own
     if (!grouped && !gSMInGroup) return @"could not start submix edit";
+    if (grouped) rb_beginShow(root);
     @try {
     for (NSString *u in want) {
         if (activeSequence() != seq) break;
         id role = want[u][@"role"]; NSString *cname = kSubMixName; id clip = nil; BOOL wasSaved = NO;
         if (saved[u][@"clipData"]) { clip = unarchive(saved[u][@"clipData"]); wasSaved = clip != nil; }
-        if (clip && isOffline(clip)) { clip = nil; wasSaved = NO; }
+        if (clip && (isOffline(clip) || !rbMediaIsSilence(clip))) { clip = nil; wasSaved = NO; }
         if (!clip) { clip = newBusClip(seq, role, cname); id ss = unarchive(saved[u][@"stackData"]);
             if (clip && ss) @try { id dst = msg0(clip, "localAudioEffects"); for (id fx in [msg0(ss, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]); } @catch (id e) {} }
         if (!clip) { failed++; continue; }
@@ -101,14 +103,16 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
             rbm_markDirty(msg0(clip, "localAudioEffects"));
         }
         ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), cname); fitClipToSequence(clip, seq);
-        rbPreRole(clip, role); NSError *err = nil; BOOL ok = NO; lane = rbsm_subLaneFor(root, role);      // v303/v385: anchored below the role mix (or at -1 without one) = above its subrole's clips
+        rbPreRole(clip, role);
+        if (!rb_trackAnchor(root, clip, role, u, saved[u])) { failed++; continue; }
+        NSError *err = nil; BOOL ok = NO; lane = rbsm_subLaneFor(root, role);      // v303/v385: anchored below the role mix (or at -1 without one) = above its subrole's clips
         @try { ok = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)(seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, root, lane, &err); } @catch (id e) { rb_log(@"submix anchor exception %@", e); }
         if (ok) ok = rb_finishAnchor(seq, root, clip, role, u, saved[u]);
         if (ok) { noteMedia(clip); rbsm_replant(seq, root, clip, u, role, NO); }
         if (!ok) failed++; else if (wasSaved) restored++; else made++;
     }
     } @finally {
-        if (grouped) { NSError *ge = nil; @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), actName, YES, &ge); } @catch (id e) {} }
+        if (grouped && !rb_endShow(seq, root, actName)) failed++;
     }
     return [NSString stringWithFormat:@"submix shown: %d restored, %d new, %d failed", restored, made, failed];
 }
@@ -121,7 +125,7 @@ static NSString *rbsm_addInShow(id root) {
     if (!add.count) return @""; gSMInGroup = YES; NSString *r = @""; @try { r = rbsm_show(add); } @finally { gSMInGroup = NO; } return r;
 }
 static void rbsm_reconcile(void) {
-    if (!gEnabled) return; id root = rbm_root(); if (!root) return;
+    if (!gEnabled) return; id root = rbm_root(); if (!root || rb_restorePending(root)) return;
     NSArray *all = findBusClips(root); BOOL base = NO; for (NSDictionary *c in all) if (!isSubMixClip(c[@"clip"])) base = YES;
     NSDictionary *desired = base ? rbsm_desired(root) : @{}; NSArray *present = rbsm_present(root);
     NSMutableSet *have = [NSMutableSet set]; NSMutableArray *rm = [NSMutableArray array];
@@ -141,6 +145,7 @@ static NSString *rbrm_pRoles(id s, SEL c);
 #endif
 static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh subrole mix (one undo step "Add Subrole Mix"); off = remove it and forget its settings (one undo step "Remove Subrole Mix")
     id root = rbm_root(); if (!root || !uid) return; id seq = activeSequence();
+    if (rb_restorePending(root) || !rbs_sync(seqKeyOf(root), seq)) return;
     id clip = rbm_clipFor(root, uid);
     if (!clip && !rbsm_busExists(root, uid)) {
         NSDictionary *want = rbsm_desired(root); (void)want; NSDictionary *g = rbx_subGroups(YES); NSDictionary *one = nil;
@@ -150,11 +155,29 @@ static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh sub
         gSMActName = @"Add Subrole Mix"; rbsm_show(one); gSMActName = nil; rbm_rebuild(); return; }
     // remove + forget
     NSString *seqKey = seqKeyOf(root); NSMutableDictionary *ents = rbm_entries(root, NO);
-    if (clip) { rbGrave(@[clip]); NSError *err = nil; BOOL ok = NO; NSSet *keep = gHideAllow; gHideAllow = [NSSet setWithObject:clip]; BOOL w = gOwnEdit; gOwnEdit = YES;
-        @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Remove Subrole Mix"); ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)(seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), @[clip], NO, 0, root, &err);
-            NSError *e2 = nil; ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Remove Subrole Mix", YES, &e2); } @catch (id e) { rb_log(@"remove submix exception %@", e); }
-        gOwnEdit = w; gHideAllow = keep; rb_log(@"submix remove ok=%d err=%@", ok, err); }
-    if (ents[uid]) { [ents removeObjectForKey:uid]; writeStore(seqKey, seqNameOf(root), ents); }
+    if (clip) {
+        BOOL ok = NO;
+        @try {
+            ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Remove Subrole Mix");
+            @try { ok = rb_removeClips(seq, root, @[clip]); }
+            @finally {
+                NSError *err = nil;
+                BOOL saved = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Remove Subrole Mix", YES, &err);
+                ok = ok && saved && !err;
+            }
+        } @catch (id e) { rb_log(@"remove submix exception %@", e); return; }
+        if (!ok) return;
+    }
+    if (ents[uid]) {
+        NSMutableDictionary *next = [ents mutableCopy];
+        [next removeObjectForKey:uid];
+        if (seq != activeSequence() || ![seqKey isEqual:seqKeyOf(root)] || !writeStore(seqKey, seqNameOf(root), next)) {
+            rb_log(@"Subrole removal was not saved. Stored settings retained.");
+            if (NSApp) NSBeep();
+            return;
+        }
+        [ents removeObjectForKey:uid];
+    }
     rbm_rebuild();
 }
 static void rbsm_toggleFlag(NSString *uid) { id root = rbm_root(); rbsm_setFlag(root, uid, !rbsm_flagged(root, uid)); gSMTries = 0; gSMSig = nil; rbsm_reconcile(); }
@@ -197,10 +220,8 @@ static BOOL gNoReplant; static NSMutableArray *gReplantBatch;      /* 2026-12-13
 static NSString *rbsm_noReplant(id s, SEL c, BOOL on) { gNoReplant = on; return @"ok"; }
 static void rbsm_replant(id seq, id container, id clip, NSString *key, id role, BOOL main) {
     id root = rbm_root(); if (!root || gNoReplant || (!gReplantLane && rbsm_mixAbove(root, clip, key, main))) return;
-    rbGrave(@[clip]);
-    NSError *err = nil; BOOL ok = NO; NSSet *keep = gHideAllow; gHideAllow = [NSSet setWithObject:clip];
-    @try { ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)(seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), @[clip], NO, 0, root, &err); } @catch (id e) { rb_log(@"replant remove exception %@", e); }
-    gHideAllow = keep; if (!ok) { rb_log(@"replant: remove failed %@", err); return; }
+    if (!rb_removeClips(seq, root, @[clip])) { rb_log(@"replant: removal refused"); return; }
+    NSError *err = nil;
     err = nil; BOOL ok2 = NO;
     @try { ok2 = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)(seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, container, (gReplantLane ? gReplantLane : (!main && key && rbsm_subLaneFor(rbm_root(), role) == -2 ? (long)-2 : (long)-1)), &err); } @catch (id e) { rb_log(@"replant anchor exception %@", e); }
     BOOL r = NO; if (ok2 && !(roleCountOf(clip))) { @try { r = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), role, @[clip], &err); } @catch (id e) {} }
@@ -237,7 +258,7 @@ static NSSet *rbrm_usedMains(id root) {      // main uuids of audio roles carrie
 }
 static NSString *gRMPend; static int gRMTries;
 static void rbrm_reconcile(void) {
-    if (!gEnabled || gEnforcing || gOwnEdit) return; id root = rbm_root(); if (!root) return;
+    if (!gEnabled || gEnforcing || gOwnEdit) return; id root = rbm_root(); if (!root || rb_restorePending(root)) return;
     NSArray *all = findBusClips(root); BOOL base = NO; for (NSDictionary *c in all) if (!isSubMixClip(c[@"clip"])) base = YES; if (!base) { gRMPend = nil; return; }
     id lib = msg0(activeSequence(), "library");
     if (!lib || ![msg0(lib, "mainRoles") count]) return;      // uninitialized library: never remove everything

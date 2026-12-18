@@ -27,16 +27,10 @@ static NSString *rbn_add(id s, SEL c, NSString *role, int kind, NSString *str1, 
 // v158: keyframed pan. Same rules as level keys: key add = options 1; the first key on a constant pan keeps the old value only through the key itself.
 static NSArray *rbn_panKeys(id st) {
     id ch = rbn_panCh(st); NSMutableArray *out = [NSMutableArray array]; if (!ch) return out;
-    long total = [ch respondsToSelector:SEL_("keyframeCount")] ? ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount")) : 0;
-    long limit = total > 0 ? total + 16 : 500;
-    CMTime t = kCMTimeZero; double v = 0;
-    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v); long n = 0;
-    while (ok && n++ < limit) {
-        [out addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"pan": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }];
-        CMTime a = t;
-        ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), a, &t, &v);
-        if (ok && CMTimeCompare(t, a) <= 0) break;
-    }
+    NSArray *points = rbm_points(ch);
+    if (!points) return nil;
+    for (NSDictionary *point in points)
+        [out addObject:@{@"seconds":point[@"seconds"], @"pan":point[@"linear"], @"t":point[@"t"]}];
     return out;
 }
 @implementation RBBusModel (RBPanKeys)
@@ -46,18 +40,24 @@ static NSArray *rbn_panKeys(id st) {
         double pan = MAX(-100, MIN(100, pan0));
         if (!msg0(st, "surroundPannerEffect")) ((id(*)(id,SEL,id))objc_msgSend)(st, SEL_("addSurroundPannerEffectWithPanMode:"), @1);
         id ch = rbn_panCh(st); if (!ch) return @"no pan channel";
-        for (NSDictionary *k in rbn_panKeys(st)) if (fabs([k[@"seconds"] doubleValue] - t) <= 0.02) { CMTime ex; [k[@"t"] getValue:&ex size:sizeof(CMTime)]; ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex); }
-        ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), pan, CMTimeMakeWithSeconds(t, 24000), 1u);
-        return fabs(rbn_panAtT(st, t) - pan) > 0.5 ? @"pan key did not stick" : nil; }));
+        NSArray *keys = rbn_panKeys(st);
+        if (!keys) return @"could not read the complete pan curve";
+        CMTime at = CMTimeMakeWithSeconds(t, 24000);
+        for (NSDictionary *k in keys) if (!CMTimeCompare(rbm_pointTime(k), at)) {
+            if (!rbm_deletePoint(ch, at)) return @"could not replace the pan key";
+        }
+        ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), pan, at, 1u);
+        for (NSDictionary *point in rbm_points(ch)) if (!CMTimeCompare(rbm_pointTime(point), at) &&
+            fabs([point[@"linear"] doubleValue] - pan) < 1e-5) return nil;
+        return @"pan key did not stick"; }));
 }
 + (NSString *)clearPanKeysForRole:(NSString *)role {      // removes every pan key; the pan keeps the value it had at time 0 as a constant
     return RBM_ON_MAIN(rbm_mutate(role, @"Clear Pan Keyframes", @"pan", ^NSString *(id st) {
         id ch = rbn_panCh(st); if (!ch) return nil;
         double keep = rbn_panAtT(st, 0);
-        NSArray *ks = rbn_panKeys(st);
-        for (NSDictionary *k in ks) { CMTime ex; [k[@"t"] getValue:&ex size:sizeof(CMTime)]; ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex); }
+        if (!rbm_clearChannel(ch)) return @"could not remove all pan keys";
         ((void(*)(id,SEL,double))objc_msgSend)(ch, SEL_("setInitialCurveDoubleValue:"), keep);
-        return rbn_panKeyCount(st) > 0 ? @"could not remove all pan keys" : nil; }));
+        return rbn_panKeyCount(st) > 0 || fabs(rbn_panOf(st) - keep) > 0.01 ? @"could not confirm constant pan" : nil; }));
 }
 + (double)panAtSeconds:(double)t forRole:(NSString *)role { id root = rbm_root(); NSString *u = root ? rbm_resolve(root, role) : nil; id st = u ? rbm_stack(root, u, NO, NULL) : nil; return rbn_panAtT(st, t); }
 + (BOOL)hasPanKeysForRole:(NSString *)role { id root = rbm_root(); NSString *u = root ? rbm_resolve(root, role) : nil; id st = u ? rbm_stack(root, u, NO, NULL) : nil; return rbn_panKeyCount(st) > 0; }
@@ -73,7 +73,7 @@ static NSString *rbn_clearPanKeys(id s, SEL c, NSString *role) { return [RBBusMo
         if (fabs(pan) < 0.001) {
             id c0 = rbn_panCh(st); if (c0) { ((void(*)(id,SEL,double))objc_msgSend)(c0, SEL_("setInitialCurveDoubleValue:"), 0.0); ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(c0, SEL_("setCurveDoubleValue:atTime:options:"), 0.0, kCMTimeZero, 0u); }
             if (msg0(st, "surroundPannerEffect")) ((void(*)(id,SEL))objc_msgSend)(st, SEL_("removeSurroundPannerEffect"));
-            return fabs(rbn_panOf(st)) > 0.01 ? @"pan did not reset" : nil; }
+            return msg0(st, "surroundPannerEffect") ? @"pan did not reset" : nil; }
         if (!msg0(st, "surroundPannerEffect")) ((id(*)(id,SEL,id))objc_msgSend)(st, SEL_("addSurroundPannerEffectWithPanMode:"), @1);
         id ch = rbn_panCh(st); if (!ch) return @"no pan channel";
         ((void(*)(id,SEL,double))objc_msgSend)(ch, SEL_("setInitialCurveDoubleValue:"), pan);

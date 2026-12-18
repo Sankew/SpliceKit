@@ -76,7 +76,7 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create) {
 static NSString *rbrg_healMaster(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !gEnabled) return @"nothing to do";
     NSArray *mix = findBusClips(root); id mc = nil; for (NSDictionary *d in mix) if (isMasterClip(d[@"clip"])) mc = d[@"clip"];
-    if (!mc) return @"no Master Mix clip";
+    if (!mc || !rb_busRoleMatchesTitle(mc)) return @"no verified Master Mix clip";
     id lib = msg0(seq, "library"); BOOL had = NO; for (id r in [msg0(lib, "mainRoles") copy]) if (rbrg_isActualMasterRole(r)) had = YES;
     BOOL wrong = YES; for (id r in [msg0(mc, "roles") copy]) if (rbrg_isActualMasterRole(r)) wrong = NO;
     if (had && !wrong) return @"ok";
@@ -98,7 +98,7 @@ static void rbrg_healIfNeeded(void) {      // called from the 1 s poll: once per
 static NSString *rbrg_healRoleMixes(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !gEnabled) return @"";
     id lib = msg0(seq, "library"); NSMutableArray *todo = [NSMutableArray array];
-    for (NSDictionary *d in findBusClips(root)) { id c = d[@"clip"]; if (isMasterClip(c) || isSubMixClip(c)) continue; NSString *u = mainUUIDOfClip(c); if (!u) continue;
+    for (NSDictionary *d in findBusClips(root)) { id c = d[@"clip"]; if (!rb_busRoleMatchesTitle(c) || isMasterClip(c) || isSubMixClip(c)) continue; NSString *u = mainUUIDOfClip(c); if (!u) continue;
         id mr = nil; for (id r in [msg0(lib, "mainRoles") copy]) if ([uidOfRole(r) isEqual:u]) mr = r; if (!mr) continue;
         id ms = rbrg_mixSubrole(lib, mr, NO); BOOL onIt = NO; if (ms) for (id r in [msg0(c, "roles") copy]) if ([uidOfRole(r) isEqual:uidOfRole(ms)]) onIt = YES;
         if (!onIt) [todo addObject:@{ @"clip": c, @"main": mr }]; }
@@ -112,7 +112,7 @@ static NSString *rbrg_healRoleMixes(void) {
 static NSString *rbrg_healNames(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !gEnabled) return @"";
     NSMutableArray *todo = [NSMutableArray array];
-    for (NSDictionary *d in findBusClips(root)) { id c = d[@"clip"]; NSString *cur = str(msg0(c, "displayName")), *exp = nil; id r = rbFirstRole(c);
+    for (NSDictionary *d in findBusClips(root)) { id c = d[@"clip"]; if (!rb_busRoleMatchesTitle(c)) continue; NSString *cur = str(msg0(c, "displayName")), *exp = nil; id r = rbFirstRole(c);
         if (isMasterClip(c)) exp = kMasterMixClipName; else if (!r) continue; else if (isSubMixClip(c)) exp = kSubMixName; else exp = kRoleMixName;
         if (exp && ![exp isEqual:cur]) [todo addObject:@[c, exp]]; }
     if (!todo.count) return @"";

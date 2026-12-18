@@ -31,15 +31,25 @@ On first launch the plugin writes a 2-hour silent audio file (~3 MB) to `~/Libra
 
 Click the sliders button or untick **Splices > Roles Based Mixer > Roles Based Mixer Enabled**. The switch stays off across launches. Playback and export bypass the mixer, and the mixer closes.
 
-For each project you open while the switch is off, the plugin saves any visible mix components in that library before removing them from the timeline. It restores the lane layout and focus recorded before Show. Automatic cleanup and restore run without adding an undo step. If the project is still loading, the library cannot be written or Final Cut only completes part of the change, the plugin retries while that project is open. Leave any remaining mix components in place and check that the library is writable.
+When you open a project with the switch off, the plugin saves verified mix components in that library before removing them. It checks the silent source, role and contents again at removal. A familiar name or an old media ID cannot establish ownership. Leave the plugin’s `BusSilence.m4a` file in place and reserve it for the mixer. A relink, an extra source or a connected edit can leave a clip visible.
+
+Automatic cleanup and restore run without adding an undo step. The plugin retries incomplete work as Final Cut loads the project and its audio lanes. It keeps the pre-Show layout and focus settings until Final Cut confirms them. Leave remaining clips in place, check library write access and reopen the project if a save was refused. Read `~/Library/Logs/RolesBasedMixer/rb.log` if a change still won’t save.
 
 Switch on to bring back the mixes in each affected project as you open it. Existing components keep your edits. Projects where you already used **Hide Role Mixes** stay hidden. With the switch on, **Hide Role Mixes** keeps the saved mix active during playback and export.
 
 To stop loading the plugin entirely, quit Final Cut Pro and move the plugin folder to `~/Library/Application Support/SpliceKit/plugins-disabled/`. Move it back to re-enable it at the next launch.
 
+## Copying and sharing projects
+
+Duplicate, Snapshot and cross-library transfers can carry hidden settings when Final Cut identifies a completed operation and its exact new project. The mixer skips ambiguous transfers and keeps the source file even after a move. Check the new project before removing the original.
+
+A detached export that lacks library identity can only use the mix clips it carries. It may lack hidden buses or recent changes. Audition the exported file, including role stems, and check automation after changing the project’s start timecode. If a curve cannot be moved and verified completely, the mixer keeps the previous saved timebase.
+
 ## Convert to Native Mix
 
-Open the source project and choose **Splices > Roles Based Mixer > Convert to Native Mix…**. The plugin works on a duplicate, putting subrole busses on the inner compound’s subrole components and role busses on the outer compound’s role components. The Master bus goes on the outer clip. Read the conversion report and audition the copy before sharing it. The edit comparison cannot verify the sound. If Final Cut cannot complete conversion, keep the original and treat the copy as incomplete.
+Open the source project and choose **Splices > Roles Based Mixer > Convert to Native Mix…**. The plugin works on a duplicate, putting subrole busses on the inner compound’s subrole components and role busses on the outer compound’s role components. The Master bus goes on the outer clip. Unused buses stay saved in the original. Final Cut must identify the specific Duplicate task and the new project. If it cannot, the plugin stops before editing. A copy may still appear in the browser.
+
+The plugin checks the saved role components, mutes and effects, then compares an export against the original edit, including the outer duration, start, video format and compound placement. Treat a failed or unavailable check as an incomplete conversion. Keep the original and audition the copy before sharing it. The comparison cannot verify how the mix sounds.
 
 ## Test the mixer locally
 
