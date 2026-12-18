@@ -782,6 +782,15 @@ class BridgeConnection:
                     continue
                 if "error" in resp:
                     error = resp["error"]
+                    if method == "inspector.set" and isinstance(error, dict):
+                        # Even partial=false means the write failed and the curve was restored.
+                        # Keep recovery details separate from the RPC failure they describe.
+                        failure = {"error": error.get("message") or "Inspector operation failed"}
+                        if "code" in error:
+                            failure["code"] = error["code"]
+                        if error.get("data") is not None:
+                            failure["data"] = error["data"]
+                        return failure
                     if method.startswith("mixer.") and isinstance(error, dict):
                         message = error.get("message") or "Mixer operation failed"
                         if error.get("data") is not None:
@@ -2749,6 +2758,8 @@ def raw_call(method: str, params: str = "{}") -> str:
     if not isinstance(p, dict):
         return "Error: params must be a JSON object"
     r = bridge.call(method, p)
+    if method == "inspector.set" and isinstance(r, dict) and _err(r):
+        return FailedResult(_fmt(r))
     return _fmt(r)
 
 

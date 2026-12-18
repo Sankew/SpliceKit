@@ -87,13 +87,81 @@ class BridgeTests(unittest.TestCase):
             call.reset_mock()
             self.server.set_inspector_property("volume", 0.0)
             call.assert_called_once_with("inspector.set", property="volume", value=0.0)
-        for partial in (False, True):
-            error = {"error": "Gain rejected", "data": {"partial": partial, "error": "Inspect the curve"}}
-            with patch.object(self.bridge, "call", return_value=error) as call:
-                result = self.server.set_inspector_property("volume", 0.5)
-                self.assertIsInstance(result, self.server.FailedResult)
-                self.assertEqual(json.loads(result), error)
-                call.assert_called_once_with("inspector.set", property="volume", value=0.5)
+
+    def _script_replies(self, frames):
+        self.sock.recv.side_effect = [
+            json.dumps({"jsonrpc": "2.0", "id": i, **frame}).encode() + b"\n"
+            for i, frame in enumerate(frames, 1)
+        ]
+        connection = patch("socket.create_connection", side_effect=[self.sock])
+        connect = connection.start()
+        self.addCleanup(connection.stop)
+        return connect
+
+    def test_inspector_recovery_survives_the_rpc_boundary_without_replay(self):
+        outcomes = [
+            {"partial": False, "error": "Constant gain rejected. Original curve retained."},
+            {"partial": True, "error": "Constant gain failed and recovery is unconfirmed. Inspect the curve."},
+        ]
+        connect = self._script_replies([
+            {"error": {"code": -32000, "message": data["error"], "data": data}} for data in outcomes
+        ])
+        for i, data in enumerate(outcomes, 1):
+            result = self.server.set_inspector_property("volume", 0.25)
+            self.assertIsInstance(result, self.server.FailedResult)
+            report = json.loads(result)
+            self.assertEqual(report, {"error": data["error"], "code": -32000, "data": data})
+            self.assertIs(report["data"]["partial"], data["partial"])
+            self.assertEqual(self.sock.sendall.call_count, i)
+            self.assertEqual(json.loads(self.sock.sendall.call_args.args[0]), {
+                "jsonrpc": "2.0", "id": i, "method": "inspector.set", "params": {"property": "volume", "value": 0.25}})
+        connect.assert_called_once()
+
+    def test_inspector_ordinary_and_legacy_errors_keep_plain_messages(self):
+        self._script_replies([
+            {"error": {"code": -32000, "message": "No active timeline module"}},
+            {"error": {"code": -32000, "message": "Rejected", "data": None}},
+            {"error": "Lost reply"},
+            {"result": {"error": "Invalid value"}},
+        ])
+        for message in ("No active timeline module", "Rejected", "Lost reply", "Invalid value"):
+            self.assertEqual(self.server.set_inspector_property("volume", 0.25), f"Error: {message}")
+        self.assertEqual(self.sock.sendall.call_count, 4)
+
+    def test_unexpected_inspector_error_data_cannot_override_the_rpc_failure(self):
+        details = [False, [], "unexpected", {"ok": True, "status": "ok", "error": "Inner message"}]
+        self._script_replies([
+            {"error": {"code": -32602, "message": "Rejected", "data": data}} for data in details
+        ])
+        for data in details:
+            result = self.server.set_inspector_property("volume", 0.25)
+            self.assertIsInstance(result, self.server.FailedResult)
+            self.assertEqual(json.loads(result), {"error": "Rejected", "code": -32602, "data": data})
+        self.assertEqual(self.sock.sendall.call_count, len(details))
+
+    def test_registered_timed_inspector_raises_with_details_without_fallback(self):
+        tool = next(t["func"] for t in self.server.mcp.tools if t["name"] == "set_inspector_property")
+        data = {"partial": True, "error": "Inspect the curve"}
+        failure = {"error": {"code": -32000, "message": "Gain rejected", "data": data}}
+        ready = {"result": {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}}
+        connect = self._script_replies([ready, failure])
+        with self.assertRaises(self.server.BridgeError) as caught:
+            tool("volume", 0.25, True, "obj_1")
+        self.assertEqual(json.loads(str(caught.exception)), {"error": "Gain rejected", "code": -32000, "data": data})
+        requests = [json.loads(call.args[0]) for call in self.sock.sendall.call_args_list]
+        self.assertEqual([r["method"] for r in requests], ["system.version", "inspector.set"])
+        self.assertEqual(requests[1]["params"], {"property": "volume", "value": 0.25, "atPlayhead": True,
+                                                "clipHandle": "obj_1"})
+        connect.assert_called_once()
+
+    def test_registered_raw_inspector_call_reports_failure(self):
+        tool = next(t["func"] for t in self.server.mcp.tools if t["name"] == "raw_call")
+        data = {"partial": False, "error": "Original curve retained."}
+        self._script_replies([{"error": {"code": -32000, "message": "Gain rejected", "data": data}}])
+        with self.assertRaises(self.server.BridgeError) as caught:
+            tool("inspector.set", '{"property":"volume","value":0.25}')
+        self.assertEqual(json.loads(str(caught.exception)), {"error": "Gain rejected", "code": -32000, "data": data})
+        self.sock.sendall.assert_called_once()
 
     def test_legacy_ducking_is_blocked_even_with_custom_settings(self):
         from tempfile import TemporaryDirectory

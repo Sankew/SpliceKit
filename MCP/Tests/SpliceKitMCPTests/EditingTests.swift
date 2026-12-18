@@ -103,6 +103,28 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.first?["params"] == ["property": "volume", "value": 0.5])
 }
 
+@Test func inspectorRecoveryErrorsPreserveBothOutcomesWithoutReplay() async throws {
+    let name = "set_inspector_property"
+    let args = try arguments(name, ["property": "volume", "value": 0.25])
+    for partial: Value in [false, true] {
+        let data: Value = ["partial": partial, "error": "Inspect the curve"]
+        let failure: Value = ["code": -32000, "message": "Gain rejected", "data": data]
+        let requests = try await recordedRequests(replies: [["jsonrpc": "2.0", "id": 1, "error": failure]]) { bridge in
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call(name, args)
+                Issue.record("Unexpected confirmation of a rejected gain write")
+            } catch let error as ToolFailure {
+                let parts = error.message.split(separator: "\n", maxSplits: 1)
+                #expect(parts.first == "Gain rejected")
+                let details = try #require(parts.last)
+                #expect(try Value.string(String(details)).decodedJSON() == data)
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["inspector.set"])
+        #expect(requests.first?["params"] == ["property": "volume", "value": 0.25])
+    }
+}
+
 @Test func failedBatchReportsCompletedEditsAndDoesNotReplayTheFailedAction() async throws {
     let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2},{"action":"delete"}]"#])
     let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"]), reply(2, ["error": "Rejected"])]) { bridge in

@@ -544,7 +544,13 @@ static void checkGain(void) {
         GainTimeline *project = gainProject(@[keyed]);
         project.selectedItems = @[keyed];
         NSDictionary *request = @{@"method":@"inspector.set", @"params":@{@"property":@"volume", @"value":@0.25}};
-        NSDictionary *error = SpliceKit_handleRequest(request)[@"error"];
+        NSMutableDictionary *response = [SpliceKit_handleRequest(request) mutableCopy];
+        response[@"jsonrpc"] = @"2.0";
+        response[@"id"] = @1;
+        NSData *json = SpliceKit_encodeResponse(response);
+        NSDictionary *reply = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+        NSDictionary *error = reply[@"error"];
+        CHECK(!reply[@"result"] && [error[@"message"] length] && [error[@"data"][@"error"] isEqual:error[@"message"]]);
         CHECK([error[@"code"] isEqual:@(-32000)] && error[@"data"][@"partial"] == reject);
         CHECK(keyed.begins == 1 && keyed.ends == 1 && !keyed.operationDepth);
         CHECK(reject.boolValue ? !keyed.points.count : [keyed.channelState isEqual:before]);

@@ -1,5 +1,6 @@
 """Exercise MCP registration and error flags with the real optional Python SDK."""
 import importlib.util
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -23,6 +24,16 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                 tools = {t.name: t for t in (await session.list_tools()).tools}
                 props = tools["set_inspector_property"].inputSchema["properties"]
                 self.assertEqual(props["at_playhead"]["default"], False)
+                with patch.object(server.bridge, "sock") as sock:
+                    data = {"partial": False, "error": "Original curve retained."}
+                    error = {"code": -32000, "message": "Gain rejected", "data": data}
+                    sock.recv.side_effect = [json.dumps({"jsonrpc": "2.0", "id": 1, "error": error}).encode() + b"\n"]
+                    result = await session.call_tool("set_inspector_property", {"property": "volume", "value": 0.25})
+                    self.assertTrue(result.isError)
+                    text = result.content[0].text
+                    report, _ = json.JSONDecoder().raw_decode(text[text.index("{"):])
+                    self.assertEqual(report, {"error": "Gain rejected", "code": -32000, "data": data})
+                    sock.sendall.assert_called_once()
                 with patch.object(server.bridge, "call", return_value={"alive": True}):
                     result = await session.call_tool("bridge_alive", {})
                     self.assertFalse(result.isError)
