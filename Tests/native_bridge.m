@@ -40,13 +40,49 @@ static BOOL acceptImport;
 - (id)importWithOptions:(id)options { imports++; return acceptImport ? options : nil; }
 @end
 
+@interface TestClip : NSObject
+@property NSInteger start;
+@end
+@implementation TestClip
+- (SpliceKit_CMTime)duration { return (SpliceKit_CMTime){5, 1, 1, 0}; }
+@end
+
 @interface TestTimeline : NSObject
-@property NSUInteger selections;
+@property NSUInteger selections, seeks, blades;
+@property BOOL refuseSeek;
+@property SpliceKit_CMTime playhead;
+@property (copy) NSArray *clips;
+@property (strong) NSMutableArray *targets, *markers;
+@property (strong) id renamed;
+@property SpliceKit_CMTimeRange lastRange;
 @end
 @implementation TestTimeline
 - (id)timelineModule { return self; }
 - (id)sequence { return self; }
 - (void)selectAll:(id)sender { self.selections++; }
+- (SpliceKit_CMTime)frameDuration { return (SpliceKit_CMTime){1001, 24000, 1, 0}; }
+- (void)setPlayheadTime:(SpliceKit_CMTime)time {
+    if (self.refuseSeek) [NSException raise:@"fixture" format:@"blocked seek"];
+    self.seeks++;
+    self.playhead = time;
+}
+- (void)blade:(id)sender { self.blades++; }
+- (id)primaryObject { return self; }
+- (NSArray *)containedItems { return self.clips; }
+- (SpliceKit_CMTimeRange)effectiveRangeOfObject:(TestClip *)clip {
+    return (SpliceKit_CMTimeRange){{clip.start, 1, 1, 0}, {3, 1, 1, 0}};
+}
+- (BOOL)actionAddMarkerToAnchoredObject:(id)target isToDo:(BOOL)todo isChapter:(BOOL)chapter
+                              withRange:(SpliceKit_CMTimeRange)range error:(NSError **)error {
+    [self.targets addObject:target];
+    [self.markers insertObject:[NSObject new] atIndex:0];
+    self.lastRange = range;
+    return YES;
+}
+- (NSArray *)markersInTimeRange:(SpliceKit_CMTimeRange)range { return self.markers; }
+- (void)actionChangeMarkerDisplayName:(NSString *)name marker:(id)marker error:(NSError **)error {
+    self.renamed = marker;
+}
 @end
 
 static TestTimeline *timeline;
@@ -141,10 +177,50 @@ static void checkFraming(void) {
     puts("PASS invalid host values return a correlated error");
 }
 
+static void checkTimedEdits(void) {
+    timeline = [TestTimeline new];
+    TestClip *first = [TestClip new], *second = [TestClip new];
+    first.start = 3600;
+    second.start = 3603;
+    timeline.clips = @[first, second];
+    timeline.targets = [NSMutableArray array];
+    timeline.markers = [NSMutableArray arrayWithObject:[NSObject new]];
+    NSArray *markers = @[@{@"time": @3, @"name": @"incoming"}, @{@"time": @6}];
+    NSDictionary *result = SpliceKit_handleBatchAddMarkers(@{@"markers": markers});
+    CHECK([result[@"applied"] isEqual:@1] && [timeline.targets isEqual:@[second]]);
+    CHECK(timeline.lastRange.start.value == 3603 * 24000 && timeline.lastRange.duration.value == 1001);
+    CHECK(timeline.renamed == timeline.markers.firstObject);
+    CHECK(![result[@"markers"][1][@"success"] boolValue]);
+    puts("PASS marker boundaries, project offset and existing marker preservation");
+
+    for (id bad in @[NSNull.null, @"no", @YES, @(-1), @(NAN), @(DBL_MAX)]) {
+        NSArray *batch = @[@{@"time": @1}, @{@"time": bad}];
+        CHECK(SpliceKit_handleBatchAddMarkers(@{@"markers": batch})[@"error"]);
+        CHECK(SpliceKit_handleBladeAtTimes(@{@"times": @[@1, bad]})[@"error"]);
+    }
+    CHECK(SpliceKit_handleSetRange(@{@"startSeconds": @3, @"endSeconds": @2})[@"error"]);
+    CHECK(!timeline.seeks && !timeline.blades && timeline.targets.count == 1);
+    puts("PASS invalid batches and reversed range rejected before editing");
+    timeline.refuseSeek = YES;
+    CHECK(SpliceKit_handleSetRange(@{@"startSeconds": @1, @"endSeconds": @2})[@"error"]);
+    NSDictionary *cut = SpliceKit_handleBladeAtTimes(@{@"times": @[@2]});
+    CHECK([cut[@"applied"] isEqual:@0] && cut[@"cuts"][0][@"error"]);
+    NSArray *batch = @[@{@"type": @"seek", @"seconds": @2}, @{@"action": @"blade"}];
+    CHECK(SpliceKit_handleBatchActions(@{@"actions": batch})[@"error"] && !timeline.blades);
+    puts("PASS failed seek never blades the previous playhead");
+    timeline.refuseSeek = NO;
+    CHECK([SpliceKit_handleBatchActions(@{@"actions": batch})[@"executed"] isEqual:@2]);
+    CHECK(timeline.seeks == 1 && timeline.blades == 1 && timeline.playhead.value == 48000);
+    CHECK(!SpliceKit_handlePlaybackSeek(@{@"seconds": @(1000.999999 / 24000)})[@"error"]);
+    CHECK(timeline.playhead.value == 1001 && timeline.playhead.timescale == 24000);
+    puts("PASS valid edits and fractional frame-rate tick rounding");
+}
+
 int main(void) {
     @autoreleasepool {
         checkImports();
         checkMenuDispatch();
         checkFraming();
+        checkTimedEdits();
     }
 }

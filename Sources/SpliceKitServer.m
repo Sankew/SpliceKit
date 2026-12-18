@@ -4335,9 +4335,22 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
     return SpliceKit_sendAppAction(selector);
 }
 
+static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline);
+static double SpliceKit_secondsFromTime(SpliceKit_CMTime t);
+static BOOL SpliceKit_tryReadTimelineRange(id primaryObj, id item, SpliceKit_CMTimeRange *outRange);
+
+// Reject non-numbers before performing any edits in a timed batch. The
+// converted ticks must fit int64_t even at the largest CMTime timescale.
+static BOOL SpliceKit_validSeconds(id value) {
+    if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
+        return NO;
+    double seconds = [value doubleValue];
+    return isfinite(seconds) && seconds >= 0 && seconds * INT32_MAX < 0x1p63;
+}
+
 NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
     NSNumber *seconds = params[@"seconds"];
-    if (!seconds) return @{@"error": @"seconds parameter required"};
+    if (!SpliceKit_validSeconds(seconds)) return @{@"error": @"seconds must be a nonnegative number"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -4348,31 +4361,8 @@ NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
                 return;
             }
 
-            // Get the sequence timescale for accurate time construction
-            int32_t timescale = 24000; // default
-            SEL seqSel = @selector(sequence);
-            if ([timeline respondsToSelector:seqSel]) {
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, seqSel);
-                if (sequence) {
-                    // Try to get frameDuration to derive timescale
-                    // On ARM64, objc_msgSend handles struct returns directly
-                    SEL fdSel = NSSelectorFromString(@"frameDuration");
-                    if ([sequence respondsToSelector:fdSel]) {
-                        SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(
-                            sequence, fdSel);
-                        if (fd.timescale > 0) timescale = fd.timescale;
-                    }
-                }
-            }
-
-            // Build CMTime from seconds
-            double secs = [seconds doubleValue];
-            SpliceKit_CMTime targetTime;
-            targetTime.value = (int64_t)(secs * timescale);
-            targetTime.timescale = timescale;
-            targetTime.flags = 1; // kCMTimeFlags_Valid
-            targetTime.epoch = 0;
-
+            double secs = seconds.doubleValue;
+            SpliceKit_CMTime targetTime = SpliceKit_buildCMTime(secs, timeline);
             // Call setPlayheadTime: on the timeline module
             SEL setSel = @selector(setPlayheadTime:);
             if ([timeline respondsToSelector:setSel]) {
@@ -4736,43 +4726,11 @@ static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline) {
         }
     }
     SpliceKit_CMTime t;
-    t.value = (int64_t)(seconds * timescale);
+    t.value = llround(seconds * timescale);
     t.timescale = timescale;
     t.flags = 1; // kCMTimeFlags_Valid
     t.epoch = 0;
     return t;
-}
-
-// Helper: simulate a key press in FCP (posts key down + key up events)
-static void SpliceKit_simulateKeyPress(unsigned short keyCode, NSString *chars, NSEventModifierFlags mods) {
-    id app = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("NSApplication"), @selector(sharedApplication));
-    id window = ((id (*)(id, SEL))objc_msgSend)(app, @selector(mainWindow));
-    NSInteger winNum = window ? [(NSWindow *)window windowNumber] : 0;
-
-    NSEvent *keyDown = [NSEvent keyEventWithType:NSEventTypeKeyDown
-                                        location:NSZeroPoint
-                                   modifierFlags:mods
-                                       timestamp:[[NSProcessInfo processInfo] systemUptime]
-                                    windowNumber:winNum
-                                         context:nil
-                                      characters:chars
-                     charactersIgnoringModifiers:chars
-                                       isARepeat:NO
-                                         keyCode:keyCode];
-    [app sendEvent:keyDown];
-
-    NSEvent *keyUp = [NSEvent keyEventWithType:NSEventTypeKeyUp
-                                      location:NSZeroPoint
-                                 modifierFlags:mods
-                                     timestamp:[[NSProcessInfo processInfo] systemUptime]
-                                  windowNumber:winNum
-                                       context:nil
-                                    characters:chars
-                   charactersIgnoringModifiers:chars
-                                     isARepeat:NO
-                                       keyCode:keyCode];
-    [app sendEvent:keyUp];
 }
 
 // Helper: seek playhead and mark in/out via direct responder chain (no key simulation)
@@ -4802,6 +4760,14 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
     if (!markers || ![markers isKindOfClass:[NSArray class]] || markers.count == 0) {
         return @{@"error": @"markers array required (each: {time, name, kind})"};
     }
+    NSArray *kinds = @[@"standard", @"chapter", @"todo"];
+    for (NSDictionary *marker in markers) {
+        if (![marker isKindOfClass:NSDictionary.class] || !SpliceKit_validSeconds(marker[@"time"]) ||
+            (marker[@"name"] && ![marker[@"name"] isKindOfClass:NSString.class]) ||
+            (marker[@"kind"] && ![kinds containsObject:marker[@"kind"]])) {
+            return @{@"error": @"Each marker needs a nonnegative time, optional string name and valid kind"};
+        }
+    }
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -4817,48 +4783,36 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
             SEL fdSel = NSSelectorFromString(@"frameDuration");
             if ([sequence respondsToSelector:fdSel]) {
                 SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                if (fd.timescale > 0) frameDur = fd;
+                if (fd.timescale > 0 && fd.value > 0) frameDur = fd;
             }
 
-            // Build a list of clips with their timeline start/end times so we can
-            // target the correct clip for each marker (not just the longest one).
-            // Spine items are sequential, so we compute positions by summing durations.
             id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                 ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
             if (!primaryObj) { result = @{@"error": @"Cannot access primary storyline"}; return; }
 
-            id containedItems = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
+            // Use the effective ranges, including gaps and non-zero project timecode.
+            // Summing media durations loses the overlap contributed by transitions.
+            NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
             NSMutableArray *clipInfos = [NSMutableArray array];
-
-            // Detect timeline start offset (e.g. 01:00:00:00 = 3600s) using the first clip's
-            // effective range. Input times are relative to content (0 = first frame), so we
-            // add this offset when creating CMTimes for marker placement.
+            int32_t ts = frameDur.timescale;
             double timelineStartOffset = 0;
-            SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-            BOOL canGetRange = [primaryObj respondsToSelector:erSel];
-
-            if ([containedItems isKindOfClass:[NSArray class]]) {
-                double cumulativeStart = 0;
-                BOOL firstClip = YES;
-                for (id item in (NSArray *)containedItems) {
-                    if (![item respondsToSelector:@selector(duration)]) continue;
-                    SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                    double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-
-                    // Get start offset from first clip's absolute position
-                    if (firstClip && canGetRange) {
-                        firstClip = NO;
-                        @try {
-                            SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                                primaryObj, erSel, item);
-                            double absStart = (range.start.timescale > 0) ? (double)range.start.value / range.start.timescale : 0;
-                            timelineStartOffset = absStart; // e.g. 3600.0 for 01:00:00:00
-                        } @catch (NSException *e) {}
-                    }
-
-                    [clipInfos addObject:@{@"clip": item, @"start": @(cumulativeStart), @"end": @(cumulativeStart + dur)}];
-                    cumulativeStart += dur;
-                }
+            double nextStart = 0;
+            Class transition = objc_getClass("FFAnchoredTransition");
+            for (id item in items) {
+                SpliceKit_CMTimeRange range;
+                double start = nextStart, duration;
+                if (SpliceKit_tryReadTimelineRange(primaryObj, item, &range)) {
+                    start = SpliceKit_secondsFromTime(range.start);
+                    duration = SpliceKit_secondsFromTime(range.duration);
+                } else if ([item respondsToSelector:@selector(duration)]) {
+                    duration = SpliceKit_secondsFromTime(
+                        ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration)));
+                } else continue;
+                if (duration <= 0 || (transition && [item isKindOfClass:transition])) continue;
+                if (!clipInfos.count) timelineStartOffset = start;
+                nextStart = start + duration;
+                [clipInfos addObject:@{@"clip": item, @"start": @(round(start * ts)),
+                                       @"end": @(round(nextStart * ts))}];
             }
             if (clipInfos.count == 0) { result = @{@"error": @"No clips found in timeline"}; return; }
 
@@ -4875,7 +4829,6 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
             typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
             AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
 
-            int32_t ts = frameDur.timescale > 0 ? frameDur.timescale : 600;
             NSUInteger applied = 0;
             NSMutableArray *results = [NSMutableArray array];
 
@@ -4886,51 +4839,52 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
                 BOOL isToDo = [kind isEqualToString:@"todo"];
                 BOOL isChapter = [kind isEqualToString:@"chapter"];
 
-                // Find the clip that contains this time
+                // Compare the same integer ticks we send to FCP. An edit point
+                // belongs to the incoming clip. The end of the last clip is exclusive.
+                double ticks = round((t + timelineStartOffset) * ts);
                 id targetClip = nil;
-                for (NSDictionary *ci in clipInfos) {
-                    double cStart = [ci[@"start"] doubleValue];
-                    double cEnd = [ci[@"end"] doubleValue];
-                    if (t >= cStart - 0.01 && t < cEnd + 0.01) {
-                        targetClip = ci[@"clip"];
+                for (NSDictionary *info in clipInfos) {
+                    if (ticks >= [info[@"start"] doubleValue] && ticks < [info[@"end"] doubleValue]) {
+                        targetClip = info[@"clip"];
                         break;
                     }
                 }
-                // Fallback: use the last clip if marker time is past all clips
-                if (!targetClip) targetClip = [clipInfos lastObject][@"clip"];
-
-                // Add timeline start offset so relative times map to absolute FCP positions
-                double absoluteTime = t + timelineStartOffset;
-                SpliceKit_CMTime markerTime = {(int64_t)round(absoluteTime * ts), ts, 1, 0};
+                if (!targetClip || ticks < -0x1p63 || ticks >= 0x1p63) {
+                    [results addObject:@{@"time": @(t), @"success": @NO, @"error": @"No clip at marker time"}];
+                    continue;
+                }
+                SpliceKit_CMTime markerTime = {(int64_t)ticks, ts, 1, 0};
                 SpliceKit_CMTimeRange range = {markerTime, frameDur};
+                SEL markersSel = NSSelectorFromString(@"markersInTimeRange:");
+                BOOL wantsName = name.length && canRename && [sequence respondsToSelector:markersSel];
+                typedef id (*FindMarkers)(id, SEL, SpliceKit_CMTimeRange);
+                FindMarkers find = (FindMarkers)objc_msgSend;
+                NSArray *before = wantsName ? [find(sequence, markersSel, range) copy] : nil;
                 NSError *err = nil;
                 BOOL ok = addMarker(sequence, addSel, targetClip, isToDo, isChapter, range, &err);
                 if (ok) {
                     applied++;
 
-                    // Rename the marker if a name was provided
-                    if (name.length > 0 && canRename) {
-                        // Find the marker we just added on this clip by looking for a marker
-                        // at the exact time we placed it
-                        SEL markersSel = NSSelectorFromString(@"markersInTimeRange:");
-                        if ([sequence respondsToSelector:markersSel]) {
-                            SpliceKit_CMTime searchEnd = markerTime;
-                            searchEnd.value += frameDur.value;
-                            SpliceKit_CMTimeRange searchRange = {markerTime, frameDur};
-                            id foundMarkers = ((id (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(
-                                sequence, markersSel, searchRange);
-                            if ([foundMarkers respondsToSelector:@selector(lastObject)]) {
-                                id marker = ((id (*)(id, SEL))objc_msgSend)(foundMarkers, @selector(lastObject));
-                                if (marker) {
-                                    NSError *renameErr = nil;
-                                    ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-                                        timeline, renameSel, name, marker, &renameErr);
-                                }
-                            }
+                    // FCP may return a pre-existing marker last. Only rename
+                    // a uniquely identifiable addition, never a neighbour.
+                    BOOL renamed = NO;
+                    if (wantsName) {
+                        id added = nil;
+                        for (id marker in find(sequence, markersSel, range)) {
+                            if ([before containsObject:marker]) continue;
+                            if (added) { added = nil; break; }
+                            added = marker;
+                        }
+                        if (added) {
+                            NSError *renameErr = nil;
+                            ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
+                                timeline, renameSel, name, added, &renameErr);
+                            renamed = !renameErr;
                         }
                     }
-
-                    [results addObject:@{@"time": @(t), @"success": @YES}];
+                    NSMutableDictionary *entry = [@{@"time": @(t), @"success": @YES} mutableCopy];
+                    if (name.length && !renamed) entry[@"warning"] = @"Marker added, name could not be applied";
+                    [results addObject:entry];
                 } else {
                     [results addObject:@{@"time": @(t), @"success": @NO,
                         @"error": err ? [err localizedDescription] : @"unknown"}];
@@ -4958,6 +4912,9 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     }
 
     // Sort times ascending so we blade left-to-right (avoids offset issues)
+    for (id time in times) {
+        if (!SpliceKit_validSeconds(time)) return @{@"error": @"Cut times must be nonnegative numbers"};
+    }
     NSArray *sortedTimes = [times sortedArrayUsingSelector:@selector(compare:)];
 
     __block NSDictionary *result = nil;
@@ -4971,7 +4928,12 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
 
             for (NSNumber *timeNum in sortedTimes) {
                 double t = [timeNum doubleValue];
-                SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
+                NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
+                if (!seek || seek[@"error"]) {
+                    [results addObject:@{@"time": @(t), @"success": @NO,
+                                         @"error": seek[@"error"] ?: @"seek failed"}];
+                    continue;
+                }
                 [NSThread sleepForTimeInterval:0.03];
                 NSDictionary *bladeResult = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
 
@@ -5832,6 +5794,23 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     if (!actions || ![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
         return @{@"error": @"actions array required"};
     }
+    for (NSDictionary *act in actions) {
+        if (![act isKindOfClass:NSDictionary.class]) return @{@"error": @"Expected action objects"};
+        NSString *type = act[@"type"] ?: @"timeline";
+        if ([type isEqual:@"seek"] || [type isEqual:@"wait"]) {
+            if ((act[@"seconds"] || [type isEqual:@"seek"]) && !SpliceKit_validSeconds(act[@"seconds"]))
+                return @{@"error": @"Invalid seconds in action batch"};
+        } else if ([type isEqual:@"timeline"] || [type isEqual:@"playback"]) {
+            if (![act[@"action"] isKindOfClass:NSString.class] || ![act[@"action"] length])
+                return @{@"error": @"Missing action name in batch"};
+        } else {
+            return @{@"error": @"Unknown action type in batch"};
+        }
+        NSNumber *repeat = act[@"repeat"];
+        if (repeat && (!SpliceKit_validSeconds(repeat) || repeat.integerValue < 1 ||
+                       repeat.doubleValue != repeat.integerValue))
+            return @{@"error": @"repeat must be a positive integer"};
+    }
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -5850,25 +5829,28 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                     if (secs <= 0) secs = 0.5;
                     [NSThread sleepForTimeInterval:secs];
                     [results addObject:[NSString stringWithFormat:@"wait %.2fs", secs]];
-                } else if ([type isEqualToString:@"playback"]) {
+                } else if ([type isEqualToString:@"playback"] || [type isEqualToString:@"timeline"]) {
                     for (NSInteger i = 0; i < repeat; i++) {
-                        SpliceKit_handlePlayback(@{@"action": actionName});
+                        NSDictionary *step = [type isEqualToString:@"playback"]
+                            ? SpliceKit_handlePlayback(@{@"action": actionName})
+                            : SpliceKit_handleTimelineAction(@{@"action": actionName});
+                        if (!step || step[@"error"]) {
+                            result = @{@"error": step[@"error"] ?: @"Batch action failed",
+                                       @"executed": @(executed), @"results": results};
+                            return;
+                        }
                     }
-                    [results addObject:[NSString stringWithFormat:@"playback.%@%@",
-                        actionName, repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""]];
-                } else if ([type isEqualToString:@"timeline"]) {
-                    for (NSInteger i = 0; i < repeat; i++) {
-                        SpliceKit_handleTimelineAction(@{@"action": actionName});
-                    }
-                    [results addObject:[NSString stringWithFormat:@"timeline.%@%@",
-                        actionName, repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""]];
+                    [results addObject:[NSString stringWithFormat:@"%@.%@%@",
+                        type, actionName, repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""]];
                 } else if ([type isEqualToString:@"seek"]) {
                     double secs = [act[@"seconds"] doubleValue];
-                    SpliceKit_handlePlaybackSeek(@{@"seconds": @(secs)});
+                    NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(secs)});
+                    if (!seek || seek[@"error"]) {
+                        result = @{@"error": seek[@"error"] ?: @"Batch seek failed",
+                                   @"executed": @(executed), @"results": results};
+                        return;
+                    }
                     [results addObject:[NSString stringWithFormat:@"seek %.2fs", secs]];
-                } else {
-                    [results addObject:[NSString stringWithFormat:@"unknown type: %@", type]];
-                    continue;
                 }
                 executed++;
             }
@@ -5888,8 +5870,9 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
 static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
     NSNumber *startSec = params[@"startSeconds"];
     NSNumber *endSec = params[@"endSeconds"];
-    if (!startSec || !endSec) {
-        return @{@"error": @"startSeconds and endSeconds parameters required"};
+    if (!SpliceKit_validSeconds(startSec) || !SpliceKit_validSeconds(endSec) ||
+        endSec.doubleValue <= startSec.doubleValue) {
+        return @{@"error": @"Range requires 0 <= startSeconds < endSeconds"};
     }
 
     __block NSDictionary *result = nil;
@@ -5907,11 +5890,20 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
             // Build CMTimes
             SpliceKit_CMTime startTime = SpliceKit_buildCMTime(startVal, timeline);
             SpliceKit_CMTime endTime = SpliceKit_buildCMTime(endVal, timeline);
+            if (startTime.value >= endTime.value) {
+                result = @{@"error": @"Range collapses to a single time at this sequence timescale"};
+                return;
+            }
 
             // Seek to start, mark in
             BOOL inOk = SpliceKit_seekAndMark(timeline, startTime, @"setRangeStart:");
             // Seek to end, mark out
-            BOOL outOk = SpliceKit_seekAndMark(timeline, endTime, @"setRangeEnd:");
+            BOOL outOk = inOk && SpliceKit_seekAndMark(timeline, endTime, @"setRangeEnd:");
+            if (!outOk) {
+                result = @{@"error": inOk ? @"Could not set range end" : @"Could not set range start",
+                           @"rangeStartSet": @(inOk), @"rangeEndSet": @NO};
+                return;
+            }
 
             result = @{
                 @"status": @"ok",
@@ -7490,9 +7482,9 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     SpliceKit_log(@"Scene detection complete: %lu changes found in %.1fs (%d frames sampled)",
                   (unsigned long)sceneChanges.count, duration, sampledFrames);
 
-    // If action is "markers" or "blade", apply them programmatically (no playhead movement)
-    if (([action isEqualToString:@"markers"] || [action isEqualToString:@"blade"]) && sceneChanges.count > 0) {
-        __block NSInteger applied = 0;
+    BOOL shouldEdit = [action isEqualToString:@"markers"] || [action isEqualToString:@"blade"];
+    __block NSInteger applied = 0;
+    if (shouldEdit && sceneChanges.count > 0) {
         SpliceKit_executeOnMainThread(^{
             @try {
                 id timeline = SpliceKit_getActiveTimelineModule();
@@ -7549,39 +7541,29 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
                     // Blade: seek + blade (still needs playhead for blade action)
                     for (NSDictionary *sc in sceneChanges) {
                         double t = [sc[@"time"] doubleValue];
-                        SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
+                        NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
+                        if (!seek || seek[@"error"]) continue;
                         [NSThread sleepForTimeInterval:0.03];
-                        SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                        applied++;
+                        NSDictionary *blade = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
+                        if (blade && !blade[@"error"]) applied++;
                     }
                 }
             } @catch (NSException *e) {
                 SpliceKit_log(@"Scene action error: %@", e.reason);
             }
         });
-        // Update count with actually applied
-        if (applied > 0) {
-            NSMutableDictionary *mutableResult = [NSMutableDictionary dictionaryWithDictionary:@{
-                @"sceneChanges": sceneChanges,
-                @"count": @(sceneChanges.count),
-                @"applied": @(applied),
-                @"duration": @(duration),
-                @"threshold": @(threshold),
-                @"action": action,
-                @"mediaFile": mediaURL.lastPathComponent ?: @"",
-            }];
-            return mutableResult;
-        }
     }
 
-    return @{
+    NSMutableDictionary *summary = [@{
         @"sceneChanges": sceneChanges,
         @"count": @(sceneChanges.count),
         @"duration": @(duration),
         @"threshold": @(threshold),
         @"action": action,
         @"mediaFile": mediaURL.lastPathComponent ?: @"",
-    };
+    } mutableCopy];
+    if (shouldEdit) summary[@"applied"] = @(applied);
+    return summary;
 }
 
 #pragma mark - Effects Browse & Apply Handlers
