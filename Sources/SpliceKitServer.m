@@ -1895,6 +1895,54 @@ static NSDictionary *SpliceKit_handleOTIOToFCPXML(NSDictionary *params) {
     return @{@"status": @"ok", @"fcpxml": fcpxml};
 }
 
+// The standard dispatcher may return while work already running on the main
+// thread finishes. Never read a partial reply or publish its files in that case.
+static BOOL SpliceKit_interchangeOnMain(dispatch_block_t work) {
+    dispatch_semaphore_t finished = dispatch_semaphore_create(0);
+    SpliceKit_executeOnMainThread(^{
+        work();
+        dispatch_semaphore_signal(finished);
+    });
+    return dispatch_semaphore_wait(finished, DISPATCH_TIME_NOW) == 0;
+}
+
+// A resource can itself contain a sequence. Only projects in a document,
+// library event or event are timelines for import. A project accompanied by
+// browser assets is still a project, never a reason to try both importers.
+static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSString *> **projectNames) {
+    if (![xml isKindOfClass:NSString.class] || !xml.length) return nil;
+    NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml
+        options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    if (![document.rootElement.name isEqual:@"fcpxml"]) return nil;
+    NSArray *projects = [document nodesForXPath:
+        @"/fcpxml/project | /fcpxml/event/project | /fcpxml/library/event/project" error:nil];
+    if (projects.count != [document nodesForXPath:@"//project" error:nil].count) return nil;
+    if (projects.count) {
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSXMLElement *project in projects) {
+            if ([project elementsForName:@"sequence"].count != 1 ||
+                [project nodesForXPath:@"sequence/spine" error:nil].count != 1) return nil;
+            [names addObject:[project attributeForName:@"name"].stringValue ?: @""];
+        }
+        if (projectNames) *projectNames = names;
+        return @"project";
+    }
+    NSArray *containers = [document nodesForXPath:
+        @"/fcpxml | /fcpxml/event | /fcpxml/library | /fcpxml/library/event" error:nil];
+    BOOL clips = NO;
+    for (NSXMLElement *container in containers) {
+        for (NSXMLNode *node in container.children) {
+            if (node.kind != NSXMLElementKind) continue;
+            if ([@[@"resources", @"import-options", @"library", @"event", @"smart-collection",
+                   @"keyword-collection", @"collection-folder"] containsObject:node.name]) continue;
+            if (![@[@"asset-clip", @"clip", @"ref-clip", @"sync-clip", @"mc-clip", @"audition",
+                    @"video", @"audio", @"title", @"gap"] containsObject:node.name]) return nil;
+            clips = YES;
+        }
+    }
+    return clips ? @"clips" : nil;
+}
+
 NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
     NSString *xml = params[@"xml"];
     if (![xml isKindOfClass:NSString.class] || !xml.length) return @{@"error": @"xml parameter required"};
@@ -1902,23 +1950,15 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
     BOOL allowFileFallback = params[@"allowFileFallback"] ?
         [params[@"allowFileFallback"] boolValue] : !useInternal;
 
-    // Try the clean path first — no dialogs, no file I/O
+    // File fallback is available only for positively identified preflight
+    // failures. A timeout, exception or rejection can follow a partial edit.
     if (useInternal) {
         NSDictionary *pbResult = SpliceKit_handlePasteboardImportXML(@{@"xml": xml});
-        if (!pbResult) return @{@"error": @"Internal import did not finish in time"};
-        if (!pbResult[@"error"]) {
-            return pbResult;
-        }
-        if (!allowFileFallback) {
-            return @{@"error": [NSString stringWithFormat:
-                         @"Internal FCPXML import failed and file fallback is disabled: %@",
-                         pbResult[@"error"]],
-                     @"method": @"pasteboard"};
-        }
-        SpliceKit_log(@"Pasteboard import failed (%@), falling back to file import", pbResult[@"error"]);
+        if (!allowFileFallback || ![pbResult[@"canUseFile"] boolValue]) return pbResult;
     }
 
-    // Fallback: file-based import via NSWorkspace (async, won't block bridge)
+    NSString *kind = SpliceKit_FCPXMLKind(xml, NULL);
+    if (!kind) return @{@"error": @"Expected FCPXML containing a project sequence or browser clips"};
     NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
     NSError *error = nil;
@@ -1933,14 +1973,14 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
         withApplicationAtURL:[[NSBundle mainBundle] bundleURL]
         configuration:config
         completionHandler:^(NSRunningApplication *app, NSError *error) {
-            opened = (error == nil);
-            if (error) [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
+            opened = app != nil && error == nil;
+            if (!opened) [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
             dispatch_semaphore_signal(sem);
         }];
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)))
         return @{@"error": @"Opening FCPXML timed out. The import may still complete."};
     if (!opened) return @{@"error": @"Failed to open FCPXML file"};
-    return @{@"status": @"ok",
+    return @{@"status": @"accepted", @"importOK": @YES, @"importKind": kind,
              @"method": @"file",
              @"message": @"FCPXML import triggered (may show library dialog)"};
 }
@@ -1954,38 +1994,110 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
 // to import it. Result: clean import, no dialogs, no temp files.
 //
 
+// A true return acknowledges the request. Only actual sequence objects with
+// the requested names prove project completion. Opaque host receipts are
+// useful for diagnostics but cannot be counted as imported timelines.
+static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *kind, NSArray *names) {
+    BOOL project = [kind isEqual:@"project"];
+    SEL action = NSSelectorFromString(project ? @"importWithOptions:" : @"importClipsWithOptions:");
+    NSMethodSignature *signature = [task respondsToSelector:action] ? [task methodSignatureForSelector:action] : nil;
+    const char *type = signature.methodReturnType;
+    if (!options || !type || signature.numberOfArguments != 3 ||
+        [signature getArgumentTypeAtIndex:2][0] != '@' ||
+        (type[0] != '@' && type[0] != 'B' && type[0] != 'c')) {
+        return @{@"error": [NSString stringWithFormat:@"No supported %@ importer in Final Cut Pro", kind],
+                 @"canUseFile": @YES, @"importOK": @NO, @"importKind": kind};
+    }
+    id receipt = type[0] == '@' ? ((id (*)(id, SEL, id))objc_msgSend)(task, action, options)
+        : @(((BOOL (*)(id, SEL, id))objc_msgSend)(task, action, options));
+    id failure = ((id (*)(id, SEL))objc_msgSend)(task, @selector(error));
+    if (failure || !receipt || receipt == NSNull.null || [receipt isKindOfClass:NSError.class] ||
+        ([receipt isKindOfClass:NSNumber.class] && ![receipt boolValue])) {
+        return @{@"error": [NSString stringWithFormat:@"FCPXML %@ import failed: %@. Check the library before retrying.",
+                            kind, failure ?: receipt ?: @"no confirmation"],
+                 @"parseOK": @YES, @"importOK": @NO, @"importKind": kind};
+    }
+    SEL resultsSel = NSSelectorFromString(@"importResults");
+    id results = [task respondsToSelector:resultsSel] ? ((id (*)(id, SEL))objc_msgSend)(task, resultsSel) : nil;
+    BOOL confirmed = NO;
+    for (id value in results ? @[receipt, results] : @[receipt]) {
+        NSDictionary *info = [value isKindOfClass:NSDictionary.class] ? value : nil;
+        id sequences = info[@"projects"] ?: info[@"sequences"];
+        BOOL rejected = [value isKindOfClass:NSError.class] ||
+            ([value isKindOfClass:NSNumber.class] && ![value boolValue]) ||
+            (info[@"error"] && info[@"error"] != NSNull.null) ||
+            [info[@"importOK"] isEqual:@NO] || [info[@"success"] isEqual:@NO] ||
+            [@[@"error", @"failed", @"partial"] containsObject:info[@"status"] ?: @""] ||
+            (info[@"importKind"] && ![info[@"importKind"] isEqual:kind]) ||
+            (project && info[@"clips"] && !sequences);
+        if (project) {
+            id candidates = sequences ?: value;
+            if ([candidates isKindOfClass:NSSet.class]) candidates = [candidates allObjects];
+            if (![candidates isKindOfClass:NSArray.class]) candidates = @[candidates];
+            NSMutableArray *remaining = [names mutableCopy];
+            BOOL foundSequence = NO;
+            for (id candidate in candidates) {
+                if (![candidate isKindOfClass:objc_getClass("FFAnchoredSequence")] ||
+                    ![candidate respondsToSelector:@selector(displayName)]) continue;
+                foundSequence = YES;
+                NSString *name = ((id (*)(id, SEL))objc_msgSend)(candidate, @selector(displayName));
+                NSUInteger index = name.length ? [remaining indexOfObject:name] : NSNotFound;
+                if (index != NSNotFound) [remaining removeObjectAtIndex:index];
+            }
+            if (foundSequence && !remaining.count) confirmed = YES;
+            else if (sequences || foundSequence) rejected = YES;
+        }
+        if (rejected) return @{@"error": @"Unexpected or partial FCPXML import result. Check the library before retrying.",
+                               @"importOK": @NO, @"importKind": kind};
+    }
+    NSMutableDictionary *reply = [@{@"status": confirmed ? @"imported" : @"accepted",
+        @"importOK": @YES, @"importKind": kind, @"method": @"pasteboard"} mutableCopy];
+    if (results) {
+        reply[@"hasResults"] = @YES;
+        reply[@"resultClass"] = NSStringFromClass([results class]);
+    }
+    return reply;
+}
+
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
     NSString *xml = params[@"xml"];
     if (xml && (![xml isKindOfClass:NSString.class] || !xml.length))
         return @{@"error": @"xml must be a nonempty string"};
 
     __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
+    BOOL finished = SpliceKit_interchangeOnMain(^{
         NSPasteboard *privateBoard = nil;
         @try {
-            // An explicit XML import must not overwrite the user's clipboard.
-            NSPasteboard *pb = nil;
-            if (xml) {
-                NSData *xmlData = [xml dataUsingEncoding:NSUTF8StringEncoding];
-                pb = privateBoard = [NSPasteboard pasteboardWithUniqueName];
-                // Use both generic and current versioned type
-                Class IXType = objc_getClass("IXXMLPasteboardType");
-                NSString *genericType = ((id (*)(id, SEL))objc_msgSend)((id)IXType, NSSelectorFromString(@"generic"));
-                NSString *currentType = ((id (*)(id, SEL))objc_msgSend)((id)IXType, NSSelectorFromString(@"current"));
-                BOOL wroteGeneric = genericType && [pb setData:xmlData forType:genericType];
-                BOOL wroteCurrent = currentType && [pb setData:xmlData forType:currentType];
-                if (!wroteGeneric && !wroteCurrent) {
-                    result = @{@"error": @"Cannot write FCPXML to a private pasteboard"};
-                    return;
-                }
-            } else {
-                pb = [NSPasteboard generalPasteboard];
+            // Snapshot clipboard XML as well. The task must consume the very
+            // document whose structure selected its importer.
+            Class IXType = objc_getClass("IXXMLPasteboardType");
+            NSString *genericType = ((id (*)(id, SEL))objc_msgSend)((id)IXType, NSSelectorFromString(@"generic"));
+            NSString *currentType = ((id (*)(id, SEL))objc_msgSend)((id)IXType, NSSelectorFromString(@"current"));
+            NSString *document = xml;
+            if (!document) {
+                NSPasteboard *general = [NSPasteboard generalPasteboard];
+                document = genericType ? [general stringForType:genericType] : nil;
+                if (!document && currentType) document = [general stringForType:currentType];
+            }
+            NSArray *names = nil;
+            NSString *kind = SpliceKit_FCPXMLKind(document, &names);
+            if (!kind) {
+                result = @{@"error": @"Expected FCPXML containing a project sequence or browser clips"};
+                return;
+            }
+            NSData *xmlData = [document dataUsingEncoding:NSUTF8StringEncoding];
+            NSPasteboard *pb = privateBoard = [NSPasteboard pasteboardWithUniqueName];
+            BOOL wroteGeneric = genericType && [pb setData:xmlData forType:genericType];
+            BOOL wroteCurrent = currentType && [pb setData:xmlData forType:currentType];
+            if (!wroteGeneric && !wroteCurrent) {
+                result = @{@"error": @"Cannot write FCPXML to a private pasteboard", @"canUseFile": @YES};
+                return;
             }
 
             // Check if pasteboard has XML
             SEL containsXMLSel = NSSelectorFromString(@"containsXML");
             if (![pb respondsToSelector:containsXMLSel]) {
-                result = @{@"error": @"NSPasteboard does not have containsXML (Interchange not loaded)"};
+                result = @{@"error": @"Interchange not loaded", @"canUseFile": @YES};
                 return;
             }
             BOOL hasXML = ((BOOL (*)(id, SEL))objc_msgSend)(pb, containsXMLSel);
@@ -1997,7 +2109,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             // Create FFXMLTranslationTask from pasteboard
             Class taskClass = objc_getClass("FFXMLTranslationTask");
             if (!taskClass) {
-                result = @{@"error": @"FFXMLTranslationTask class not found"};
+                result = @{@"error": @"FFXMLTranslationTask class not found", @"canUseFile": @YES};
                 return;
             }
             id task = ((id (*)(id, SEL))objc_msgSend)((id)taskClass, @selector(alloc));
@@ -2020,7 +2132,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             // Create FFXMLImportOptions for incremental import into current project
             Class optionsClass = objc_getClass("FFXMLImportOptions");
             if (!optionsClass) {
-                result = @{@"error": @"FFXMLImportOptions class not found"};
+                result = @{@"error": @"FFXMLImportOptions class not found", @"canUseFile": @YES};
                 return;
             }
             id options = ((id (*)(id, SEL))objc_msgSend)(
@@ -2086,62 +2198,15 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                 }
             }
 
-            // Import full FCPXML documents first. importClipsWithOptions: only
-            // imports browser clips from project XML and can miss the timeline.
-            SEL importDocSel = NSSelectorFromString(@"importWithOptions:");
-            BOOL importOK = NO;
-            if ([task respondsToSelector:importDocSel]) {
-                const char *type = [task methodSignatureForSelector:importDocSel].methodReturnType;
-                if (type && type[0] == '@')
-                    importOK = ((id (*)(id, SEL, id))objc_msgSend)(task, importDocSel, options) != nil;
-                else if (type && (type[0] == 'B' || type[0] == 'c'))
-                    importOK = ((BOOL (*)(id, SEL, id))objc_msgSend)(task, importDocSel, options);
-            }
-
-            // Fallback: clip-only imports for XML snippets that do not contain
-            // a project/sequence document.
-            SEL importSel = NSSelectorFromString(@"importClipsWithOptions:");
-            if (!importOK && [task respondsToSelector:importSel]) {
-                importOK = ((BOOL (*)(id, SEL, id))objc_msgSend)(task, importSel, options);
-            }
-
-            // Check for import errors
-            id importError = ((id (*)(id, SEL))objc_msgSend)(task, errorSel);
-            if (importError) {
-                NSString *errDesc = ((id (*)(id, SEL))objc_msgSend)(importError, @selector(localizedDescription));
-                result = @{@"error": [NSString stringWithFormat:@"Import error: %@", errDesc],
-                           @"parseOK": @YES};
-                return;
-            }
-
-            // Get import results
-            SEL resultsSel = NSSelectorFromString(@"importResults");
-            id importResults = [task respondsToSelector:resultsSel] ?
-                ((id (*)(id, SEL))objc_msgSend)(task, resultsSel) : nil;
-
-            if (!importOK) {
-                result = @{@"error": @"Final Cut Pro did not accept the FCPXML import", @"importOK": @NO};
-                return;
-            }
-
-            // FCP imports the attributes in the document. The active timeline
-            // can still be a different project. Never select or modify its clips
-            // to replay volume or opacity from the incoming document.
-
-            NSMutableDictionary *info = [NSMutableDictionary dictionary];
-            info[@"status"] = @"ok";
-            info[@"importOK"] = @(importOK);
-            if (importResults) {
-                info[@"hasResults"] = @YES;
-                info[@"resultClass"] = NSStringFromClass([importResults class]);
-            }
-            result = info;
+            result = SpliceKit_performXMLImport(task, options, kind, names);
         } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+            result = @{@"error": [NSString stringWithFormat:@"FCPXML import exception: %@. Check the library before retrying.", e.reason],
+                       @"importOK": @NO};
         } @finally {
             [privateBoard releaseGlobally];
         }
     });
+    if (!finished || !result) return @{@"error": @"FCPXML import timed out. Check the library before retrying.", @"importOK": @NO};
     return result;
 }
 
@@ -11655,7 +11720,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
     NSString *xmlString = [pb stringForType:
         ((id (*)(id, SEL))objc_msgSend)(objc_getClass("IXXMLPasteboardType"),
             NSSelectorFromString(@"generic"))];
-    if (!xmlString || xmlString.length == 0) return NO;
+    if (![SpliceKit_FCPXMLKind(xmlString, NULL) isEqual:@"project"]) return NO;
 
     SpliceKit_log(@"[FCPXMLPaste] FCPXML detected — converting to native format");
 
@@ -22399,13 +22464,13 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     @"xml": xml,
                     @"internal": @YES,
                 }) ?: @{};
-                if ([importResult[@"error"] isKindOfClass:[NSString class]]) {
-                    result = @{@"error": importResult[@"error"]};
+                if (![importResult[@"importOK"] boolValue] || ![importResult[@"importKind"] isEqual:@"project"]) {
+                    result = @{@"error": importResult[@"error"] ?: @"Unconfirmed song cut project import"};
                     return;
                 }
-
+                BOOL imported = [importResult[@"status"] isEqual:@"imported"];
                 result = @{
-                    @"status": @"ok",
+                    @"status": imported ? @"ok" : @"accepted",
                     @"dryRun": @NO,
                     @"grid": grid,
                     @"projectName": destinationProjectName,
@@ -22422,16 +22487,16 @@ static NSDictionary *SpliceKit_handleAssembleRandomClipsToBeats(NSDictionary *pa
                     },
                     @"segmentCount": @(plan.count),
                     @"assignedClipCount": @(assignedClipCount),
-                    @"appliedClipCount": @(assignedClipCount),
+                    @"appliedClipCount": @(imported ? assignedClipCount : 0),
                     @"failedSegmentCount": @0,
                     @"omittedSegmentCount": @0,
                     @"gapCount": @0,
                     @"clipPoolCount": @(clipPool.count),
                     @"buildMethod": @"fcpxml",
-                    @"projectFound": @YES,
+                    @"projectFound": @(imported),
                     @"projectLoaded": @NO,
                     @"fcpxmlImport": importResult,
-                    @"songAudioInserted": @(includeAudio && songMediaURLForBuild.length > 0),
+                    @"songAudioInserted": @(imported && includeAudio && songMediaURLForBuild.length > 0),
                     @"songAudioError": (includeAudio && songMediaURLForBuild.length == 0)
                         ? @"The selected song could not be resolved to a media URL for the FCPXML build"
                         : @"",
