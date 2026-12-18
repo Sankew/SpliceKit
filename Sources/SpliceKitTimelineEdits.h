@@ -1,0 +1,27 @@
+#pragma once
+#import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
+
+// All host calls are synchronous on the main thread. Only frozen values from
+// rows (paths, times, flags) may be used on an analysis queue.
+id SKEditObject(id obj, NSString *key);
+CMTime SKEditTime(id obj, NSString *key);
+CMTimeRange SKEditRange(id obj, NSString *key);
+BOOL SKEditActive(id timeline, id sequence);
+NSArray *SKEditSelection(id timeline);
+BOOL SKEditSameItems(NSArray *a, NSArray *b);
+BOOL SKEditSeek(id timeline, id sequence, CMTime target, CMTime *actual);
+NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *successStatus);
+
+@interface SpliceKitEditSession : NSObject
+@property (nonatomic, readonly, strong) id timeline, sequence, primary;
+@property (nonatomic, readonly) CMTime frame;
+@property (nonatomic, readonly, copy) NSArray<NSDictionary *> *rows;
+@property (nonatomic, readonly) double origin;
++ (instancetype)capture;
+- (BOOL)matches;
+- (double)align:(double)seconds direction:(NSInteger)direction;
+- (NSDictionary *)rowAt:(double)time;
+- (NSString *)bladeAt:(double)time;
+- (NSString *)selectAt:(double)time;
+@end

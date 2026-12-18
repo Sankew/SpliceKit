@@ -14,6 +14,7 @@
 
 #import "SpliceKit.h"
 #import "SpliceKitMenuResolver.h"
+#import "SpliceKitTimelineEdits.h"
 #import "SpliceKitLogPanel.h"
 #import "SpliceKitTranscriptPanel.h"
 #import "SpliceKitCaptionPanel.h"
@@ -4393,21 +4394,17 @@ NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
                 return;
             }
 
-            double secs = seconds.doubleValue;
-            SpliceKit_CMTime targetTime = SpliceKit_buildCMTime(secs, timeline);
-            // Call setPlayheadTime: on the timeline module
-            SEL setSel = @selector(setPlayheadTime:);
-            if ([timeline respondsToSelector:setSel]) {
-                ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                    timeline, setSel, targetTime);
-                result = @{
-                    @"status": @"ok",
-                    @"seconds": @(secs),
-                    @"time": SpliceKit_serializeCMTime(targetTime),
-                };
-            } else {
-                result = @{@"error": @"Timeline module does not respond to setPlayheadTime:"};
+            id sequence = SKEditObject(timeline, @"sequence");
+            CMTime frame = SKEditTime(sequence, @"frameDuration");
+            CMTime live;
+            if (frame.value <= 0 || !SKEditSeek(timeline, sequence,
+                    CMTimeMake(llround(seconds.doubleValue * frame.timescale), frame.timescale), &live)) {
+                result = @{@"error": @"Cannot confirm requested playhead time on the original sequence"};
+                return;
             }
+            SpliceKit_CMTime readback = {live.value, live.timescale, live.flags, live.epoch};
+            result = @{@"status": @"ok", @"verified": @YES, @"actualTime": @(CMTimeGetSeconds(live)),
+                       @"seconds": seconds, @"time": SpliceKit_serializeCMTime(readback)};
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
@@ -4786,7 +4783,83 @@ static BOOL SpliceKit_seekAndMark(id timeline, SpliceKit_CMTime time, NSString *
     return sent;
 }
 
-// Batch add markers at specific times using direct ObjC calls (no playhead movement needed)
+static NSArray *SpliceKit_markerList(id sequence, SpliceKit_CMTimeRange range) {
+    SEL list = NSSelectorFromString(@"markersInTimeRange:");
+    if (![sequence respondsToSelector:list]) return nil;
+    id values = ((id (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(sequence, list, range);
+    if ([values isKindOfClass:NSSet.class]) return [values allObjects];
+    return [values isKindOfClass:NSArray.class] ? [values copy] : nil;
+}
+
+static id SpliceKit_uniqueNewMarker(NSArray *before, NSArray *after, id clip) {
+    if (!before || after.count != before.count + 1) return nil;
+    for (id old in before) if ([after indexOfObjectIdenticalTo:old] == NSNotFound) return nil;
+    id added = nil;
+    for (id marker in after) {
+        if ([before indexOfObjectIdenticalTo:marker] != NSNotFound) continue;
+        if (added) return nil;
+        added = marker;
+    }
+    id owner = SKEditObject(added, @"anchoredObject") ?: SKEditObject(added, @"parentObject");
+    if (owner) return owner == clip ? added : nil;
+    NSArray *markers = SKEditObject(clip, @"markers");
+    if ([markers isKindOfClass:NSSet.class]) markers = [(NSSet *)markers allObjects];
+    return [markers isKindOfClass:NSArray.class] && [markers indexOfObjectIdenticalTo:added] != NSNotFound ? added : nil;
+}
+
+static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *markers) {
+    SEL add = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
+    SEL rename = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
+    NSUInteger applied = 0;
+    NSMutableArray *results = [NSMutableArray array];
+    for (NSDictionary *m in markers) {
+        NSString *name = m[@"name"], *kind = m[@"kind"];
+        NSMutableDictionary *entry = [@{@"index":@(results.count), @"time":m[@"time"], @"success":@NO} mutableCopy];
+        [results addObject:entry];
+        @try {
+            double ticks = round(([m[@"time"] doubleValue] + edit.origin) * edit.frame.timescale);
+            NSDictionary *row = [edit rowAt:ticks / edit.frame.timescale];
+            id target = row[@"item"];
+            if (!edit || !target || !isfinite(ticks) || ticks < -0x1p63 || ticks >= 0x1p63 ||
+                ![edit.sequence respondsToSelector:add] || ![edit matches]) {
+                entry[@"error"] = @"Cannot confirm clip at marker time on the original timeline";
+                break;
+            }
+            SpliceKit_CMTimeRange range = {{(int64_t)ticks, edit.frame.timescale, 1, 0},
+                {edit.frame.value, edit.frame.timescale, 1, 0}};
+            NSArray *before = name.length ? SpliceKit_markerList(edit.sequence, range) : nil;
+            NSError *err = nil;
+            typedef BOOL (*AddMarker)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
+            if (![edit matches] || !((AddMarker)objc_msgSend)(edit.sequence, add, target, [kind isEqual:@"todo"],
+                    [kind isEqual:@"chapter"], range, &err) || err) {
+                entry[@"error"] = err.localizedDescription ?: @"Marker addition failed or the timeline changed";
+                break;
+            }
+            ++applied;
+            entry[@"success"] = @YES;
+            if (![edit matches]) {
+                entry[@"warning"] = @"Timeline changed after marker addition";
+                break;
+            }
+            if (!name.length) continue;
+            id added = SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target);
+            if (added && [edit.timeline respondsToSelector:rename] && [edit matches] &&
+                added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) {
+                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(edit.timeline, rename, name, added, &err);
+                if (!err && [edit matches] && [SKEditObject(added, @"displayName") isEqual:name] &&
+                    added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) continue;
+            }
+            entry[@"warning"] = err.localizedDescription ?: @"Marker added, name could not be confirmed";
+        } @catch (NSException *e) {
+            entry[[entry[@"success"] boolValue] ? @"warning" : @"error"] = e.reason ?: @"Unconfirmed marker operation";
+        }
+        break;
+    }
+    NSMutableDictionary *result = [SKBatchSummary(results, markers.count, @"ok") mutableCopy];
+    [result addEntriesFromDictionary:@{@"count":@(markers.count), @"applied":@(applied), @"markers":results}];
+    return result;
+}
+
 static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
     NSArray *markers = params[@"markers"];
     if (!markers || ![markers isKindOfClass:[NSArray class]] || markers.count == 0) {
@@ -4803,140 +4876,34 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
-
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            if (!sequence) { result = @{@"error": @"No sequence in timeline"}; return; }
-
-            // Get frame duration for marker length
-            SpliceKit_CMTime frameDur = {100, 2400, 1, 0}; // default 24fps
-            SEL fdSel = NSSelectorFromString(@"frameDuration");
-            if ([sequence respondsToSelector:fdSel]) {
-                SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                if (fd.timescale > 0 && fd.value > 0) frameDur = fd;
-            }
-
-            id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-            if (!primaryObj) { result = @{@"error": @"Cannot access primary storyline"}; return; }
-
-            // Use the effective ranges, including gaps and non-zero project timecode.
-            // Summing media durations loses the overlap contributed by transitions.
-            NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-            NSMutableArray *clipInfos = [NSMutableArray array];
-            int32_t ts = frameDur.timescale;
-            double timelineStartOffset = 0;
-            double nextStart = 0;
-            Class transition = objc_getClass("FFAnchoredTransition");
-            for (id item in items) {
-                SpliceKit_CMTimeRange range;
-                double start = nextStart, duration;
-                if (SpliceKit_tryReadTimelineRange(primaryObj, item, &range)) {
-                    start = SpliceKit_secondsFromTime(range.start);
-                    duration = SpliceKit_secondsFromTime(range.duration);
-                } else if ([item respondsToSelector:@selector(duration)]) {
-                    duration = SpliceKit_secondsFromTime(
-                        ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration)));
-                } else continue;
-                if (duration <= 0 || (transition && [item isKindOfClass:transition])) continue;
-                if (!clipInfos.count) timelineStartOffset = start;
-                nextStart = start + duration;
-                [clipInfos addObject:@{@"clip": item, @"start": @(round(start * ts)),
-                                       @"end": @(round(nextStart * ts))}];
-            }
-            if (clipInfos.count == 0) { result = @{@"error": @"No clips found in timeline"}; return; }
-
-            SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
-            if (![sequence respondsToSelector:addSel]) {
-                result = @{@"error": @"Sequence does not support actionAddMarkerToAnchoredObject:"};
-                return;
-            }
-
-            // For renaming markers after creation
-            SEL renameSel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-            BOOL canRename = [timeline respondsToSelector:renameSel];
-
-            typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-            AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
-
-            NSUInteger applied = 0;
-            NSMutableArray *results = [NSMutableArray array];
-
-            for (NSDictionary *m in markers) {
-                double t = [m[@"time"] doubleValue];
-                NSString *name = m[@"name"];
-                NSString *kind = m[@"kind"] ?: @"standard";
-                BOOL isToDo = [kind isEqualToString:@"todo"];
-                BOOL isChapter = [kind isEqualToString:@"chapter"];
-
-                // Compare the same integer ticks we send to FCP. An edit point
-                // belongs to the incoming clip. The end of the last clip is exclusive.
-                double ticks = round((t + timelineStartOffset) * ts);
-                id targetClip = nil;
-                for (NSDictionary *info in clipInfos) {
-                    if (ticks >= [info[@"start"] doubleValue] && ticks < [info[@"end"] doubleValue]) {
-                        targetClip = info[@"clip"];
-                        break;
-                    }
-                }
-                if (!targetClip || ticks < -0x1p63 || ticks >= 0x1p63) {
-                    [results addObject:@{@"time": @(t), @"success": @NO, @"error": @"No clip at marker time"}];
-                    continue;
-                }
-                SpliceKit_CMTime markerTime = {(int64_t)ticks, ts, 1, 0};
-                SpliceKit_CMTimeRange range = {markerTime, frameDur};
-                SEL markersSel = NSSelectorFromString(@"markersInTimeRange:");
-                BOOL wantsName = name.length && canRename && [sequence respondsToSelector:markersSel];
-                typedef id (*FindMarkers)(id, SEL, SpliceKit_CMTimeRange);
-                FindMarkers find = (FindMarkers)objc_msgSend;
-                NSArray *before = wantsName ? [find(sequence, markersSel, range) copy] : nil;
-                NSError *err = nil;
-                BOOL ok = addMarker(sequence, addSel, targetClip, isToDo, isChapter, range, &err);
-                if (ok) {
-                    applied++;
-
-                    // FCP may return a pre-existing marker last. Only rename
-                    // a uniquely identifiable addition, never a neighbour.
-                    BOOL renamed = NO;
-                    if (wantsName) {
-                        id added = nil;
-                        for (id marker in find(sequence, markersSel, range)) {
-                            if ([before containsObject:marker]) continue;
-                            if (added) { added = nil; break; }
-                            added = marker;
-                        }
-                        if (added) {
-                            NSError *renameErr = nil;
-                            ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-                                timeline, renameSel, name, added, &renameErr);
-                            renamed = !renameErr;
-                        }
-                    }
-                    NSMutableDictionary *entry = [@{@"time": @(t), @"success": @YES} mutableCopy];
-                    if (name.length && !renamed) entry[@"warning"] = @"Marker added, name could not be applied";
-                    [results addObject:entry];
-                } else {
-                    [results addObject:@{@"time": @(t), @"success": @NO,
-                        @"error": err ? [err localizedDescription] : @"unknown"}];
-                }
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"count": @(markers.count),
-                @"applied": @(applied),
-                @"markers": results,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
+        result = SpliceKit_addMarkers([SpliceKitEditSession capture], markers);
     });
     return result ?: @{@"error": @"Failed to add markers"};
 }
 
-// Batch blade at specific times using seek + blade (no manual playhead stepping needed)
+static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *times) {
+    NSMutableArray *order = [NSMutableArray array], *results = [NSMutableArray array];
+    for (NSUInteger i = 0; i < times.count; ++i) [order addObject:@(i)];
+    [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        return [times[a.unsignedIntegerValue] compare:times[b.unsignedIntegerValue]];
+    }];
+    NSUInteger applied = 0;
+    for (NSNumber *index in order) {
+        NSNumber *time = times[index.unsignedIntegerValue];
+        NSString *failure = nil;
+        @try {
+            failure = edit ? [edit bladeAt:[edit align:time.doubleValue direction:0]] : @"Cannot verify timeline layout";
+        } @catch (NSException *e) { failure = e.reason ?: @"Split not confirmed"; }
+        NSMutableDictionary *entry = [@{@"index":index, @"time":time, @"success":@(!failure)} mutableCopy];
+        [results addObject:entry];
+        if (failure) { entry[@"error"] = failure; break; }
+        ++applied;
+    }
+    NSMutableDictionary *result = [SKBatchSummary(results, times.count, @"ok") mutableCopy];
+    [result addEntriesFromDictionary:@{@"count":@(times.count), @"applied":@(applied), @"cuts":results}];
+    return result;
+}
+
 static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     NSArray *times = params[@"times"];
     if (!times || ![times isKindOfClass:[NSArray class]] || times.count == 0) {
@@ -4947,47 +4914,9 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     for (id time in times) {
         if (!SpliceKit_validSeconds(time)) return @{@"error": @"Cut times must be nonnegative numbers"};
     }
-    NSArray *sortedTimes = [times sortedArrayUsingSelector:@selector(compare:)];
-
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
-
-            NSUInteger applied = 0;
-            NSMutableArray *results = [NSMutableArray array];
-
-            for (NSNumber *timeNum in sortedTimes) {
-                double t = [timeNum doubleValue];
-                NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
-                if (!seek || seek[@"error"]) {
-                    [results addObject:@{@"time": @(t), @"success": @NO,
-                                         @"error": seek[@"error"] ?: @"seek failed"}];
-                    continue;
-                }
-                [NSThread sleepForTimeInterval:0.03];
-                NSDictionary *bladeResult = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-
-                BOOL ok = bladeResult && !bladeResult[@"error"];
-                if (ok) {
-                    applied++;
-                    [results addObject:@{@"time": @(t), @"success": @YES}];
-                } else {
-                    [results addObject:@{@"time": @(t), @"success": @NO,
-                        @"error": bladeResult[@"error"] ?: @"blade failed"}];
-                }
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"count": @(sortedTimes.count),
-                @"applied": @(applied),
-                @"cuts": results,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
+        result = SpliceKit_bladeTimes([SpliceKitEditSession capture], times);
     });
     return result ?: @{@"error": @"Failed to blade at times"};
 }
@@ -5849,8 +5778,14 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
         @try {
             NSMutableArray *results = [NSMutableArray array];
             NSUInteger executed = 0;
-
+            id original = SpliceKit_getActiveTimelineModule();
+            id sequence = SKEditObject(original, @"sequence");
+            NSNumber *position = nil;
             for (NSDictionary *act in actions) {
+                if (sequence && !SKEditActive(original, sequence)) {
+                    result = @{@"error":@"Project changed during batch", @"executed":@(executed), @"results":results};
+                    return;
+                }
                 NSString *type = act[@"type"] ?: @"timeline";
                 NSString *actionName = act[@"action"] ?: @"";
                 NSInteger repeat = [act[@"repeat"] integerValue];
@@ -5863,9 +5798,28 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                     [results addObject:[NSString stringWithFormat:@"wait %.2fs", secs]];
                 } else if ([type isEqualToString:@"playback"] || [type isEqualToString:@"timeline"]) {
                     for (NSInteger i = 0; i < repeat; i++) {
-                        NSDictionary *step = [type isEqualToString:@"playback"]
-                            ? SpliceKit_handlePlayback(@{@"action": actionName})
-                            : SpliceKit_handleTimelineAction(@{@"action": actionName});
+                        if ((sequence && !SKEditActive(original, sequence)) ||
+                            (position && !(fabs(CMTimeGetSeconds(SKEditTime(original, @"playheadTime")) -
+                                                 position.doubleValue) <= 1e-7))) {
+                            result = @{@"error":@"Playhead changed during batch", @"executed":@(executed), @"results":results};
+                            return;
+                        }
+                        NSDictionary *step;
+                        if ([type isEqual:@"timeline"] &&
+                            ([actionName isEqual:@"blade"] || [actionName isEqual:@"selectClipAtPlayhead"])) {
+                            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+                            double t = CMTimeGetSeconds(SKEditTime(original, @"playheadTime"));
+                            NSString *failure = @"Cannot verify timeline";
+                            if (edit && edit.sequence == sequence && isfinite(t)) {
+                                failure = [actionName isEqual:@"blade"] ? [edit bladeAt:[edit align:t direction:0]] :
+                                                                         [edit selectAt:t];
+                            }
+                            step = failure ? @{@"error":failure} : @{@"status":@"ok"};
+                        } else {
+                            step = [type isEqualToString:@"playback"] ? SpliceKit_handlePlayback(@{@"action": actionName})
+                                : SpliceKit_handleTimelineAction(@{@"action": actionName});
+                        }
+                        position = nil;
                         if (!step || step[@"error"]) {
                             result = @{@"error": step[@"error"] ?: @"Batch action failed",
                                        @"executed": @(executed), @"results": results};
@@ -5882,6 +5836,7 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                                    @"executed": @(executed), @"results": results};
                         return;
                     }
+                    position = seek[@"actualTime"];
                     [results addObject:[NSString stringWithFormat:@"seek %.2fs", secs]];
                 }
                 executed++;
