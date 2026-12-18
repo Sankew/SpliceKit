@@ -53,16 +53,51 @@ namespace Loupedeck.FCPHapticsPlugin
         private const Int32 SpliceKitPort = 9876;
         private const Int32 ReconnectDelayMs = 3000;
 
+        private readonly Object _lifecycle = new Object();
+        private readonly Func<TcpClient, CancellationToken, Stream> _connect;
         private CancellationTokenSource _cts;
         private Thread _bridgeThread;
 
-        public FCPHapticsPlugin()
+        public FCPHapticsPlugin() : this(Connect) { }
+
+        internal FCPHapticsPlugin(Func<TcpClient, CancellationToken, Stream> connect)
         {
+            this._connect = connect;
             PluginLog.Init(this.Log);
             PluginResources.Init(this.Assembly);
         }
 
         public override void Load()
+        {
+            lock (this._lifecycle)
+            {
+                if (this._cts is { IsCancellationRequested: false }) return;
+                this.RegisterEvents();
+
+                // Capture this load's source. A rapid unload/reload can replace
+                // the fields before the new thread gets its first timeslice.
+                var stop = new CancellationTokenSource();
+                var worker = new Thread(() => this.BridgeLoop(stop))
+                {
+                    IsBackground = true,
+                    Name = "FCPHaptics-Bridge",
+                };
+                try
+                {
+                    worker.Start();
+                }
+                catch
+                {
+                    stop.Dispose();
+                    throw;
+                }
+                this._cts = stop;
+                this._bridgeThread = worker;
+            }
+            PluginLog.Info($"FCPHaptics loaded — bridging SpliceKit {SpliceKitHost}:{SpliceKitPort} -> haptic events.");
+        }
+
+        private void RegisterEvents()
         {
             // Register every event up front. Logi Options+ will only fire haptics
             // for events that are both declared here AND mapped in
@@ -95,73 +130,97 @@ namespace Loupedeck.FCPHapticsPlugin
             this.PluginEvents.AddEvent("unknown",
                 "Unknown FCP Haptic",
                 "FCP fired a haptic from an unrecognised call site — useful for discovery.");
-
-            this._cts = new CancellationTokenSource();
-            this._bridgeThread = new Thread(() => this.BridgeLoop(this._cts.Token))
-            {
-                IsBackground = true,
-                Name = "FCPHaptics-Bridge",
-            };
-            this._bridgeThread.Start();
-
-            PluginLog.Info($"FCPHaptics loaded — bridging SpliceKit {SpliceKitHost}:{SpliceKitPort} -> haptic events.");
         }
 
         public override void Unload()
         {
-            this._cts?.Cancel();
-            // Don't Join — connection read may be blocked in Socket I/O for a
-            // few seconds after the cancel; let it die when the process unloads.
-            this._cts = null;
-            this._bridgeThread = null;
+            Thread worker;
+            lock (this._lifecycle)
+            {
+                worker = this._bridgeThread;
+                this._cts?.Cancel();
+            }
+
+            // A vendor callback can itself request unload. Never join our own
+            // thread or block the service indefinitely on an external callback.
+            if (worker != null && worker != Thread.CurrentThread && !worker.Join(2000))
+            {
+                PluginLog.Warning("Haptic bridge did not stop within two seconds of cancellation.");
+            }
         }
 
         // Persistent connection loop. Connects, subscribes, reads NDJSON until
         // the socket closes or an error occurs, then sleeps before reconnecting.
         // The plugin keeps running across SpliceKit restarts (FCP relaunches).
-        private void BridgeLoop(CancellationToken token)
+        private void BridgeLoop(CancellationTokenSource stop)
         {
-            while (!token.IsCancellationRequested)
+            var token = stop.Token;
+            try
             {
-                try
+                while (!token.IsCancellationRequested)
                 {
-                    this.RunOneConnection(token);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (Exception ex)
-                {
-                    PluginLog.Warning($"Bridge connection error: {ex.GetType().Name}: {ex.Message}");
-                }
+                    try
+                    {
+                        this.RunOneConnection(token);
+                    }
+                    catch (Exception) when (token.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        PluginLog.Warning($"Bridge connection error: {ex.GetType().Name}: {ex.Message}");
+                    }
 
-                if (token.IsCancellationRequested) return;
-                try
-                {
-                    Thread.Sleep(ReconnectDelayMs);
+                    if (token.WaitHandle.WaitOne(ReconnectDelayMs)) return;
                 }
-                catch (ThreadInterruptedException)
+            }
+            catch (ThreadInterruptedException)
+            {
+                // Preserve shutdown by interrupt during the retry wait.
+                return;
+            }
+            finally
+            {
+                lock (this._lifecycle)
                 {
-                    return;
+                    // An earlier worker finishing must not detach its replacement.
+                    if (this._cts == stop)
+                    {
+                        this._cts = null;
+                        this._bridgeThread = null;
+                    }
+                    stop.Dispose();
                 }
+            }
+        }
+
+        private static Stream Connect(TcpClient client, CancellationToken token)
+        {
+            client.ConnectAsync(SpliceKitHost, SpliceKitPort, token).AsTask().GetAwaiter().GetResult();
+            client.NoDelay = true;
+            return client.GetStream();
+        }
+
+        private Stream OpenStream(TcpClient client, CancellationToken token)
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(2000);
+            try
+            {
+                return this._connect(client, deadline.Token);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw new TimeoutException($"Couldn't connect to SpliceKit at {SpliceKitHost}:{SpliceKitPort} within 2s.");
             }
         }
 
         private void RunOneConnection(CancellationToken token)
         {
             using var client = new TcpClient();
-            // BeginConnect-style with manual cancellation so we don't hang an
-            // unloading plugin on a dead host.
-            var connectTask = client.ConnectAsync(SpliceKitHost, SpliceKitPort);
-            if (!connectTask.Wait(2000, token))
-            {
-                throw new TimeoutException($"Couldn't connect to SpliceKit at {SpliceKitHost}:{SpliceKitPort} within 2s.");
-            }
-            connectTask.GetAwaiter().GetResult();
-
-            client.NoDelay = true;
-            using var stream = client.GetStream();
+            using var stream = this.OpenStream(client, token);
+            token.ThrowIfCancellationRequested();
             using var reader = new StreamReader(stream, new UTF8Encoding(false));
 
             // Subscribe to the haptic event stream. SpliceKit's events.subscribe
@@ -175,17 +234,19 @@ namespace Loupedeck.FCPHapticsPlugin
                 @params = new { patterns = new[] { "haptic" } }
             });
             var subscribeBytes = Encoding.UTF8.GetBytes(subscribeRequest + "\n");
-            stream.Write(subscribeBytes, 0, subscribeBytes.Length);
+            stream.WriteAsync(subscribeBytes.AsMemory(), token).AsTask().GetAwaiter().GetResult();
+            token.ThrowIfCancellationRequested();
             PluginLog.Info("Subscribed to SpliceKit haptic event stream.");
 
-            String line;
-            while (!token.IsCancellationRequested && (line = reader.ReadLine()) != null)
+            while (!token.IsCancellationRequested)
             {
-                this.HandleLine(line);
+                var line = reader.ReadLineAsync(token).AsTask().GetAwaiter().GetResult();
+                if (line == null || token.IsCancellationRequested) return;
+                this.HandleLine(line, token);
             }
         }
 
-        private void HandleLine(String line)
+        private void HandleLine(String line, CancellationToken token)
         {
             if (String.IsNullOrWhiteSpace(line)) return;
 
@@ -223,6 +284,7 @@ namespace Loupedeck.FCPHapticsPlugin
                     name = "unknown";
                 }
 
+                if (token.IsCancellationRequested) return;
                 try
                 {
                     this.PluginEvents.RaiseEvent(name);
