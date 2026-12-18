@@ -8,7 +8,6 @@ static void test(const char *name, BOOL (^body)(void)) {
         gEnabled = YES; gOwnEdit = NO; gRBNBusy = NO; gEnforcing = NO;
         gStore = [NSMutableDictionary dictionary]; gStartRec = [NSMutableDictionary dictionary];
         gSilenceIDs = [NSMutableSet setWithObject:@"silence"];
-        gMasterPending = [NSMutableDictionary dictionary]; gSubPending = [NSMutableDictionary dictionary];
         gSMExpandedAt = 0; gSWOn = 0;
         host = nil;
         BOOL ok = NO;

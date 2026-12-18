@@ -364,7 +364,7 @@ static void rbn_finish(NSString *text, BOOL alert) {
         gRBNConvertingFile = nil;
     }
     gRBN2Orig = nil; gRBN2Event = nil; gRBNTransfer = nil; gRBNPlan = nil;
-    if (gRBNPlugOff) { gRBNPlugOff = NO; gEnabled = YES; gRBGen++; rb_log(@"native2: Role Bus back on"); }
+    if (gRBNPlugOff) { gRBNPlugOff = NO; rbSetEngineEnabled(YES); gRBGen++; rb_log(@"native2: Role Bus back on"); }
     gRBNLast = text; gRBNBusy = NO; rb_log(@"native: %@", [text stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
     if (!alert) return;
     NSAlert *a = [[NSAlert alloc] init]; a.messageText = @"Convert to Native Mix"; a.informativeText = text; [a addButtonWithTitle:@"OK"]; [a runModal];
@@ -1119,7 +1119,7 @@ static NSString *rbn2_run(BOOL alert) {
         rbn_finish(@"The original project changed. Nothing was converted.", alert); return gRBNLast;
     }
     gRBN2Orig = seq;
-    if (gEnabled) { gRBNPlugOff = YES; gEnabled = NO; gRBGen++; rb_log(@"native2: Role Bus off while converting"); }
+    if (gEnabled) { gRBNPlugOff = YES; rbSetEngineEnabled(NO); gRBGen++; rb_log(@"native2: Role Bus off while converting"); }
     tRBNTaskCount = 0; tRBNCommand = YES; gRBNTransfer = nil;
     @try {
         ((void(*)(id,SEL,id))objc_msgSend)(ec, SEL_("timelineHeaderMenuItemDuplicateProject:"), nil);

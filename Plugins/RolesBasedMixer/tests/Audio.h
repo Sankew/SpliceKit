@@ -8,6 +8,28 @@ static void render(RBMeterSlot *slot, float *samples, UInt32 count, UInt32 chann
     rbm_meterNotify(&ref, &flags, NULL, 0, frames, &list);
 }
 static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", NO, NULL); }
+@interface FixtureGraph : NSObject
+@property (copy) NSSet *playRoles;
+@property id audioEffects;
+@end
+@implementation FixtureGraph
+- (void)addStreamAudioFlags:(int)flags {}
+- (void *)graph { return NULL; }
+- (void *)pullNode { return NULL; }
+- (unsigned)pullElem { return 0; }
+@end
+static NSMutableArray *fixtureChildren;
+static int fixtureFailAt;
+static void *fixtureAdjust(id src, SEL sel, id opts) { return (__bridge void *)opts; }
+static void *fixtureStream(id src, SEL sel, void *ctx, id opts) {
+    FixtureGraph *graph = [FixtureGraph new];
+    rb_adjust(src, sel, graph);
+    [fixtureChildren addObject:graph];
+    return (__bridge_retained void *)graph;
+}
+static int fixtureConnect(void *g, void *node, void *other, void *otherNode, unsigned index, unsigned element) {
+    return (int)index == fixtureFailAt ? -1 : 0;
+}
 static FixtureStack *playDialogue(NSDictionary *plan) {
     for (NSDictionary *bus in plan[@"busses"])
         if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"]) return bus[@"stack"];
@@ -144,22 +166,56 @@ static void audioTests(void) {
         render(&slot, data, 4, 2, 2, 1, 0);
         return slot.pkL == 0.5 && slot.pkR == 0.5 && slot.rmsL == 0.25 && slot.rmsR == 0.25;
     });
-    test("disabling bypasses live trim and drops pending master and subrole answers", ^BOOL{
+    test("disabling bypasses trim and rejects pending and late requests across re-enable", ^BOOL{
         RBMeterSlot slot = {0}; slot.trimGen = 1;
         float data[] = {1};
-        rbSPAdd(@"sub", @{@"stale": @YES}); rbMPAdd(@1, @"main");
+        NSObject *src = [NSObject new]; NSSet *roles = [NSSet setWithObject:@"r"];
+        unsigned long epoch = gStreamEpoch;
+        NSSet *sub = rbRequestRoles(src, roles, @{@"sub":@{}}, epoch);
+        NSSet *master = rbRequestRoles(src, roles, @{@"master":@{}}, epoch);
         toggle();
         render(&slot, data, 1, 1, 1, 1, 0);
         toggle();
-        return data[0] == 1 && !slot.blocks && !rbSPTake(@"sub", NULL) && !rbMPTake(@1, @"main");
+        return sub && master && data[0] == 1 && !slot.blocks && !rbTakeAnswer(src, sub, gStreamEpoch) &&
+            !rbTakeAnswer(src, master, gStreamEpoch) && !rbRequestRoles(src, roles, @{}, epoch);
     });
-    test("pending handoff matches the exact source and role set once", ^BOOL{
-        FixtureProject *a = project(YES), *b = project(YES);
-        NSSet *roles = [NSSet setWithObject:a.roleMap[@"alice"]];
-        NSDictionary *cfg = @{@"gain": @0.5};
-        rbSPAdd(subKey(a, roles), cfg);
-        return !rbSPTake(subKey(b, roles), NULL) && !rbSPTake(subKey(a, [NSSet set]), NULL) &&
-               rbSPTake(subKey(a, roles), NULL) == cfg && !rbSPTake(subKey(a, roles), NULL);
+    test("overlapping same-source requests follow their own options once in either order", ^BOOL{
+        NSObject *src = [NSObject new]; NSSet *roles = [NSSet setWithObject:@"r"];
+        for (int reverse = 0; reverse < 2; reverse++) {
+            NSSet *a = rbRequestRoles(src, roles, @{@"mute":@YES}, gStreamEpoch);
+            NSSet *b = rbRequestRoles(src, roles, @{@"mute":@NO}, gStreamEpoch);
+            if (!a || !b || a == b || rbTakeAnswer([NSObject new], a, gStreamEpoch) ||
+                rbTakeAnswer(src, roles, gStreamEpoch)) return NO;
+            NSDictionary *first = rbTakeAnswer(src, [(reverse ? b : a) copy], gStreamEpoch);
+            NSDictionary *last = rbTakeAnswer(src, [(reverse ? a : b) copy], gStreamEpoch);
+            if (!first || !last || [first[@"mute"] boolValue] != !reverse ||
+                [last[@"mute"] boolValue] != reverse || rbTakeAnswer(src, a, gStreamEpoch)) return NO;
+        }
+        return YES;
+    });
+    test("connection failure on this or any later child cancels every unused answer", ^BOOL{
+        __typeof__(gOrigNew) oldNew = gOrigNew;
+        __typeof__(gOrigAdjust) oldAdjust = gOrigAdjust;
+        __typeof__(G_ConnectExt) oldConnect = G_ConnectExt;
+        gOrigNew = fixtureStream; gOrigAdjust = fixtureAdjust; G_ConnectExt = fixtureConnect;
+        NSObject *src = [NSObject new];
+        NSDictionary *cfg = @{@"roles":[NSSet setWithObject:@"a"], @"subs":@[@{@"silent":@YES}], @"stack":[FixtureStack new]};
+        @try {
+            for (fixtureFailAt = 0; fixtureFailAt <= 2; fixtureFailAt++) {
+                fixtureChildren = [NSMutableArray array];
+                id mix = (__bridge_transfer id)rbConnectChildren(src, NULL, NULL, nil, @[cfg, cfg], @"fixture",
+                    gStreamEpoch, [NSObject new], NULL, NULL, 2, 48000);
+                BOOL success = fixtureFailAt == 2;
+                if (!!mix != success || fixtureChildren.count != MIN(fixtureFailAt + 1, 2)) return NO;
+                for (FixtureGraph *child in fixtureChildren) {
+                    NSDictionary *answer = rbTakeAnswer(src, child.playRoles, gStreamEpoch);
+                    if (!child.playRoles || (success ? answer[@"sub"] != cfg : answer != nil)) return NO;
+                }
+            }
+        } @finally {
+            fixtureChildren = nil; gOrigNew = oldNew; gOrigAdjust = oldAdjust; G_ConnectExt = oldConnect;
+        }
+        return YES;
     });
     test("equal counts and initial levels cannot conceal different automation or missing state", ^BOOL{
         FixtureStack *src = [FixtureStack new], *dst = [FixtureStack new];

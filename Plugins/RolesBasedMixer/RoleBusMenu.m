@@ -190,11 +190,9 @@ static void menuEnable(id self, SEL _cmd, id sender) {
     rb_log(@"menu: Role Bus Enabled=%d", v);
     if (!v) @try { rbx_beforeHide(); rbx_linkClose(@"Role Bus off"); }
         @catch (id e) { rb_log(@"off: editor cleanup exception %@", e); }
-    gEnabled = v;
+    rbSetEngineEnabled(v);
     gRBGen++;
     gRestoreKey = nil;
-    @synchronized (gMasterPending) { [gMasterPending removeAllObjects]; }
-    @synchronized (gSubPending) { [gSubPending removeAllObjects]; }
     rbl2_enabledChanged(v); rbx_enabledChanged(v);
     @try {
         if (v) rb_restoreOnOpen(); else rb_sweepWhileOff();
