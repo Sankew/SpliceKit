@@ -534,6 +534,24 @@ class PatcherSetupTests(unittest.TestCase):
                 self.deployment()
                 self.assertTrue(os.path.samestat(identity, lock.stat()))
 
+    def test_swift_lock_excludes_deployment_during_rollback(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous tool")
+        original = self.destination.stat()
+        with self.paused([self.probe, "update", self.root, "hold-rollback"], "previous files were preserved"):
+            self.assertTrue((self.destination.parent / ".SpliceKit-install-pending").is_file())
+            self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+            before = self.snapshot()
+            self.assertIn("refused lock", self.deployment(refused=True))
+            self.assertEqual(self.snapshot(), before)
+        self.assertEqual(tool.read_text(), "previous tool")
+        self.assertTrue(os.path.samestat(original, self.destination.stat()))
+        self.deployment()
+        self.invoke("update", "ok")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+
     def test_deployment_and_swift_agree_on_unicode_recovery_name(self):
         self.fixture()
         self.destination.parent.mkdir(parents=True)

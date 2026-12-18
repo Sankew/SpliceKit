@@ -138,7 +138,8 @@ struct PatcherSetupProbe {
                             errno = EIO
                             return -1
                         }
-                        if (scenario == "rollback" || scenario == "failed-rollback") &&
+                        if scenario == "hold-rollback" && rollback { awaitResume() }
+                        if (scenario == "rollback" || scenario == "failed-rollback" || scenario == "hold-rollback") &&
                             (target.lastPathComponent == "structure-analyzer" || (rollback && scenario == "failed-rollback")) {
                             errno = EIO
                             return -1
