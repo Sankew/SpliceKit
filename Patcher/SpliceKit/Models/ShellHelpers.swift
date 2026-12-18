@@ -2,24 +2,26 @@ import Foundation
 import CoreFoundation
 import Security
 
-/// Run a shell command synchronously, returning output and exit status.
-func shellResult(_ command: String) -> (output: String, status: Int32) {
+typealias CommandResult = (output: String, status: Int32)
+typealias CommandRunner = @Sendable (String, [String]) -> CommandResult
+
+/// Drain output while the child runs. Waiting first deadlocks on a full pipe.
+func runCommand(_ path: String, _ arguments: [String]) -> CommandResult {
     let process = Process()
     let pipe = Pipe()
+    process.standardInput = FileHandle.nullDevice
     process.standardOutput = pipe
     process.standardError = pipe
-    process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-    process.arguments = ["-c", command]
-    try? process.run()
-    process.waitUntilExit()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    do {
+        try process.run()
+    } catch {
+        return (error.localizedDescription, 127)
+    }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    return (String(data: data, encoding: .utf8) ?? "", process.terminationStatus)
-}
-
-/// Run a shell command synchronously, returning output.
-@discardableResult
-func shell(_ command: String) -> String {
-    shellResult(command).output
+    process.waitUntilExit()
+    return (String(decoding: data, as: UTF8.self), process.terminationStatus)
 }
 
 /// Single-quote a string for safe shell interpolation.
@@ -75,23 +77,6 @@ func writeMCPConfiguration(in directory: URL, server: URL) throws {
 private func normalizeExecutablePath(_ path: String) -> String {
     let expanded = (path as NSString).expandingTildeInPath
     return (expanded as NSString).standardizingPath
-}
-
-private func runCapturedProcess(executablePath: String, arguments: [String]) -> (output: String, status: Int32)? {
-    let process = Process()
-    let pipe = Pipe()
-    process.standardOutput = pipe
-    process.standardError = pipe
-    process.executableURL = URL(fileURLWithPath: executablePath)
-    process.arguments = arguments
-    do {
-        try process.run()
-    } catch {
-        return nil
-    }
-    process.waitUntilExit()
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    return (String(data: data, encoding: .utf8) ?? "", process.terminationStatus)
 }
 
 private func firstExecutablePath(in output: String) -> String? {
@@ -167,8 +152,8 @@ func resolveExecutable(named executableName: String) -> String? {
     addShell("/bin/sh")
 
     for shellPath in shells {
-        guard let result = runCapturedProcess(executablePath: shellPath, arguments: ["-lc", shellCommand]),
-              result.status == 0,
+        let result = runCommand(shellPath, ["-lc", shellCommand])
+        guard result.status == 0,
               let resolved = firstExecutablePath(in: result.output) else {
             continue
         }
@@ -181,7 +166,7 @@ func resolveExecutable(named executableName: String) -> String? {
 /// Find the best available codesigning identity on this machine.
 /// Prefers Apple Development, then Developer ID Application, then any available.
 func preferredSigningIdentity() -> String? {
-    let output = shell("/usr/bin/security find-identity -v -p codesigning 2>/dev/null")
+    let output = runCommand("/usr/bin/security", ["find-identity", "-v", "-p", "codesigning"]).output
     let identities = output
         .split(separator: "\n")
         .compactMap { line -> (hash: String, label: String)? in
@@ -218,12 +203,10 @@ func readBundleValue(_ key: String, bundlePath: String) -> String {
     ]
 
     for plistPath in plistCandidates where fm.fileExists(atPath: plistPath) {
-        let quotedPath = shellQuote(plistPath)
-        let value = shell("/usr/libexec/PlistBuddy -c 'Print :\(key)' \(quotedPath) 2>/dev/null")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !value.isEmpty && !value.contains("Doesn't Exist") {
-            return value
-        }
+        guard let data = fm.contents(atPath: plistPath),
+              let info = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let value = info[key] as? String, !value.isEmpty else { continue }
+        return value
     }
 
     return ""

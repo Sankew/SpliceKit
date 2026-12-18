@@ -1,0 +1,137 @@
+import CryptoKit
+import Foundation
+import MachO
+
+enum PatchError: LocalizedError {
+    case msg(String)
+
+    var errorDescription: String? {
+        switch self { case .msg(let message): return message }
+    }
+}
+
+enum DeveloperToolsIssue: LocalizedError {
+    case missing
+    case repair(String)
+    case requested
+    case requestFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .missing:
+            return "SpliceKit needs Apple’s free Command Line Tools to build a small helper for this copy of Final Cut Pro."
+        case .repair(let detail):
+            return "The selected developer tools couldn’t build the helper. Open Xcode to finish setup and check Settings → Locations → Command Line Tools, or check Software Update in System Settings.\n\n\(detail)"
+        case .requested:
+            return "Installation requested. In Apple’s window click Install, review the license and click Done when installation finishes. Then click Retry. If you cancel, you can return later."
+        case .requestFailed(let detail):
+            return "macOS couldn’t start installation. If the installer is already open, finish it and click Retry. Otherwise check Software Update or follow Apple’s instructions.\n\n\(detail)"
+        }
+    }
+
+    static func requestInstaller(run: CommandRunner = runCommand) -> Self {
+        let result = run("/usr/bin/xcode-select", ["--install"])
+        return result.status == 0 ? .requested : .requestFailed(result.output)
+    }
+}
+
+struct SetupHelper {
+    let resources: URL
+    var run: CommandRunner = runCommand
+
+    // Only a new copy needs this helper. Never execute an old shared /tmp file.
+    func prepare(in directory: URL) throws -> URL {
+        let bundled = resources.appendingPathComponent("tools/insert_dylib")
+        if FileManager.default.isExecutableFile(atPath: bundled.path),
+           macho_best_slice(bundled.path, nil) == 0 {
+            return bundled
+        }
+        let check = resources.appendingPathComponent("developer-tools.sh")
+        let probe = run("/bin/bash", [check.path, "patcher"])
+        if probe.status == 1 { throw DeveloperToolsIssue.missing }
+        guard probe.status == 0 else { throw DeveloperToolsIssue.repair(probe.output) }
+        try Task.checkCancellation()
+
+        // Pin both the upstream revision and the individual source file.
+        let revision = "ce8b08ccc71bf3dd832b5b0c3296284dd2940f86"
+        let digest = "bdd1b4342fbe5e8b79052dc1f979d7cb7fa5494d49fc62217e3b846601065f00"
+        let source = directory.appendingPathComponent("main.c")
+        let helper = directory.appendingPathComponent("insert_dylib")
+        let download = run("/usr/bin/curl", ["-q", "-fsS", "--max-time", "60", "-o", source.path,
+            "https://raw.githubusercontent.com/tyilo/insert_dylib/\(revision)/insert_dylib/main.c"])
+        guard download.status == 0 else {
+            throw PatchError.msg("Couldn’t download the setup helper. Check your internet connection and click Retry.\n\(download.output)")
+        }
+        let hash = SHA256.hash(data: try Data(contentsOf: source)).map { String(format: "%02x", $0) }.joined()
+        guard hash == digest else {
+            throw PatchError.msg("The setup helper download didn’t match the expected file. Please retry or download the latest SpliceKit release.")
+        }
+        try Task.checkCancellation()
+        let result = run("/usr/bin/xcrun", ["--sdk", "macosx", "clang", "-o", helper.path, source.path, "-framework", "Foundation"])
+        guard result.status == 0, FileManager.default.isExecutableFile(atPath: helper.path) else {
+            throw PatchError.msg("Couldn’t build the setup helper.\n\(result.output)")
+        }
+        return helper
+    }
+}
+
+enum FinalCutBundle {
+    static let identifiers = ["com.apple.FinalCut", "com.apple.FinalCutApp"]
+    static let executable = "Contents/MacOS/Final Cut Pro"
+    static let framework = "Contents/Frameworks/SpliceKit.framework"
+    static let dependency = "@rpath/SpliceKit.framework/Versions/A/SpliceKit"
+
+    static func isFinalCut(_ app: URL) -> Bool {
+        identifiers.contains(readBundleIdentifier(app.path)) &&
+            readBundleValue("CFBundleExecutable", bundlePath: app.path) == "Final Cut Pro" &&
+            FileManager.default.isExecutableFile(atPath: app.appendingPathComponent(executable).path)
+    }
+
+    // Do not run the /usr/bin/otool launcher on startup, during an update, or
+    // when a helper already ships with the patcher. Check every architecture.
+    enum Linkage { case stock, installed, invalid }
+
+    static func linkage(of app: URL) -> Linkage {
+        let path = app.appendingPathComponent(executable).path
+        var linkage: Linkage?
+        let status = macho_for_each_slice(path) { header, _, size, stop in
+            let bytes = UnsafeRawBufferPointer(start: header, count: size)
+            let slice = linkageOfSlice(bytes)
+            if slice == .invalid || (linkage != nil && linkage != slice) {
+                linkage = .invalid
+                stop.pointee = true
+            } else {
+                linkage = slice
+            }
+        }
+        return status == 0 ? (linkage ?? .invalid) : .invalid
+    }
+
+    private static func linkageOfSlice(_ bytes: UnsafeRawBufferPointer) -> Linkage {
+        var offset = MemoryLayout<mach_header_64>.size
+        guard bytes.count >= offset else { return .invalid }
+        let header = bytes.loadUnaligned(as: mach_header_64.self)
+        guard header.magic == MH_MAGIC_64, header.filetype == MH_EXECUTE,
+              Int(header.sizeofcmds) <= bytes.count - offset else { return .invalid }
+        let end = offset + Int(header.sizeofcmds)
+        var result = Linkage.stock
+        for _ in 0..<header.ncmds {
+            guard end - offset >= MemoryLayout<load_command>.size else { return .invalid }
+            let command = bytes.loadUnaligned(fromByteOffset: offset, as: load_command.self)
+            let next = offset + Int(command.cmdsize)
+            guard command.cmdsize >= MemoryLayout<load_command>.size, next <= end else { return .invalid }
+            if command.cmd == LC_LOAD_DYLIB {
+                guard command.cmdsize >= MemoryLayout<dylib_command>.size else { return .invalid }
+                let library = bytes.loadUnaligned(fromByteOffset: offset, as: dylib_command.self)
+                let start = offset + Int(library.dylib.name.offset)
+                guard start >= offset + MemoryLayout<dylib_command>.size, start < next,
+                      let terminator = bytes[start..<next].firstIndex(of: 0) else { return .invalid }
+                if bytes[start..<terminator].elementsEqual(dependency.utf8) {
+                    result = .installed
+                }
+            }
+            offset = next
+        }
+        return offset == end ? result : .invalid
+    }
+}

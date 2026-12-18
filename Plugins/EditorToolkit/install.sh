@@ -2,6 +2,7 @@
 # Editor Toolkit for SpliceKit - build and install any or all of the plugins.
 #
 #   ./install.sh --list                 show every plugin and preset
+#   ./install.sh --check-tools          check the compiler and SDK without installing
 #   ./install.sh --all                  build + install everything
 #   ./install.sh raw-tab flip           build + install just these
 #   ./install.sh @raw                   build + install a preset (see --list)
@@ -26,7 +27,7 @@ all_plugins() { ls -1 "$ROOT/plugins"; }
 # A plugin name is only ever one of the folders in plugins/ - never a path (e.g. "../plugins/raw-tab" would
 # otherwise build into the source folder, and "--uninstall .." would delete the whole SpliceKit plugins folder).
 is_plugin() { [[ "$1" != */* && "$1" != .* ]] && all_plugins | grep -qx -- "$1"; }
-json_field() { /usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$1" "$2" 2>/dev/null || true; }
+json_field() { /usr/bin/plutil -extract "$2" raw -o - "$1" 2>/dev/null || true; }
 
 list() {
   echo "Plugins:"
@@ -35,20 +36,27 @@ list() {
   for v in $(compgen -v | grep '^PRESET_'); do printf "  @%-19s %s\n" "${v#PRESET_}" "${!v}"; done
 }
 
-need_clang() {
-  command -v clang >/dev/null 2>&1 || { echo "clang not found. Install Apple's command line tools first:  xcode-select --install"; exit 1; }
+check="$ROOT/../../Scripts/developer-tools.sh"
+check_tools() {
+  [[ -f "$check" ]] || { echo "Open the full SpliceKit source folder so Scripts/developer-tools.sh is available." >&2; exit 1; }
+  /bin/bash "$check" toolkit "$@"
 }
+checked_tools=no
 
 build_one() {
   local p="$1" dir="$ROOT/plugins/$1"
   is_plugin "$p" || { echo "unknown plugin: $p (see --list)"; exit 1; }
+  if [[ "$checked_tools" == no ]]; then
+    check_tools install
+    checked_tools=yes
+  fi
   # shellcheck disable=SC1091
   SOURCE=""; PRODUCT=""; FRAMEWORKS=""; source "$dir/build.env"
   local fw=""; for f in $FRAMEWORKS; do fw="$fw -framework $f"; done
   mkdir -p "$BUILD/$p"
   echo "building $p"
   # shellcheck disable=SC2086
-  clang -arch arm64 -mmacosx-version-min=14.0 -dynamiclib -fobjc-arc -O2 $fw \
+  /usr/bin/xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -dynamiclib -fobjc-arc -O2 $fw \
         -Wl,-undefined,dynamic_lookup -o "$BUILD/$p/$PRODUCT" "$dir/$SOURCE" 2> "$BUILD/$p/build.log" \
     || { cat "$BUILD/$p/build.log"; echo "build failed: $p"; exit 1; }
   codesign -s - -f "$BUILD/$p/$PRODUCT" >/dev/null 2>&1
@@ -95,7 +103,8 @@ hints() {
 case "${1:-}" in
   ""|-h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; echo; list;;
   --list) list;;
+  --check-tools) check_tools;;
   --uninstall) shift; for p in $(expand "$@"); do uninstall_one "$p"; done; echo "Restart Final Cut Pro to unload.";;
-  --all) need_clang; sel=$(all_plugins); for p in $sel; do install_one "$p"; done; echo "Done. Restart Final Cut Pro.";;
-  *) need_clang; sel=$(expand "$@"); for p in $sel; do install_one "$p"; done; hints $sel; echo "Done. Restart Final Cut Pro.";;
+  --all) sel=$(all_plugins); for p in $sel; do install_one "$p"; done; echo "Done. Restart Final Cut Pro.";;
+  *) sel=$(expand "$@"); for p in $sel; do install_one "$p"; done; hints $sel; echo "Done. Restart Final Cut Pro.";;
 esac

@@ -8,7 +8,14 @@ struct WelcomePanel: View {
             Text("Welcome to SpliceKit")
                 .font(.title.bold())
 
-            Text("To get started, please select the version of Final Cut Pro you would like to enhance.")
+            Text(model.needsRepair
+                 ? "Setup was interrupted. Select the original Final Cut Pro app and click Continue to finish installation."
+                 : "To get started, please select the version of Final Cut Pro you would like to enhance.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("SpliceKit prepares a separate copy. If a setup helper is missing, SpliceKit downloads its source and builds it with Apple’s free Command Line Tools.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -50,13 +57,12 @@ struct WelcomePanel: View {
                         .foregroundStyle(.orange)
                 }
                 .font(.subheadline)
+            }
 
-                Button {
-                    model.browseForFCP()
-                } label: {
-                    Label("Browse for Final Cut Pro...", systemImage: "folder")
-                }
-                .controlSize(.regular)
+            Button {
+                model.browseForFCP()
+            } label: {
+                Label("Browse for Final Cut Pro…", systemImage: "folder")
             }
 
             // Error display
@@ -75,7 +81,7 @@ struct WelcomePanel: View {
             HStack {
                 Spacer()
                 Button {
-                    model.patch()
+                    model.start(.install)
                 } label: {
                     Text("Continue")
                         .frame(minWidth: 80)

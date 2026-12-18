@@ -1,0 +1,302 @@
+"""Test the patcher's production setup code using disposable bundles only."""
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MODELS = ROOT / "Patcher/SpliceKit/Models"
+DEPENDENCY = "@rpath/SpliceKit.framework/Versions/A/SpliceKit"
+
+
+@unittest.skipUnless(sys.platform == "darwin", "macOS app setup")
+class PatcherSetupTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="Patcher setup ")
+        cls.addClassCleanup(temp.cleanup)
+        directory = Path(temp.name)
+        cls.probe = directory / "probe"
+        subprocess.run(["xcrun", "swiftc", "-swift-version", "6", "-parse-as-library",
+                        "-module-cache-path", directory / "modules",
+                        "-import-objc-header", MODELS / "Patcher-Bridging-Header.h",
+                        MODELS / "PatcherSetup.swift", MODELS / "ShellHelpers.swift",
+                        MODELS / "PatchInstallation.swift",
+                        ROOT / "Tests/PatcherSetupProbe.swift", "-o", cls.probe], check=True)
+        source = directory / "fixture.c"
+        source.write_text("int main(void) { return 0; }\n")
+        cls.library = directory / "SpliceKit"
+        cls.linked = directory / "linked"
+        cls.stock = directory / "stock"
+        clang = ["xcrun", "clang", "-arch", "arm64", "-arch", "x86_64",
+                 "-mmacosx-version-min=14.0", source]
+        subprocess.run(clang + ["-dynamiclib", "-install_name", DEPENDENCY, "-o", cls.library], check=True)
+        subprocess.run(clang + ["-o", cls.stock], check=True)
+        subprocess.run(clang + ["-Wl,-needed_library," + str(cls.library), "-o", cls.linked], check=True)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="Editor's setup ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def invoke(self, action, *args, success=True):
+        result = subprocess.run([self.probe, action, self.root, *args],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
+        return result.stdout.strip()
+
+    def interrupt(self, operation, target):
+        result = subprocess.run([self.probe, operation, self.root, "interrupt-" + target],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
+        self.assertEqual(self.invoke("pending"), "true")
+
+    def bundle(self, binary, identifier="com.apple.FinalCut"):
+        executable = self.root / "Contents/MacOS/Final Cut Pro"
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(binary, executable)
+        info = {"CFBundleIdentifier": identifier, "CFBundleExecutable": "Final Cut Pro",
+                "CFBundleName": "Final Cut Pro", "CFBundleShortVersionString": "13.0"}
+        (self.root / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
+        return executable
+
+    def fixture(self):
+        self.bundle(self.stock)
+        self.original = self.root / "Original/FCP.app"
+        self.destination = self.root / "Applications/SpliceKit/FCP.app"
+        self.payload = self.root / "payload"
+        (self.original / "Contents").parent.mkdir(parents=True)
+        (self.root / "Contents").rename(self.original / "Contents")
+        (self.original / "Contents/Frameworks").mkdir()
+        (self.original / "Contents/Resources").mkdir()
+        (self.original / "Contents/Resources/fixture.txt").write_text("original")
+        (self.payload / "tools").mkdir(parents=True)
+        (self.payload / "Scripts/lua").mkdir(parents=True)
+        (self.payload / "Scripts/lua/example.lua").write_text("example")
+        (self.payload / "Lua-LICENSE.txt").write_text("license fixture")
+        shutil.copy2(ROOT / "Patcher/SpliceKit/Resources/entitlements.plist", self.payload)
+        shutil.copy2(self.library, self.payload / "SpliceKit")
+        shutil.copy2(self.linked, self.root / "linked")
+        for name in ("insert_dylib", "beat-detector", "silence-detector", "structure-analyzer",
+                     "SpliceKitMixer", "parakeet-transcriber", "whisper-transcriber"):
+            shutil.copy2(self.stock, self.payload / "tools" / name)
+
+    def test_install_then_update_without_helper_or_developer_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.assertEqual((self.original / "Contents/MacOS/Final Cut Pro").read_bytes(), self.stock.read_bytes())
+        scripts = self.root / "Library/Application Support/SpliceKit/lua"
+        self.assertEqual((scripts / "example.lua").read_text(), "example")
+        (scripts / "example.lua").write_text("custom")
+        tools = self.destination.parent / "tools"
+        (tools / "ffmpeg").write_text("custom")
+        other = self.destination.parent / "Other.app"
+        other.mkdir()
+        (self.payload / "tools/insert_dylib").unlink()
+        self.original.rename(self.root / "Moved.app")
+        self.invoke("update", "ok")
+        self.assertTrue(other.is_dir())
+        self.assertEqual((scripts / "example.lua").read_text(), "custom")
+        self.assertEqual((tools / "ffmpeg").read_text(), "custom")
+        framework = self.destination / "Contents/Frameworks/SpliceKit.framework"
+        self.assertEqual((framework / "Resources/Lua-LICENSE.txt").read_text(), "license fixture")
+        info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
+        self.assertEqual((info["CFBundleShortVersionString"], info["CFBundleVersion"]), ("1.2.3", "7"))
+        subprocess.run(["/usr/bin/codesign", "--verify", self.destination], check=True)
+
+    def test_failed_and_cancelled_rebuilds_preserve_copy_and_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        existing = self.destination / "Contents/Resources/fixture.txt"
+        (self.original / "Contents/Resources/fixture.txt").write_text("new")
+        tool = self.destination.parent / "tools/beat-detector"
+        tool.write_text("old tool")
+        for reason in ("invalid", "cancel", "unchanged", "running"):
+            with self.subTest(reason=reason):
+                self.invoke("rebuild", reason, success=False)
+                self.assertEqual(existing.read_text(), "original")
+                self.assertEqual(tool.read_text(), "old tool")
+                self.assertFalse(list(self.destination.parent.glob(".SpliceKit-*")))
+        self.invoke("rebuild", "ok")
+        self.assertEqual(existing.read_text(), "new")
+
+    def test_update_validates_an_actual_signature_and_entitlements(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        old = self.destination / "Contents/MacOS/Final Cut Pro"
+        contents = old.read_bytes()
+        self.assertIn("invalid signature", self.invoke("update", "invalid", success=False))
+        (self.payload / "entitlements.plist").write_bytes(plistlib.dumps({"test-only": True}))
+        self.assertIn("entitlement", self.invoke("update", "ok", success=False))
+        self.assertEqual(old.read_bytes(), contents)
+
+    def test_unavailable_setup_prerequisites_do_not_discard_an_installation(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.assertIn("Command Line Tools", self.invoke("rebuild", "missing", success=False))
+        self.assertTrue(self.destination.is_dir())
+        (self.payload / "tools/SpliceKitMixer").unlink()
+        self.assertIn("SpliceKitMixer", self.invoke("update", "ok", success=False))
+        self.assertTrue(self.destination.is_dir())
+
+    def test_refuse_unrelated_existing_destination(self):
+        self.fixture()
+        self.destination.mkdir(parents=True)
+        (self.destination / "personal").write_text("keep")
+        for operation in ("install", "rebuild", "update"):
+            self.invoke(operation, "ok", success=False)
+            self.assertEqual((self.destination / "personal").read_text(), "keep")
+
+    def test_too_new_source_stops_before_copy(self):
+        self.fixture()
+        plist = self.original / "Contents/Info.plist"
+        info = plistlib.loads(plist.read_bytes())
+        info["LSMinimumSystemVersion"] = "99.0"
+        plist.write_bytes(plistlib.dumps(info))
+        self.assertIn("99.0", self.invoke("install", "ok", success=False))
+        self.assertFalse(self.destination.exists())
+
+    def test_revert_published_item_if_next_rename_fails(self):
+        (self.root / "old").write_text("old")
+        message = self.invoke("rollback", success=False)
+        self.assertIn("second", message)
+        self.assertIn("preserved", message)
+        self.assertEqual((self.root / "old").read_text(), "old")
+
+    def test_interrupted_first_install_resumes_and_preserves_custom_script(self):
+        self.fixture()
+        self.interrupt("install", "example.lua")
+        self.assertFalse(self.destination.exists())
+        script = self.root / "Library/Application Support/SpliceKit/lua/example.lua"
+        script.write_text("my changes")
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(script.read_text(), "my changes")
+
+    def test_detect_each_interrupted_swap_even_with_current_app_version(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tools = self.destination.parent / "tools"
+        (tools / "personal").write_text("keep")
+        (self.payload / "tools/Tokenizer.bundle").mkdir()
+        (self.payload / "tools/insert_dylib").unlink()
+        self.original.rename(self.root / "Moved.app")
+        for name in ("silence-detector", "structure-analyzer", "beat-detector", "SpliceKitMixer",
+                     "parakeet-transcriber", "whisper-transcriber", "Tokenizer.bundle", "FCP.app"):
+            with self.subTest(after=name):
+                (tools / "beat-detector").write_text("old")
+                self.interrupt("update", name)
+                self.invoke("update", "ok")
+                self.assertEqual(self.invoke("pending"), "false")
+                self.assertEqual((tools / "beat-detector").read_bytes(), self.stock.read_bytes())
+                self.assertEqual((tools / "personal").read_text(), "keep")
+
+    def test_failed_rollback_preserves_data_until_and_after_repair(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous version")
+        self.assertIn("recovery folder", self.invoke("rebuild", "failed-rollback", success=False))
+        self.assertEqual(self.invoke("pending"), "true")
+        backup, = self.destination.parent.glob(".SpliceKit-*/silence-detector")
+        self.assertEqual(backup.read_text(), "previous version")
+        self.invoke("update", "rollback", success=False)
+        self.assertEqual(self.invoke("pending"), "true")
+        self.invoke("update", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+        self.assertEqual(backup.read_text(), "previous version")
+
+    def test_exclusive_rename_failure_restores_previous_item(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous version")
+        message = self.invoke("update", "fallback-failure", success=False)
+        self.assertIn("silence-detector", message)
+        self.assertIn("preserved", message)
+        self.assertEqual(tool.read_text(), "previous version")
+        self.assertFalse(list(self.destination.parent.glob(".SpliceKit-*")))
+
+    def test_interrupt_between_exclusive_renames_keeps_recovery_data(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous version")
+        self.interrupt("update", "fallback-silence-detector")
+        self.assertFalse(tool.exists())
+        backup, = self.destination.parent.glob(".SpliceKit-*/silence-detector")
+        self.invoke("update", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+        self.assertEqual(backup.read_text(), "previous version")
+
+        leftovers = set(self.destination.parent.glob(".SpliceKit-*"))
+        self.interrupt("update", "fallback-FCP.app")
+        self.assertFalse(self.destination.exists())
+        recovery, = {item for item in self.destination.parent.glob(".SpliceKit-*")
+                     if item.is_dir() and item not in leftovers}
+        old = recovery / "FCP.app/Contents/Resources/fixture.txt"
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertTrue(self.destination.is_dir())
+        self.assertEqual(old.read_text(), "original")
+
+    def test_unrecognized_pending_file_is_never_overwritten(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        marker = self.destination.parent / ".SpliceKit-install-pending"
+        marker.write_text("personal")
+        self.invoke("update", "ok", success=False)
+        self.assertEqual(marker.read_text(), "personal")
+
+    def test_both_editions_and_lookalike(self):
+        self.bundle(self.stock)
+        self.assertEqual(self.invoke("inspect"), "true stock")
+        self.bundle(self.linked, "com.apple.FinalCutApp")
+        self.assertEqual(self.invoke("inspect"), "true installed")
+        self.bundle(self.stock, "other.example")
+        self.assertEqual(self.invoke("inspect"), "false stock")
+
+    def test_invalid_and_partially_linked_copies(self):
+        self.bundle(self.stock).write_bytes(b"invalid")
+        self.assertIn("invalid", self.invoke("inspect"))
+        arm = self.root / "arm"
+        intel = self.root / "intel"
+        subprocess.run(["xcrun", "lipo", self.linked, "-thin", "arm64", "-output", arm], check=True)
+        subprocess.run(["xcrun", "lipo", self.stock, "-thin", "x86_64", "-output", intel], check=True)
+        subprocess.run(["xcrun", "lipo", "-create", arm, intel, "-output",
+                        self.root / "Contents/MacOS/Final Cut Pro"], check=True)
+        self.assertIn("invalid", self.invoke("inspect"))
+
+    def test_bundled_helper_never_needs_developer_tools(self):
+        tools = self.root / "tools"
+        tools.mkdir()
+        shutil.copy2(self.stock, tools / "insert_dylib")
+        self.assertTrue(self.invoke("helper", "1").endswith("/tools/insert_dylib"))
+
+    def test_missing_broken_and_retry_after_installation(self):
+        self.assertIn("Command Line Tools", self.invoke("helper", "1", success=False))
+        self.assertIn("Locations", self.invoke("helper", "2", success=False))
+        self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
+
+    def test_wrong_helper_checksum_never_reaches_compiler(self):
+        self.assertIn("expected file", self.invoke("helper", "checksum", success=False))
+
+    def test_linked_destination_is_preserved(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        self.destination.symlink_to(self.original, target_is_directory=True)
+        self.invoke("install", "ok", success=False)
+        self.assertTrue(self.destination.is_symlink())
+        self.assertEqual((self.original / "Contents/MacOS/Final Cut Pro").read_bytes(), self.stock.read_bytes())
+
+    def test_request_is_only_a_request(self):
+        self.assertIn("Installation requested", self.invoke("request", "0"))
+        self.assertIn("couldn’t start", self.invoke("request", "1"))
+        self.assertIn("Command Line Tools", self.invoke("helper", "1", success=False))

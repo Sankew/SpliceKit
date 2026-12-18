@@ -4,7 +4,7 @@
 
 It does not alter audio. It reports whether render callbacks are receiving non-silent input, plus input peak/RMS, render count, render timing, CPU load estimate, frame counts, channel count, and the last render error.
 
-Build and install:
+Before building from the repository root, set up [Apple’s Command Line Tools](../../README.md#apple-command-line-tools) or Xcode. This supplies the compiler, SDK and Make.
 
 ```bash
 make -f Scripts/Makefile install-audio-bus-probe

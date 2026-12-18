@@ -1,0 +1,122 @@
+// Compiled in a disposable directory by test_patcher_setup.py.
+import Darwin
+import Foundation
+
+@main
+struct PatcherSetupProbe {
+    static func main() async {
+        let args = CommandLine.arguments
+        let root = URL(fileURLWithPath: args[2])
+        do {
+            switch args[1] {
+            case "inspect":
+                print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
+            case "pending":
+                print(PatchTransaction.needsRepair(in: root.appendingPathComponent("Applications/SpliceKit")))
+            case "rollback":
+                var transaction = try PatchTransaction(in: root)
+                defer { try? transaction.cleanUp() }
+                let staged = transaction.directory.appendingPathComponent("replacement")
+                try Data("new".utf8).write(to: staged)
+                transaction.add(staged, to: root.appendingPathComponent("old"), replacing: true)
+                transaction.add(transaction.directory.appendingPathComponent("missing"),
+                                to: root.appendingPathComponent("second"), replacing: false)
+                try transaction.publish()
+            case "install", "rebuild", "update":
+                let operation: PatchOperation = args[1] == "install" ? .install :
+                    (args[1] == "update" ? .update : .rebuild)
+                let scenario = args[3]
+                let payload = root.appendingPathComponent("payload")
+                let installation = PatchInstallation(
+                    operation: operation, source: root.appendingPathComponent("Original/FCP.app"),
+                    home: root, resources: payload, version: "1.2.3", build: "7",
+                    run: { program, arguments in
+                        if program == "/bin/bash" && scenario == "missing" { return ("no tools", 1) }
+                        let staged = root.appendingPathComponent("Applications/SpliceKit").path + "/.SpliceKit-"
+                        precondition(arguments.last!.hasPrefix(staged))
+                        if program == payload.appendingPathComponent("tools/insert_dylib").path {
+                            precondition(operation != .update)
+                            // Model the helper's output with an already-linked test fixture.
+                            if scenario != "unchanged" {
+                                do {
+                                    let binary = URL(fileURLWithPath: arguments.last!)
+                                    try FileManager.default.removeItem(at: binary)
+                                    try FileManager.default.copyItem(at: root.appendingPathComponent("linked"), to: binary)
+                                } catch { return (error.localizedDescription, 1) }
+                            }
+                            return ("", 0)
+                        }
+                        precondition(program == "/usr/bin/codesign" || program == "/usr/bin/xattr")
+                        if scenario == "invalid" && arguments.first == "--verify" {
+                            return ("invalid signature", 1)
+                        }
+                        if program == "/usr/bin/codesign" && arguments.first != "--verify" {
+                            precondition(arguments.contains("-"))
+                        }
+                        return runCommand(program, arguments)
+                    },
+                    signingIdentity: { nil }, locateTool: { _ in nil },
+                    move: { source, target, flags in
+                        // Fail the second tool and optionally the reverse move of the first.
+                        let inStaging = target.path.contains("/.SpliceKit-")
+                        let rollback = inStaging && flags == UInt32(RENAME_SWAP)
+                        if scenario.contains("fallback-") && flags == UInt32(RENAME_SWAP) {
+                            errno = ENOTSUP
+                            return -1
+                        }
+                        if scenario == "fallback-failure" && !inStaging &&
+                            target.lastPathComponent == "silence-detector" && source.lastPathComponent != "silence-detector" {
+                            errno = EIO
+                            return -1
+                        }
+                        if (scenario == "rollback" || scenario == "failed-rollback") &&
+                            (target.lastPathComponent == "structure-analyzer" || (rollback && scenario == "failed-rollback")) {
+                            errno = EIO
+                            return -1
+                        }
+                        let status = PatchTransaction.move(source, target, flags)
+                        if inStaging && status == 0 && scenario == "interrupt-fallback-" + target.lastPathComponent {
+                            _exit(86) // Old item is in staging and the new item is still pending.
+                        }
+                        if !inStaging && status == 0 && scenario == "interrupt-" + target.lastPathComponent {
+                            _exit(86) // Simulate process death without running any cleanup.
+                        }
+                        return status
+                    })
+                try await installation.install(step: { step in
+                    if scenario == "cancel", step == .verifyApp {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
+                }, log: { print($0) }, checkRunning: {
+                    if scenario == "running" { throw PatchError.msg("copy is running") }
+                })
+            case "request":
+                let result = DeveloperToolsIssue.requestInstaller { program, arguments in
+                    precondition(program == "/usr/bin/xcode-select" && arguments == ["--install"])
+                    return ("fixture result", Int32(args[3])!)
+                }
+                print(result.localizedDescription)
+            case "helper":
+                let helper = SetupHelper(resources: root, run: { program, arguments in
+                    // No real network, compiler or system installer in this probe.
+                    if program == "/bin/bash" && arguments.last == "patcher" {
+                        return ("fixture probe", args[3] == "checksum" ? 0 : Int32(args[3])!)
+                    }
+                    precondition(program == "/usr/bin/curl")
+                    if args[3] == "checksum" {
+                        try! Data("unexpected download".utf8).write(to: root.appendingPathComponent("main.c"))
+                        return ("", 0)
+                    }
+                    precondition(args[3] == "0")
+                    return ("fixture download failed", 1)
+                })
+                print(try helper.prepare(in: root).path)
+            default:
+                fatalError("unknown action")
+            }
+        } catch {
+            print(error.localizedDescription)
+            exit(1)
+        }
+    }
+}

@@ -2,6 +2,8 @@ import SwiftUI
 
 struct StatusPanel: View {
     @ObservedObject var model: PatcherModel
+    @State private var confirmUninstall = false
+    @State private var confirmShare = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -38,7 +40,7 @@ struct StatusPanel: View {
 
                 Label {
                     HStack(spacing: 6) {
-                        Text(model.bridgeConnected ? "Connected" : "Not Running")
+                        Text(model.bridgeConnected ? "Connected" : (model.isModdedFCPRunning ? "Waiting for bridge" : "Not Running"))
                         Circle()
                             .fill(model.bridgeConnected ? .green : .orange)
                             .frame(width: 8, height: 8)
@@ -48,7 +50,11 @@ struct StatusPanel: View {
                 }
                 .font(.subheadline)
 
-                Button("Set Up MCP for a Project…", action: model.setUpMCPProject)
+                HStack {
+                    Button("Set Up MCP for a Project…", action: model.setUpMCPProject)
+                    Button("Choose Another Copy…", action: model.browseForFCP)
+                        .disabled(model.isLaunchInProgress || model.isModdedFCPRunning)
+                }
                 if let message = model.mcpSetupMessage {
                     Text(message)
                         .font(.caption)
@@ -85,13 +91,19 @@ struct StatusPanel: View {
             // Action buttons
             HStack(spacing: 12) {
                 Button(role: .destructive) {
-                    model.uninstall()
+                    confirmUninstall = true
                 } label: {
                     Label("Uninstall", systemImage: "trash")
                 }
+                .alert("Move this copy to the Trash?", isPresented: $confirmUninstall) {
+                    Button("Move to Trash", role: .destructive, action: model.uninstall)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("Only \(model.moddedApp) will be removed. Your original Final Cut Pro, other copies, shared tools, scripts and libraries will stay in place.")
+                }
 
                 Button {
-                    model.shareLatestCrashLog()
+                    confirmShare = true
                 } label: {
                     if model.isSharingCrashLog {
                         HStack(spacing: 6) {
@@ -103,6 +115,12 @@ struct StatusPanel: View {
                     }
                 }
                 .disabled(model.isSharingCrashLog)
+                .alert("Upload logs to filebin.net?", isPresented: $confirmShare) {
+                    Button("Upload", action: model.shareLatestCrashLog)
+                    Button("Cancel", role: .cancel) {}
+                } message: {
+                    Text("The latest Final Cut Pro crash report and SpliceKit logs may contain file paths and project details. Anyone with the link can read them.")
+                }
                 .help("Upload the latest Final Cut Pro crash log and SpliceKit logs to filebin.net and copy the link to your clipboard.")
 
                 Spacer()
@@ -122,9 +140,9 @@ struct StatusPanel: View {
                     .disabled(!model.canLaunchFCP)
 
                     Button {
-                        model.updateSpliceKit()
+                        model.start(.update)
                     } label: {
-                        Label("Update SpliceKit", systemImage: "arrow.up.circle.fill")
+                        Label(model.needsRepair ? "Repair SpliceKit" : "Update SpliceKit", systemImage: "arrow.up.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
@@ -137,7 +155,7 @@ struct StatusPanel: View {
                     .disabled(!model.canLaunchFCP)
 
                     Button {
-                        model.rebuildModdedApp()
+                        model.start(.rebuild)
                     } label: {
                         Label("Rebuild", systemImage: "arrow.triangle.2.circlepath")
                     }
@@ -185,7 +203,7 @@ struct StatusPanel: View {
 
     private var headerTitle: String {
         switch model.status {
-        case .updateAvailable: return "SpliceKit Update Available"
+        case .updateAvailable: return model.needsRepair ? "Setup Interrupted" : "SpliceKit Update Available"
         case .fcpUpdateAvailable: return "Final Cut Pro Updated"
         default: return "SpliceKit Installed"
         }
@@ -194,6 +212,9 @@ struct StatusPanel: View {
     private var headerSubtitle: String {
         switch model.status {
         case .updateAvailable:
+            if model.needsRepair {
+                return "Choose Repair SpliceKit to finish installing the shared tools before launching Final Cut Pro."
+            }
             return "Install this patcher’s version of SpliceKit in your Final Cut Pro copy."
         case .fcpUpdateAvailable:
             return "Final Cut Pro has been updated. Rebuild the modded copy to use the latest version."
