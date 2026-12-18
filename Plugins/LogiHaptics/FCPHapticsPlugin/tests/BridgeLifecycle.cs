@@ -14,7 +14,16 @@ public abstract class Plugin
     public abstract void Unload();
     protected object Log => null;
     protected object Assembly => null;
-    public Events PluginEvents { get; } = new();
+    private readonly Events events = new();
+    public Action ResolvingEvents = () => { };
+    public Events PluginEvents
+    {
+        get
+        {
+            ResolvingEvents();
+            return events;
+        }
+    }
 }
 
 public sealed class Events
@@ -45,6 +54,7 @@ sealed class Peer : MemoryStream
     public bool HoldWrite, DeliverAfterCancel;
     public string Subscription;
     public Thread Worker;
+    public CancellationToken ReadToken;
     private int reads;
 
     public Stream Connect(TcpClient client, CancellationToken token)
@@ -63,6 +73,7 @@ sealed class Peer : MemoryStream
     public override async ValueTask<int> ReadAsync(Memory<byte> data, CancellationToken token = default)
     {
         if (++reads > 1) await Task.Delay(Timeout.Infinite, token);
+        ReadToken = token;
         using var registration = token.Register(Cancelled.Set);
         Reading.Set();
         var line = await Reply.Task.WaitAsync(DeliverAfterCancel ? CancellationToken.None : token);
@@ -89,7 +100,117 @@ static class BridgeLifecycle
         Check(PluginLog.Warnings.IsEmpty, string.Join("\n", PluginLog.Warnings));
     }
 
-    static void Main()
+    static void FinalDeliveryAcrossReload()
+    {
+        using var old = new Peer();
+        using var fresh = new Peer();
+        using var resolving = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int attempts = 0;
+        var plugin = new FCPHapticsPlugin((client, token) =>
+            (Interlocked.Increment(ref attempts) == 1 ? old : fresh).Connect(client, token));
+        var names = new ConcurrentQueue<string>();
+        plugin.PluginEvents.OnEvent = name =>
+        {
+            names.Enqueue(name);
+            if (Thread.CurrentThread == fresh.Worker) plugin.Unload();
+        };
+        plugin.Load();
+        Wait(old.Reading);
+        using var cancelled = old.ReadToken.Register(old.Cancelled.Set);
+        // The old implementation had already checked its token here, but
+        // the vendor's RaiseEvent method has not yet been entered.
+        plugin.ResolvingEvents = () =>
+        {
+            if (Thread.CurrentThread != old.Worker) return;
+            resolving.Set();
+            Wait(release);
+        };
+        old.Reply.SetResult(Frame);
+        Wait(resolving);
+        var stop = Task.Factory.StartNew(plugin.Unload, TaskCreationOptions.LongRunning);
+        try
+        {
+            Wait(old.Cancelled);
+            plugin.Load();
+            Wait(fresh.Reading);
+        }
+        finally
+        {
+            release.Set();
+        }
+        Check(stop.Wait(GuardMs), "Unload stalled at final delivery");
+        Stopped(old);
+        Check(names.IsEmpty, "Old frame entered RaiseEvent after reload");
+        fresh.Reply.SetResult(Frame + Frame);
+        Check(fresh.Worker.Join(GuardMs) && names.SequenceEqual(new[] { "clip_snap" }),
+              "Replacement callback failed to unload reentrantly");
+        Stopped(fresh);
+        Console.WriteLine("PASS final delivery rechecks generation and replacement can self-unload");
+    }
+
+    static void InFlightDelivery()
+    {
+        using var old = new Peer();
+        using var fresh = new Peer();
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        int attempts = 0, callbacks = 0;
+        var plugin = new FCPHapticsPlugin((client, token) =>
+            (Interlocked.Increment(ref attempts) == 1 ? old : fresh).Connect(client, token));
+        plugin.PluginEvents.OnEvent = _ =>
+        {
+            callbacks++;
+            entered.Set();
+            Check(release.Wait(3 * GuardMs), "Blocked vendor callback was never released");
+            plugin.Unload();
+        };
+        plugin.Load();
+        Wait(old.Reading);
+        old.Reply.SetResult(Frame + Frame);
+        Wait(entered);
+        var reload = new Thread(plugin.Load) { IsBackground = true };
+        try
+        {
+            // Hold an already-entered callback through the two-second join.
+            var stop = Task.Factory.StartNew(plugin.Unload, TaskCreationOptions.LongRunning);
+            Check(stop.Wait(GuardMs) && PluginLog.Warnings.TryDequeue(out var warning) &&
+                  warning.Contains("did not stop"), "Unload must stay bounded during RaiseEvent");
+            reload.Start();
+            Check(SpinWait.SpinUntil(() => !reload.IsAlive ||
+                  reload.ThreadState.HasFlag(ThreadState.WaitSleepJoin), GuardMs) &&
+                  reload.IsAlive && attempts == 1, "Reload overtook an in-flight callback");
+        }
+        finally
+        {
+            release.Set();
+        }
+        Check(old.Worker.Join(GuardMs) && reload.Join(GuardMs) && callbacks == 1,
+              "Reentrant unload deadlocked with reload or sent another event");
+        Stopped(old);
+        Wait(fresh.Reading);
+        plugin.Unload();
+        Stopped(fresh);
+        Console.WriteLine("PASS bounded shutdown and ordered reload during an in-flight callback");
+    }
+
+    static int Main()
+    {
+        try
+        {
+            FinalDeliveryAcrossReload();
+            InFlightDelivery();
+            RunLifecycleCases();
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"FAIL {ex.Message}");
+            return 1;
+        }
+    }
+
+    static void RunLifecycleCases()
     {
         using var idle = new Peer();
         int attempts = 0;
