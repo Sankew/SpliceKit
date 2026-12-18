@@ -346,7 +346,7 @@ static void checkTimedEdits(void) {
 #include "native_gain.h"
 
 static void checkGain(void) {
-    timeline = [TestTimeline new];
+    timeline = [GainTimeline new];
     TestClip *a = [TestClip new];
     GainClip *b = [GainClip new];
     a.start = 3600;
@@ -364,6 +364,8 @@ static void checkGain(void) {
         CHECK([importedXML isEqual:xml] && !timeline.selections && !b.staticWrites && !b.points.count);
     }
     puts("PASS XML passes dB through once and never adjusts an unrelated clip");
+    timeline.playhead = (SpliceKit_CMTime){3604, 1, 1, 0};
+    CHECK([SpliceKit_handleMixerGetState(@{})[@"faders"][0][@"volumeChannelHandle"] isEqual:handle]);
     for (NSArray *pair in @[@[@0, @1], @[@(-15), @0.177827941], @[@6, @1.995262315], @[@(-144), @0]]) {
         NSDictionary *mix = SpliceKit_handleMixerSetVolume(@{@"handle":handle, @"volumeDB":pair[0]});
         CHECK([mix[@"ok"] boolValue] && fabs(b.gain - [pair[1] doubleValue]) < 1e-8);
@@ -460,6 +462,9 @@ static void checkGain(void) {
     CHECK(b.staticWrites == 9 && b.points.count == 2);
     puts("PASS invalid single and batch gain never clear automation");
     checkGainKeys(b, point);
+    checkMixerGain();
+    checkMixerSessions();
+    checkPanelGain();
 }
 
 static void checkRegistries(void) {

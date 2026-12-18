@@ -18,9 +18,10 @@ extern id SpliceKit_storeHandle(id obj);
 extern id SpliceKit_resolveHandle(NSString *handle);
 extern double SpliceKit_channelValue(id channel);
 extern BOOL SpliceKit_setChannelValue(id channel, double value);
-extern BOOL SpliceKit_mixerSetStaticChannelValue(id channel, double value);
-extern BOOL SpliceKit_removeChannelKeyframes(id channel);
-extern BOOL SpliceKit_mixerWriteAutomationPoint(id clip, id channel, double value);
+extern NSDictionary *SpliceKit_handleMixerVolumeBegin(NSDictionary *params);
+extern NSDictionary *SpliceKit_handleMixerVolumeEnd(NSDictionary *params);
+extern NSDictionary *SpliceKit_handleMixerSetVolume(NSDictionary *params);
+extern NSDictionary *SpliceKit_mixerRecordGain(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleEffectsListAvailable(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleMixerApplyBusEffect(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleMixerOpenBusEffect(NSDictionary *params);
@@ -124,12 +125,13 @@ static const CGFloat kSpliceKitMixerFaderWidth = 92.0;
 @property (nonatomic, assign) BOOL isDragging;
 @property (nonatomic, assign) BOOL isRecordingAutomation;
 @property (nonatomic, assign) BOOL didRecordAutomationInDrag;
-@property (nonatomic, assign) BOOL didPrepareAutomationInDrag;
+@property (nonatomic, copy) NSDictionary *gainGesture;
+@property (nonatomic, copy) NSString *sequenceHandle;
+@property (nonatomic, copy) NSArray *roleUIDs;
 @property (nonatomic, assign) double lastAutomationPlayheadSeconds;
 @property (nonatomic, assign) double lastAutomationLinear;
 @property (nonatomic, assign) double minDB;
 @property (nonatomic, assign) double maxDB;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *openEffectStackHandlesByPointer;
 @end
 
 @implementation SpliceKitFaderState
@@ -751,12 +753,12 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
     double db = sliderPosToDB(sender.doubleValue, _state.minDB, _state.maxDB);
     _state.volumeDB = db;
-    _state.isDragging = YES;
+    if (starting) _state.isDragging = YES;
     [self updateDBLabel];
     [self setNeedsLayout:YES];
 
     if (starting && self.onDragStart) self.onDragStart();
-    if (self.onDragChange) self.onDragChange(db);
+    if (_state.isDragging && self.onDragChange) self.onDragChange(db);
 
     // Detect mouse-up (end of drag)
     if (event.type == NSEventTypeLeftMouseUp) {
@@ -1191,6 +1193,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     self.isPolling = NO;
     [self.pollTimer invalidate];
     self.pollTimer = nil;
+    [self clearAllFaders];
 }
 
 - (void)pollTimerFired:(NSTimer *)timer {
@@ -1216,7 +1219,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     self.isPolling = NO; // Allow next poll
     CFTimeInterval now = CFAbsoluteTimeGetCurrent();
 
-    if (result[@"error"]) {
+    if (result[@"error"] || ![result[@"faders"] isKindOfClass:NSArray.class] || !result[@"sequenceHandle"]) {
         self.transportPlaying = NO;
         self.meteringLive = NO;
         self.lastServerDebug = @{};
@@ -1292,6 +1295,15 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
     for (NSInteger i = 0; i < (NSInteger)self.faderViews.count; i++) {
         SpliceKitFaderView *fv = self.faderViews[i];
+        NSDictionary *next = i < (NSInteger)faderData.count ? faderData[i] : nil;
+        BOOL changedRole = ![fv.state.sequenceHandle isEqual:result[@"sequenceHandle"]] ||
+                           ![fv.state.role isEqual:next[@"role"]] || ![fv.state.roleUIDs isEqual:next[@"roleUIDs"]];
+        if (changedRole) fv.state.isAutomationArmed = NO;
+        if (fv.state.gainGesture && (changedRole || ![fv.state.clipHandle isEqual:next[@"clipHandle"]] ||
+            ![fv.state.volumeChannelHandle isEqual:next[@"volumeChannelHandle"]] ||
+            ![fv.state.gainGesture[@"effectStackHandle"] isEqual:(next[@"audioEffectStackHandle"] ?: next[@"effectStackHandle"])])) {
+            [self finishUndoTransactionsForFader:fv];
+        }
         BOOL dragging = fv.state.isDragging;
 
         if (i < (NSInteger)faderData.count) {
@@ -1308,6 +1320,8 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
             fv.state.clipName = info[@"name"] ?: @"";
             fv.state.lane = [info[@"lane"] integerValue];
             fv.state.clipHandle = info[@"clipHandle"];
+            fv.state.sequenceHandle = result[@"sequenceHandle"];
+            fv.state.roleUIDs = info[@"roleUIDs"];
             fv.state.volumeChannelHandle = info[@"volumeChannelHandle"];
             fv.state.audioEffectStackHandle = info[@"audioEffectStackHandle"];
             fv.state.effectStackHandle = info[@"effectStackHandle"];
@@ -1487,6 +1501,9 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     extern NSDictionary *SpliceKit_handleMixerSetSolo(NSDictionary *params);
     NSDictionary *result = SpliceKit_handleMixerSetSolo(@{
         @"index": @(faderIndex),
+        @"sequenceHandle": target.state.sequenceHandle ?: @"",
+        @"role": target.state.role ?: @"",
+        @"roleUIDs": target.state.roleUIDs ?: @[],
         @"mode": @"toggle"
     });
     if (result[@"error"]) {
@@ -1504,6 +1521,9 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     extern NSDictionary *SpliceKit_handleMixerSetMute(NSDictionary *params);
     NSDictionary *result = SpliceKit_handleMixerSetMute(@{
         @"index": @(faderIndex),
+        @"sequenceHandle": target.state.sequenceHandle ?: @"",
+        @"role": target.state.role ?: @"",
+        @"roleUIDs": target.state.roleUIDs ?: @[],
         @"mode": @"toggle"
     });
     if (result[@"error"]) {
@@ -1782,7 +1802,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 }
 
 - (NSString *)currentUndoEffectStackHandleForFader:(SpliceKitFaderView *)fv {
-    return fv.state.effectStackHandle ?: fv.state.audioEffectStackHandle;
+    return fv.state.audioEffectStackHandle ?: fv.state.effectStackHandle;
 }
 
 - (void)notifyEffectsChangedForFader:(SpliceKitFaderView *)fv {
@@ -1800,58 +1820,27 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     } @catch (NSException *e) {}
 }
 
-- (void)resetDragSessionForFader:(SpliceKitFaderView *)fv {
-    fv.state.isRecordingAutomation = NO;
-    fv.state.didRecordAutomationInDrag = NO;
-    fv.state.didPrepareAutomationInDrag = NO;
-    fv.state.lastAutomationPlayheadSeconds = -DBL_MAX;
-    fv.state.lastAutomationLinear = NAN;
-    if (!fv.state.openEffectStackHandlesByPointer) {
-        fv.state.openEffectStackHandlesByPointer = [NSMutableDictionary dictionary];
-    } else {
-        [fv.state.openEffectStackHandlesByPointer removeAllObjects];
-    }
-}
-
-- (void)ensureUndoTransactionForFader:(SpliceKitFaderView *)fv effectStackHandle:(NSString *)effectStackHandle {
-    if (!effectStackHandle) return;
-
-    id effectStack = SpliceKit_resolveHandle(effectStackHandle);
-    if (!effectStack) return;
-
-    if (!fv.state.openEffectStackHandlesByPointer) {
-        fv.state.openEffectStackHandlesByPointer = [NSMutableDictionary dictionary];
-    }
-
-    NSString *pointerKey = [NSString stringWithFormat:@"%p", (__bridge void *)effectStack];
-    if (fv.state.openEffectStackHandlesByPointer[pointerKey]) return;
-
-    @try {
-        SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
-        if ([effectStack respondsToSelector:beginSel]) {
-            ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-                effectStack, beginSel, @"Adjust Volume", nil, NO);
-        }
-    } @catch (NSException *e) {}
-
-    fv.state.openEffectStackHandlesByPointer[pointerKey] = effectStackHandle;
-}
-
 - (void)finishUndoTransactionsForFader:(SpliceKitFaderView *)fv {
-    NSArray<NSString *> *handles = [fv.state.openEffectStackHandlesByPointer allValues];
-    for (NSString *effectStackHandle in handles) {
-        id effectStack = SpliceKit_resolveHandle(effectStackHandle);
-        if (!effectStack) continue;
+    NSDictionary *gesture = fv.state.gainGesture;
+    fv.state.gainGesture = nil;
+    fv.state.isDragging = NO;
+    fv.state.isRecordingAutomation = NO;
+    if (!gesture) return;
+    NSDictionary *result = SpliceKit_handleMixerVolumeEnd(gesture);
+    if (![result[@"ok"] boolValue]) SpliceKit_log(@"[Mixer] End volume: %@", result[@"error"]);
+}
 
-        @try {
-            SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
-            if ([effectStack respondsToSelector:endSel]) {
-                ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-                    effectStack, endSel, @"Adjust Volume", YES, nil);
-            }
-        } @catch (NSException *e) {}
-    }
-    [fv.state.openEffectStackHandlesByPointer removeAllObjects];
+- (BOOL)writeGain:(double)linear forFader:(SpliceKitFaderView *)fv timed:(BOOL)timed {
+    if (!fv.state.gainGesture) return NO;
+    NSMutableDictionary *params = [fv.state.gainGesture mutableCopy];
+    params[@"volumeLinear"] = @(linear);
+    NSDictionary *result = timed ? SpliceKit_mixerRecordGain(params) : SpliceKit_handleMixerSetVolume(params);
+    if ([result[@"ok"] boolValue] && (!timed || [result[@"keyframeVerified"] boolValue])) return YES;
+    // Stop the entire pass. A later sample must not become the first point
+    // of a new curve, nor turn into a static write when playback stops.
+    SpliceKit_log(@"[Mixer] Gain write stopped: %@", result[@"error"]);
+    [self finishUndoTransactionsForFader:fv];
+    return NO;
 }
 
 - (BOOL)recordAutomationSampleForFader:(SpliceKitFaderView *)fv force:(BOOL)force {
@@ -1867,17 +1856,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
         return NO;
     }
 
-    id clip = SpliceKit_resolveHandle(fv.state.clipHandle);
-    id channel = SpliceKit_resolveHandle(fv.state.volumeChannelHandle);
-    if (!clip || !channel) return NO;
-
-    if (!fv.state.didPrepareAutomationInDrag) {
-        // Treat a fresh drag as a replacement pass for this fader's automation.
-        SpliceKit_removeChannelKeyframes(channel);
-        fv.state.didPrepareAutomationInDrag = YES;
-    }
-
-    BOOL ok = SpliceKit_mixerWriteAutomationPoint(clip, channel, linear);
+    BOOL ok = [self writeGain:linear forFader:fv timed:YES];
     if (ok) {
         fv.state.isRecordingAutomation = YES;
         fv.state.didRecordAutomationInDrag = YES;
@@ -1979,16 +1958,29 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
 - (void)beginVolumeChange:(NSInteger)faderIndex {
     SpliceKitFaderView *fv = self.faderViews[faderIndex];
-    [self resetDragSessionForFader:fv];
-
-    if (![self isTransportPlayingNow]) {
-        [self ensureUndoTransactionForFader:fv effectStackHandle:[self currentUndoEffectStackHandleForFader:fv]];
+    [self finishUndoTransactionsForFader:fv];
+    fv.state.didRecordAutomationInDrag = NO;
+    fv.state.lastAutomationPlayheadSeconds = -DBL_MAX;
+    fv.state.lastAutomationLinear = NAN;
+    NSString *stack = [self currentUndoEffectStackHandleForFader:fv];
+    if (!stack || !fv.state.clipHandle || !fv.state.volumeChannelHandle || !fv.state.sequenceHandle) return;
+    NSDictionary *gesture = @{@"gestureID": NSUUID.UUID.UUIDString, @"sequenceHandle": fv.state.sequenceHandle,
+                              @"role": fv.state.role ?: @"", @"index": @(faderIndex), @"roleUIDs": fv.state.roleUIDs ?: @[],
+                              @"clipHandle": fv.state.clipHandle, @"handle": fv.state.volumeChannelHandle,
+                              @"effectStackHandle": stack};
+    NSDictionary *result = SpliceKit_handleMixerVolumeBegin(gesture);
+    if ([result[@"ok"] boolValue]) {
+        fv.state.gainGesture = gesture;
+        fv.state.isDragging = YES;
+    } else {
+        SpliceKit_log(@"[Mixer] Cannot begin volume change: %@", result[@"error"]);
     }
     [self updateAutomationUI];
 }
 
 - (void)setVolume:(NSInteger)faderIndex db:(double)db {
     SpliceKitFaderView *fv = self.faderViews[faderIndex];
+    if (!fv.state.gainGesture) return;
     double linear = (db <= -96.0) ? 0.0 : pow(10.0, db / 20.0);
     if (linear < 0.0) linear = 0.0;
     if (linear > 3.98) linear = 3.98;
@@ -2003,15 +1995,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
 
     if (fv.state.didRecordAutomationInDrag) return;
 
-    NSString *handle = fv.state.volumeChannelHandle;
-    if (!handle) return;
-
-    id channel = SpliceKit_resolveHandle(handle);
-    if (!channel) return;
-
-    SpliceKit_removeChannelKeyframes(channel);
-    SpliceKit_mixerSetStaticChannelValue(channel, linear);
-    [self notifyEffectsChangedForFader:fv];
+    if ([self writeGain:linear forFader:fv timed:NO]) [self notifyEffectsChangedForFader:fv];
 }
 
 - (void)endVolumeChange:(NSInteger)faderIndex {
@@ -2023,7 +2007,6 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     [self finishUndoTransactionsForFader:fv];
     fv.state.isRecordingAutomation = NO;
     fv.state.didRecordAutomationInDrag = NO;
-    fv.state.didPrepareAutomationInDrag = NO;
     fv.state.lastAutomationPlayheadSeconds = -DBL_MAX;
     fv.state.lastAutomationLinear = NAN;
 
