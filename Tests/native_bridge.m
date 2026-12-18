@@ -106,6 +106,16 @@ static BOOL (^xmlWriter)(NSURL *);
 - (id)importResults { return importResults; }
 @end
 
+@interface TestBooleanImporter : NSObject
+@property BOOL accept;
+@property NSUInteger projects, clips;
+@end
+@implementation TestBooleanImporter
+- (NSError *)error { return nil; }
+- (BOOL)importWithOptions:(id)options { self.projects++; return self.accept; }
+- (BOOL)importClipsWithOptions:(id)options { self.clips++; return YES; }
+@end
+
 @interface TestClip : NSObject
 @property NSInteger start;
 @property double gain;
@@ -298,6 +308,17 @@ static void checkImports(void) {
     CHECK([result[@"status"] isEqual:@"accepted"] && clipImports == 1 && imports == 7);
     [[TestPasteboard generalPasteboard] setData:[clips dataUsingEncoding:NSUTF8StringEncoding] forType:@"fixture.xml"];
     CHECK([SpliceKit_handlePasteboardImportXML(@{})[@"importKind"] isEqual:@"clips"] && clipImports == 2);
+    TestBooleanImporter *booleanTask = [TestBooleanImporter new];
+    CHECK(SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[@"Edit"])[@"error"]);
+    CHECK(booleanTask.projects == 1 && !booleanTask.clips);
+    booleanTask.accept = YES;
+    CHECK([SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[@"Edit"])[@"status"] isEqual:@"accepted"]);
+    CHECK(booleanTask.projects == 2 && !booleanTask.clips);
+    timeoutMain = YES;
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && !lastImportURL);
+    timeoutMain = NO;
+    deferredMain = nil;
+    CHECK(imports == 7 && clipImports == 2);
     puts("PASS only the requested importer runs and project confirmation requires the expected sequence");
 
     checkNativeOTIO();

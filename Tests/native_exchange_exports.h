@@ -89,9 +89,27 @@ static void checkXMLExports(void) {
         CHECK([readExport(path) isEqual:projectXML]);
         CHECK([files removeItemAtPath:path error:nil]);
     }
+    puts("PASS concurrent pathless XML exports have independent staging and published files");
+
+    // Let a second request publish to the same path after the first captured
+    // the previous destination but before that first writer returns.
+    dispatch_group_async(jobs, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info})[@"error"]);
+    });
+    CHECK(!dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+    NSString *winner = [projectXML stringByReplacingOccurrencesOfString:@"Edit" withString:@"Latest"];
+    NSDictionary *second = SpliceKit_exportXMLFile(info, @YES, ^NSString *(NSString *stage) {
+        CHECK([winner writeToFile:stage atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        return nil;
+    });
+    CHECK([second[@"status"] isEqual:@"ok"]);
+    dispatch_semaphore_signal(proceed);
+    CHECK(!dispatch_group_wait(jobs, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
+    CHECK([readExport(info) isEqual:winner] && [readExport(sidecar) isEqual:@"untouched"]);
+    CHECK([files contentsOfDirectoryAtPath:package error:nil].count == 2);
     xmlWriter = nil;
     CHECK([files removeItemAtPath:folder error:nil]);
-    puts("PASS concurrent pathless XML exports have independent staging and published files");
+    puts("PASS a late XML writer cannot overwrite a concurrently published package entry");
 }
 
 @interface TestMusicSource : NSObject
