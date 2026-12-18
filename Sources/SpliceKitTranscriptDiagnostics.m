@@ -11,6 +11,7 @@
 //
 
 #import "SpliceKitTranscriptDiagnostics.h"
+#import "SpliceKitTaskOutput.h"
 #import "SpliceKit.h"
 #import <mach-o/loader.h>
 #import <mach-o/fat.h>
@@ -151,17 +152,15 @@ void SpliceKitTranscriptDiag_logBinaryInfo(NSString *binaryPath) {
     NSTask *csTask = [[NSTask alloc] init];
     csTask.launchPath = @"/usr/bin/codesign";
     csTask.arguments = @[@"-vvv", binaryPath];
-    NSPipe *csPipe = [NSPipe pipe];
-    csTask.standardOutput = csPipe;
-    csTask.standardError = csPipe;
     @try {
-        [csTask launch];
-        [csTask waitUntilExit];
-        NSData *csOut = [csPipe.fileHandleForReading readDataToEndOfFile];
-        NSString *csStr = [[NSString alloc] initWithData:csOut encoding:NSUTF8StringEncoding];
-        if (csTask.terminationStatus == 0) {
+        NSError *runError = nil;
+        NSData *csOut = SpliceKit_captureTask(csTask, nil, &runError);
+        if (!csOut) {
+            SpliceKit_log(@"[TranscriptDiag]   Codesign check failed: %@", runError.localizedDescription);
+        } else if (csTask.terminationStatus == 0) {
             SpliceKit_log(@"[TranscriptDiag]   Codesign: valid");
         } else {
+            NSString *csStr = [[NSString alloc] initWithData:csOut encoding:NSUTF8StringEncoding];
             SpliceKit_log(@"[TranscriptDiag]   Codesign: %@",
                           [csStr stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]);
         }

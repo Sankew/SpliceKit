@@ -292,6 +292,7 @@ $(LUA_LICENSE): $(LUA_DIR)/lua.h
 $(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitDebugUI.o: Sources/SpliceKitMenuResolver.h
 $(BUILD_DIR)/obj/SpliceKitLua.o: $(LUA_DIR)/lua.h
 $(BUILD_DIR)/obj/SpliceKitCommandPalette.o: Sources/SpliceKitSilenceDetector.h Sources/SpliceKitTaskOutput.h
+$(BUILD_DIR)/obj/SpliceKitTranscriptPanel.o $(BUILD_DIR)/obj/SpliceKitTranscriptDiagnostics.o: Sources/SpliceKitTaskOutput.h
 $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitWindowCapture.o: Sources/SpliceKitWindowCapture.h
 
 $(BUILD_DIR)/obj/%.o: Sources/%.m Sources/SpliceKit.h $(VERSION_FILE) | $(BUILD_DIR)/obj
