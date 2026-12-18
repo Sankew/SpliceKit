@@ -1,0 +1,18 @@
+--[[
+  Audio Ducking
+
+  Lower one connected music clip during primary-storyline dialogue.
+  Pause inside the music clip on MUSIC_LANE, adjust the dB settings below
+  and run lua_execute_file("examples/audio_ducking_4_1.lua") via the Python MCP server.
+
+  Every non-gap, non-transition primary clip is treated as dialogue.
+  Overlapping fades form one region. Only the selected music clip is
+  automated. The bridge must support timed inspector volume writes.
+]]
+
+local MUSIC_LANE = 1
+local DUCK_AMOUNT = -15.0  -- dB relative to the normal level
+local NORMAL_VOLUME = 0.0  -- dB (unity)
+local FADE_DURATION = 0.3  -- seconds
+local duck = require("skducking_4_1")
+duck(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)

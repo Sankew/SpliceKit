@@ -19,13 +19,15 @@ struct EditingWorkflows {
                 throw ToolFailure("Timed volume writes require non-negative linear gain.")
             }
             let version = try await rpc("system.version")
-            guard version["capabilities"]["volumeAtPlayhead"] == true else {
+            guard version["capabilities"]["volumeAtPlayhead"] == true,
+                  version["capabilities"]["volumeKeyframeVerified"] == true else {
                 throw ToolFailure("This bridge does not support timed volume writes.")
             }
             var params: [String: Value] = ["property": "volume", "value": a["value"], "atPlayhead": true]
             if a["clip_handle"].truthy { params["clipHandle"] = a["clip_handle"] }
             let result = try await rpc("inspector.set", params)
             guard result["status"] == "ok", result["atPlayhead"] == true,
+                  result["keyframeVerified"] == true, result["clipHandle"].stringValue?.isEmpty == false,
                   !a["clip_handle"].truthy || result["clipHandle"] == a["clip_handle"],
                   numeric(result["value"]), abs(result["value"].number - a["value"].number) <= 0.000001,
                   numeric(result["playheadTime"]["seconds"]), numeric(result["localTime"]["seconds"]) else {

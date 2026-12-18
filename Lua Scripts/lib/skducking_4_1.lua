@@ -1,0 +1,123 @@
+-- This module deliberately has no dependency on an installed or customized skutil.
+local function finite(value)
+    return type(value) == "number" and math.abs(value) < math.huge
+end
+
+local function db_to_gain(db)
+    if db <= -144 then return 0 end
+    return math.min(3.98, 10 ^ (db / 20))
+end
+
+local function seconds(value)
+    if type(value) == "table" then
+        if finite(value.value) and finite(value.timescale) and value.timescale > 0 then
+            return value.value / value.timescale
+        end
+        value = value.seconds
+    end
+    assert(finite(value), "Missing or invalid clip time")
+    return value
+end
+
+local function is_real_clip(clip)
+    local kind = clip.type or clip.class or ""
+    return not (kind:find("Transition") or kind:find("Gap"))
+end
+
+return function(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
+    assert(finite(MUSIC_LANE) and MUSIC_LANE ~= 0 and MUSIC_LANE % 1 == 0, "Choose a connected music lane")
+    assert(finite(DUCK_AMOUNT) and finite(NORMAL_VOLUME) and finite(FADE_DURATION) and FADE_DURATION >= 0,
+           "Invalid gain or fade settings")
+    -- Older bridges ignore unknown arguments and could set a constant gain
+    -- across the entire clip. Check support before selecting or seeking.
+    local version = sk.rpc("system.version", {})
+    if not version or version.error or not version.capabilities or
+            version.capabilities.volumeAtPlayhead ~= true or
+            version.capabilities.volumeKeyframeVerified ~= true then
+        error("Audio ducking needs a SpliceKit bridge that can verify volume keyframes")
+    end
+
+    local state = sk.rpc("timeline.getDetailedState", {})
+    if state and state.items and (state.itemCount or 0) > #state.items then
+        state = sk.rpc("timeline.getDetailedState", {limit = state.itemCount})
+    end
+    if not state or state.error or not state.items or (state.itemCount or 0) > #state.items then
+        error("Cannot read the complete primary storyline")
+    end
+
+    local music = sk.rpc("timeline.selectClipInLane", {lane = MUSIC_LANE})
+    if not music or music.error or music.status ~= "ok" or type(music.handle) ~= "string" or music.handle == "" or
+            music.lane ~= MUSIC_LANE or not music.startTime or not music.endTime then
+        error("Place the playhead over the music clip on the configured lane")
+    end
+    local first, last = music.startTime.seconds, music.endTime.seconds
+    if not finite(first) or not finite(last) or not (first < last) then
+        error("Cannot determine music clip bounds")
+    end
+
+    local clips = {}
+    for _, clip in ipairs(state.items) do
+        if (clip.lane or 0) == 0 and is_real_clip(clip) then
+            if not (clip.startTime or clip.start or clip.offset) or not (clip.endTime or clip.duration) then
+                error("Cannot determine dialogue clip bounds")
+            end
+            local start = seconds(clip.startTime or clip.start or clip.offset)
+            local finish = clip.endTime and seconds(clip.endTime) or start + seconds(clip.duration)
+            if start < last and finish > first and finish > start then
+                table.insert(clips, {start = math.max(start, first), finish = math.min(finish, last)})
+            end
+        end
+    end
+
+    table.sort(clips, function(a, b) return a.start < b.start end)
+    local regions = {}
+    for _, clip in ipairs(clips) do
+        local previous = regions[#regions]
+        if previous and clip.start - previous.finish <= 2 * FADE_DURATION then
+            previous.finish = math.max(previous.finish, clip.finish)
+        else
+            table.insert(regions, {start = clip.start, finish = clip.finish})
+        end
+    end
+
+    local normal = db_to_gain(NORMAL_VOLUME)
+    local ducked = db_to_gain(NORMAL_VOLUME + DUCK_AMOUNT)
+    local written = 0
+    local function point(time, gain)
+        if time < first or time >= last then return end
+        local seek = sk.seek(time)
+        if not seek or seek.error or seek.status ~= "ok" or seek.seconds ~= time or
+                seek.verified ~= true or not finite(seek.actualTime) or not seek.time or
+                not finite(seek.time.seconds) or math.abs(seek.time.seconds - seek.actualTime) > 0.000001 then
+            error("Could not seek to the next ducking point")
+        end
+        -- Use host readback, including any rounding to the sequence timebase.
+        local target = seek.actualTime
+        if not (first <= target and target < last) then error("Ducking point is outside the music clip") end
+        local result = sk.rpc("inspector.set", {
+            property = "volume", value = gain, atPlayhead = true, clipHandle = music.handle,
+            expectedPlayheadSeconds = target,
+        })
+        if not result or result.error or result.status ~= "ok" or result.atPlayhead ~= true or
+                result.keyframeVerified ~= true or result.clipHandle ~= music.handle or not finite(result.value) or
+                math.abs(result.value - gain) > 0.000001 or
+                not result.playheadTime or type(result.playheadTime.seconds) ~= "number" or
+                math.abs(result.playheadTime.seconds - target) > 0.000001 or
+                not (first <= result.playheadTime.seconds and result.playheadTime.seconds < last) or
+                not result.localTime or not finite(result.localTime.seconds) then
+            error("Timed gain write failed or was not confirmed after " .. written .. " points")
+        end
+        written = written + 1
+    end
+
+    for _, region in ipairs(regions) do
+        if region.start > first and FADE_DURATION > 0 then
+            point(math.max(first, region.start - FADE_DURATION), normal)
+        end
+        point(region.start, ducked)
+        if FADE_DURATION > 0 then point(region.finish, ducked) end
+        point(region.finish + FADE_DURATION, normal)
+    end
+    print(string.format("Audio ducking applied %d points over %d regions at %+.1f dB",
+                        written, #regions, NORMAL_VOLUME + DUCK_AMOUNT))
+end

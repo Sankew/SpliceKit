@@ -54,13 +54,17 @@ class BridgeTests(unittest.TestCase):
 
     def test_timed_gain_requires_explicit_support_and_confirmation(self):
         gain = 10 ** (-6 / 20)
-        ready = {"capabilities": {"volumeAtPlayhead": True}}
-        result = {"status": "ok", "value": gain, "atPlayhead": True, "clipHandle": "obj_1",
+        ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}
+        result = {"status": "ok", "value": gain, "atPlayhead": True, "clipHandle": "obj_1", "keyframeVerified": True,
                   "playheadTime": {"seconds": 5}, "localTime": {"seconds": 2}}
         with patch.object(self.bridge, "call", side_effect=[ready, result]) as call:
             self.assertEqual(json.loads(self.server.set_inspector_property("volume", gain, True, "obj_1")), result)
             call.assert_called_with("inspector.set", property="volume", value=gain, atPlayhead=True, clipHandle="obj_1")
-        for replies in ([{}], [{"capabilities": {"volumeAtPlayhead": 1}}], [ready, {"error": "lost"}],
+        for replies in ([{}], [{"capabilities": {"volumeAtPlayhead": 1, "volumeKeyframeVerified": True}}],
+                        [{"capabilities": {"volumeAtPlayhead": True}}],
+                        [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": 1}}],
+                        [ready, {"error": "lost"}], [ready, dict(result, keyframeVerified=1)],
+                        [ready, dict(result, keyframeVerified=False)],
                         [ready, dict(result, localTime=None)], [ready, dict(result, clipHandle="obj_2")],
                         [ready, dict(result, atPlayhead=False)], [ready, dict(result, value=1)]):
             with self.subTest(replies=replies), patch.object(self.bridge, "call", side_effect=replies) as call:
@@ -76,6 +80,21 @@ class BridgeTests(unittest.TestCase):
             self.assertIn("Error:", self.server.set_inspector_property("volume", 0.5, clip_handle="obj_1"))
             self.server.set_inspector_property("volume", 0.5)
             call.assert_called_once_with("inspector.set", property="volume", value=0.5)
+
+    def test_legacy_ducking_is_blocked_even_with_custom_settings(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)), \
+                patch.object(self.bridge, "call", return_value={}) as call:
+            path = Path(directory) / "Library/Application Support/SpliceKit/lua/examples/audio_ducking.lua"
+            path.parent.mkdir(parents=True)
+            path.write_text('local DUCK_AMOUNT = -9\nsk.rpc("inspector.set", {property="volume", value=pt.volume})')
+            for candidate in ("examples/audio_ducking.lua", str(path)):
+                self.assertIn("audio_ducking_4_1.lua", self.server.lua_execute_file(candidate))
+            call.assert_not_called()
+            path.write_text('require("skducking_4_1")')
+            self.assertEqual(self.server.lua_execute_file(str(path)), "ok")
+            call.assert_called_once_with("lua.executeFile", path=str(path))
 
     def test_raw_params_must_be_an_object(self):
         self.bridge.sock = self.sock

@@ -174,9 +174,11 @@ If setup was interrupted, reopen SpliceKit before launching the enhanced copy. C
 
 ### Updating Lua examples
 
-Updates keep existing files in `~/Library/Application Support/SpliceKit/lua/`. If you use audio ducking, quit the enhanced editor and back up that folder outside the Lua directory. Compare your copies of [examples/audio_ducking.lua](Lua%20Scripts/examples/audio_ducking.lua) and [lib/skutil.lua](Lua%20Scripts/lib/skutil.lua) with the matching files in `/Applications/SpliceKit.app/Contents/Resources/Scripts/lua/`. Merge both updates together, keeping your custom settings and functions. Reopen the enhanced editor to load the updated helper.
+**Do not run a preserved 4.0.1 `audio_ducking.lua`.** It can set a whole clip to silence. Updates keep custom files under `~/Library/Application Support/SpliceKit/lua/`. Use the new [examples/audio_ducking_4_1.lua](Lua%20Scripts/examples/audio_ducking_4_1.lua) and [lib/skducking_4_1.lua](Lua%20Scripts/lib/skducking_4_1.lua) together. They work independently of a preserved `skutil.lua`.
 
-Try the example on a disposable project first. It treats every primary-storyline clip except gaps and transitions as dialogue. Set `MUSIC_LANE` (default `1`), pause over the connected music clip and use `lua_execute_file("examples/audio_ducking.lua")` in the Python developer server. The script converts its dB settings to linear gain and stops if it cannot confirm a timed edit. Check any points already written before retrying.
+Quit the enhanced editor and back up the Lua folder outside that directory. Compare the installed files with `/Applications/SpliceKit.app/Contents/Resources/Scripts/lua/` and merge your dB and lane settings into the new example. If keeping the unversioned entry point, merge both [examples/audio_ducking.lua](Lua%20Scripts/examples/audio_ducking.lua) and [lib/skutil.lua](Lua%20Scripts/lib/skutil.lua) with the bundled versions and keep the new versioned helper. Reopen the enhanced editor to reload modules.
+
+Try this on a disposable project first. Set `MUSIC_LANE` (default `1`), pause over the connected music clip and run `lua_execute_file("examples/audio_ducking_4_1.lua")` in the Python developer server. It treats every primary-storyline clip except gaps and transitions as dialogue. It converts dB settings to linear gain and stops if a seek or keyframe cannot be verified. Check any points already written before retrying.
 
 Both MCP servers accept `at_playhead=true` and an optional `clip_handle` for `set_inspector_property` with property `volume`. Select one clip first. A value of `1` is unity and `0.5` is about −6 dB. Omitting `at_playhead` keeps the whole-clip volume operation.
 

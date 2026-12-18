@@ -3342,7 +3342,8 @@ def set_inspector_property(property: str, value: float | str | bool,
                   "handle:<handle_id>" - set any channel directly by handle
         value: New numeric value to set
         at_playhead: For volume only, write one keyframe at the playhead using
-            non-negative linear gain. Requires capabilities.volumeAtPlayhead.
+            non-negative linear gain. Requires capabilities.volumeAtPlayhead
+            and capabilities.volumeKeyframeVerified.
             The default is a constant write.
         clip_handle: Optional selected clip handle to verify for a timed write.
 
@@ -3360,7 +3361,8 @@ def set_inspector_property(property: str, value: float | str | bool,
         if _err(version):
             return f"Error: {version['error']}"
         capabilities = version.get("capabilities")
-        if not isinstance(capabilities, dict) or capabilities.get("volumeAtPlayhead") is not True:
+        if (not isinstance(capabilities, dict) or capabilities.get("volumeAtPlayhead") is not True
+                or capabilities.get("volumeKeyframeVerified") is not True):
             return "Error: this bridge does not support timed volume writes"
         params["atPlayhead"] = True
         if clip_handle:
@@ -3373,6 +3375,8 @@ def set_inspector_property(property: str, value: float | str | bool,
         for key in ("playheadTime", "localTime"):
             values.append(r[key].get("seconds") if isinstance(r.get(key), dict) else None)
         if (r.get("status") != "ok" or r.get("atPlayhead") is not True
+                or r.get("keyframeVerified") is not True
+                or not isinstance(r.get("clipHandle"), str) or not r["clipHandle"]
                 or (clip_handle and r.get("clipHandle") != clip_handle)
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in values)
                 or not math.isclose(values[0], value, rel_tol=0, abs_tol=1e-6)):
@@ -6648,6 +6652,17 @@ def lua_execute_file(path: str) -> str:
       lua_execute_file("examples/blade_every_n_seconds.lua")
       lua_execute_file("/tmp/my_script.lua")
     """
+    script = Path(path).expanduser()
+    if script.name == "audio_ducking.lua":
+        if not script.is_absolute():
+            script = Path.home() / "Library/Application Support/SpliceKit/lua" / script
+        try:
+            source = script.read_text(encoding="utf-8")
+        except (UnicodeError, OSError) as exc:
+            return f"Error: cannot check the installed ducking example: {exc}"
+        if "pt.volume" in source and "inspector.set" in source and "DUCK_AMOUNT" in source:
+            return ("Error: this legacy ducking script can mute the whole clip. "
+                    "Use examples/audio_ducking_4_1.lua with lib/skducking_4_1.lua instead.")
     r = bridge.call("lua.executeFile", path=path)
     if _err(r):
         return f"Error: {r.get('error', r)}"
