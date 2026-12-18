@@ -78,7 +78,10 @@ class PatcherResourceTests(unittest.TestCase):
             self.assertEqual({item.name for item in legacy_mcp.iterdir()}, {"splicekit-mcp", "Catalog.json"})
             for name in ("splicekit-mcp", "Catalog.json"):
                 self.assertEqual((resources / "mcp" / name).read_bytes(), (mcp / name).read_bytes())
-            self.assertTrue((resources / "Scripts/lua/lib/skutil.lua").is_file())
+            for relative in ("examples/audio_ducking.lua", "lib/skutil.lua",
+                             "examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua"):
+                self.assertEqual((resources / "Scripts/lua" / relative).read_bytes(),
+                                 (ROOT / "Lua Scripts" / relative).read_bytes())
             self.assertEqual((resources / lua_license.name).read_bytes(), lua_license.read_bytes())
             self.assertEqual((resources / "entitlements.plist").read_bytes(),
                              (project / "SpliceKit/Resources/entitlements.plist").read_bytes())

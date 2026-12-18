@@ -146,6 +146,15 @@ class PatcherSetupTests(unittest.TestCase):
         scripts = self.root / "Library/Application Support/SpliceKit/lua"
         self.assertEqual((scripts / "example.lua").read_text(), "example")
         (scripts / "example.lua").write_text("custom")
+        preserved = {"examples/audio_ducking.lua": "personal settings", "lib/skutil.lua": "personal helper"}
+        incoming = ("examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua")
+        for relative, contents in preserved.items():
+            (scripts / relative).parent.mkdir(exist_ok=True)
+            (scripts / relative).write_text(contents)
+        for relative in (*preserved, *incoming):
+            target = self.payload / "Scripts/lua" / relative
+            target.parent.mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "Lua Scripts" / relative, target)
         tools = self.destination.parent / "tools"
         (tools / "ffmpeg").write_text("custom")
         other = self.destination.parent / "Other.app"
@@ -155,6 +164,10 @@ class PatcherSetupTests(unittest.TestCase):
         self.invoke("update", "ok")
         self.assertTrue(other.is_dir())
         self.assertEqual((scripts / "example.lua").read_text(), "custom")
+        for relative, contents in preserved.items():
+            self.assertEqual((scripts / relative).read_text(), contents)
+        for relative in incoming:
+            self.assertEqual((scripts / relative).read_bytes(), (ROOT / "Lua Scripts" / relative).read_bytes())
         self.assertEqual((tools / "ffmpeg").read_text(), "custom")
         framework = self.destination / "Contents/Frameworks/SpliceKit.framework"
         self.assertEqual((framework / "Resources/Lua-LICENSE.txt").read_text(), "license fixture")
