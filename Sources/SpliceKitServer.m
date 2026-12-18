@@ -7208,77 +7208,64 @@ static NSDictionary *SpliceKit_handleNativeCaptionsVerify(NSDictionary *params) 
 // between consecutive frames. Optionally places markers or blades at cuts.
 //
 
-NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
-    // Get parameters
+// Resolve once, before decoding. An explicit file must identify exactly one
+// clip for application. Detection alone can still analyze an arbitrary file.
+static NSDictionary *SpliceKit_sceneTarget(SpliceKitEditSession *edit, NSString *path) {
+    NSDictionary *best = nil;
+    double longest = 0;
+    for (NSDictionary *row in edit.rows) {
+        NSString *media = row[@"source"][@"path"];
+        if (!media || (path && ![path.stringByStandardizingPath isEqual:media.stringByStandardizingPath])) continue;
+        if (path && best) return nil;
+        double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
+        if (length > longest) { best = row; longest = length; }
+    }
+    return best;
+}
+
+static NSDictionary *SpliceKit_applyScenes(SpliceKitEditSession *edit, NSArray *revision,
+                                            NSDictionary *row, NSArray *changes, NSString *action) {
+    if (![edit matches] || ![revision isEqual:edit.sourceRevision] ||
+        [edit.rows indexOfObjectIdenticalTo:row] == NSNotFound || ![row[@"source"][@"linear"] boolValue])
+        return @{@"error":@"Project, clip, media or timing changed. No scenes applied"};
+    NSMutableArray *visible = [NSMutableArray array], *arguments = [NSMutableArray array];
+    BOOL blade = [action isEqual:@"blade"];
+    for (NSDictionary *scene in changes) {
+        double mapped = [edit timelineTimeForFileTime:[scene[@"time"] doubleValue] inRow:row];
+        if (!isfinite(mapped)) continue;
+        double frame = [edit align:mapped direction:0];
+        if (frame <= [row[@"start"] doubleValue] || frame >= [row[@"end"] doubleValue]) continue;
+        if ([edit rowAt:frame] != row) return @{@"error":@"Ambiguous clip at scene boundary"};
+        if ([visible.lastObject[@"timelineTime"] isEqual:@(frame)]) continue;
+        [visible addObject:@{@"time":scene[@"time"], @"score":scene[@"score"], @"timelineTime":@(frame)}];
+        [arguments addObject:blade ? (id)@(frame) : @{@"time":@(frame - edit.origin)}];
+    }
+    NSMutableDictionary *result = [(blade ? SpliceKit_bladeTimes(edit, arguments) :
+                                             SpliceKit_addMarkers(edit, arguments)) mutableCopy];
+    result[@"sceneChanges"] = visible;
+    result[@"detectedCount"] = @(changes.count);
+    result[@"excludedCount"] = @(changes.count - visible.count);
+    return result;
+}
+
+NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession *edit) {
+    NSString *action = params[@"action"] ?: @"detect";
+    NSString *path = params[@"fileURL"];
+    if (![@[@"detect", @"blade", @"markers"] containsObject:action] ||
+        (path && (![path isKindOfClass:NSString.class] || !path.length)) ||
+        (params[@"threshold"] && !SpliceKit_validSeconds(params[@"threshold"])) ||
+        (params[@"sampleInterval"] && !SpliceKit_validSeconds(params[@"sampleInterval"])))
+        return @{@"error":@"Invalid scene detection parameters"};
     double threshold = [params[@"threshold"] doubleValue] ?: 0.35;
-    double sampleInterval = [params[@"sampleInterval"] doubleValue] ?: 0.1; // check every 0.1s
-    NSString *action = params[@"action"] ?: @"detect"; // "detect", "markers", "blade"
-
-    // Get media URL from timeline's first clip, or use provided URL
-    __block NSURL *mediaURL = nil;
-    NSString *urlStr = params[@"fileURL"];
-    if (urlStr) {
-        mediaURL = [NSURL fileURLWithPath:urlStr];
-    } else {
-        // Get from timeline
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                id timeline = SpliceKit_getActiveTimelineModule();
-                if (!timeline) return;
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-                if (!sequence) return;
-
-                // Get primary object -> containedItems -> first clip -> media URL
-                SEL poSel = NSSelectorFromString(@"primaryObject");
-                if (![sequence respondsToSelector:poSel]) return;
-                id primaryObj = ((id (*)(id, SEL))objc_msgSend)(sequence, poSel);
-                if (!primaryObj) return;
-
-                SEL ciSel = @selector(containedItems);
-                if (![primaryObj respondsToSelector:ciSel]) return;
-                id items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, ciSel);
-                if (!items) return;
-
-                // Find the longest clip (skip tiny remnants)
-                id bestItem = nil;
-                double bestDur = 0;
-                for (id item in (NSArray *)items) {
-                    if ([item respondsToSelector:@selector(duration)]) {
-                        SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                        double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-                        if (dur > bestDur) { bestDur = dur; bestItem = item; }
-                    }
-                }
-                if (bestItem) {
-                    @try {
-                        id mediaObj = bestItem;
-                        if ([bestItem respondsToSelector:ciSel]) {
-                            id innerItems = ((id (*)(id, SEL))objc_msgSend)(bestItem, ciSel);
-                            if ([innerItems isKindOfClass:[NSArray class]] && [(NSArray *)innerItems count] > 0) {
-                                mediaObj = [(NSArray *)innerItems objectAtIndex:0];
-                            }
-                        }
-                        id media = [mediaObj valueForKey:@"media"];
-                        if (media) {
-                            id rep = [media valueForKey:@"originalMediaRep"];
-                            if (rep) {
-                                id url = [rep valueForKey:@"fileURL"];
-                                if (url && [url isKindOfClass:[NSURL class]]) {
-                                    mediaURL = url;
-                                }
-                            }
-                        }
-                    } @catch (NSException *e) {}
-                }
-            } @catch (NSException *e) {
-                SpliceKit_log(@"Exception getting media URL: %@", e.reason);
-            }
-        });
-    }
-
-    if (!mediaURL) {
-        return @{@"error": @"No media file found. Open a project with media on the timeline."};
-    }
+    double sampleInterval = [params[@"sampleInterval"] doubleValue] ?: 0.1;
+    BOOL shouldEdit = ![action isEqual:@"detect"];
+    NSDictionary *target = shouldEdit || !path ? SpliceKit_sceneTarget(edit, path) : nil;
+    if (shouldEdit && ![target[@"source"][@"linear"] boolValue])
+        return @{@"error":@"Scene edits require one matching, normal-speed primary media clip with a known trim"};
+    NSString *file = target[@"source"][@"path"] ?: path;
+    if (!file) return @{@"error":@"No media found. Supply a file for detection only"};
+    NSURL *mediaURL = [NSURL fileURLWithPath:file];
+    NSArray *revision = shouldEdit ? edit.sourceRevision : nil;
 
     SpliceKit_log(@"Scene detection starting on: %@ (threshold=%.2f, interval=%.2fs)",
                   mediaURL.path, threshold, sampleInterval);
@@ -7303,6 +7290,7 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput
         assetReaderTrackOutputWithTrack:videoTrack outputSettings:outputSettings];
     output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return @{@"error":@"Unsupported scene reader output"};
     [reader addOutput:output];
 
     if (![reader startReading]) {
@@ -7312,6 +7300,12 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     // Histogram comparison for scene detection
     double duration = CMTimeGetSeconds(asset.duration);
     double frameRate = videoTrack.nominalFrameRate;
+    if (!isfinite(duration) || duration <= 0 || !isfinite(frameRate) || frameRate < 0 ||
+        frameRate * sampleInterval >= INT_MAX || (shouldEdit && (videoTracks.count != 1 ||
+        fabs(duration - [target[@"source"][@"mediaDuration"] doubleValue]) >= 0.001))) {
+        [reader cancelReading];
+        return @{@"error":@"Cannot verify video track or source time mapping"};
+    }
     int framesPerSample = (int)(frameRate * sampleInterval);
     if (framesPerSample < 1) framesPerSample = 1;
 
@@ -7338,12 +7332,12 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
             double timeSec = CMTimeGetSeconds(pts);
 
             CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-            if (!imageBuffer) {
+            if (!isfinite(timeSec) || !imageBuffer ||
+                CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
                 CFRelease(sampleBuffer);
-                continue;
+                [reader cancelReading];
+                return @{@"error":@"Incomplete scene frame. No edits applied"};
             }
-
-            CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
 
             size_t width = CVPixelBufferGetWidth(imageBuffer);
             size_t height = CVPixelBufferGetHeight(imageBuffer);
@@ -7359,7 +7353,13 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
             histPtrs[1] = histG;
             histPtrs[2] = histR;
             histPtrs[3] = histA;
-            vImageHistogramCalculation_ARGB8888(&buf, histPtrs, kvImageNoFlags);
+            if (!width || !height || !baseAddr ||
+                vImageHistogramCalculation_ARGB8888(&buf, histPtrs, kvImageNoFlags) != kvImageNoError) {
+                CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+                CFRelease(sampleBuffer);
+                [reader cancelReading];
+                return @{@"error":@"Scene histogram failed. No edits applied"};
+            }
 
             if (hasPrevHist) {
                 // Compare histograms: normalized absolute difference
@@ -7392,82 +7392,8 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
         }
     }
 
-    [reader cancelReading];
-
-    SpliceKit_log(@"Scene detection complete: %lu changes found in %.1fs (%d frames sampled)",
-                  (unsigned long)sceneChanges.count, duration, sampledFrames);
-
-    BOOL shouldEdit = [action isEqualToString:@"markers"] || [action isEqualToString:@"blade"];
-    __block NSInteger applied = 0;
-    if (shouldEdit && sceneChanges.count > 0) {
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                id timeline = SpliceKit_getActiveTimelineModule();
-                if (!timeline) return;
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-                if (!sequence) return;
-
-                // Get frame duration for marker length
-                SpliceKit_CMTime frameDur = {1, 30, 1, 0};
-                SEL fdSel = NSSelectorFromString(@"frameDuration");
-                if ([sequence respondsToSelector:fdSel]) {
-                    frameDur = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                }
-
-                // Get the primary object and find the target clip (longest one)
-                id primaryObj = ((id (*)(id, SEL))objc_msgSend)(sequence, NSSelectorFromString(@"primaryObject"));
-                if (!primaryObj) return;
-                id containedItems = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-                if (![containedItems isKindOfClass:[NSArray class]]) return;
-
-                id targetClip = nil;
-                double bestDur = 0;
-                for (id item in (NSArray *)containedItems) {
-                    if ([item respondsToSelector:@selector(duration)]) {
-                        SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                        double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-                        if (dur > bestDur) { bestDur = dur; targetClip = item; }
-                    }
-                }
-                if (!targetClip) return;
-
-                if ([action isEqualToString:@"markers"]) {
-                    // Add markers programmatically via actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:
-                    SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
-                    if (![sequence respondsToSelector:addSel]) {
-                        SpliceKit_log(@"Scene detection: sequence does not respond to actionAddMarkerToAnchoredObject:");
-                        return;
-                    }
-
-                    typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-                    AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
-
-                    for (NSDictionary *sc in sceneChanges) {
-                        double t = [sc[@"time"] doubleValue];
-                        int32_t ts = 600;
-                        SpliceKit_CMTime markerTime = {(int64_t)round(t * ts), ts, 1, 0};
-                        SpliceKit_CMTimeRange range = {markerTime, frameDur};
-                        NSError *err = nil;
-                        BOOL ok = addMarker(sequence, addSel, targetClip, NO, NO, range, &err);
-                        if (ok) applied++;
-                        else SpliceKit_log(@"Scene marker failed at %.2fs: %@", t, err);
-                    }
-                } else {
-                    // Blade: seek + blade (still needs playhead for blade action)
-                    for (NSDictionary *sc in sceneChanges) {
-                        double t = [sc[@"time"] doubleValue];
-                        NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
-                        if (!seek || seek[@"error"]) continue;
-                        [NSThread sleepForTimeInterval:0.03];
-                        NSDictionary *blade = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                        if (blade && !blade[@"error"]) applied++;
-                    }
-                }
-            } @catch (NSException *e) {
-                SpliceKit_log(@"Scene action error: %@", e.reason);
-            }
-        });
-    }
+    if (reader.status != AVAssetReaderStatusCompleted || !sampledFrames)
+        return @{@"error":reader.error.localizedDescription ?: @"Scene analysis incomplete. No edits applied"};
 
     NSMutableDictionary *summary = [@{
         @"sceneChanges": sceneChanges,
@@ -7477,8 +7403,22 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
         @"action": action,
         @"mediaFile": mediaURL.lastPathComponent ?: @"",
     } mutableCopy];
-    if (shouldEdit) summary[@"applied"] = @(applied);
+    if (shouldEdit) {
+        __block NSDictionary *application = nil;
+        SpliceKit_executeOnMainThread(^{
+            application = SpliceKit_applyScenes(edit, revision, target, sceneChanges, action);
+        });
+        if (!application) return @{@"error":@"Scene edits unconfirmed. Inspect the timeline before retrying"};
+        [summary addEntriesFromDictionary:application];
+    }
     return summary;
+}
+
+NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
+    __block SpliceKitEditSession *edit = nil;
+    if (!params[@"fileURL"] || (params[@"action"] && ![params[@"action"] isEqual:@"detect"]))
+        SpliceKit_executeOnMainThread(^{ edit = [SpliceKitEditSession capture]; });
+    return SpliceKit_detectScenes(params, edit);
 }
 
 #pragma mark - Effects Browse & Apply Handlers

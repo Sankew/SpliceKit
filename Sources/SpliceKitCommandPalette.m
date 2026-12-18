@@ -3916,19 +3916,21 @@ static NSString *FCPStripStopWords(NSString *query) {
     NSPanel *hud = [self showProcessingHUD:@"Detecting scene changes..."];
 
     // Run on background
-    extern NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params);
+    extern NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession *edit);
+    SpliceKitEditSession *edit = [SpliceKitEditSession capture];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *r = SpliceKit_handleDetectSceneChanges(@{
+        NSDictionary *r = SpliceKit_detectScenes(@{
             @"action": action,
             @"threshold": @(threshold),
             @"sampleInterval": @(interval),
-        });
+        }, edit);
         [self dismissProcessingHUD:hud];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSAlert *a = [[NSAlert alloc] init];
-            if (r[@"error"]) {
-                a.messageText = @"Scene Detection Error";
-                a.informativeText = r[@"error"];
+            if (r[@"error"] || r[@"lastError"]) {
+                a.messageText = @"Scene Detection Incomplete";
+                a.informativeText = r[@"error"] ?: [NSString stringWithFormat:@"Confirmed %@ of %@ edits. %@",
+                    r[@"applied"], r[@"count"], r[@"lastError"]];
                 a.alertStyle = NSAlertStyleWarning;
             } else {
                 NSUInteger count = [r[@"count"] unsignedIntegerValue];

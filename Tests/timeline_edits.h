@@ -218,8 +218,36 @@ static void checkTranscriptEdits(void) {
     puts("PASS analysis and revision check include item 501 and offline media");
 }
 
+static void checkSceneEdits(void) {
+    FixtureTimeline *host = editFixture();
+    FixtureAnchoredClip *title = piece(0, 5, 0);
+    title.fileURL = nil;
+    host.clips = @[title, piece(5, 10, 10)];
+    host.selectedItems = @[];
+    FixtureEdit *edit = [FixtureEdit capture];
+    NSDictionary *row = SpliceKit_sceneTarget(edit, nil);
+    CHECK(!SpliceKit_sceneTarget(edit, @"/Test/Other.mov"));
+    CHECK(row == SpliceKit_sceneTarget(edit, @"/Test/Dialogue.wav"));
+    NSArray *changes = @[@{@"time":@9, @"score":@1}, @{@"time":@12, @"score":@1}, @{@"time":@20, @"score":@1}];
+    NSArray *revision = edit.sourceRevision;
+    host.otherSequence = [NSObject new];
+    CHECK(SpliceKit_applyScenes(edit, revision, row, changes, @"blade")[@"error"] && !host.blades);
+    host.otherSequence = nil;
+    [(FixtureAnchoredClip *)host.clips.lastObject setTrim:11];
+    CHECK(SpliceKit_applyScenes(edit, revision, row, changes, @"markers")[@"error"] && !host.targets.count);
+    [(FixtureAnchoredClip *)host.clips.lastObject setTrim:10];
+    NSDictionary *marked = SpliceKit_applyScenes(edit, revision, row, changes, @"markers");
+    CHECK([marked[@"applied"] isEqual:@1] && host.targets.firstObject == host.clips.lastObject);
+    CHECK(SpliceKit_secondsFromTime(host.lastRange.start) == 7);
+    NSDictionary *cut = SpliceKit_applyScenes(edit, revision, row, changes, @"blade");
+    CHECK([cut[@"applied"] isEqual:@1] && [cut[@"excludedCount"] isEqual:@2] && [host.splits isEqual:@[@7]]);
+    CHECK(!SpliceKit_sceneTarget(edit, @"/Test/Dialogue.wav"));
+    puts("PASS bound scene source, trim, project switch, unrelated file and excluded out-of-range scenes");
+}
+
 static void checkTimedEdits(void) {
     checkTranscriptEdits();
+    checkSceneEdits();
     FixtureTimeline *host = editFixture();
     host.clips = @[piece(3600, 3, 0), piece(3603, 3, 3)];
     FixtureMarker *old = [FixtureMarker new];
