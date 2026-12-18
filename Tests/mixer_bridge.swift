@@ -8,12 +8,17 @@ import Network
 private final class Transport: MixerConnection {
     struct Sent {
         let id: Int
+        let data: Data
         let complete: @MainActor @Sendable (NWError?) -> Void
+        var request: [String: Any] { try! JSONSerialization.jsonObject(with: data) as! [String: Any] }
+        var method: String { request["method"] as! String }
+        var params: [String: Any] { request["params"] as! [String: Any] }
     }
 
     var state: (@MainActor @Sendable (NWConnection.State) -> Void)?
     var reader: (@MainActor @Sendable (Data?, Bool) -> Void)?
     var cancellations = 0
+    var sendCount = 0
     private var sent: [Sent] = []
     private var waiter: CheckedContinuation<Sent, Never>?
 
@@ -29,7 +34,8 @@ private final class Transport: MixerConnection {
     func send(_ data: Data, completion: @escaping @MainActor @Sendable (NWError?) -> Void) {
         precondition(data.last == 0x0A)
         let request = try! JSONSerialization.jsonObject(with: data) as! [String: Any]
-        let item = Sent(id: request["id"] as! Int, complete: completion)
+        sendCount += 1
+        let item = Sent(id: request["id"] as! Int, data: data, complete: completion)
         if let waiter {
             self.waiter = nil
             waiter.resume(returning: item)
@@ -48,6 +54,24 @@ private final class Transport: MixerConnection {
         let callback = reader!
         reader = nil
         callback(Data(string.utf8), ended)
+    }
+
+    func respond(_ sent: Sent, _ result: [String: Any], legacy: Bool = false, ended: Bool = false) {
+        var reply: [String: Any] = legacy ? result : ["result": result]
+        reply["id"] = sent.id
+        let data = try! JSONSerialization.data(withJSONObject: reply)
+        deliver(String(decoding: data, as: UTF8.self) + "\n", ended: ended)
+    }
+
+    func confirm(_ sent: Sent, db: Double? = nil) {
+        var result: [String: Any] = ["ok": true, "gestureID": sent.params["gestureID"] as! String,
+                                     "effectStackHandle": sent.params["effectStackHandle"] as! String]
+        if let db {
+            result["handle"] = sent.params["handle"]
+            result["volumeDB"] = db
+            result["volumeLinear"] = pow(10.0, db / 20)
+        }
+        respond(sent, result)
     }
 
     func cancel() {
@@ -115,6 +139,214 @@ private struct MixerBridgeTests {
         let error = await failure(request)
         guard let failure = error as? Failure else { fatalError("Unexpected error: \(error)") }
         return failure
+    }
+
+    static func strip(_ role: String = "Music") -> [String: Any] {
+        ["index": 0, "name": "Take", "lane": -1, "playing": true,
+         "role": role, "roleUIDs": ["uid-" + role], "clipHandle": "clip",
+         "effectStackHandle": "video", "audioEffectStackHandle": "audio",
+         "volumeChannelHandle": "level", "volumeAvailable": true, "volumeDB": 0.0, "volumeLinear": 1.0,
+         "soloed": false, "soloMuted": false, "muted": false, "muteMixed": false]
+    }
+
+    static func state(_ project: String = "A", session: String = "host", strips: [[String: Any]]? = nil) -> [String: Any] {
+        let bank = strips ?? [strip()]
+        return ["sessionID": session, "sequenceHandle": project, "playheadSeconds": 3.5, "frameRate": 24.0,
+                "isPlaying": true, "count": bank.count, "faders": bank]
+    }
+
+    static func poll(_ model: MixerModel, _ socket: Transport, _ response: [String: Any],
+                     legacy: Bool = false, ended: Bool = false) async {
+        let task = Task { await model.poll() }
+        let request = await socket.nextSend()
+        precondition(request.method == "mixer.getState" && request.params["maxFaders"] as? Int == 10)
+        let count = socket.sendCount
+        await model.poll()
+        precondition(socket.sendCount == count, "overlapping poll")
+        socket.respond(request, response, legacy: legacy, ended: ended)
+        await task.value
+    }
+
+    static func checkMixerModel() async {
+        let f = Fixture()
+        let socket = f.connect()
+        let model = MixerModel(bridge: f.client)
+        for legacy in [false, true] {
+            for invalid in [-1, 10, 99, true, 0.5, "0"] as [Any] {
+                await poll(model, socket, state())
+                let old = model.faders[0]
+                var bad = strip("Effects")
+                bad["index"] = invalid
+                await poll(model, socket, state(strips: [strip(), bad]), legacy: legacy)
+                precondition(model.lastError != nil && !model.faders.contains(where: { $0.isActive }))
+                precondition(model.beginVolumeChange(old) == nil && model.playheadSeconds == 0)
+            }
+        }
+        var missingChannel = strip()
+        missingChannel.removeValue(forKey: "volumeChannelHandle")
+        var badRange = strip()
+        badRange["minDB"] = 20
+        var missingProject = state()
+        missingProject.removeValue(forKey: "sequenceHandle")
+        let malformed: [[String: Any]] = [[:], ["error": "No timeline"], ["faders": [strip()]], missingProject,
+                                          state(strips: [strip(), strip("Effects")]), state(strips: [missingChannel]),
+                                          state(strips: [badRange])]
+        for bad in malformed {
+            await poll(model, socket, state())
+            await poll(model, socket, bad)
+            precondition(!model.faders[0].isActive && !model.isTransportPlaying && model.lastError != nil)
+        }
+        print("PASS malformed current and legacy banks, nested error, invalid bounds and duplicate strips disable controls")
+
+        var noGain = strip()
+        noGain["volumeAvailable"] = false
+        noGain.removeValue(forKey: "volumeChannelHandle")
+        noGain.removeValue(forKey: "volumeDB")
+        noGain.removeValue(forKey: "volumeLinear")
+        await poll(model, socket, state(strips: [noGain]))
+        precondition(model.faders[0].isActive && !model.faders[0].canSetVolume)
+        precondition(model.beginVolumeChange(model.faders[0]) == nil)
+        await poll(model, socket, state())
+        let original = model.faders[0]
+        let id = model.beginVolumeChange(original)!
+        model.setVolume(id, db: -12)
+        model.setVolume(id, db: -6)
+        let begin = await socket.nextSend()
+        precondition(begin.method == "mixer.volumeBegin" && begin.params["effectStackHandle"] as? String == "audio")
+        precondition(begin.params["sessionID"] as? String == "host" && begin.params["sequenceHandle"] as? String == "A")
+        precondition(begin.params["clipHandle"] as? String == "clip" && !model.faders[0].isDragging)
+        let count = socket.sendCount
+        model.endVolumeChange(id)
+        precondition(socket.sendCount == count)
+        socket.confirm(begin)
+        let write = await socket.nextSend()
+        precondition(write.method == "mixer.setVolume" && write.params["handle"] as? String == "level")
+        precondition(write.params["volumeDB"] as? Double == -6 && model.faders[0].isDragging)
+        socket.confirm(write, db: -6)
+        let end = await socket.nextSend()
+        precondition(end.method == "mixer.volumeEnd" && end.params["gestureID"] as? String == id.uuidString)
+        socket.confirm(end)
+        await model.editTask?.value
+        precondition(!model.faders[0].isDragging && model.faders[0].volumeDB == -6)
+        precondition(socket.sendCount == count + 2)
+        print("PASS a quick drag waits for Begin, sends the final value and closes the matching audio action")
+
+        let ride = model.beginVolumeChange(model.faders[0])!
+        model.setVolume(ride, db: -10)
+        let startRide = await socket.nextSend()
+        socket.confirm(startRide)
+        let firstValue = await socket.nextSend()
+        model.setVolume(ride, db: -8)
+        model.setVolume(ride, db: -4)
+        model.endVolumeChange(ride)
+        socket.confirm(firstValue, db: -10)
+        let finalValue = await socket.nextSend()
+        precondition(finalValue.method == "mixer.setVolume" && finalValue.params["volumeDB"] as? Double == -4)
+        socket.confirm(finalValue, db: -4)
+        let finishRide = await socket.nextSend()
+        precondition(finishRide.method == "mixer.volumeEnd")
+        socket.confirm(finishRide)
+        await model.editTask?.value
+        precondition(model.faders[0].volumeDB == -4 && !model.faders[0].isDragging)
+        print("PASS a held drag coalesces changes during an in-flight write and drains before End")
+
+        let held = model.beginVolumeChange(model.faders[0])!
+        let accepted = await socket.nextSend()
+        socket.confirm(accepted)
+        await model.editTask?.value
+        await poll(model, socket, state())
+        precondition(model.faders[0].isDragging)
+        await poll(model, socket, state("B"))
+        precondition(!model.faders[0].isDragging && model.faders[0].target?.sequenceHandle == "B")
+        let projectB = model.faders[0]
+        await poll(model, socket, state("B", strips: [strip("Dialogue")]))
+        let newCount = socket.sendCount
+        model.setVolume(held, db: -30)
+        model.endVolumeChange(held)
+        await model.toggleSolo(original)
+        await model.toggleMute(projectB)
+        precondition(model.beginVolumeChange(projectB) == nil && socket.sendCount == newCount)
+        let dialogue = model.faders[0]
+        let toggle = Task { await model.toggleMute(dialogue) }
+        let mute = await socket.nextSend()
+        precondition(mute.method == "mixer.setMute" && mute.params["role"] as? String == "Dialogue")
+        precondition(mute.params["roleUIDs"] as? [String] == ["uid-Dialogue"])
+        precondition(mute.params["index"] as? Int == 0 && mute.params["sequenceHandle"] as? String == "B")
+        socket.respond(mute, ["ok": true, "index": 0, "role": "Dialogue", "muted": true])
+        let refresh = await socket.nextSend()
+        var muted = strip("Dialogue")
+        muted["muted"] = true
+        socket.respond(refresh, state("B", strips: [muted]))
+        await toggle.value
+        precondition(model.faders[0].isMuted)
+        print("PASS project change during a drag and a different role at index zero reject stale UI callbacks")
+
+        let stale = model.beginVolumeChange(model.faders[0])!
+        model.setVolume(stale, db: -12)
+        let pending = await socket.nextSend()
+        let oldTask = model.editTask
+        await poll(model, socket, state("B", session: "next", strips: [muted]))
+        let changed = socket.sendCount
+        socket.confirm(pending)
+        await oldTask?.value
+        precondition(socket.sendCount == changed && !model.faders[0].isDragging)
+        let old = model.faders[0]
+        let oldReader = socket.reader!
+        f.client.disconnect()
+        precondition(!model.isConnected && !model.faders[0].isActive)
+        let next = f.connect()
+        await poll(model, next, state("B", session: "next", strips: [muted]))
+        oldReader(nil, true)
+        precondition(model.beginVolumeChange(old) == nil && model.faders[0].isActive)
+        await poll(model, next, state(), ended: true)
+        precondition(!model.faders[0].isActive && !model.isConnected)
+        print("PASS session changes, delayed Begin, reconnect and final data with EOF cannot revive old controls")
+    }
+
+    static func checkDroppedEdits() async {
+        for fault in ["refusedBegin", "missingOK", "droppedBegin", "refusedValue", "ignoredValue",
+                      "droppedEnd", "failedPoll", "stop"] {
+            let f = Fixture()
+            let socket = f.connect()
+            let model = MixerModel(bridge: f.client)
+            await poll(model, socket, state())
+            let id = model.beginVolumeChange(model.faders[0])!
+            model.setVolume(id, db: -3)
+            model.endVolumeChange(id)
+            let begin = await socket.nextSend()
+            let count = socket.sendCount
+            switch fault {
+            case "refusedBegin": socket.respond(begin, ["error": "Host refused Begin"])
+            case "missingOK": socket.respond(begin, [:])
+            case "droppedBegin": f.deadlines.last!.fire()
+            case "stop": model.stop()
+            case "failedPoll": await poll(model, socket, ["error": "No timeline"])
+            default:
+                socket.confirm(begin)
+                let write = await socket.nextSend()
+                if fault == "refusedValue" {
+                    socket.respond(write, ["ok": false, "error": "Gain unconfirmed"])
+                } else if fault == "ignoredValue" {
+                    socket.confirm(write, db: 0)
+                } else {
+                    socket.confirm(write, db: -3)
+                    let end = await socket.nextSend()
+                    precondition(end.method == "mixer.volumeEnd")
+                    f.deadlines.last!.fire()
+                }
+            }
+            await model.editTask?.value
+            precondition(!model.faders[0].isDragging && !model.faders[0].isActive)
+            precondition(!f.client.isConnected && socket.cancellations == 1)
+            let expected = (fault.hasSuffix("Value") || fault == "failedPoll") ? 1 : fault == "droppedEnd" ? 2 : 0
+            precondition(socket.sendCount == count + expected)
+            let next = f.connect()
+            await poll(model, next, state())
+            model.setVolume(id, db: 0)
+            model.endVolumeChange(id)
+            precondition(next.sendCount == 1 && model.faders[0].canSetVolume && model.lastError != nil)
+        }
+        print("PASS dropped Begin and End, failed writes, missing acknowledgement and stop never replay a gesture")
     }
 
     static func main() async throws {
@@ -227,5 +459,7 @@ private struct MixerBridgeTests {
         guard case .disconnected = await bridgeFailure(unfinished) else { fatalError() }
         precondition(!bridge.isConnected && f.deadlines.allSatisfy { $0.cancelled })
         print("PASS final legacy response is delivered before EOF fails outstanding calls")
+        await checkMixerModel()
+        await checkDroppedEdits()
     }
 }

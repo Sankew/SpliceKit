@@ -13,31 +13,12 @@ struct MixerView: View {
                         MixerChannelStrip(
                             fader: fader,
                             isConnected: model.isConnected,
-                            onDragStart: {
-                                Task {
-                                    await model.beginVolumeChange(faderIndex: fader.id)
-                                }
-                            },
-                            onDragChange: { db in
-                                Task {
-                                    await model.setVolume(faderIndex: fader.id, db: db)
-                                }
-                            },
-                            onDragEnd: {
-                                Task {
-                                    await model.endVolumeChange(faderIndex: fader.id)
-                                }
-                            },
-                            onToggleSolo: {
-                                Task {
-                                    await model.toggleSolo(faderIndex: fader.id)
-                                }
-                            },
-                            onToggleMute: {
-                                Task {
-                                    await model.toggleMute(faderIndex: fader.id)
-                                }
-                            }
+                            onDragStart: { model.beginVolumeChange(fader) },
+                            onDragChange: { model.setVolume($0, db: $1) },
+                            onDragEnd: { model.endVolumeChange($0) },
+                            onReset: { Task { await model.resetVolume(fader) } },
+                            onToggleSolo: { Task { await model.toggleSolo(fader) } },
+                            onToggleMute: { Task { await model.toggleMute(fader) } }
                         )
 
                         if fader.id != model.faders.count - 1 {
@@ -147,9 +128,10 @@ private struct MixerBackdrop: View {
 private struct MixerChannelStrip: View {
     let fader: FaderState
     let isConnected: Bool
-    let onDragStart: () -> Void
-    let onDragChange: (Double) -> Void
-    let onDragEnd: () -> Void
+    let onDragStart: () -> UUID?
+    let onDragChange: (UUID, Double) -> Void
+    let onDragEnd: (UUID) -> Void
+    let onReset: () -> Void
     let onToggleSolo: () -> Void
     let onToggleMute: () -> Void
 
@@ -232,12 +214,12 @@ private struct MixerChannelStrip: View {
             MixerStatusButton(title: fader.isMuteMixed ? "MIX" : "MUTE",
                               isOn: fader.isMuted || fader.isMuteMixed,
                               accent: fader.isMuteMixed ? .orange : .red,
-                              isEnabled: fader.isActive,
+                              isEnabled: isConnected && fader.isActive,
                               action: onToggleMute)
             MixerStatusButton(title: "SOLO",
                               isOn: fader.isSoloed,
                               accent: .yellow,
-                              isEnabled: fader.isActive,
+                              isEnabled: isConnected && fader.isActive,
                               action: onToggleSolo)
             MixerStatusTile(title: laneLabel, isOn: fader.isActive, accent: palette.accent.opacity(isConnected ? 0.92 : 0.55), isDimmed: !fader.isActive)
         }
@@ -248,15 +230,17 @@ private struct MixerChannelStrip: View {
     private var faderSection: some View {
         HStack(alignment: .bottom, spacing: 10) {
             MixerSurfaceFader(
+                bindingID: fader.bindingID,
                 valueDB: fader.volumeDB,
                 minDB: fader.minDB,
                 maxDB: fader.maxDB,
                 accent: palette.accent,
-                isEnabled: fader.isActive,
+                isEnabled: isConnected && fader.canSetVolume,
                 isDimmed: isDimmed,
                 onDragStart: onDragStart,
                 onDragChange: onDragChange,
-                onDragEnd: onDragEnd
+                onDragEnd: onDragEnd,
+                onReset: onReset
             )
 
             MixerLevelMeter(
@@ -304,7 +288,7 @@ private struct MixerChannelStrip: View {
     }
 
     private var displayValue: String {
-        guard fader.isActive else { return "--" }
+        guard fader.canSetVolume else { return "--" }
         if fader.volumeDB <= fader.minDB + 0.1 { return "-inf dB" }
         return "\(fader.volumeDB.rounded(toPlaces: 1).formatted(.number.precision(.fractionLength(1)))) dB"
     }
@@ -401,18 +385,22 @@ private struct MixerStatusButton: View {
 }
 
 private struct MixerSurfaceFader: View {
+    let bindingID: UUID
     let valueDB: Double
     let minDB: Double
     let maxDB: Double
     let accent: Color
     let isEnabled: Bool
     let isDimmed: Bool
-    let onDragStart: () -> Void
-    let onDragChange: (Double) -> Void
-    let onDragEnd: () -> Void
+    let onDragStart: () -> UUID?
+    let onDragChange: (UUID, Double) -> Void
+    let onDragEnd: (UUID) -> Void
+    let onReset: () -> Void
 
     @State private var presentedValue = 0.0
     @State private var isDragging = false
+    @State private var dragID: UUID?
+    @GestureState private var pressed = false
 
     private let knobHeight: CGFloat = 44
 
@@ -450,33 +438,38 @@ private struct MixerSurfaceFader: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($pressed) { _, state, _ in state = true }
                     .onChanged { gesture in
-                        guard isEnabled else { return }
                         if !isDragging {
                             isDragging = true
-                            onDragStart()
+                            dragID = isEnabled ? onDragStart() : nil
                         }
-
+                        guard isEnabled, let dragID else { return }
                         let newValue = updateValue(at: gesture.location, in: size)
                         presentedValue = newValue
-                        onDragChange(newValue)
+                        onDragChange(dragID, newValue)
                     }
-                    .onEnded { _ in
-                        guard isEnabled else { return }
-                        isDragging = false
-                        onDragEnd()
-                    }
+                    .onEnded { _ in finishDrag() }
             )
             .onTapGesture(count: 2) {
                 guard isEnabled else { return }
                 presentedValue = 0
-                onDragStart()
-                onDragChange(0)
-                onDragEnd()
+                onReset()
             }
         }
         .frame(width: 34)
         .onAppear {
+            presentedValue = clampedDB(valueDB)
+        }
+        .onDisappear { finishDrag() }
+        .onChange(of: pressed) { _, down in
+            if !down { finishDrag() } // SwiftUI cancellation can omit onEnded
+        }
+        .onChange(of: bindingID) { _, _ in
+            // Keep tracking the held pointer until release. Never start
+            // another edit on a new project or clip mid-gesture.
+            if let dragID { onDragEnd(dragID) }
+            dragID = nil
             presentedValue = clampedDB(valueDB)
         }
         .onChange(of: valueDB) { _, newValue in
@@ -484,6 +477,12 @@ private struct MixerSurfaceFader: View {
                 presentedValue = clampedDB(newValue)
             }
         }
+    }
+
+    private func finishDrag() {
+        if let dragID { onDragEnd(dragID) }
+        dragID = nil
+        isDragging = false
     }
 
     private var knob: some View {

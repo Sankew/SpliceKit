@@ -260,7 +260,7 @@ $(SILENCE_DETECTOR): Tools/silence-detector.swift
 $(STRUCTURE_ANALYZER): Tools/structure-analyzer.swift
 $(BEAT_DETECTOR): Tools/beat-detector.swift
 $(MIXER_APP): $(wildcard Tools/mixer-app/*.swift)
-$(MIXER_BRIDGE_TEST): Tools/mixer-app/SpliceKitBridge.swift Tests/mixer_bridge.swift
+$(MIXER_BRIDGE_TEST): Tools/mixer-app/SpliceKitBridge.swift Tools/mixer-app/MixerModel.swift Tests/mixer_bridge.swift
 $(MIXER_APP) $(MIXER_BRIDGE_TEST): SWIFT_FLAGS = -parse-as-library
 
 $(SWIFT_TOOLS) $(MIXER_BRIDGE_TEST): Scripts/Makefile | $(BUILD_DIR)

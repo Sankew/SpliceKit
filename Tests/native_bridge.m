@@ -474,9 +474,12 @@ static void checkTimedEdits(void) {
     puts("PASS valid edits and fractional frame-rate tick rounding");
 }
 
+#include "native_gain.h"
+
 static void checkGain(void) {
-    timeline = [TestTimeline new];
-    TestClip *a = [TestClip new], *b = [TestClip new];
+    timeline = [GainTimeline new];
+    TestClip *a = [TestClip new];
+    GainClip *b = [GainClip new];
     a.start = 3600;
     b.start = 3603;
     b.points = [NSMutableDictionary dictionary];
@@ -492,6 +495,8 @@ static void checkGain(void) {
         CHECK([importedXML isEqual:xml] && !timeline.selections && !b.staticWrites && !b.points.count);
     }
     puts("PASS XML passes dB through once and never adjusts an unrelated clip");
+    timeline.playhead = (SpliceKit_CMTime){3604, 1, 1, 0};
+    CHECK([SpliceKit_handleMixerGetState(@{})[@"faders"][0][@"volumeChannelHandle"] isEqual:handle]);
     for (NSArray *pair in @[@[@0, @1], @[@(-15), @0.177827941], @[@6, @1.995262315], @[@(-144), @0]]) {
         NSDictionary *mix = SpliceKit_handleMixerSetVolume(@{@"handle":handle, @"volumeDB":pair[0]});
         CHECK([mix[@"ok"] boolValue] && fabs(b.gain - [pair[1] doubleValue]) < 1e-8);
@@ -513,7 +518,23 @@ static void checkGain(void) {
     CHECK(b.staticWrites == 9 && !b.points.count);
     puts("PASS invalid gain and ambiguous timed requests fail before writing");
     NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"});
+    for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified",
+                             @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement"]) {
+        id capability = version[@"result"][@"capabilities"][name];
+        CHECK(capability && CFGetTypeID((__bridge CFTypeRef)capability) == CFBooleanGetTypeID());
+    }
     CHECK([version[@"result"][@"capabilities"][@"volumeAtPlayhead"] isEqual:@YES]);
+    CHECK([version[@"result"][@"capabilities"][@"volumeKeyframeVerified"] isEqual:@YES]);
+#if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
+    CHECK([version[@"result"][@"capabilities"][@"otioTimelineConversionV2"] isEqual:@YES]);
+#else
+    CHECK([version[@"result"][@"capabilities"][@"otioTimelineConversionV2"] isEqual:@NO]);
+#endif
+#if defined(SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT) && SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT
+    CHECK([version[@"result"][@"capabilities"][@"fcpxmlImportAcknowledgement"] isEqual:@YES]);
+#else
+    CHECK([version[@"result"][@"capabilities"][@"fcpxmlImportAcknowledgement"] isEqual:@NO]);
+#endif
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};
     NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane":@0});
     CHECK([selection[@"handle"] isEqual:handle] && [selection[@"startTime"][@"seconds"] isEqual:@3603] &&
@@ -526,7 +547,8 @@ static void checkGain(void) {
     }
     guarded[@"expectedPlayheadSeconds"] = @3603;
     NSDictionary *write = SpliceKit_handleInspectorSet(guarded);
-    CHECK([write[@"atPlayhead"] isEqual:@YES] && [write[@"clipHandle"] isEqual:handle] &&
+    CHECK([write[@"atPlayhead"] isEqual:@YES] && [write[@"keyframeVerified"] isEqual:@YES] &&
+          [write[@"clipHandle"] isEqual:handle] &&
           [write[@"localTime"][@"seconds"] isEqual:@5] && [write[@"playheadTime"][@"seconds"] isEqual:@3603]);
     timeline.playhead = (SpliceKit_CMTime){3604, 1, 1, 0};
     CHECK(!SpliceKit_handleInspectorSet(@{@"property":@"volume", @"value":@1, @"atPlayhead":@YES})[@"error"]);
@@ -575,6 +597,10 @@ static void checkGain(void) {
     CHECK(SpliceKit_handleMixerSetVolume(@{@"handle":handle, @"volumeLinear":@(-15)})[@"error"]);
     CHECK(b.staticWrites == 9 && b.points.count == 2);
     puts("PASS invalid single and batch gain never clear automation");
+    checkGainKeys(b, point);
+    checkMixerGain();
+    checkMixerSessions();
+    checkPanelGain();
 }
 
 static void checkRegistries(void) {
