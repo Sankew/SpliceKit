@@ -144,7 +144,7 @@ class PatcherModel: ObservableObject {
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let folder = panel.url else { return }
         let server = URL(fileURLWithPath: repoDir).appendingPathComponent("mcp/splicekit-mcp")
-        guard FileManager.default.isExecutableFile(atPath: server.path) else {
+        guard FileManager.default.isExecutableFile(atPath: server.path), macho_best_slice(server.path, nil) == 0 else {
             mcpSetupMessage = "The bundled MCP server is missing."
             return
         }
@@ -201,10 +201,8 @@ class PatcherModel: ObservableObject {
         }
         destDir = NSHomeDirectory() + "/Applications/SpliceKit"
 
-        // The app ships a pre-built dylib in Resources/. No source compilation needed.
-        // repoDir points to the app bundle's Resources, which contains the pre-built
-        // dylib and tools that get copied into the modded FCP during patching.
-        repoDir = Bundle.main.resourcePath ?? NSHomeDirectory() + "/Library/Caches/SpliceKit"
+        // Use only this patcher's bundled resources, including its setup script.
+        repoDir = Bundle.main.resourcePath ?? Bundle.main.bundlePath + "/Contents/Resources"
 
         DispatchQueue.main.async { [self] in
             if !fcpFound, let found = discoverFinalCut() {
@@ -340,11 +338,14 @@ class PatcherModel: ObservableObject {
             await MainActor.run {
                 self.isSharingCrashLog = false
                 switch result {
-                case .success(let shareURL):
+                case .success(let upload):
                     let pb = NSPasteboard.general
                     pb.clearContents()
-                    pb.setString(shareURL, forType: .string)
-                    self.crashShareMessage = "Copied to clipboard: \(shareURL)"
+                    let copied = pb.setString(upload.url, forType: .string)
+                    self.crashShareMessage = (copied ? "Copied to clipboard: " : "Log link: ") + upload.url
+                    if upload.skipped > 0 {
+                        self.errorMessage = "Some logs couldn’t be shared. \(upload.skipped) file(s) were skipped."
+                    }
                 case .failure(let error):
                     self.crashShareMessage = nil
                     self.errorMessage = "Log share failed: \(error.localizedDescription)"
@@ -353,7 +354,7 @@ class PatcherModel: ObservableObject {
         }
     }
 
-    private nonisolated func uploadSupportLogs() async -> Result<String, Error> {
+    private nonisolated func uploadSupportLogs() async -> Result<(url: String, skipped: Int), Error> {
         var files: [(url: URL, name: String)] = []
 
         if let crashURL = latestFCPCrashReportURL() {
@@ -380,11 +381,9 @@ class PatcherModel: ObservableObject {
         var lastError: Error?
 
         for file in files {
-            let data: Data
-            do {
-                data = try Data(contentsOf: file.url)
-            } catch {
-                lastError = error
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.url.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular else {
+                lastError = PatchError.msg("A selected log is missing or isn’t a regular file.")
                 continue
             }
             let encoded = file.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? file.name
@@ -397,7 +396,7 @@ class PatcherModel: ObservableObject {
             request.setValue(file.name, forHTTPHeaderField: "Filename")
             request.timeoutInterval = 120
             do {
-                let (_, response) = try await URLSession.shared.upload(for: request, from: data)
+                let (_, response) = try await URLSession.shared.upload(for: request, fromFile: file.url)
                 guard let http = response as? HTTPURLResponse else {
                     lastError = PatchError.msg("Invalid response from filebin.net.")
                     continue
@@ -415,7 +414,7 @@ class PatcherModel: ObservableObject {
         if uploadedCount == 0 {
             return .failure(lastError ?? PatchError.msg("Upload failed."))
         }
-        return .success("https://filebin.net/\(bin)")
+        return .success(("https://filebin.net/\(bin)", files.count - uploadedCount))
     }
 
     private nonisolated func latestFCPCrashReportURL() -> URL? {

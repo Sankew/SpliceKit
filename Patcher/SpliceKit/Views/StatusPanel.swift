@@ -40,7 +40,7 @@ struct StatusPanel: View {
 
                 Label {
                     HStack(spacing: 6) {
-                        Text(model.bridgeConnected ? "Connected" : "Not Running")
+                        Text(model.bridgeConnected ? "Connected" : (model.isModdedFCPRunning ? "Waiting for bridge" : "Not Running"))
                         Circle()
                             .fill(model.bridgeConnected ? .green : .orange)
                             .frame(width: 8, height: 8)

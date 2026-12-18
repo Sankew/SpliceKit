@@ -190,6 +190,17 @@ class PatcherSetupTests(unittest.TestCase):
         self.assertIn("Locations", self.invoke("helper", "2", success=False))
         self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
 
+    def test_wrong_helper_checksum_never_reaches_compiler(self):
+        self.assertIn("expected file", self.invoke("helper", "checksum", success=False))
+
+    def test_linked_destination_is_preserved(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        self.destination.symlink_to(self.original, target_is_directory=True)
+        self.invoke("install", "ok", success=False)
+        self.assertTrue(self.destination.is_symlink())
+        self.assertEqual((self.original / "Contents/MacOS/Final Cut Pro").read_bytes(), self.stock.read_bytes())
+
     def test_request_is_only_a_request(self):
         self.assertIn("Installation requested", self.invoke("request", "0"))
         self.assertIn("couldn’t start", self.invoke("request", "1"))

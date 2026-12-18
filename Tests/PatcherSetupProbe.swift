@@ -70,9 +70,14 @@ struct PatcherSetupProbe {
                 let helper = SetupHelper(resources: root, run: { program, arguments in
                     // No real network, compiler or system installer in this probe.
                     if program == "/bin/bash" && arguments.last == "patcher" {
-                        return ("fixture probe", Int32(args[3])!)
+                        return ("fixture probe", args[3] == "checksum" ? 0 : Int32(args[3])!)
                     }
-                    precondition(program == "/usr/bin/curl" && args[3] == "0")
+                    precondition(program == "/usr/bin/curl")
+                    if args[3] == "checksum" {
+                        try! Data("unexpected download".utf8).write(to: root.appendingPathComponent("main.c"))
+                        return ("", 0)
+                    }
+                    precondition(args[3] == "0")
                     return ("fixture download failed", 1)
                 })
                 print(try helper.prepare(in: root).path)
