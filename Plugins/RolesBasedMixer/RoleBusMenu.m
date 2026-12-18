@@ -38,8 +38,8 @@ static BOOL menuValidate(id self, SEL _cmd, NSMenuItem *item) {
     item.title = rbui_mixTitle(NO);      // 2026-11-30: "Hide Subrole Mixes" in the subrole view, like the Roles-index button
     return root != nil;
 }
-// ---- Role Bus Enabled: OFF = bus processing and edit guards bypassed, mixer closed, shown mix clips left in place; ON = processing and guards resume ----
-static NSString *const kShownWhenOff = @"RBShownWhenOff";        // legacy NSUserDefaults array of project keys flagged by older builds
+// ---- Role Bus Enabled (v268): OFF = mixes leave the timeline (like Hide, undo registration off), playback and export dry at once; ON = they come back ----
+static NSString *const kShownWhenOff = @"RBShownWhenOff";        // NSUserDefaults array of project keys whose mixes were shown when the switch went off
 static void rb_quiet(void (^blk)(void)) {
     id seq = activeSequence(); id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
     BOOL dis = [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
@@ -51,7 +51,16 @@ static void rb_flagShown(NSString *key, BOOL on) {
     [[NSUserDefaults standardUserDefaults] setObject:a forKey:kShownWhenOff];
 }
 static BOOL rb_flagged(NSString *key) { return key && [[[NSUserDefaults standardUserDefaults] arrayForKey:kShownWhenOff] containsObject:key]; }
-static void rb_restoreIfFlagged(id root) {    // ON: restore mixes for projects flagged by an older build while switched off
+static void rb_hideIfShown(id root) {      // OFF: remember + hide the open project's mixes (gEnabled may already be NO)
+    if (!root || !findBusClips(root).count) return;
+    rb_flagShown(seqKeyOf(root), YES); BOOL e = gEnabled; gEnabled = YES; @try { if (rbsw_on()) rbfm_onHide(root); else if (rbfm_masterOnly()) rbfm_put(@{}); } @catch (id x) {}      // Single Window focuses Master Mix on Show
+    rb_quiet(^{ NSString *r = doHide(); rb_log(@"off: hide mixes -> %@", r); }); gEnabled = e;
+}
+static NSString *gSweepKey;
+static void rb_sweepWhileOff(void) {          // poll: a project opened while OFF gets its mixes taken out too
+    id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || [k isEqual:gSweepKey]) return; gSweepKey = k; rb_hideIfShown(root);
+}
+static void rb_restoreIfFlagged(id root) {    // ON: give the mixes back to a project that had them when the switch went off
     NSString *k = root ? seqKeyOf(root) : nil; if (!k || !rb_flagged(k)) return;
     if (findBusClips(root).count) { rb_flagShown(k, NO); return; }
     if (rbsw_on()) rbfm_beforeShow();
@@ -71,7 +80,7 @@ static void menuEnable(id self, SEL _cmd, id sender) {
     if (gRBNBusy) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
     BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
     rb_log(@"menu: Role Bus Enabled=%d", v);
-    if (!v) { rbx_linkClose(@"Role Bus off"); gEnabled = NO; }
+    if (!v) { rbx_linkClose(@"Role Bus off"); rb_hideIfShown(rbm_root()); gEnabled = NO; gSweepKey = rbm_root() ? seqKeyOf(rbm_root()) : nil; }
     else gEnabled = YES;
     gBuildCount = 0; rbl2_enabledChanged(v); rbx_enabledChanged(v);
     if (v) { rb_restoreIfFlagged(rbm_root()); }
