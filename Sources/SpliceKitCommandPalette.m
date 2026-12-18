@@ -29,7 +29,6 @@
 // going through the TCP socket when executing commands from within the process.
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handlePlayback(NSDictionary *params);
-extern NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
 
@@ -4549,12 +4548,27 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
 - (void)executeAIResults:(NSArray<NSDictionary *> *)actions {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self executeActionList:actions];
+        if (![self executeActionList:actions]) {
+            [self showSimpleAlertWithTitle:@"Action List Stopped"
+                                  message:@"An action was not confirmed. Inspect the timeline before continuing."];
+        }
     });
 }
 
-- (void)executeActionList:(NSArray<NSDictionary *> *)actions {
-    for (NSDictionary *action in actions) {
+- (BOOL)executeActionList:(NSArray<NSDictionary *> *)actions {
+    // Keep a seek and its dependent edit together on the main thread.
+    NSArray *batchTypes = @[@"seek", @"timeline", @"playback", @"wait"];
+    for (NSUInteger index = 0; index < actions.count; ++index) {
+        NSDictionary *action = actions[index];
+        if ([batchTypes containsObject:action[@"type"] ?: @"timeline"]) {
+            NSUInteger first = index;
+            while (index + 1 < actions.count && [batchTypes containsObject:actions[index + 1][@"type"] ?: @"timeline"])
+                ++index;
+            NSArray *batch = [actions subarrayWithRange:NSMakeRange(first, index + 1 - first)];
+            NSDictionary *result = SpliceKit_handleBatchActions(@{@"actions":batch});
+            if (![result[@"status"] isEqual:@"ok"]) return NO;
+            continue;
+        }
         NSString *type = action[@"type"] ?: @"timeline";
         NSString *name = action[@"action"];
         NSNumber *repeatCount = action[@"repeat"];
@@ -4567,18 +4581,8 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                 SpliceKit_log(@"Executing repeat_pattern x%d (%lu inner actions)",
                               patternCount, (unsigned long)innerActions.count);
                 for (int p = 0; p < patternCount; p++) {
-                    [self executeActionList:innerActions];
+                    if (![self executeActionList:innerActions]) return NO;
                 }
-            }
-            continue;
-        }
-
-        // Handle seek: {"type":"seek","seconds":3.0}
-        if ([type isEqualToString:@"seek"]) {
-            NSNumber *secs = action[@"seconds"];
-            if (secs) {
-                extern NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params);
-                SpliceKit_handlePlaybackSeek(@{@"seconds": secs});
             }
             continue;
         }
@@ -4587,11 +4591,14 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         if ([type isEqualToString:@"effect"]) {
             NSString *effectName = action[@"name"];
             if (effectName) {
-                // Select clip first
-                [self executeCommand:@"selectClipAtPlayhead" type:@"timeline"];
-                [NSThread sleepForTimeInterval:0.1];
-                // Apply the effect
-                [self executeCommand:effectName type:@"effect_apply_by_name"];
+                __block BOOL applied = NO;
+                SpliceKit_executeOnMainThread(^{
+                    NSDictionary *selected = SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":@"selectClipAtPlayhead"}]});
+                    if (![selected[@"status"] isEqual:@"ok"]) return;
+                    NSDictionary *step = [self executeCommand:effectName type:@"effect_apply_by_name"];
+                    applied = step && !step[@"error"];
+                });
+                if (!applied) return NO;
             }
             continue;
         }
@@ -4601,7 +4608,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             NSString *transitionName = action[@"name"];
             if (transitionName) {
                 extern NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params);
-                SpliceKit_handleTransitionsApply(@{@"name": transitionName});
+                if (SpliceKit_handleTransitionsApply(@{@"name": transitionName})[@"error"]) return NO;
                 SpliceKit_log(@"AI applied transition: %@", transitionName);
             }
             continue;
@@ -4613,6 +4620,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             if ([menuPath isKindOfClass:[NSArray class]] && menuPath.count > 0) {
                 extern NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params);
                 NSDictionary *result = SpliceKit_handleMenuExecute(@{@"menuPath": menuPath});
+                if (!result || result[@"error"]) return NO;
                 SpliceKit_log(@"AI executed menu: %@ -> %@", [menuPath componentsJoinedByString:@" > "], result);
             }
             continue;
@@ -4620,12 +4628,14 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
         int repeats = repeatCount ? repeatCount.intValue : 1;
         for (int i = 0; i < repeats; i++) {
-            [self executeCommand:name type:type];
+            NSDictionary *step = [self executeCommand:name type:type];
+            if (!step || step[@"error"] || step[@"lastError"]) return NO;
             if (repeats > 1 && i < repeats - 1) {
                 [NSThread sleepForTimeInterval:0.03];
             }
         }
     }
+    return YES;
 }
 
 #pragma mark - Apple Intelligence (FoundationModels)
@@ -6957,13 +6967,13 @@ static NSString * const kGemmaSystemPrompt =
         "        if dur <= 0, let d = try? JSONSerialization.jsonObject(with: Data(state.utf8)) as? [String:Any],\n"
         "           let ds = d[\"duration\"] as? [String:Any], let s = ds[\"seconds\"] as? Double { dur = s }\n"
         "        if dur <= 0 { return \"error: could not determine timeline duration\" }\n"
-        "        var t = arguments.interval; var count = 0\n"
-        "        while t < dur {\n"
-        "            _ = bridge(\"playback.seekToTime\", [\"seconds\": t])\n"
-        "            _ = bridge(\"timeline.action\", [\"action\": arguments.action.rawValue])\n"
-        "            count += 1; t += arguments.interval\n"
-        "        }\n"
-        "        return \"Applied \\(arguments.action.rawValue) \\(count) times at \\(arguments.interval)s intervals\"\n"
+        "        guard arguments.interval.isFinite, arguments.interval > 0, dur.isFinite else { return \"error: invalid interval\" }\n"
+        "        let times = Array(stride(from: arguments.interval, to: dur, by: arguments.interval))\n"
+        "        guard !times.isEmpty else { return \"No actions in this interval\" }\n"
+        "        if arguments.action == .blade { return bridge(\"timeline.bladeAtTimes\", [\"times\":times]) }\n"
+        "        let kind = arguments.action == .addChapterMarker ? \"chapter\" : arguments.action == .addTodoMarker ? \"todo\" : \"standard\"\n"
+        "        let markers: [[String:Any]] = times.map { [\"time\":$0, \"kind\":kind] }\n"
+        "        return bridge(\"timeline.addMarkers\", [\"markers\":markers])\n"
         "    }\n"
         "}\n"
         "struct Fx: Tool {\n"
@@ -7019,45 +7029,16 @@ static NSString * const kGemmaSystemPrompt =
     else if ([lq containsString:@"todo"]) action = @"addTodoMarker";
 
     SpliceKit_log(@"[AI] Intercepted repeat pattern: %@ every %.1fs", action, interval);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self updateGemmaStatus:[NSString stringWithFormat:@"Executing %@ every %.0fs...", action, interval]];
-
-        extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
-        __block double duration = 0;
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                NSDictionary *state = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @(200)});
-                duration = [state[@"duration"][@"seconds"] doubleValue];
-                if (duration <= 0) {
-                    for (NSDictionary *item in state[@"items"]) {
-                        double end = [item[@"endTime"][@"seconds"] doubleValue];
-                        if (end > duration) duration = end;
-                    }
-                }
-            } @catch (NSException *e) {}
-        });
-        if (duration <= 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, @"Could not determine timeline duration");
-            });
+    __block SpliceKitEditSession *edit;
+    SpliceKit_executeOnMainThread(^{ edit = [SpliceKitEditSession capture]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *result = SpliceKit_repeatOnTimeline(edit, action, interval);
+        if (![result[@"status"] isEqual:@"ok"]) {
+            completion(nil, result[@"error"] ?: result[@"lastError"] ?: @"Interval edits unconfirmed");
             return;
         }
-
-        NSInteger count = 0;
-        for (double t = interval; t < duration; t += interval) {
-            NSDictionary *seekReq = @{@"method": @"playback.seekToTime", @"params": @{@"seconds": @(t)}};
-            SpliceKit_handleRequest(seekReq);
-            NSDictionary *actionReq = @{@"method": @"timeline.action", @"params": @{@"action": action}};
-            SpliceKit_handleRequest(actionReq);
-            count++;
-        }
-
-        NSString *summary = [NSString stringWithFormat:@"Applied %@ %ld times at %.0fs intervals (%.1fs timeline)",
-                             action, (long)count, interval, duration];
-        SpliceKit_log(@"[AI] Repeat done: %@", summary);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(summary, nil);
-        });
+        completion([NSString stringWithFormat:@"Applied %@ %@ times at %.2fs intervals",
+                    action, result[@"applied"], interval], nil);
     });
     return YES;
 }

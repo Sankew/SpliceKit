@@ -2,11 +2,16 @@
 // object identity and selection independently of action dispatch.
 @interface FixtureAnchoredClip : TestClip
 @property double left, length, trim;
-@property BOOL retimed;
+@property BOOL retimed, reversed;
+@property (copy) NSString *missingMetadata;
 @property (copy) NSArray *anchoredItems;
 @property (copy) NSURL *fileURL;
 @end
 @implementation FixtureAnchoredClip
+- (BOOL)respondsToSelector:(SEL)selector {
+    return ![self.missingMetadata isEqual:NSStringFromSelector(selector)] && [super respondsToSelector:selector];
+}
+- (BOOL)isReversed { return self.reversed; }
 - (NSInteger)anchoredLane { return 0; }
 - (id)media { return self; }
 - (id)originalMediaRep { return self; }
@@ -194,6 +199,14 @@ static void checkTranscriptEdits(void) {
     [(FixtureAnchoredClip *)host.clips.firstObject setRetimed:YES];
     CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:nil] && !host.blades);
     host = editFixture();
+    [(FixtureAnchoredClip *)host.clips.firstObject setReversed:YES];
+    CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:nil] && !host.blades);
+    for (NSString *metadata in @[@"anchoredLane", @"hasArtisticRetime", @"mediaRange", @"clippedRange"]) {
+        host = editFixture();
+        [(FixtureAnchoredClip *)host.clips.firstObject setMissingMetadata:metadata];
+        CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:nil] && !host.blades);
+    }
+    host = editFixture();
     [(FixtureAnchoredClip *)host.clips.firstObject setAnchoredItems:@[[NSObject new]]];
     CHECK([[FixtureEdit capture] editFrom:2 to:3 moveTo:nil] && !host.blades);
     for (NSString *mode in @[@"ignoreCopy", @"ignorePaste"]) {
@@ -301,6 +314,13 @@ static void checkTimedEdits(void) {
     CHECK(host.selectedItems.firstObject == host.clips.lastObject);
     NSDictionary *cuts = SpliceKit_handleBladeAtTimes(@{@"times":@[@14,@8,@15]});
     CHECK([cuts[@"completedIndices"] isEqual:@[@1,@0]] && [cuts[@"failedIndex"] isEqual:@2]);
+    host = editFixture();
+    host.ignoreSeek = YES;
+    NSDictionary *repeat = SpliceKit_repeatOnTimeline([FixtureEdit capture], @"blade", 4);
+    CHECK([repeat[@"status"] isEqual:@"error"] && host.blades == 0);
+    host.ignoreSeek = NO;
+    repeat = SpliceKit_repeatOnTimeline([FixtureEdit capture], @"blade", 5);
+    CHECK([repeat[@"status"] isEqual:@"ok"] && [host.splits isEqual:@[@5,@10]]);
     timeline = [TestTimeline new];
     NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds":@(1000.999999 / 24000)});
     CHECK([seek[@"verified"] boolValue] && [seek[@"time"][@"seconds"] isEqual:seek[@"actualTime"]]);

@@ -46,6 +46,7 @@ BOOL SKEditActive(id timeline, id sequence) {
 
 static NSArray *SKEditArray(id value) {
     if ([value isKindOfClass:NSSet.class]) return [value allObjects];
+    if ([value isKindOfClass:NSOrderedSet.class]) return [value array];
     return [value isKindOfClass:NSArray.class] ? [value copy] : nil;
 }
 
@@ -58,7 +59,12 @@ NSArray *SKEditSelection(id timeline) {
 
 BOOL SKEditSameItems(NSArray *a, NSArray *b) {
     if (!a || !b || a.count != b.count) return NO;
-    for (id item in a) if ([b indexOfObjectIdenticalTo:item] == NSNotFound) return NO;
+    NSMutableArray *remaining = [b mutableCopy];
+    for (id item in a) {
+        NSUInteger index = [remaining indexOfObjectIdenticalTo:item];
+        if (index == NSNotFound) return NO;
+        [remaining removeObjectAtIndex:index];
+    }
     return YES;
 }
 
@@ -115,7 +121,8 @@ static BOOL SKEditClose(double a, double b) {
 }
 
 static BOOL SKEditSameRow(NSDictionary *a, NSDictionary *b, double shift) {
-    if (a[@"item"] != b[@"item"] || ![a[@"source"] isEqual:b[@"source"]]) return NO;
+    if (a[@"item"] != b[@"item"] || a[@"media"] != b[@"media"] ||
+        ![a[@"source"] isEqual:b[@"source"]]) return NO;
     return SKEditClose([a[@"start"] doubleValue] + shift, [b[@"start"] doubleValue]) &&
            SKEditClose([a[@"end"] doubleValue] + shift, [b[@"end"] doubleValue]);
 }
@@ -142,17 +149,36 @@ static BOOL SKEditNormalSpeed(id item) {
     if (![item respondsToSelector:sel]) return NO;
     NSMethodSignature *sig = [item methodSignatureForSelector:sel];
     if (!sig || !strchr("Bc", sig.methodReturnType[0])) return NO;
-    return !((BOOL (*)(id, SEL))objc_msgSend)(item, sel);
+    if (((BOOL (*)(id, SEL))objc_msgSend)(item, sel)) return NO;
+    for (NSString *flag in @[@"isReversed", @"hasVariableSpeed", @"isRetimed"]) {
+        SEL test = NSSelectorFromString(flag);
+        if (![item respondsToSelector:test]) continue;
+        NSMethodSignature *type = [item methodSignatureForSelector:test];
+        if (!type || !strchr("Bc", type.methodReturnType[0]) ||
+            ((BOOL (*)(id, SEL))objc_msgSend)(item, test)) return NO;
+    }
+    return YES;
 }
 
-static NSDictionary *SKEditSource(id item, CMTime duration) {
+// Some FFAnchoredClip versions expose a single FFAsset through clipRef.
+// Never pick the first of multiple assets or media representatives.
+static NSURL *SKEditMediaURL(id item, id media) {
+    id rep = SKEditObject(media, @"originalMediaRep");
+    NSArray *urls = SKEditArray(SKEditObject(rep, @"fileURLs"));
+    NSArray *assets = SKEditArray(SKEditObject(SKEditObject(item, @"clipRef"), @"assets"));
+    if (urls.count > 1 || assets.count > 1) return nil;
+    id url = SKEditObject(media, @"originalMediaURL") ?: SKEditObject(rep, @"fileURL") ?:
+        urls.firstObject ?: SKEditObject(rep, @"URL") ?: SKEditObject(assets.firstObject, @"originalMediaURL");
+    return [url isKindOfClass:NSURL.class] && [url isFileURL] ? url : nil;
+}
+
+static NSDictionary *SKEditSource(id item, id media, CMTime duration) {
     NSString *cls = NSStringFromClass([item class]);
     NSMutableDictionary *source = [@{@"class":cls} mutableCopy];
     if ([item respondsToSelector:@selector(anchoredLane)])
         source[@"lane"] = @(((NSInteger (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane)));
-    id media = SKEditObject(item, @"media");
-    NSURL *url = SKEditObject(SKEditObject(media, @"originalMediaRep"), @"fileURL");
-    if ([url isKindOfClass:NSURL.class] && url.isFileURL) source[@"path"] = url.path;
+    NSURL *url = SKEditMediaURL(item, media);
+    if (url.path.length) source[@"path"] = url.path;
     CMTimeRange clipped = SKEditRange(item, @"clippedRange");
     CMTimeRange full = SKEditRange(item, @"mediaRange");
     if (SKEditNumericRange(clipped)) source[@"clipped"] = [NSValue valueWithCMTimeRange:clipped];
@@ -238,21 +264,25 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (!SKEditNumericRange(range)) return nil;
         CMTime end = CMTimeRangeGetEnd(range);
         if (!CMTIME_IS_NUMERIC(end) || (end.flags & kCMTimeFlags_HasBeenRounded)) return nil;
-        [rows addObject:@{@"item":item, @"range":[NSValue valueWithCMTimeRange:range],
+        id media = SKEditObject(item, @"media");
+        [rows addObject:@{@"item":item, @"media":media ?: NSNull.null,
+            @"range":[NSValue valueWithCMTimeRange:range],
             @"start":@(CMTimeGetSeconds(range.start)), @"end":@(CMTimeGetSeconds(end)),
-            @"source":SKEditSource(item, range.duration)}];
+            @"source":SKEditSource(item, media, range.duration)}];
     }
     return [self active] ? [rows copy] : nil;
 }
 
 - (BOOL)matches {
-    @try {
-        NSArray *now = [self readRows];
-        if (!now || now.count != _rows.count) return NO;
-        for (NSUInteger i = 0; i < now.count; ++i)
-            if (!SKEditSameRow(_rows[i], now[i], 0)) return NO;
-        return YES;
-    } @catch (NSException *e) { return NO; }
+    @autoreleasepool {
+        @try {
+            NSArray *now = [self readRows];
+            if (!now || now.count != _rows.count) return NO;
+            for (NSUInteger i = 0; i < now.count; ++i)
+                if (!SKEditSameRow(_rows[i], now[i], 0)) return NO;
+            return YES;
+        } @catch (NSException *e) { return NO; }
+    }
 }
 
 - (double)align:(double)seconds direction:(NSInteger)direction {
@@ -265,9 +295,10 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 }
 
 - (NSDictionary *)rowAt:(double)time {
+    if (!isfinite(time)) return nil;
     NSDictionary *found = nil;
     for (NSDictionary *row in _rows) {
-        if (time < [row[@"start"] doubleValue] || time >= [row[@"end"] doubleValue] ||
+        if (time < [row[@"start"] doubleValue] - SKEditEpsilon || time >= [row[@"end"] doubleValue] - SKEditEpsilon ||
             [row[@"source"][@"class"] containsString:@"Transition"]) continue;
         if (found) return nil;
         found = row;
@@ -348,7 +379,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 - (NSString *)selectAt:(double)time {
     NSDictionary *row = [self rowAt:time];
     SEL select = @selector(selectClipAtPlayhead:);
-    if (!row || ![_timeline respondsToSelector:select] || ![self matches] || ![self seek:time])
+    if (!row || ![row[@"source"][@"lane"] isEqual:@0] ||
+        ![_timeline respondsToSelector:select] || ![self matches] || ![self seek:time])
         return @"Cannot confirm selection position";
     ((void (*)(id, SEL, id))objc_msgSend)(_timeline, select, nil);
     return [self at:time selected:@[row[@"item"]]] ? nil : @"Clip selection was not confirmed";
@@ -360,7 +392,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 - (NSString *)bladeAt:(double)time {
     NSDictionary *row = [self rowAt:time];
     SEL blade = @selector(blade:);
-    if (!row || time <= [row[@"start"] doubleValue] || ![row[@"source"][@"lane"] isEqual:@0])
+    if (!row || time <= [row[@"start"] doubleValue] + SKEditEpsilon || ![row[@"source"][@"lane"] isEqual:@0])
         return @"No unique primary clip to split at this frame";
     NSArray *previous = SKEditSelection(_timeline);
     if (![self selectionIsItems:previous] || ![_timeline respondsToSelector:blade] ||
@@ -395,7 +427,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 
 - (NSString *)checkFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
     NSDictionary *row = [self rowAt:start];
-    if (!row || !isfinite(start) || !isfinite(end) || end <= start || end > [row[@"end"] doubleValue] ||
+    if (!row || !isfinite(start) || !isfinite(end) || end <= start || end > [row[@"end"] doubleValue] + SKEditEpsilon ||
         !SKEditClose(start, [self align:start direction:0]) || !SKEditClose(end, [self align:end direction:0]))
         return @"Select at least one whole frame inside a single primary clip";
     if (![self matches] || ![self hasSingleAudioSource:row] || !SKEditNoChildren(_primary, @"anchoredItems", NO))
@@ -434,8 +466,10 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     double inside = [self align:(start + end) * 0.5 direction:-1];
     // Clear the previous selection first. Even if an earlier blade selected
     // this item, a no-op selectClipAtPlayhead: must fail the readback.
-    if (![self setItems:@[]]) return @"Cannot clear previous selection";
-    return [self selectAt:inside];
+    if ([self rowAt:inside] != row || ![self setItems:@[]]) return @"Cannot isolate segment for selection";
+    NSString *failure = [self selectAt:inside];
+    if (failure) return failure;
+    return [self at:inside selected:@[row[@"item"]]] ? nil : @"Segment selection changed";
 }
 
 - (NSPasteboard *)pasteboardForMove {
@@ -496,6 +530,9 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         }
         if ((failure = [self selectSegment:segment])) return failure;
         NSUInteger index = [_rows indexOfObjectIdenticalTo:segment];
+        if (index == NSNotFound || ![segment[@"source"][@"linear"] boolValue] ||
+            ![self selectionIsItems:@[segment[@"item"]]] || ![self active])
+            return @"Original selection, mapping or sequence changed";
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);
         NSArray *after = [self readRows];
         if (!after || after.count + 1 != _rows.count) return @"Ripple delete not confirmed. Inspect before retrying";
@@ -528,7 +565,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         // Never round outwards onto neighbouring speech.
         double start = [self align:[range[@"start"] doubleValue] direction:1];
         double end = [self align:[range[@"end"] doubleValue] direction:-1];
-        failure = [self editFrom:start to:end moveTo:nil];
+        @try { failure = [self editFrom:start to:end moveTo:nil]; }
+        @catch (NSException *e) { failure = e.reason ?: @"Removal unconfirmed. Inspect the timeline"; }
         [entries addObject:failure ? @{@"index":@(entries.count), @"error":failure} :
                                      @{@"index":@(entries.count), @"success":@YES}];
         if (failure) break;

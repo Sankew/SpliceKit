@@ -34,3 +34,7 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 // Map an absolute timestamp through verified, non-overlapping deletions.
 double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed);
 NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges);
+
+// Shared entry points for native command palette batches and the bridge.
+NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params);
+NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *action, double interval);

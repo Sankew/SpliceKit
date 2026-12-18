@@ -5730,7 +5730,7 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 }
 
 // Batch timeline/playback actions executed server-side (no per-action round-trip)
-static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
+NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     NSArray *actions = params[@"actions"];
     if (!actions || ![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
         return @{@"error": @"actions array required"};
@@ -5832,6 +5832,21 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
         }
     });
     return result ?: @{@"error": @"Failed to execute batch actions"};
+}
+
+NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *action, double interval) {
+    if (![edit matches] || !isfinite(interval) || interval < CMTimeGetSeconds(edit.frame))
+        return @{@"error":@"Need an unchanged timeline and an interval of at least one frame"};
+    double duration = [edit.rows.lastObject[@"end"] doubleValue] - edit.origin;
+    BOOL blade = [action isEqual:@"blade"];
+    NSString *kind = [action isEqual:@"addChapterMarker"] ? @"chapter" :
+        [action isEqual:@"addTodoMarker"] ? @"todo" : @"standard";
+    NSMutableArray *entries = [NSMutableArray array];
+    for (NSUInteger i = 1; interval * i < duration; i++) {
+        double t = interval * i;
+        [entries addObject:blade ? (id)@(edit.origin + t) : @{@"time":@(t), @"kind":kind}];
+    }
+    return blade ? SpliceKit_bladeTimes(edit, entries) : SpliceKit_addMarkers(edit, entries);
 }
 
 // A range is a half-open CMTimeRange. Use the timeline's direct range
