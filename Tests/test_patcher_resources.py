@@ -16,6 +16,7 @@ class PatcherResourceTests(unittest.TestCase):
             checkout = Path(temp) / "checkout"
             checkout.mkdir()
             (checkout / "Lua Scripts").symlink_to(ROOT / "Lua Scripts", target_is_directory=True)
+            (checkout / "Scripts").symlink_to(ROOT / "Scripts", target_is_directory=True)
             project = checkout / "Patcher"
             project.mkdir()
             (project / "SpliceKit").symlink_to(ROOT / "Patcher/SpliceKit", target_is_directory=True)
@@ -63,7 +64,14 @@ class PatcherResourceTests(unittest.TestCase):
             (legacy_mcp / "__pycache__").mkdir(parents=True)
             for stale in ("server.py", "otio_adapter.py", "requirements.txt", "__pycache__/server.pyc"):
                 (legacy_mcp / stale).write_text("old build")
+            stale_helper = resources / "tools/insert_dylib"
+            stale_helper.parent.mkdir()
+            stale_helper.write_text("old build")
+            (prebuilt / "insert_dylib").write_text("old build")
             bundle("NO")
+            self.assertFalse(stale_helper.exists())
+            self.assertEqual((resources / "developer-tools.sh").read_bytes(),
+                             (ROOT / "Scripts/developer-tools.sh").read_bytes())
             tool = resources / "tools/whisper-transcriber"
             self.assertTrue((tool / "Package.swift").is_file())
             self.assertTrue((resources / "tools/beat-detector").is_file())
@@ -82,9 +90,12 @@ class PatcherResourceTests(unittest.TestCase):
             assets = checkout / "Tools/whisper-transcriber/.build/release/Tokenizer.bundle"
             assets.mkdir()
             (assets / "tokens.json").write_text("[]")
+            (checkout / "build").mkdir()
+            shutil.copy2(executable, checkout / "build/insert_dylib")
             bundle("YES")
+            self.assertTrue(stale_helper.is_file())
             self.assertEqual((resources / "tools/Tokenizer.bundle/tokens.json").read_text(), "[]")
-            binaries = [resources / "SpliceKit", resources / "mcp/splicekit-mcp"]
+            binaries = [stale_helper, resources / "SpliceKit", resources / "mcp/splicekit-mcp"]
             binaries.extend(resources / "tools" / name for name in (*tools, *transcribers))
             for binary in binaries:
                 for arch in ("arm64", "x86_64"):

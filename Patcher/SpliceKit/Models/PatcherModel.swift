@@ -35,23 +35,6 @@ enum WizardPanel: Int {
     case complete
 }
 
-enum PatchError: LocalizedError {
-    case msg(String)
-    /// User-prerequisite failure (e.g. Xcode CLT not installed, license not accepted).
-    /// These are expected setup steps, not SpliceKit bugs.
-    case userPrereq(String)
-    var errorDescription: String? {
-        switch self {
-        case .msg(let s): return s
-        case .userPrereq(let s): return s
-        }
-    }
-    var isUserPrereq: Bool {
-        if case .userPrereq = self { return true }
-        return false
-    }
-}
-
 // MARK: - Patcher Log File
 //
 // Writes to ~/Library/Logs/SpliceKit/patcher.log so we have a persistent record
@@ -90,6 +73,8 @@ class PatcherModel: ObservableObject {
     @Published var log: String = ""
     @Published var isPatching = false
     @Published var isPatchComplete = false
+    @Published private(set) var toolsIssue: DeveloperToolsIssue?
+    @Published private(set) var isRequestingTools = false
     @Published var errorMessage: String?
     @Published var fcpVersion: String = ""
     @Published var stockFcpVersion: String = ""
@@ -136,10 +121,10 @@ class PatcherModel: ObservableObject {
     var hasBothEditions: Bool { availableEditions.count > 1 }
 
     /// True when sourceApp points to an existing FCP bundle (standard path or user-browsed).
-    var fcpFound: Bool { FileManager.default.fileExists(atPath: sourceApp + "/Contents/Info.plist") }
+    var fcpFound: Bool { FinalCutBundle.isFinalCut(URL(fileURLWithPath: sourceApp)) }
 
     var canLaunchFCP: Bool {
-        guard status != .updateAvailable else { return false }
+        guard status == .current || status == .fcpUpdateAvailable else { return false }
         guard !isPatching else { return false }
         guard !isLaunchInProgress else { return false }
         guard !isModdedFCPRunning else { return false }
@@ -189,14 +174,7 @@ class PatcherModel: ObservableObject {
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        // Validate it's actually Final Cut Pro
-        let plistPath = url.appendingPathComponent("Contents/Info.plist").path
-        let bundleID = shell("/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' '\(plistPath)' 2>/dev/null")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let bundleName = shell("/usr/libexec/PlistBuddy -c 'Print :CFBundleName' '\(plistPath)' 2>/dev/null")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard bundleID == "com.apple.FinalCut" || bundleName.contains("Final Cut") else {
+        guard FinalCutBundle.isFinalCut(url) else {
             errorMessage = "The selected app does not appear to be Final Cut Pro."
             return
         }
@@ -207,24 +185,14 @@ class PatcherModel: ObservableObject {
         checkStatus()
     }
 
-    /// Use Spotlight to find Final Cut Pro anywhere on the system.
-    private static func findFCPViaSpotlight() -> String? {
-        let p = Process()
-        let pipe = Pipe()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/mdfind")
-        p.arguments = ["kMDItemCFBundleIdentifier == 'com.apple.FinalCut'"]
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        let paths = (String(data: data, encoding: .utf8) ?? "")
-            .split(separator: "\n")
-            .map(String.init)
-        // Prefer paths in /Applications, skip any in ~/Applications/SpliceKit (our modded copy)
-        let spliceKitDir = NSHomeDirectory() + "/Applications/SpliceKit"
-        return paths.first { $0.hasPrefix("/Applications/") }
-            ?? paths.first { !$0.hasPrefix(spliceKitDir) }
+    private func discoverFinalCut() -> String? {
+        let installed = normalizedAppPath(destDir) + "/"
+        return FinalCutBundle.identifiers.flatMap {
+            NSWorkspace.shared.urlsForApplications(withBundleIdentifier: $0)
+        }.first {
+            !normalizedAppPath($0.path).hasPrefix(installed) &&
+            FinalCutBundle.isFinalCut($0) && FinalCutBundle.linkage(of: $0) == .stock
+        }?.path
     }
 
     init() {
@@ -244,11 +212,8 @@ class PatcherModel: ObservableObject {
         // dylib and tools that get copied into the modded FCP during patching.
         repoDir = Bundle.main.resourcePath ?? NSHomeDirectory() + "/Library/Caches/SpliceKit"
 
-        // Defer shell calls -- waitUntilExit pumps the run loop, which crashes
-        // if called during SwiftUI view graph initialization.
         DispatchQueue.main.async { [self] in
-            // Search for FCP via Spotlight if not at standard paths
-            if !fcpFound, let found = Self.findFCPViaSpotlight() {
+            if !fcpFound, let found = discoverFinalCut() {
                 sourceApp = found
             }
             checkStatus()
@@ -352,136 +317,38 @@ class PatcherModel: ObservableObject {
         }
     }
 
-    private nonisolated func ensureInsertDylibTool(repoDir: String) async throws -> String {
-        let bundledTool = repoDir + "/tools/insert_dylib"
-        if FileManager.default.isExecutableFile(atPath: bundledTool) {
-            await logAsync("Using bundled insert_dylib tool")
-            return bundledTool
+    func requestDeveloperTools() {
+        guard case .missing = toolsIssue, !isRequestingTools, !isPatching else { return }
+        isRequestingTools = true
+        Task {
+            toolsIssue = await Task.detached { DeveloperToolsIssue.requestInstaller() }.value
+            isRequestingTools = false
         }
-
-        let cachedTool = "/tmp/splicekit_insert_dylib"
-        if FileManager.default.isExecutableFile(atPath: cachedTool) {
-            await logAsync("Using cached insert_dylib tool")
-            return cachedTool
-        }
-
-        await logAsync("Bundled insert_dylib tool missing; building fallback...")
-        let clangCheck = shellResult("xcrun clang --version 2>&1")
-        guard clangCheck.status == 0 else {
-            if clangCheck.output.localizedCaseInsensitiveContains("license") {
-                throw PatchError.msg("""
-                Xcode's license has not been accepted, and this patcher build is missing its bundled insert_dylib helper.
-
-                Please run this once in Terminal, then retry:
-                sudo xcodebuild -license
-                """)
-            }
-            throw PatchError.msg("Unable to run clang to build insert_dylib:\n\(clangCheck.output)")
-        }
-
-        await logAsync("Building insert_dylib fallback tool...")
-        let buildResult = shellResult("""
-            cd /tmp && rm -rf _insert_dylib_build && mkdir _insert_dylib_build && cd _insert_dylib_build && \
-            curl -fLsS https://github.com/tyilo/insert_dylib/archive/refs/heads/master.zip -o insert_dylib.zip && \
-            unzip -qo insert_dylib.zip && \
-            clang -o \(shellQuote(cachedTool)) insert_dylib-master/insert_dylib/main.c -framework Foundation && \
-            cd /tmp && rm -rf _insert_dylib_build
-            """)
-        guard buildResult.status == 0, FileManager.default.isExecutableFile(atPath: cachedTool) else {
-            throw PatchError.msg("Failed to build insert_dylib:\n\(buildResult.output)")
-        }
-        return cachedTool
-    }
-
-    private nonisolated func verifyCommandLineToolsReady(repoDir: String) async throws {
-        let selectedPath = shell("xcode-select -p 2>/dev/null")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !selectedPath.isEmpty else {
-            await logAsync("Xcode Command Line Tools not found. Installing...")
-            shell("xcode-select --install 2>/dev/null")
-            throw PatchError.userPrereq("""
-            Xcode Command Line Tools are required.
-
-            An installer window should have appeared. Please complete the installation, then click Retry.
-            """)
-        }
-
-        let otoolCheck = shellResult("xcrun --find otool 2>&1")
-        guard otoolCheck.status == 0 else {
-            let output = otoolCheck.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            if output.localizedCaseInsensitiveContains("license") {
-                throw PatchError.userPrereq("""
-                Xcode Command Line Tools are installed, but the Xcode license has not been accepted.
-
-                Please run this once in Terminal, then retry:
-                sudo xcodebuild -license
-                """)
-            }
-            shell("xcode-select --install 2>/dev/null")
-            throw PatchError.userPrereq("""
-            Xcode Command Line Tools are installed, but required developer tools are not available.
-
-            Please complete or repair the Command Line Tools installation, then click Retry.
-
-            \(output)
-            """)
-        }
-
-        let bundledInsertDylib = repoDir + "/tools/insert_dylib"
-        let cachedInsertDylib = "/tmp/splicekit_insert_dylib"
-        if !FileManager.default.isExecutableFile(atPath: bundledInsertDylib) &&
-            !FileManager.default.isExecutableFile(atPath: cachedInsertDylib) {
-            let clangCheck = shellResult("xcrun clang --version 2>&1")
-            guard clangCheck.status == 0 else {
-                if clangCheck.output.localizedCaseInsensitiveContains("license") {
-                    throw PatchError.userPrereq("""
-                    Xcode Command Line Tools are installed, but the Xcode license has not been accepted.
-
-                    Please run this once in Terminal, then retry:
-                    sudo xcodebuild -license
-                    """)
-                }
-                throw PatchError.msg("Unable to run clang to build insert_dylib:\n\(clangCheck.output)")
-            }
-        }
-
-        await logAsync("Xcode tools: OK")
     }
 
     /// Evaluate install state: is SpliceKit injected? Is it the current build? Is FCP up to date?
     func checkStatus() {
         defer { syncModdedFCPRunningState() }
 
-        let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
-        let installedFramework = moddedApp + "/Contents/Frameworks/SpliceKit.framework"
-
-        // Read stock FCP version (also shown on the welcome panel)
+        let app = URL(fileURLWithPath: moddedApp)
+        let installedFramework = app.appendingPathComponent(FinalCutBundle.framework).path
         stockFcpVersion = readBundleVersion(sourceApp)
-        if fcpVersion.isEmpty { fcpVersion = stockFcpVersion }
-
-        // Q1: Is a modded FCP present with the SpliceKit load command?
-        guard FileManager.default.fileExists(atPath: binary) else {
+        fcpVersion = stockFcpVersion
+        guard FinalCutBundle.isFinalCut(app), FinalCutBundle.linkage(of: app) == .installed else {
             status = .notInstalled
             bridgeConnected = false
+            if currentPanel == .complete { currentPanel = .welcome }
             return
         }
-        let otoolResult = shell("otool -L '\(binary)' 2>/dev/null | grep '@rpath/SpliceKit'")
-        guard !otoolResult.isEmpty else {
-            status = .notInstalled
-            bridgeConnected = false
-            return
-        }
-
-        // Bridge check
-        let ps = shell("lsof -i :9876 2>/dev/null | grep LISTEN")
-        bridgeConnected = !ps.isEmpty
 
         // Read modded FCP version
         let moddedVer = readBundleVersion(moddedApp)
         if !moddedVer.isEmpty { fcpVersion = moddedVer }
 
         // Q2a: Has stock FCP been updated since the modded copy was made?
-        if !stockFcpVersion.isEmpty && !moddedVer.isEmpty && stockFcpVersion != moddedVer {
+        if !stockFcpVersion.isEmpty && !moddedVer.isEmpty &&
+            (stockFcpVersion != moddedVer ||
+             readBundleValue("CFBundleVersion", bundlePath: sourceApp) != readBundleValue("CFBundleVersion", bundlePath: moddedApp)) {
             status = .fcpUpdateAvailable
             return
         }
@@ -492,7 +359,8 @@ class PatcherModel: ObservableObject {
         let installedFrameworkVersion = readBundleVersion(installedFramework)
         let patcherVersion = currentSpliceKitVersion()
         if !patcherVersion.isEmpty {
-            if installedFrameworkVersion.isEmpty || installedFrameworkVersion != patcherVersion {
+            if installedFrameworkVersion.isEmpty || installedFrameworkVersion != patcherVersion ||
+                !FileManager.default.fileExists(atPath: installedFramework + "/Versions/A/SpliceKit") {
                 status = .updateAvailable
                 return
             }
@@ -661,6 +529,7 @@ class PatcherModel: ObservableObject {
         guard !isPatching else { return }
         isPatching = true
         isUpdateMode = false
+        toolsIssue = nil
         isPatchComplete = false
         errorMessage = nil
         log = ""
@@ -673,6 +542,11 @@ class PatcherModel: ObservableObject {
                 await MainActor.run {
                     self.isPatchComplete = true
                     self.status = .current
+                }
+            } catch let issue as DeveloperToolsIssue {
+                await MainActor.run {
+                    self.toolsIssue = issue
+                    self.appendLog(issue.localizedDescription)
                 }
             } catch {
                 await MainActor.run {
@@ -886,11 +760,15 @@ class PatcherModel: ObservableObject {
         let destDir = await MainActor.run { self.destDir }
         let moddedApp = await MainActor.run { self.moddedApp }
 
-        try await verifyCommandLineToolsReady(repoDir: repoDir)
-
         guard FileManager.default.fileExists(atPath: sourceApp) else {
             throw PatchError.msg("Final Cut Pro not found at \(sourceApp)")
         }
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        let helper = SetupHelper(resources: URL(fileURLWithPath: repoDir))
+        let insertDylib = try helper.prepare(in: scratch)
         await logAsync("FCP \(fcpVersion): OK")
 
         await completeStepAsync(.checkPrereqs)
@@ -978,21 +856,12 @@ class PatcherModel: ObservableObject {
         // Step 5: Patch the Mach-O binary so dyld loads SpliceKit on launch
         await setStepAsync(.injectDylib)
         let binary = moddedApp + "/Contents/MacOS/Final Cut Pro"
-        let alreadyInjected = shell("otool -L '\(binary)' 2>/dev/null | grep '@rpath/SpliceKit'")
-        if alreadyInjected.isEmpty {
-            let insertDylib = try await ensureInsertDylibTool(repoDir: repoDir)
-            let injectResult = shellResult("\(shellQuote(insertDylib)) --inplace --all-yes '@rpath/SpliceKit.framework/Versions/A/SpliceKit' '\(binary)' 2>&1")
-            guard injectResult.status == 0 else {
-                throw PatchError.msg("insert_dylib failed:\n\(injectResult.output)")
+        let app = URL(fileURLWithPath: moddedApp)
+        if FinalCutBundle.linkage(of: app) != .installed {
+            let result = runCommand(insertDylib.path, ["--inplace", "--all-yes", FinalCutBundle.dependency, binary])
+            guard result.status == 0, FinalCutBundle.linkage(of: app) == .installed else {
+                throw PatchError.msg("Setup helper failed to add SpliceKit to the Final Cut Pro copy.\n\(result.output)")
             }
-            let loadCommand = shell("otool -L '\(binary)' 2>/dev/null | grep '@rpath/SpliceKit.framework/Versions/A/SpliceKit'")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !loadCommand.isEmpty else {
-                throw PatchError.msg("insert_dylib reported success, but the SpliceKit load command is still missing from the patched Final Cut Pro binary.")
-            }
-            await logAsync("Injected LC_LOAD_DYLIB: \(loadCommand)")
-        } else {
-            await logAsync("Already injected (skipping)")
         }
         await completeStepAsync(.injectDylib)
 
@@ -1090,11 +959,8 @@ class PatcherModel: ObservableObject {
         await logAsync("Signing identity used: \(signIdentity)")
 
         // Verify load command injection
-        let otoolOut = shell("otool -L '\(moddedApp)/Contents/MacOS/Final Cut Pro' 2>&1 | grep -i splice")
-        if otoolOut.isEmpty {
-            await logAsync("WARNING: SpliceKit load command NOT found in binary (dylib will NOT load)")
-        } else {
-            await logAsync("Load command: \(otoolOut.trimmingCharacters(in: .whitespacesAndNewlines))")
+        guard FinalCutBundle.linkage(of: URL(fileURLWithPath: moddedApp)) == .installed else {
+            throw PatchError.msg("SpliceKit is missing from the Final Cut Pro copy.")
         }
 
         // Verify framework binary exists
@@ -1267,11 +1133,8 @@ class PatcherModel: ObservableObject {
         await logAsync("SpliceKit patcher: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "?")")
         await logAsync("Signing identity used: \(signIdentity)")
 
-        let otoolOut = shell("otool -L '\(moddedApp)/Contents/MacOS/Final Cut Pro' 2>&1 | grep -i splice")
-        if otoolOut.isEmpty {
-            await logAsync("WARNING: SpliceKit load command NOT found in binary")
-        } else {
-            await logAsync("Load command: \(otoolOut.trimmingCharacters(in: .whitespacesAndNewlines))")
+        guard FinalCutBundle.linkage(of: URL(fileURLWithPath: moddedApp)) == .installed else {
+            throw PatchError.msg("SpliceKit is missing from the Final Cut Pro copy.")
         }
 
         let fwBinary = moddedApp + "/Contents/Frameworks/SpliceKit.framework/Versions/A/SpliceKit"
