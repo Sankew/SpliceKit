@@ -83,6 +83,9 @@ class BridgeTests(unittest.TestCase):
             self.assertIn("Error:", self.server.set_inspector_property("volume", 0.5, clip_handle="obj_1"))
             self.server.set_inspector_property("volume", 0.5)
             call.assert_called_once_with("inspector.set", property="volume", value=0.5)
+            call.reset_mock()
+            self.server.set_inspector_property("volume", 0.0)
+            call.assert_called_once_with("inspector.set", property="volume", value=0.0)
 
     def test_legacy_ducking_is_blocked_even_with_custom_settings(self):
         from tempfile import TemporaryDirectory
@@ -93,7 +96,8 @@ class BridgeTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             helper = path.parents[1] / "lib/skutil.lua"
             helper.parent.mkdir()
-            for setting, library in ((-15.0, "return {}"), (-9.0, "-- personal helper\nreturn {}")):
+            bundled = (Path(__file__).resolve().parents[1] / "Lua Scripts/lib/skutil.lua").read_text()
+            for setting, library in ((-15.0, "return {}"), (-15.0, bundled), (-9.0, "-- personal helper\nreturn {}")):
                 helper.write_text(library)
                 legacy = (f"local DUCK_AMOUNT = {setting}\nlocal NORMAL_VOLUME = 0.0\n"
                           'sk.seek(pt.time)\nsk.timeline("addKeyframe")\n'
