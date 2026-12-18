@@ -4,6 +4,7 @@
 //
 
 #import "SpliceKitURLImport.h"
+#import "SpliceKitTaskOutput.h"
 #import "SpliceKit.h"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -268,17 +269,9 @@ static NSString *SpliceKitURLImportExecutablePathFromLoginShell(NSString *name) 
         task.executableURL = [NSURL fileURLWithPath:shellPath];
         task.arguments = @[@"-lc", command];
 
-        NSPipe *pipe = [NSPipe pipe];
-        task.standardOutput = pipe;
-        task.standardError = pipe;
-
-        NSError *launchError = nil;
-        if (![task launchAndReturnError:&launchError]) {
-            continue;
-        }
-
-        [task waitUntilExit];
-        NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+        NSData *diagnostics = nil;
+        NSData *data = SpliceKit_captureTask(task, &diagnostics, nil);
+        if (!data || task.terminationStatus != 0) continue;
         NSString *output = SpliceKitURLImportStringFromData(data);
         NSArray<NSString *> *lines = [output componentsSeparatedByCharactersInSet:
             [NSCharacterSet newlineCharacterSet]];
@@ -586,24 +579,21 @@ static NSDictionary *SpliceKitURLImportFFprobeJSONForPath(NSString *path, NSStri
         path,
     ];
 
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardOutput = pipe;
-    task.standardError = pipe;
-
-    NSError *launchError = nil;
-    if (![task launchAndReturnError:&launchError]) {
+    NSError *runError = nil;
+    NSData *diagnostics = nil;
+    NSData *data = SpliceKit_captureTask(task, &diagnostics, &runError);
+    if (!data) {
         if (outError) {
-            *outError = launchError.localizedDescription ?: @"Could not launch ffprobe to inspect the source media.";
+            *outError = runError.localizedDescription ?: @"Could not run ffprobe to inspect the source media.";
         }
         return nil;
     }
 
-    NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
-    [task waitUntilExit];
     NSString *output = SpliceKitURLImportTrimmedString(SpliceKitURLImportStringFromData(data));
     if (task.terminationStatus != 0) {
         if (outError) {
-            *outError = output.length > 0 ? output : @"ffprobe failed while inspecting the source media.";
+            NSString *message = SpliceKitURLImportTrimmedString(SpliceKitURLImportStringFromData(diagnostics));
+            *outError = message.length ? message : (output.length ? output : @"ffprobe failed while inspecting the source media.");
         }
         return nil;
     }
@@ -644,26 +634,22 @@ static NSDictionary *SpliceKitURLImportProviderMetadata(NSString *ytDLP,
         url.absoluteString ?: @""
     ];
 
-    NSPipe *pipe = [NSPipe pipe];
-    task.standardOutput = pipe;
-    task.standardError = pipe;
-
-    NSError *launchError = nil;
-    if (![task launchAndReturnError:&launchError]) {
+    NSError *runError = nil;
+    NSData *diagnostics = nil;
+    NSData *data = SpliceKit_captureTask(task, &diagnostics, &runError);
+    if (!data) {
         if (outError) {
-            *outError = launchError.localizedDescription ?: @"Could not launch yt-dlp metadata check.";
+            *outError = runError.localizedDescription ?: @"Could not run yt-dlp metadata check.";
         }
         return nil;
     }
 
-    [task waitUntilExit];
-    NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
     NSString *output = SpliceKitURLImportTrimmedString(SpliceKitURLImportStringFromData(data));
     if (task.terminationStatus != 0) {
         if (outError) {
-            *outError = output.length > 0
-                ? output
-                : [NSString stringWithFormat:@"%@ metadata check failed.", provider ?: @"Provider"];
+            NSString *message = SpliceKitURLImportTrimmedString(SpliceKitURLImportStringFromData(diagnostics));
+            *outError = message.length ? message : (output.length ? output :
+                [NSString stringWithFormat:@"%@ metadata check failed.", provider ?: @"Provider"]);
         }
         return nil;
     }
@@ -679,8 +665,10 @@ static NSDictionary *SpliceKitURLImportProviderMetadata(NSString *ytDLP,
         }
     }
 
-    if (lastLine.length == 0) return @{};
-
+    if (lastLine.length == 0) {
+        if (outError) *outError = @"The provider returned no stream metadata.";
+        return nil;
+    }
     NSArray<NSString *> *parts = [lastLine componentsSeparatedByString:@"\t"];
     NSString *liveStatus = parts.count > 0 ? SpliceKitURLImportTrimmedString(parts[0]) : @"";
     NSString *isLive = parts.count > 1 ? SpliceKitURLImportTrimmedString(parts[1]) : @"";
