@@ -1,4 +1,5 @@
 """Test the patcher's production setup code using disposable bundles only."""
+import os
 from pathlib import Path
 import plistlib
 import shutil
@@ -254,6 +255,49 @@ class PatcherSetupTests(unittest.TestCase):
         marker.write_text("personal")
         self.invoke("update", "ok", success=False)
         self.assertEqual(marker.read_text(), "personal")
+
+    def check_split_installation(self, prefix):
+        self.fixture()
+        self.invoke("install", prefix + "ok")
+        lua = self.root / "Library/Application Support/SpliceKit/lua"
+        (lua / "example.lua").write_text("my own script")
+        (self.payload / "Scripts/lua/example.lua").write_text("changed upstream")
+        (self.payload / "Scripts/lua/new.lua").write_text("new example")
+        package = self.payload / "tools/parakeet-transcriber"
+        package.unlink()
+        package.mkdir()
+        (package / "Package.swift").write_text("updated source")
+        cache = self.root / "Library/Caches/SpliceKit/tools/parakeet-transcriber"
+        cache.mkdir(parents=True)
+        (cache / "Package.swift").write_text("old source")
+        (cache / "local").write_text("keep")
+
+        # Force the exclusive-rename fallback, including the reverse move of
+        # the cache file. Only the last change (the app) should fail.
+        message = self.invoke("update", prefix + "fallback-stop-at-app", success=False)
+        self.assertIn("FCP.app", message)
+        self.assertIn("preserved", message)
+        self.assertEqual((lua / "example.lua").read_text(), "my own script")
+        self.assertFalse((lua / "new.lua").exists())
+        self.assertEqual((cache / "Package.swift").read_text(), "old source")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.invoke("update", prefix + "fallback-ok")
+        self.assertEqual((lua / "example.lua").read_text(), "my own script")
+        self.assertEqual((lua / "new.lua").read_text(), "new example")
+        self.assertEqual((cache / "Package.swift").read_text(), "updated source")
+        self.assertEqual((cache / "local").read_text(), "keep")
+        self.assertFalse(list((self.root / "Library").rglob(".SpliceKit-*")))
+        self.assertFalse(list(self.destination.parent.glob(".SpliceKit-*")))
+
+    def test_split_home_rejects_cross_device_moves_during_update_and_rollback(self):
+        self.check_split_installation("split-")
+
+    @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
+    def test_split_home_on_two_volumes(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
+            self.assertNotEqual(self.root.stat().st_dev, Path(other).stat().st_dev)
+            (self.root / "Applications").symlink_to(other, target_is_directory=True)
+            self.check_split_installation("")
 
     def test_both_editions_and_lookalike(self):
         self.bundle(self.stock)

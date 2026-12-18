@@ -27,6 +27,7 @@ struct PatcherSetupProbe {
                     (args[1] == "update" ? .update : .rebuild)
                 let scenario = args[3]
                 let payload = root.appendingPathComponent("payload")
+                let library = root.appendingPathComponent("Library").path + "/"
                 let installation = PatchInstallation(
                     operation: operation, source: root.appendingPathComponent("Original/FCP.app"),
                     home: root, resources: payload, version: "1.2.3", build: "7",
@@ -57,6 +58,14 @@ struct PatcherSetupProbe {
                     },
                     signingIdentity: { nil }, locateTool: { _ in nil },
                     move: { source, target, flags in
+                        if scenario.hasPrefix("split-") && source.path.hasPrefix(library) != target.path.hasPrefix(library) {
+                            errno = EXDEV
+                            return -1
+                        }
+                        if scenario.hasSuffix("stop-at-app") && target.lastPathComponent == "FCP.app" {
+                            errno = EIO
+                            return -1
+                        }
                         // Fail the second tool and optionally the reverse move of the first.
                         let inStaging = target.path.contains("/.SpliceKit-")
                         let rollback = inStaging && flags == UInt32(RENAME_SWAP)
@@ -82,6 +91,10 @@ struct PatcherSetupProbe {
                             _exit(86) // Simulate process death without running any cleanup.
                         }
                         return status
+                    },
+                    volume: { folder in
+                        if scenario.hasPrefix("split-") { return folder.path.hasPrefix(library) ? 2 : 1 }
+                        return try PatchTransaction.device(folder)
                     })
                 try await installation.install(step: { step in
                     if scenario == "cancel", step == .verifyApp {

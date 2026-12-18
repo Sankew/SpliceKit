@@ -23,9 +23,21 @@ private func fileType(_ url: URL) -> FileAttributeType? {
 struct PatchTransaction {
     let directory: URL
     typealias Move = @Sendable (URL, URL, UInt32) -> Int32
+    typealias Volume = @Sendable (URL) throws -> dev_t
+    private let volume: Volume
+    private var staging: [dev_t: URL]
+    var recoveryPaths: String { staging.values.map(\.path).sorted().joined(separator: "\n") }
 
     static func move(_ source: URL, _ target: URL, _ flags: UInt32) -> Int32 {
         renamex_np(source.path, target.path, flags)
+    }
+
+    static func device(_ folder: URL) throws -> dev_t {
+        var info = stat()
+        guard lstat(folder.path, &info) == 0 else {
+            throw PatchError.msg("Can’t check the volume containing \(folder.path).")
+        }
+        return info.st_dev
     }
 
     // All editions share the tools directory. A single marker gates launch
@@ -40,10 +52,27 @@ struct PatchTransaction {
     private var changes: [(source: URL, target: URL, replacing: Bool)] = []
     private(set) var needsRecovery = false
 
-    init(in parent: URL) throws {
+    init(in parent: URL, volume: @escaping Volume = PatchTransaction.device) throws {
+        self.volume = volume
         directory = parent.appendingPathComponent(".SpliceKit-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+        staging = [try volume(parent): directory]
+        try Self.createStaging(directory)
+    }
+
+    private static func createStaging(_ url: URL) throws {
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
+    }
+
+    // Applications, Library and even individual cache folders can be on
+    // separate volumes. Every forward and reverse rename must stay local.
+    mutating func stagingDirectory(for folder: URL) throws -> URL {
+        let device = try volume(folder)
+        if let existing = staging[device] { return existing }
+        let local = folder.appendingPathComponent(directory.lastPathComponent)
+        try Self.createStaging(local)
+        staging[device] = local
+        return local
     }
 
     mutating func add(_ source: URL, to target: URL, replacing: Bool) {
@@ -53,7 +82,8 @@ struct PatchTransaction {
     /// Return the original errno if replacement fails. HFS+ supports exclusive
     /// renames but not RENAME_SWAP. The pending marker covers the short gap
     /// between moves on such volumes, including an interruption during rollback.
-    private mutating func transfer(_ source: URL, to target: URL, replacing: Bool, using move: Move) -> Int32? {
+    private mutating func transfer(_ source: URL, to target: URL, replacing: Bool,
+                                   stagingDirectory: URL, using move: Move) -> Int32? {
         let exclusive = UInt32(RENAME_EXCL)
         let flags = replacing ? UInt32(RENAME_SWAP) : exclusive
         if move(source, target, flags) == 0 { return nil }
@@ -62,7 +92,7 @@ struct PatchTransaction {
 
         // Leave the old item at the staged path, just as a successful swap
         // would. Never overwrite another file that appeared between moves.
-        let temporary = directory.appendingPathComponent(UUID().uuidString)
+        let temporary = stagingDirectory.appendingPathComponent(UUID().uuidString)
         guard move(source, temporary, exclusive) == 0 else { return errno }
         guard move(target, source, exclusive) == 0 else {
             let reason = errno
@@ -115,15 +145,17 @@ struct PatchTransaction {
         }
 
         for (index, change) in changes.enumerated() {
-            if let code = transfer(change.source, to: change.target, replacing: change.replacing, using: move) {
+            if let code = transfer(change.source, to: change.target, replacing: change.replacing,
+                                   stagingDirectory: change.source.deletingLastPathComponent(), using: move) {
                 let reason = String(cString: strerror(code))
                 for previous in changes.prefix(index).reversed() {
-                    if transfer(previous.target, to: previous.source, replacing: previous.replacing, using: move) != nil {
+                    if transfer(previous.target, to: previous.source, replacing: previous.replacing,
+                                stagingDirectory: previous.source.deletingLastPathComponent(), using: move) != nil {
                         needsRecovery = true
                     }
                 }
                 if needsRecovery {
-                    throw PatchError.msg("Couldn’t restore every file. Keep the recovery folder at \(directory.path) and contact support.\n\(reason)")
+                    throw PatchError.msg("Couldn’t restore every file. Keep each recovery folder below and contact support.\n\(recoveryPaths)\n\(reason)")
                 }
                 if !repairing { try clearMarker() }
                 throw PatchError.msg("Couldn’t save \(change.target.path). The previous files were preserved.\n\(reason)")
@@ -133,7 +165,13 @@ struct PatchTransaction {
     }
 
     func cleanUp() throws {
-        if !needsRecovery { try FileManager.default.removeItem(at: directory) }
+        guard !needsRecovery else { return }
+        var failure: Error?
+        for folder in staging.values {
+            do { try FileManager.default.removeItem(at: folder) }
+            catch { failure = error }
+        }
+        if let failure { throw failure }
     }
 }
 
@@ -148,6 +186,7 @@ struct PatchInstallation: Sendable {
     var signingIdentity: @Sendable () -> String? = preferredSigningIdentity
     var locateTool: @Sendable (String) -> String? = resolveExecutable(named:)
     var move: PatchTransaction.Move = PatchTransaction.move
+    var volume: PatchTransaction.Volume = PatchTransaction.device
 
     private var folder: URL { home.appendingPathComponent("Applications/SpliceKit") }
     var destination: URL { folder.appendingPathComponent(source.lastPathComponent) }
@@ -208,9 +247,9 @@ struct PatchInstallation: Sendable {
         try await checkRunning()
         try validate()
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
-        var transaction = try PatchTransaction(in: folder)
+        var transaction = try PatchTransaction(in: folder, volume: volume)
         defer {
-            let path = transaction.directory.path
+            let path = transaction.recoveryPaths
             do { try transaction.cleanUp() } catch {
                 Task { @MainActor in log("Couldn’t remove temporary files at \(path).") }
             }
@@ -355,12 +394,13 @@ struct PatchInstallation: Sendable {
         let tools = folder.appendingPathComponent("tools")
         let bundled = resources.appendingPathComponent("tools")
         try requireDirectory(tools)
+        let toolStaging = try transaction.stagingDirectory(for: tools)
         let packages = ["parakeet-transcriber", "whisper-transcriber"]
         let names = ["silence-detector", "structure-analyzer", "beat-detector", "SpliceKitMixer"] + packages
         let bundles = try files.contentsOfDirectory(atPath: bundled.path).filter { $0.hasSuffix(".bundle") }
         for name in names + bundles {
             let item = bundled.appendingPathComponent(name)
-            let staged = transaction.directory.appendingPathComponent(name)
+            let staged = toolStaging.appendingPathComponent(name)
             let target = tools.appendingPathComponent(name)
             if packages.contains(name), fileType(item) == .typeDirectory {
                 // Only update the supplied sources. Leave other cache files intact.
@@ -381,7 +421,7 @@ struct PatchInstallation: Sendable {
         for name in ["yt-dlp", "ffmpeg"] {
             let target = tools.appendingPathComponent(name)
             guard fileType(target) == nil, let resolved = locateTool(name), resolved != target.path else { continue }
-            let staged = transaction.directory.appendingPathComponent(name)
+            let staged = toolStaging.appendingPathComponent(name)
             try files.createSymbolicLink(atPath: staged.path, withDestinationPath: resolved)
             transaction.add(staged, to: target, replacing: false)
         }
@@ -407,7 +447,7 @@ struct PatchInstallation: Sendable {
                 try requireDirectory(target)
                 try stageFiles(from: item, to: target, replace: replace, in: &transaction)
             } else if fileType(target) == nil || (replace && fileType(target) == .typeRegular) {
-                let staged = transaction.directory.appendingPathComponent(UUID().uuidString)
+                let staged = try transaction.stagingDirectory(for: folder).appendingPathComponent(UUID().uuidString)
                 try files.copyItem(at: item, to: staged)
                 transaction.add(staged, to: target, replacing: replace && fileType(target) != nil)
             }
