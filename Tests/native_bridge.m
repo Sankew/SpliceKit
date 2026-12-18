@@ -237,10 +237,11 @@ static void checkRangeEnds(void) {
     SpliceKit_CMTimeRange ranges[] = {
         {{0, 1, 1, 0}, {12, 24, 1, 0}},
         {{0, 1, 1, 0}, {3, 2, 1, 0}},
+        {{1, 10, 1, 0}, {2, 10, 1, 0}},
         {{1, 2, 1, 0}, {1001, 24000, 1, 0}},
         {{10, 24, 1, 0}, {1, 24, 1, 0}}
     };
-    double expected[] = {0.5, 1.5, 13001.0 / 24000, 11.0 / 24};
+    double expected[] = {0.5, 1.5, 0.3, 13001.0 / 24000, 11.0 / 24};
     for (size_t i = 0; i < sizeof(ranges) / sizeof(*ranges); i++) {
         module.effective = ranges[i];
         module.playhead = ranges[i].start;
@@ -249,6 +250,9 @@ static void checkRangeEnds(void) {
         NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane": @0});
         NSDictionary *end = detail[@"endTime"];
         CHECK([end isEqual:browser[@"endTime"]] && [end isEqual:selection[@"endTime"]]);
+        double mixerStart, mixerEnd;
+        CHECK(SpliceKit_mixerTryReadEffectiveRange(module, @selector(effectiveRangeOfObject:), clip, &mixerStart, &mixerEnd));
+        CHECK(mixerStart == SpliceKit_secondsFromTime(ranges[i].start) && mixerEnd == [end[@"seconds"] doubleValue]);
         CHECK(fabs([end[@"seconds"] doubleValue] - expected[i]) < 1e-12);
         CHECK(fabs([end[@"value"] doubleValue] / [end[@"timescale"] doubleValue] - expected[i]) < 1e-12);
     }
@@ -467,6 +471,9 @@ static void checkGain(void) {
     NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane":@0});
     CHECK([selection[@"handle"] isEqual:handle] && [selection[@"startTime"][@"seconds"] isEqual:@3603] &&
           [selection[@"endTime"][@"seconds"] isEqual:@3606]);
+    NSDictionary *cut = SpliceKit_handleMixerGetState(@{})[@"faders"][0];
+    CHECK(cut[@"playing"] == (__bridge id)kCFBooleanTrue && [cut[@"clipHandle"] isEqual:selection[@"handle"]] &&
+          [cut[@"volumeChannelHandle"] isEqual:handle]);
     NSDictionary *point = @{@"property":@"volume", @"value":@0.25, @"atPlayhead":@YES, @"clipHandle":handle};
     NSMutableDictionary *guarded = [point mutableCopy];
     for (id otherTime in @[@3604, @YES, @"3603", @(NAN), @(-1)]) {

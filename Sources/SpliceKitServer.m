@@ -15952,12 +15952,10 @@ static BOOL SpliceKit_mixerTryReadEffectiveRange(id primaryObj, SEL erSel, id it
     @try {
         SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
             primaryObj, erSel, item);
-        if (range.start.timescale <= 0 || range.duration.timescale <= 0) return NO;
-        double startSec = (double)range.start.value / range.start.timescale;
-        double durSec = (double)range.duration.value / range.duration.timescale;
-        if (!isfinite(startSec) || !isfinite(durSec) || durSec <= 0.0) return NO;
-        *outStartSec = startSec;
-        *outEndSec = startSec + durSec;
+        SpliceKit_CMTime end;
+        if (range.duration.value <= 0 || !SpliceKit_addExactDuration(range.start, range.duration, &end)) return NO;
+        *outStartSec = SpliceKit_secondsFromTime(range.start);
+        *outEndSec = SpliceKit_secondsFromTime(end);
         return YES;
     } @catch (NSException *e) {}
     return NO;
@@ -17569,7 +17567,8 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                     if (![clip[@"role"] isEqualToString:role]) continue;
                     double s = [clip[@"start"] doubleValue];
                     double e = [clip[@"end"] doubleValue];
-                    if (activeTimeSec >= s - 0.001 && activeTimeSec <= e + 0.001) {
+                    // At a cut, lane selection and timed gain both target the incoming clip.
+                    if (activeTimeSec >= s && activeTimeSec < e) {
                         bestClip = clip[@"item"];
                         bestStart = s;
                         bestEnd = e;
