@@ -27,9 +27,14 @@ guard CommandLine.arguments.count >= 2 else {
 }
 
 let filePath = CommandLine.arguments[1]
-let sensitivity = CommandLine.arguments.count > 2 ? Double(CommandLine.arguments[2]) ?? 0.5 : 0.5
-let minBPM = CommandLine.arguments.count > 3 ? Double(CommandLine.arguments[3]) ?? 60.0 : 60.0
-let maxBPM = CommandLine.arguments.count > 4 ? Double(CommandLine.arguments[4]) ?? 200.0 : 200.0
+let sensitivity = CommandLine.arguments.count > 2 ? Double(CommandLine.arguments[2]) ?? .nan : 0.5
+let minBPM = CommandLine.arguments.count > 3 ? Double(CommandLine.arguments[3]) ?? .nan : 60.0
+let maxBPM = CommandLine.arguments.count > 4 ? Double(CommandLine.arguments[4]) ?? .nan : 200.0
+// One onset per 512-sample hop is the detector's upper limit.
+guard (0...1).contains(sensitivity), minBPM > 0, maxBPM >= minBPM, maxBPM <= 60 * 44100.0 / 512 else {
+    outputJSON(["error": "Expected sensitivity from 0 to 1 and a valid positive BPM range"])
+    exit(1)
+}
 
 func outputJSON(_ dict: [String: Any]) {
     if let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
@@ -49,7 +54,7 @@ let fileURL = URL(fileURLWithPath: filePath)
 guard FileManager.default.fileExists(atPath: filePath) else { fail("File not found: \(filePath)") }
 
 let asset = AVURLAsset(url: fileURL)
-guard let totalDuration = try? await asset.load(.duration).seconds, totalDuration > 0 else {
+guard let totalDuration = try? await asset.load(.duration).seconds, totalDuration.isFinite, totalDuration > 0 else {
     fail("Could not determine audio duration")
 }
 guard let reader = try? AVAssetReader(asset: asset) else { fail("Cannot create asset reader") }
@@ -71,22 +76,32 @@ let outputSettings: [String: Any] = [
 
 let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: outputSettings)
 reader.add(output)
-reader.startReading()
+guard reader.startReading() else {
+    outputJSON(["error": reader.error?.localizedDescription ?? "Cannot start audio reader"])
+    exit(1)
+}
 
 var pcmData = Data()
-while reader.status == .reading {
-    guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
+while let sampleBuffer = output.copyNextSampleBuffer() {
     guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-    var length = 0
-    var dataPointer: UnsafeMutablePointer<Int8>?
-    CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil,
-                                totalLengthOut: &length, dataPointerOut: &dataPointer)
-    if let ptr = dataPointer, length > 0 {
-        pcmData.append(UnsafeBufferPointer(
-            start: UnsafeRawPointer(ptr).assumingMemoryBound(to: UInt8.self), count: length))
+    let length = CMBlockBufferGetDataLength(blockBuffer)
+    guard length > 0 else { continue }
+    // A block buffer can consist of several discontiguous memory blocks.
+    let start = pcmData.count
+    pcmData.count += length
+    let status = pcmData.withUnsafeMutableBytes { bytes in
+        CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: length,
+                                   destination: bytes.baseAddress!.advanced(by: start))
+    }
+    guard status == kCMBlockBufferNoErr else {
+        outputJSON(["error": "Could not copy audio samples"])
+        exit(1)
     }
 }
-guard !pcmData.isEmpty else { fail("Could not read audio samples") }
+guard reader.status == .completed, !pcmData.isEmpty else {
+    outputJSON(["error": reader.error?.localizedDescription ?? "Could not read audio samples"])
+    exit(1)
+}
 
 let sampleCount = pcmData.count / MemoryLayout<Float>.size
 let samples: [Float] = pcmData.withUnsafeBytes { ptr in
@@ -171,7 +186,7 @@ for s in 0..<20 {
     let testOffset = beatInterval * Double(s) / 20.0
     var score = 0.0
     for onset in onsets {
-        var dist = (onset - testOffset).truncatingRemainder(dividingBy: beatInterval)
+        var dist = abs((onset - testOffset).truncatingRemainder(dividingBy: beatInterval))
         if dist > beatInterval / 2 { dist = beatInterval - dist }
         score += 1.0 / (1.0 + dist * 20.0)
     }
