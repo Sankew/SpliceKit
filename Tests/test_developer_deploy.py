@@ -1,0 +1,285 @@
+"""Exercise the publisher on disposable trees, with fake host and signing commands."""
+import argparse
+import errno
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from .deploy_support import ROOT, deploy, fixture, universal
+else:
+    from deploy_support import ROOT, deploy, fixture, universal
+
+
+RUN = subprocess.run
+
+
+class DeveloperDeploymentTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="SpliceKit publisher 東京 ")
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.parent = self.home / "Applications/SpliceKit"
+        self.app = self.parent / "Édition 版本.app"
+        self.binary = fixture(self.app)
+        self.saved = deploy.managed_identity(self.app)
+        self.shared = self.parent / "tools"
+        self.shared.mkdir()
+        self.tool = self.shared / "beat-detector"
+        self.tool.write_text("prior helper")
+        self.scripts = self.home / deploy.SUPPORT / "lua"
+        (self.scripts / "examples").mkdir(parents=True)
+        (self.scripts / "lib").mkdir()
+        (self.scripts / "examples/audio_ducking.lua").write_text("old custom script")
+        (self.scripts / "lib/skutil.lua").write_text("old custom helper")
+        self.root = self.home / "source"
+        self.root.mkdir()
+        for name in ("Scripts", "Lua Scripts"):
+            (self.root / name).mkdir()
+        for name in ("Makefile", "deploy.py"):
+            shutil.copy2(ROOT / "Scripts" / name, self.root / "Scripts" / name)
+        for relative in ("lib/skutil.lua", "examples/audio_ducking.lua", "lib/skducking_4_1.lua",
+                         "examples/audio_ducking_4_1.lua"):
+            dest = self.root / "Lua Scripts" / relative
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copy2(ROOT / "Lua Scripts" / relative, dest)
+        build = self.root / "build"
+        build.mkdir()
+        self.args = argparse.Namespace(
+            app=str(self.app), expected=json.dumps(self.saved), launch=False,
+            framework=build / "SpliceKit", license=build / "Lua-LICENSE.txt", info=build / "SpliceKit-Info.plist",
+            vp9=build / "vp9/Codecs/SpliceKitVP9Decoder.bundle",
+            mkv=build / "mkv/FormatReaders/SpliceKitMKVImport.bundle",
+            tool=[build / "beat-detector"], entitlements=build / "entitlements.plist")
+        self.args.framework.write_bytes(universal(6))
+        for file in [self.args.info, self.args.license, self.args.entitlements, *self.args.tool]:
+            file.write_text("new payload")
+            file.chmod(0o700)
+        for plugin in (self.args.vp9, self.args.mkv):
+            plugin.mkdir(parents=True)
+            (plugin / "payload").write_text("replacement")
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        for name in deploy.MEDIA_HELPERS:
+            tool = self.bin / name
+            tool.write_text("fixture only")
+            tool.chmod(0o700)
+        self.pending = self.parent / deploy.PENDING
+        self.processes = patch.object(deploy, "consumers", return_value={})
+        self.consumers = self.processes.start()
+        self.addCleanup(self.processes.stop)
+        for stub in (patch.object(deploy, "copy_app", side_effect=shutil.copytree),
+                     patch.dict(os.environ, PATH=str(self.bin)),
+                     patch.object(Path, "home", return_value=self.home)):
+            stub.start()
+            self.addCleanup(stub.stop)
+        # Source paths are relative to the checkout, just as in the make recipe.
+        original = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, original)
+
+    def assert_preserved(self):
+        self.assertEqual(deploy.managed_identity(self.app), self.saved)
+        self.assertEqual((self.app / "prior").read_text(), "prior installation")
+        self.assertEqual(self.tool.read_text(), "prior helper")
+        self.assertFalse((self.shared / "yt-dlp").is_symlink())
+        self.assertEqual((self.scripts / "examples/audio_ducking.lua").read_text(), "old custom script")
+        self.assertFalse((self.scripts / "examples/audio_ducking_4_1.lua").exists())
+
+    def test_stock_or_partially_linked_copy_cannot_be_selected(self):
+        for linkage in ((False, False), (True, False)):
+            self.binary.write_bytes(universal(linked=linkage))
+            with self.assertRaises(RuntimeError):
+                deploy.select(self.parent, requested=self.app)
+        self.binary.write_bytes(universal())
+        alias = self.parent / "Alias.app"
+        alias.symlink_to(self.app)
+        with self.assertRaises(RuntimeError):
+            deploy.select(self.parent, requested=alias)
+        outside = self.home / "Backup.app"
+        fixture(outside)
+        with self.assertRaises(RuntimeError):
+            deploy.select(self.parent, requested=outside)
+
+    def test_two_editions_require_an_unambiguous_selection(self):
+        other = self.parent / "Final Cut Pro Creator Studio.app"
+        fixture(other, "creator")
+        with self.assertRaises(RuntimeError):
+            deploy.select(self.parent)
+        self.assertEqual(deploy.select(self.parent, edition="creator")[0], other)
+        self.consumers.return_value = {307: other}
+        with self.assertRaises(RuntimeError):
+            deploy.select(self.parent, requested=self.app)
+        self.assertEqual(deploy.select(self.parent, allow_running=True)[0], other)
+
+    def test_sign_copy_timeout_and_relaunch_failures_precede_publication(self):
+        for failure in (OSError("disk full"), subprocess.TimeoutExpired("copy", 10)):
+            with patch.object(deploy, "copy_app", side_effect=failure), self.assertRaises(type(failure)):
+                deploy.deploy(self.parent, self.args)
+            self.assert_preserved()
+        with patch.object(deploy.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 0, stdout=""), subprocess.CalledProcessError(1, "codesign")]), \
+                self.assertRaises(subprocess.CalledProcessError):
+            deploy.deploy(self.parent, self.args)
+        self.assert_preserved()
+        with patch.object(deploy, "sign_app"):
+            self.consumers.side_effect = [{}, {}, {301: self.app}]
+            with self.assertRaisesRegex(RuntimeError, "started"):
+                deploy.deploy(self.parent, self.args)
+        self.assert_preserved()
+        self.assertFalse(self.pending.exists())
+
+    def test_replaced_destination_and_recovery_appearing_during_staging_block_publication(self):
+        old = self.parent / "moved.app"
+
+        def replace(*_):
+            self.app.rename(old)
+            fixture(self.app)
+        with patch.object(deploy, "sign_app", side_effect=replace), self.assertRaisesRegex(RuntimeError, "changed"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(deploy.managed_identity(old), self.saved)
+        self.assertEqual(self.tool.read_text(), "prior helper")
+        self.args.expected = json.dumps(deploy.managed_identity(self.app))
+        record = deploy.recovery_path(self.app)
+        with patch.object(deploy, "sign_app", side_effect=lambda *_: record.write_text("keep")), \
+                self.assertRaisesRegex(RuntimeError, "pending"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(record.read_text(), "keep")
+        self.assertEqual(self.tool.read_text(), "prior helper")
+
+    def test_interrupted_fallback_restores_originals_and_retry_keeps_custom_files(self):
+        original = deploy.move
+
+        def fail_app(source, target, *, swap=False):
+            if swap:
+                raise OSError(errno.ENOTSUP, "No swap")
+            if target == self.app and source.name == self.app.name:
+                raise OSError("failed to publish")
+            original(source, target)
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=fail_app), \
+                self.assertRaisesRegex(OSError, "failed to publish"):
+            deploy.deploy(self.parent, self.args)
+        self.assert_preserved()
+        self.assertFalse(self.pending.exists())
+        with patch.object(deploy, "sign_app"):
+            deploy.deploy(self.parent, self.args)
+        self.assertNotEqual(deploy.managed_identity(self.app), self.saved)
+        self.assertEqual(self.tool.read_text(), "new payload")
+        self.assertEqual((self.shared / "yt-dlp").resolve(), self.bin / "yt-dlp")
+        self.assertEqual((self.scripts / "examples/audio_ducking.lua").read_text(), "old custom script")
+        self.assertEqual((self.scripts / "lib/skutil.lua").read_text(), "old custom helper")
+        for relative in ("examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua"):
+            self.assertEqual((self.scripts / relative).read_bytes(), (ROOT / "Lua Scripts" / relative).read_bytes())
+
+    def test_failed_rollback_keeps_marker_and_recoverable_originals(self):
+        original = deploy.move
+
+        def fail_publish_and_restore(source, target, *, swap=False):
+            if swap:
+                raise OSError(errno.ENOTSUP, "No swap")
+            if target == self.app:
+                raise OSError("unavailable")
+            original(source, target)
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=fail_publish_and_restore), \
+                self.assertRaisesRegex(RuntimeError, "recover-deploy"):
+            deploy.deploy(self.parent, self.args)
+        self.assertTrue((self.pending / "plan.json").is_file())
+        self.assertFalse(self.app.exists())
+        with self.assertRaises(RuntimeError):
+            deploy.select(self.parent)
+        with deploy.install_lock(self.parent) as verify:
+            archive = deploy.restore(self.parent, verify)
+        self.assertTrue(archive.is_dir())
+        self.assertFalse(self.pending.exists())
+        self.assert_preserved()
+
+    def test_all_patcher_records_and_unexpected_lock_links_are_preserved(self):
+        self.assertEqual(deploy.recovery_path(self.app), deploy.recovery_path(self.parent / "E\u0301dition 版本.app"))
+        for path in (self.parent / ".SpliceKit-install-pending", deploy.recovery_path(self.app), self.pending):
+            path.symlink_to("absent")
+            with self.assertRaises(RuntimeError):
+                deploy.deploy(self.parent, self.args)
+            self.assertTrue(path.is_symlink())
+            path.unlink()
+        lock = self.parent / ".splicekit-install.lock"
+        other = self.parent / "protected"
+        os.link(lock, other)
+        with self.assertRaises(RuntimeError):
+            with deploy.install_lock(self.parent):
+                self.fail("multiply linked lock was accepted")
+        self.assertTrue(other.samefile(lock))
+        self.assert_preserved()
+
+    def run_make(self, goal, handoff=None):
+        # Run the real recipe with prebuilt, inert payloads. The interpreter
+        # wrapper substitutes every external command in the child publisher.
+        runner = self.root / "publisher_fixture.py"
+        runner.write_text("""
+import runpy, shutil, subprocess, sys
+from unittest.mock import patch
+
+def run(cmd, **kw):
+    if cmd[0] == '/usr/bin/ditto':
+        shutil.copytree(cmd[1], cmd[2], symlinks=True)
+    elif cmd[0] == '/usr/bin/open':
+        with open('opened', 'w') as file:
+            file.write(cmd[1])
+    elif cmd[0] not in ('/usr/bin/security', '/usr/bin/codesign', '/bin/ps'):
+        raise AssertionError(cmd)
+    return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+with patch.object(subprocess, 'run', side_effect=run):
+    sys.argv.pop(0)
+    runpy.run_path(sys.argv[0], run_name='__main__')
+""")
+        wrapper = self.root / "publisher"
+        wrapper.write_text('#!/bin/sh\nexec "$PYTHON_FIXTURE" -I publisher_fixture.py "$@"\n')
+        wrapper.chmod(0o700)
+        env = dict(HOME=str(self.home), PATH=str(self.bin) + ":/usr/bin:/bin", PYTHON_FIXTURE=sys.executable,
+                   TMPDIR=str(self.home), LC_CTYPE="UTF-8")
+        if handoff:
+            env.update({key: handoff[key] for key in ("SPLICEKIT_DEPLOY_APP", "SPLICEKIT_DEPLOY_EXPECTED")})
+        return RUN(["/usr/bin/make", "-f", "Scripts/Makefile", goal, "DEPLOY_INPUTS=",
+                               "DEPLOY_PYTHON=./publisher", "SWIFT_TOOLS=build/beat-detector", f"MODDED_APP={self.app}"],
+                              cwd=self.root, env=env, capture_output=True, text=True, timeout=30)
+
+    def test_direct_deploy_rechecks_the_desired_copy_and_does_not_launch(self):
+        result = self.run_make("deploy")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "opened").exists())
+        self.assertEqual(self.tool.read_text(), "new payload")
+        result = self.run_make("launch", {"SPLICEKIT_DEPLOY_APP": str(self.app),
+                                          "SPLICEKIT_DEPLOY_EXPECTED": json.dumps(self.saved)})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed during the build", result.stderr)
+        self.assertFalse((self.root / "opened").exists())
+
+    def test_real_make_recipe_preserves_user_helpers_and_obeys_cross_process_lock(self):
+        custom = self.shared / "ffmpeg"
+        custom.write_text("user helper")
+        (self.shared / "yt-dlp").symlink_to("gone")
+        (self.shared / "ffprobe").mkdir()
+        result = self.run_make("url-import-tools")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with deploy.install_lock(self.parent):
+            inode = deploy.identity(self.parent / ".splicekit-install.lock")
+            blocked = self.run_make("launch")
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("retry", blocked.stderr)
+            self.assertFalse((self.root / "opened").exists())
+            self.assertEqual(self.tool.read_text(), "prior helper")
+        result = self.run_make("launch")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "opened").read_text(), str(self.app))
+        self.assertEqual(deploy.identity(self.parent / ".splicekit-install.lock"), inode)
+        self.assertEqual(custom.read_text(), "user helper")
+        self.assertEqual(os.readlink(self.shared / "yt-dlp"), "gone")
+        self.assertTrue((self.shared / "ffprobe").is_dir())
+        self.assertEqual(self.tool.read_text(), "new payload")
