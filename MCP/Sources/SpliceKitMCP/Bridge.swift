@@ -53,6 +53,22 @@ actor Bridge {
         }
     }
 
+    // No suspension between the probe and the request. A disconnected bridge
+    // cannot carry capabilities or a pending mutation over to a new connection.
+    func guardedCall(_ request: BridgeRequest, requiring keys: [String]) throws -> Value {
+        let version = try call(BridgeRequest("system.version"))
+        guard keys.allSatisfy({ version["capabilities"][$0] == true }) else {
+            throw ToolFailure("Update the SpliceKit bridge before \(request.method). Requires \(keys.joined(separator: ", ")).")
+        }
+        return try call(request)
+    }
+
+    func exportIfSupported(_ request: BridgeRequest, requiring capability: String) throws -> Value? {
+        let version = try call(BridgeRequest("system.version"))
+        guard version["capabilities"][capability] == true else { return nil }
+        return try call(request)
+    }
+
     func call(_ request: BridgeRequest) throws -> Value {
         // A cancelled workflow may have been queued behind another request.
         try Task.checkCancellation()
@@ -82,12 +98,29 @@ actor Bridge {
                     let message = try JSONDecoder().decode(Value.self, from: line)
                     guard message.objectValue?["id"]?.intValue == sequence else { continue }
                     if let error = message.objectValue?["error"] {
-                        throw RPCFailure(message: error.objectValue?["message"]?.stringValue ?? error.description)
+                        let message = error.objectValue?["message"]?.stringValue ?? error.description
+                        if !error["data"].isNull {
+                            throw RPCFailure(message: "\(message)\n\(try error["data"].json())")
+                        }
+                        throw RPCFailure(message: message)
                     }
                     guard let result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
-                    if let error = result.objectValue?["error"]?.stringValue { throw RPCFailure(message: error) }
+                    if request.method == "timeline.batchExport", let submitted = result["exported"].intValue, submitted > 0,
+                       result["queueConfirmed"] != true || result["clips"].list.contains(where: {
+                           $0["status"] == "queued" && $0["queueConfirmed"] != true
+                       }) {
+                        throw RPCFailure(message: "\(submitted) submitted and unconfirmed. Check Final Cut Pro before retrying. \(try result.json())")
+                    }
+                    if let error = result.objectValue?["error"], !error.isNull {
+                        let detail = result.fields.count == 1 ? error.stringValue : nil
+                        throw RPCFailure(message: try detail ?? result.json())
+                    }
                     if result["status"] == "failed" {
                         throw RPCFailure(message: result["message"].stringValue ?? "Bridge request failed.")
+                    }
+                    if result["status"] == "partial" || result["status"] == "error" || result["ok"] == false ||
+                        !request.confirms(result) {
+                        throw RPCFailure(message: "Unconfirmed or incomplete \(request.method): \(try result.json())")
                     }
                     return result
                 }
@@ -109,4 +142,69 @@ actor Bridge {
     }
 
     private struct RPCFailure: Error { let message: String }
+}
+
+extension Value {
+    var isFiniteNumber: Bool {
+        (intValue != nil || doubleValue != nil) && number.isFinite
+    }
+}
+
+private extension BridgeRequest {
+    /// Validate a native result before any workflow can treat it as a prerequisite.
+    func confirms(_ result: Value) -> Bool {
+        switch method {
+        case "playback.seekToTime":
+            let live = result["time"]["seconds"]
+            let actual = result["actualTime"]
+            guard let requested = parameters["seconds"], requested.isFiniteNumber else { return false }
+            return result["status"] == "ok" && result["verified"] == true && result["seconds"].isFiniteNumber &&
+                abs(result["seconds"].number - requested.number) <= 0.000001 &&
+                actual.isFiniteNumber && live.isFiniteNumber && abs(actual.number - live.number) <= 0.000001
+        case "timeline.action", "playback.action":
+            if parameters["dry_run"] == true { return true }
+            // The bridge can report the dispatched selector (e.g. gotoStart:) for an alias.
+            return result["status"] == "ok" && !result["warning"].truthy && result["success"] != false
+        case "effects.apply":
+            return result["status"] == "ok"
+        case "timeline.setRange":
+            return result["status"] == "ok" && !result["warning"].truthy && result["verified"] == true &&
+                result["rangeStartSet"] == true && result["rangeEndSet"] == true &&
+                result["startSeconds"].isFiniteNumber && result["endSeconds"].isFiniteNumber &&
+                result["endSeconds"].number > result["startSeconds"].number
+        case "scene.detect" where parameters["action"] == "blade" || parameters["action"] == "markers":
+            guard result["status"] == "ok", !result["warning"].truthy, result["failedIndex"].isNull,
+                  let changes = result["sceneChanges"].arrayValue,
+                  let detected = result["detectedCount"].intValue, let excluded = result["excludedCount"].intValue,
+                  excluded >= 0, detected >= excluded, detected - excluded == changes.count,
+                  result["count"].intValue == changes.count, result["applied"].intValue == changes.count else { return false }
+            return changes.allSatisfy { $0["time"].isFiniteNumber && $0["timelineTime"].isFiniteNumber }
+        case "timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport":
+            let share = method == "timeline.batchExport"
+            let marker = method == "timeline.addMarkers"
+            let items = result[share ? "clips" : marker ? "markers" : "cuts"].list
+            guard result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
+                  !result["warning"].truthy, result["skippedIndices"].arrayValue == [],
+                  let count = result[share ? "total" : "count"].intValue, count > 0, items.count == count,
+                  share || parameters[marker ? "markers" : "times"]?.arrayValue?.count == count,
+                  result[share ? "exported" : "applied"].intValue == count,
+                  result["completedIndices"].list.count == count,
+                  result["completedIndices"].list.compactMap(\.intValue).sorted() == Array(0..<count) else { return false }
+            return items.allSatisfy { item in
+                !item["error"].truthy && !item["warning"].truthy &&
+                    item["success"] == true && (!share || item["status"] == "queued")
+            }
+        case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
+            return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&
+                (method != "mixer.setVolume" || (result["volumeLinear"].isFiniteNumber && result["volumeDB"].isFiniteNumber))
+        case "mixer.setAllVolumes":
+            return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&
+                result["results"].arrayValue?.count == parameters["volumes"]?.list.count &&
+                result["results"].list.allSatisfy {
+                    $0["ok"] == true && !$0["error"].truthy && !$0["warning"].truthy && $0["volumeDB"].isFiniteNumber
+                }
+        default:
+            return true
+        }
+    }
 }

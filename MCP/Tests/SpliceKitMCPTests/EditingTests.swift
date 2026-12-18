@@ -62,8 +62,8 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
 @Test func timedVolumeRequiresSupportAndAConfirmedWriteWithoutFallback() async throws {
     let name = "set_inspector_property"
     let args = try arguments(name, ["property": "volume", "value": 0.5, "at_playhead": true, "clip_handle": "obj_1"])
-    let ready = reply(1, ["capabilities": ["volumeAtPlayhead": true]])
-    let confirmed: Value = ["status": "ok", "atPlayhead": true, "value": 0.5, "clipHandle": "obj_1",
+    let ready = reply(1, ["capabilities": ["volumeAtPlayhead": true, "volumeKeyframeVerified": true]])
+    let confirmed: Value = ["status": "ok", "atPlayhead": true, "keyframeVerified": true, "value": 0.5, "clipHandle": "obj_1",
                             "playheadTime": ["seconds": 5], "localTime": ["seconds": 2]]
     let requests = try await recordedRequests(replies: [ready, reply(2, confirmed)]) { bridge in
         let text = try await EditingWorkflows(bridge: bridge).call(name, args)
@@ -71,7 +71,12 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     }
     #expect(requests.map { $0["method"].text } == ["system.version", "inspector.set"])
     #expect(requests.last?["params"] == ["property": "volume", "value": 0.5, "atPlayhead": true, "clipHandle": "obj_1"])
-    for replies in [[reply(1, [:])], [reply(1, ["capabilities": ["volumeAtPlayhead": 1]])],
+    var unverified = confirmed.fields
+    unverified.removeValue(forKey: "keyframeVerified")
+    for replies in [[reply(1, [:])], [reply(1, ["capabilities": ["volumeAtPlayhead": 1, "volumeKeyframeVerified": true]])],
+                    [reply(1, ["capabilities": ["volumeAtPlayhead": true]])],
+                    [reply(1, ["capabilities": ["volumeAtPlayhead": true, "volumeKeyframeVerified": 1]])],
+                    [ready, reply(2, .object(unverified))],
                     [ready, reply(2, ["status": "ok"])], [ready, reply(2, ["error": "lost reply"])]] {
         let failed = try await recordedRequests(replies: replies) { bridge in
             await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
@@ -96,17 +101,176 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
 }
 
 @Test func failedBatchReportsCompletedEditsAndDoesNotReplayTheFailedAction() async throws {
-    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2}]"#])
-    let requests = try await recordedRequests(replies: [reply(1, [:]), reply(2, ["error": "Rejected"])]) { bridge in
+    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2},{"action":"delete"}]"#])
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"]), reply(2, ["error": "Rejected"])]) { bridge in
         do {
             _ = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
             Issue.record("Expected a partial failure")
         } catch let failure as ToolFailure {
             #expect(failure.message.contains("blade -> OK"))
             #expect(failure.message.contains("FAILED: Rejected"))
+            let report = try Value.string(failure.message).decodedJSON()
+            #expect(report["skippedIndices"] == [2])
         }
     }
     #expect(requests.count == 2)
+}
+
+@Test func frameRoundedSeekAndNativeActionSelectorsAreValid() async throws {
+    let seek: Value = ["status": "ok", "verified": true, "seconds": 2.003, "actualTime": 2, "time": ["seconds": 2]]
+    let actions: Value = [["type": "playback", "action": "goToStart"], ["action": "selectClipAtPlayhead"]]
+    let replies = [reply(1, seek), reply(2, ["status": "ok", "action": "gotoStart:"]),
+                   reply(3, ["status": "ok", "action": "selectClipAtPlayhead:"])]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        _ = try await flow.call("seek_to_time", arguments("seek_to_time", ["seconds": 2.003]))
+        let args = try arguments("batch_timeline_actions", ["actions": .string(try actions.json())])
+        let summary = try await flow.call("batch_timeline_actions", args)
+        #expect(summary.contains("Executed 2 actions"))
+    }
+    #expect(requests.map { $0["params"]["action"].text } == ["", "goToStart", "selectClipAtPlayhead"])
+}
+
+@Test func batchPreflightsTailAndStopsBeforeDependentEdits() async throws {
+    let cases: [(String, [Value])] = [
+        (#"[{"action":"blade"},{"action":"delete","repeat":false}]"#, []),
+        (#"[{"action":"blade"},{"type":"wait","repeat":"oops"}]"#, []),
+        (#"[{"type":"playback","action":"nextFrame","repeat":10},{"action":"delete"}]"#,
+         [reply(1, ["frameRate": 25, "seconds": 0]),
+          reply(2, ["status": "ok", "seconds": 2, "verified": true, "actualTime": 2, "time": ["seconds": 2]])]),
+        (#"[{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#, [reply(1, [:])]),
+        (#"[{"type":"playback","action":"nextFrame","repeat":10},{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#,
+         [reply(1, ["frameRate": 25, "seconds": 0]), reply(2, ["status": "ok", "seconds": 0.4, "time": ["seconds": 0.4]])])
+    ]
+    for (actions, replies) in cases {
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let args = try arguments("batch_timeline_actions", ["actions": .string(actions)])
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args) }
+        }
+        #expect(requests.count == replies.count)
+        #expect(!requests.contains { $0["params"]["action"] == "delete" })
+    }
+}
+
+@Test func partialEditsKeepWarningsAndDoNotConfirmCompletion() async throws {
+    let cases: [(String, [String: Value], Value, String)] = [
+        ("import_srt_as_markers", ["srt_content": "1\n00:00:01,000 --> 00:00:02,000\nName"],
+         ["status": "partial", "applied": 1, "count": 1, "failedIndex": 0, "completedIndices": [], "skippedIndices": [],
+          "markers": [["success": true, "warning": "name unverified"]]], "name unverified"),
+        ("batch_export", [:], ["status": "partial", "exported": 1, "total": 2,
+                              "clips": [["status": "queued"], ["error": "bad range"]]], "bad range"),
+        ("blade_at_times", ["times": "[1]"], ["status": "ok", "count": 1, "applied": 0,
+                                              "cuts": [["success": false, "error": "no blade"]]], "no blade"),
+        ("mixer_set_all_volumes", ["volumes": [["handle": "h", "volumeDB": -6]]],
+         ["ok": true, "results": [["error": "bad handle"]]], "bad handle")
+    ]
+    for (name, input, result, detail) in cases {
+        let requests = try await recordedRequests(replies: [reply(1, result)]) { bridge in
+            let args = try arguments(name, input)
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call(name, args)
+                Issue.record("Unexpected success for \(name)")
+            } catch let error as ToolFailure {
+                #expect(error.message.contains(detail))
+            }
+        }
+        #expect(requests.count == 1)
+    }
+    let queued: Value = ["status": "queued", "total": 1, "exported": 1, "queueConfirmed": true,
+                         "clips": [["status": "queued", "success": true, "queueConfirmed": true]],
+                         "completedIndices": [0], "skippedIndices": []]
+    _ = try await recordedRequests(replies: [reply(1, queued)]) { bridge in
+        let result = try await EditingWorkflows(bridge: bridge).call("batch_export", arguments("batch_export"))
+        #expect(try Value.string(result).decodedJSON() == queued)
+    }
+}
+
+@Test func mixerAcceptsReadbackAndRejectsContradictorySuccess() async throws {
+    let single: Value = ["ok": true, "handle": "h", "volumeLinear": 0.501187, "volumeDB": -6]
+    let batch: Value = ["ok": true, "results": [single]]
+    let replies = [reply(1, single), reply(2, batch),
+                   reply(3, ["ok": true, "partial": true, "volumeLinear": 0.501187, "volumeDB": -6]),
+                   reply(4, ["ok": true, "warning": "unconfirmed", "results": [single]])]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let change = BridgeRequest("mixer.setVolume", ["handle": "h", "volumeDB": -6])
+        let group = BridgeRequest("mixer.setAllVolumes", ["volumes": [["handle": "h", "volumeDB": -6]]])
+        let one = try await bridge.call(change)
+        let all = try await bridge.call(group)
+        #expect(one == single && all == batch)
+        await #expect(throws: ToolFailure.self) { try await bridge.call(change) }
+        await #expect(throws: ToolFailure.self) { try await bridge.call(group) }
+    }
+    #expect(requests.count == 4)
+}
+
+@Test func mixerRollbackErrorsPreserveAffectedIndicesAndNeverReplay() async throws {
+    let data: Value = ["status": "partial", "partial": true, "failedIndex": 1,
+                       "completedIndices": [], "skippedIndices": [2],
+                       "results": [["ok": false, "status": "restored"],
+                                   ["ok": false, "status": "unconfirmed", "error": "restore failed"],
+                                   ["ok": false, "status": "skipped"]]]
+    let failure: Value = ["code": -32000, "message": "Rollback failed", "data": data]
+    let replies: [Value] = [["id": 1, "error": failure], ["id": 2, "error": failure],
+                            ["id": 3, "error": ["code": -32000, "message": "Handle not found"]]]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let single = try arguments("mixer_set_volume", ["handle": "h", "volume_db": -6])
+        let batch = try arguments("mixer_set_all_volumes", ["volumes": [["handle": "h", "volumeDB": -6]]])
+        for (name, args) in [("mixer_set_volume", single), ("mixer_set_all_volumes", batch)] {
+            do {
+                _ = try await flow.call(name, args)
+                Issue.record("Unexpected success")
+            } catch let error as ToolFailure {
+                let parts = error.message.split(separator: "\n", maxSplits: 1)
+                #expect(parts.first == "Rollback failed")
+                let details = try #require(parts.last)
+                #expect(try Value.string(String(details)).decodedJSON() == data)
+            }
+        }
+        do {
+            _ = try await flow.call("mixer_set_volume", single)
+            Issue.record("Unexpected success")
+        } catch let error as ToolFailure { #expect(error.message == "Handle not found") }
+    }
+    #expect(requests.map { $0["method"].text } == ["mixer.setVolume", "mixer.setAllVolumes", "mixer.setVolume"])
+}
+
+@Test func submittedSharesRequireASeparateAcknowledgement() async throws {
+    for flag: Value in [.null, false] {
+        let result: Value = ["status": "queued", "exported": 1, "total": 1, "queueConfirmed": flag,
+                             "completedIndices": [0], "skippedIndices": [],
+                             "clips": [["status": "queued", "success": true, "queueConfirmed": flag]]]
+        let requests = try await recordedRequests(replies: [reply(1, result)]) { bridge in
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call("batch_export", arguments("batch_export"))
+                Issue.record("Unexpected confirmation")
+            } catch let error as ToolFailure {
+                #expect(error.message.contains("submitted and unconfirmed"))
+            }
+        }
+        #expect(requests.count == 1)
+    }
+}
+
+@Test func sceneEditsKeepFileAndProjectTimesAndRangeRequiresReadback() async throws {
+    let start = 3600 + 1.0 / 24
+    let end = start + 1001.0 / 30000
+    let scene: Value = ["status": "ok", "count": 1, "applied": 1, "detectedCount": 3, "excludedCount": 2,
+                        "sceneChanges": [["time": 10.5, "timelineTime": .double(start + 0.5)]]]
+    let live: Value = ["status": "ok", "rangeStartSet": true, "rangeEndSet": true, "verified": true,
+                       "startSeconds": .double(start), "endSeconds": .double(end)]
+    var missing = live.fields
+    missing.removeValue(forKey: "verified")
+    let requests = try await recordedRequests(replies: [reply(1, scene), reply(2, live), reply(3, .object(missing))]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let output = try await flow.call("blade_scene_changes", arguments("blade_scene_changes"))
+        #expect(try Value.string(output).decodedJSON() == scene)
+        let args = try arguments("set_timeline_range", ["start_seconds": .double(start), "end_seconds": .double(end)])
+        let range = try await flow.call("set_timeline_range", args)
+        #expect(try Value.string(range).decodedJSON() == live)
+        await #expect(throws: ToolFailure.self) { try await flow.call("set_timeline_range", args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["scene.detect", "timeline.setRange", "timeline.setRange"])
 }
 
 @Test func generatedXMLPreservesProjectNamesAndClipRelativeMarkerTimes() throws {
@@ -182,6 +346,79 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.count == 1)
 }
 
+private let importReady: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true]]
+private let importedProject: Value = ["status": "imported", "importOK": true, "importKind": "project"]
+private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"
+
+@Test func internalProjectImportsProbeCapabilitiesAndValidateReceipts() async throws {
+    let name = "import_fcpxml"
+    let args = try arguments(name, ["xml": projectXML, "internal": true])
+    for flag: Value in [.null, false, "true", 1] {
+        let version: Value = flag.isNull ? [:] : ["capabilities": ["fcpxmlImportAcknowledgement": flag]]
+        let requests = try await recordedRequests(replies: [reply(1, version)]) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version"])
+    }
+    for invalid: Value in [["importOK": true, "status": "accepted", "importKind": "clips"],
+                           ["importOK": 1, "status": "imported", "importKind": "project"],
+                           ["importOK": true, "status": "ok", "importKind": "project"], ["error": "Rejected"]] {
+        let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, invalid)]) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+    }
+    let accepted: Value = ["status": "accepted", "importKind": "clips", "importOK": true]
+    let requests = try await recordedRequests(replies: [reply(1, accepted)]) { bridge in
+        let clips = try arguments(name, ["xml": "<fcpxml><event><asset-clip/></event></fcpxml>"])
+        let response = try await EditingWorkflows(bridge: bridge).call(name, clips)
+        #expect(try Value.string(response).decodedJSON() == accepted)
+    }
+    #expect(requests.count == 1)
+    #expect(requests.first?["params"]["requireProject"] == false)
+}
+
+@Test func adapterOutputRequiresAnIndependentImportProbe() async throws {
+    let documents: Value = [["xml": projectXML]]
+    for flag: Value in [.null, false, 1, "true"] {
+        let version: Value = flag.isNull ? [:] : ["capabilities": ["fcpxmlImportAcknowledgement": flag]]
+        let requests = try await recordedRequests(replies: [reply(1, version)]) { bridge in
+            await #expect(throws: ToolFailure.self) {
+                try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl")
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version"])
+    }
+    let accepted: Value = ["importOK": true, "importKind": "project", "status": "accepted"]
+    let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, accepted)]) { bridge in
+        let result = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl")
+        let report = try Value.string(result).decodedJSON()
+        #expect(report["timelines_imported"] == 0 && report["timelines_accepted"] == 1)
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["requireProject"] == true)
+}
+
+@Test func nativeConversionRequiresV2AndNeverReplaysAnAmbiguousImport() async throws {
+    let flags: Value = ["capabilities": ["otioTimelineConversionV2": true]]
+    let converted: Value = ["status": "ok", "fcpxml": projectXML]
+    for result: Value in [["status": "accepted", "importOK": true, "importKind": "project"], ["error": "lost reply"]] {
+        let replies = [reply(1, flags), reply(2, converted), reply(3, importReady), reply(4, result)]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let args = try arguments("import_otio", ["otio_json": "{}"])
+            let exchange = TimelineExchange(bridge: bridge)
+            if result["status"] == "accepted" {
+                let report = try await exchange.run("import_otio", args)
+                let value = try Value.string(report).decodedJSON()
+                #expect(value["timelines_imported"] == 0 && value["timelines_accepted"] == 1)
+            } else {
+                await #expect(throws: ToolFailure.self) { try await exchange.run("import_otio", args) }
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "otio.toFCPXML", "system.version", "fcpxml.import"])
+    }
+}
+
 @Test func fcpxmlPackageImportsAllProjectsWithoutAnAdapter() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fcpxmld")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -195,7 +432,7 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     </event></library></fcpxml>
     """
     try Data(xml.utf8).write(to: directory.appendingPathComponent("Info.fcpxml"))
-    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"])]) { bridge in
+    let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, importedProject)]) { bridge in
         let args = try arguments("import_otio", ["path": .string(directory.path)])
         let text = try await TimelineExchange(bridge: bridge).run("import_otio", args)
         let imported = try Value.string(text).decodedJSON()
@@ -204,16 +441,20 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
         #expect(imported["details"].list.first?["clips"] == 2)
         #expect(imported["details"].list.first?["tracks"] == 2)
     }
-    #expect(requests.map { $0["method"].text } == ["fcpxml.import"])
-    #expect(requests.first?["params"]["xml"].stringValue == xml)
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["requireProject"] == true)
+    #expect(requests.last?["params"]["xml"].stringValue == xml)
 }
 
 @Test func partialAdapterImportReportsBothProjectsWithoutRetrying() async throws {
-    let documents: Value = [["summary": ["name": "First"], "xml": "<fcpxml/>"],
+    let documents: Value = [["summary": ["name": "First"], "xml": projectXML],
                             ["summary": ["name": "Second"], "error": "Conversion failed"]]
-    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"])]) { bridge in
+    let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, importedProject)]) { bridge in
         let exchange = TimelineExchange(bridge: bridge)
         await #expect(throws: ToolFailure.self) { try await exchange.importDocuments([], format: "otio") }
+        await #expect(throws: ToolFailure.self) {
+            try await exchange.importDocuments([["xml": "<fcpxml><clip/></fcpxml>"]], format: "edl")
+        }
         do {
             _ = try await exchange.importDocuments(documents, format: "otio")
             Issue.record("A partial import was reported as successful")
@@ -224,7 +465,7 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
             #expect(report["details"].list.last?["name"] == "Second")
         }
     }
-    #expect(requests.map { $0["method"].text } == ["fcpxml.import"])
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SPLICEKIT_OTIO_PYTHON"] != nil))
@@ -238,7 +479,7 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     let export: Value = ["operation": "export", "source": .string(fixture.path), "path": .string(output.path)]
     _ = try await CompanionTools.run(package.appendingPathComponent("otio-adapter"), arguments: [],
                                      input: JSONEncoder().encode(export))
-    let replies = [reply(1, ["error": "Native converter unavailable"]), reply(2, ["status": "ok"])]
+    let replies = [reply(1, importReady), reply(2, importReady), reply(3, importedProject)]
     let requests = try await recordedRequests(replies: replies) { bridge in
         let args = try arguments("import_otio", ["path": .string(output.path)])
         let result = try await TimelineExchange(bridge: bridge).run("import_otio", args)
@@ -247,17 +488,130 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
         #expect(summary["details"].list.first?["clips"] == 3)
         #expect(summary["details"].list.first?["converter"] == "python_adapter")
     }
-    #expect(requests.map { $0["method"].text } == ["otio.toFCPXML", "fcpxml.import"])
+    #expect(requests.map { $0["method"].text } == ["system.version", "system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["requireProject"] == true)
     let xml = try #require(requests.last?["params"]["xml"].stringValue)
     let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
     #expect(try document.nodes(forXPath: "//transition").count == 2)
+}
+
+@Test func stagedOutputsPublishOnlyCompleteFilesAndAvoidClobbering() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("京都 " + UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge())
+    let destination = folder.appendingPathComponent("Saved cut.fcpxml")
+    let stage = folder.appendingPathComponent("Stage.fcpxml")
+    let prior = Data("saved".utf8)
+    try prior.write(to: destination)
+    func receipt(_ bytes: Int) -> Value {
+        ["status": "ok", "path": .string(stage.path), "bytes": .int(bytes)]
+    }
+    let clipOnly = Data("<fcpxml><clip/></fcpxml>".utf8)
+    try clipOnly.write(to: stage)
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(receipt(clipOnly.count), staged: stage, to: destination, replace: true, format: nil)
+    }
+    let project = Data(projectXML.text.utf8)
+    try project.write(to: stage)
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(receipt(0), staged: stage, to: destination, replace: true, format: nil)
+    }
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(receipt(project.count), staged: stage, to: destination, replace: false, format: nil)
+    }
+    #expect(try Data(contentsOf: destination) == prior)
+    let result = try exchange.publish(receipt(project.count), staged: stage, to: destination, replace: true, format: nil)
+    #expect(result["path"].text == destination.path)
+    #expect(try Data(contentsOf: destination) == project)
+
+    let audio = folder.appendingPathComponent("新 音.wav")
+    let bytes = Data("new audio".utf8)
+    try prior.write(to: audio)
+    try bytes.write(to: stage)
+    let reply: Value = ["status": "ok", "path": .string(stage.path), "format": "wav", "durationSeconds": 2,
+                        "fileSizeBytes": .int(bytes.count)]
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "m4a")
+    }
+    #expect(try Data(contentsOf: audio) == prior)
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "wav")
+    }
+    #expect(try Data(contentsOf: audio) == prior)
+    let newFile = folder.appendingPathComponent("新規.wav")
+    _ = try exchange.publish(reply, staged: stage, to: newFile, replace: false, format: "wav")
+    #expect(try Data(contentsOf: newFile) == bytes)
+}
+
+@Test func flexMusicRequiresItsOwnPublisherBeforeReplacingAudio() async throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+    let audio = Data("original".utf8)
+    try audio.write(to: output)
+    defer { try? FileManager.default.removeItem(at: output) }
+    let name = "flexmusic_render_to_file"
+    var options: [String: Value] = ["song_uid": "song", "duration_seconds": 2,
+                                    "output_path": .string(output.path), "format": "wav"]
+    let defaults = try arguments(name, options)
+    options["replace_existing"] = true
+    let explicit = try arguments(name, options)
+    for flag: Value in [.null, false, 1, "true"] {
+        var capabilities: [String: Value] = ["otioTimelineConversionV2": true]
+        if !flag.isNull { capabilities["flexMusicSafePublication"] = flag }
+        let requests = try await recordedRequests(replies: [reply(1, ["capabilities": .object(capabilities)])]) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, defaults) }
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, explicit) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version"])
+    }
+    let protected: Value = ["capabilities": ["flexMusicSafePublication": true]]
+    let rejected: Value = ["error": "Cannot render over source media"]
+    let outcomes: [[Value]] = [[reply(2, rejected)], []]
+    for tail in outcomes {
+        let requests = try await recordedRequests(replies: [reply(1, protected)] + tail) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, explicit) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "flexmusic.renderToFile"])
+        #expect(requests.last?["params"]["replaceExisting"] == true)
+        #expect(requests.last?["params"]["outputPath"].text == output.path)
+        #expect(try Data(contentsOf: output) == audio)
+    }
+    let receipt: Value = ["status": "ok", "path": .string(output.path), "format": "wav", "durationSeconds": 2,
+                          "fileSizeBytes": .int(audio.count)]
+    let requests = try await recordedRequests(replies: [reply(1, protected), reply(2, receipt)]) { bridge in
+        let result = try await EditingWorkflows(bridge: bridge).call(name, explicit)
+        #expect(try Value.string(result).decodedJSON() == receipt)
+    }
+    #expect(requests.last?["params"]["outputPath"].text == output.path)
+}
+
+@Test func legacyMusicRendererSeesOnlyANewPrivateFile() async throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+    defer { try? FileManager.default.removeItem(at: output) }
+    let name = "flexmusic_render_to_file"
+    let args = try arguments(name, ["song_uid": "song", "duration_seconds": 2, "format": "wav",
+                                    "output_path": .string(output.path), "replace_existing": true])
+    let legacy: Value = ["capabilities": ["otioTimelineConversionV2": true]]
+    let requests = try await recordedRequests(replies: [reply(1, legacy), reply(2, ["error": "failed"])]) { bridge in
+        await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "flexmusic.renderToFile"])
+    #expect(requests.last?["params"]["replaceExisting"] == false)
+    let staged = try #require(requests.last?["params"]["outputPath"].stringValue)
+    #expect(staged != output.path)
+    #expect(!FileManager.default.fileExists(atPath: output.path))
+    #expect(!FileManager.default.fileExists(atPath: URL(fileURLWithPath: staged).deletingLastPathComponent().path))
 }
 
 @Test func repeatedFrameActionsSeekOnceAtProjectFrameRate() async throws {
     let actions: Value = [["type": "playback", "action": "nextFrame", "repeat": 30],
                           ["type": "playback", "action": "prevFrame10", "repeat": 100]]
     let state: Value = ["seconds": 4, "frameRate": .double(30000.0 / 1001), "duration": ["seconds": 20]]
-    let requests = try await recordedRequests(replies: [reply(1, state), reply(2, [:]), reply(3, state), reply(4, [:])]) { bridge in
+    func seek(_ seconds: Value) -> Value {
+        ["status": "ok", "verified": true, "actualTime": seconds, "seconds": seconds, "time": ["seconds": seconds]]
+    }
+    let requests = try await recordedRequests(replies: [reply(1, state), reply(2, seek(5.001)), reply(3, state), reply(4, seek(0))]) { bridge in
         let args = try arguments("batch_timeline_actions", ["actions": .string(try actions.json())])
         let summary = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
         #expect(!summary.contains("FAILED"))
@@ -268,7 +622,7 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
 }
 
 @Test func shiftedBeatsRespectProjectRateAndRequestedRange() async throws {
-    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50]), reply(2, ["applied": 1])]) { bridge in
+    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50]), reply(2, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [], "cuts": [["success": true]]])]) { bridge in
         let args = try arguments("beat_sync_blade", ["file_path": "音楽.wav", "offset_frames": 5, "range_end": 2])
         _ = try await AudioWorkflows(bridge: bridge).blade(args, ["bars": [1, 2]], "音楽")
     }

@@ -28,7 +28,7 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
         return summary("Available transitions: \(result["count"])", entries: result["transitions"].list,
                        fields: ["name", "category", "effectID"])
     case "detect_scene_changes":
-        return summary("Scene changes: \(result["count"]) (threshold=\(result["threshold"]), file=\(result["mediaFile"]))",
+        return summary("Scene changes in source-file seconds: \(result["count"]) (threshold=\(result["threshold"]), file=\(result["mediaFile"]))",
                        entries: result["sceneChanges"].list, fields: ["time", "score"])
     case "apply_effect": return "Applied effect: \(result["effect"]) (\(result["effectID"]))"
     case "close_transcript": return "Transcript panel closed."
@@ -57,10 +57,6 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
     case "search_transcript":
         return summary("Query: \(result["query"])\nResults: \(result["resultCount"])", entries: result["results"].list,
                        fields: ["type", "index", "startTime", "endTime", "confidence", "text", "duration"])
-    case "set_timeline_range":
-        return String(format: "Range set: %.3fs - %.3fs\nMark in: %@  Mark out: %@",
-                      result["startSeconds"].number, result["endSeconds"].number,
-                      result["rangeStartSet"].truthy ? "OK" : "failed", result["rangeEndSet"].truthy ? "OK" : "failed")
     default: return try result.json()
     }
 }

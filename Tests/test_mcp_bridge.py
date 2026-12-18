@@ -25,6 +25,7 @@ class BridgeTests(unittest.TestCase):
     def test_method_parameter_and_mixed_notifications(self):
         self.bridge.sock = self.sock
         self.sock.recv.side_effect = [
+            b'{"id":true,"result":{"name":"wrong request"}}\n'
             b'{"method":"event"}\n{"id":51,"result":{}}\n{"id":',
             b'1,"result":{"name":"timeline.action"}}\n{"id":2,"result":{"alive":true}}\n',
         ]
@@ -41,7 +42,7 @@ class BridgeTests(unittest.TestCase):
             b'{"id":1}\n{"id":2,"result":{"status":"failed","message":"Failed to open file"}}\n'
         )
         self.assertIn("error", self.bridge.call("system.version"))
-        self.assertEqual(self.server.import_fcpxml("<fcpxml/>", internal=False), "Error: Failed to open file")
+        self.assertEqual(self.server.import_fcpxml("<fcpxml><asset-clip/></fcpxml>", internal=False), "Error: Failed to open file")
 
     def test_lost_reply_closes_connection_without_replaying_edit(self):
         self.bridge.sock = self.sock
@@ -54,13 +55,18 @@ class BridgeTests(unittest.TestCase):
 
     def test_timed_gain_requires_explicit_support_and_confirmation(self):
         gain = 10 ** (-6 / 20)
-        ready = {"capabilities": {"volumeAtPlayhead": True}}
-        result = {"status": "ok", "value": gain, "atPlayhead": True, "clipHandle": "obj_1",
+        ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}
+        result = {"status": "ok", "value": gain, "atPlayhead": True, "clipHandle": "obj_1", "keyframeVerified": True,
                   "playheadTime": {"seconds": 5}, "localTime": {"seconds": 2}}
         with patch.object(self.bridge, "call", side_effect=[ready, result]) as call:
             self.assertEqual(json.loads(self.server.set_inspector_property("volume", gain, True, "obj_1")), result)
             call.assert_called_with("inspector.set", property="volume", value=gain, atPlayhead=True, clipHandle="obj_1")
-        for replies in ([{}], [{"capabilities": {"volumeAtPlayhead": 1}}], [ready, {"error": "lost"}],
+        for replies in ([{}], [{"capabilities": {"volumeAtPlayhead": 1, "volumeKeyframeVerified": True}}],
+                        [{"capabilities": {"volumeAtPlayhead": True}}],
+                        [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": 1}}],
+                        [ready, {"error": "lost"}], [ready, None], [ready, dict(result, warning="Verify key")],
+                        [ready, dict(result, keyframeVerified=1)],
+                        [ready, dict(result, keyframeVerified=False)],
                         [ready, dict(result, localTime=None)], [ready, dict(result, clipHandle="obj_2")],
                         [ready, dict(result, atPlayhead=False)], [ready, dict(result, value=1)]):
             with self.subTest(replies=replies), patch.object(self.bridge, "call", side_effect=replies) as call:
@@ -73,9 +79,71 @@ class BridgeTests(unittest.TestCase):
             for value in (-6, True, "0.5", float("inf")):
                 self.assertIn("Error:", self.server.set_inspector_property("volume", value, True))
             self.assertIn("Error:", self.server.set_inspector_property("opacity", 0.5, True))
+            self.assertIn("Error:", self.server.set_inspector_property("volume", 0.5, 0))
             self.assertIn("Error:", self.server.set_inspector_property("volume", 0.5, clip_handle="obj_1"))
             self.server.set_inspector_property("volume", 0.5)
             call.assert_called_once_with("inspector.set", property="volume", value=0.5)
+            call.reset_mock()
+            self.server.set_inspector_property("volume", 0.0)
+            call.assert_called_once_with("inspector.set", property="volume", value=0.0)
+
+    def test_legacy_ducking_is_blocked_even_with_custom_settings(self):
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as directory, patch.object(Path, "home", return_value=Path(directory)), \
+                patch.object(self.bridge, "call", return_value={}) as call:
+            path = Path(directory) / "Library/Application Support/SpliceKit/lua/examples/audio_ducking.lua"
+            path.parent.mkdir(parents=True)
+            helper = path.parents[1] / "lib/skutil.lua"
+            helper.parent.mkdir()
+            bundled = (Path(__file__).resolve().parents[1] / "Lua Scripts/lib/skutil.lua").read_text()
+            for setting, library in ((-15.0, "return {}"), (-15.0, bundled), (-9.0, "-- personal helper\nreturn {}")):
+                helper.write_text(library)
+                legacy = (f"local DUCK_AMOUNT = {setting}\nlocal NORMAL_VOLUME = 0.0\n"
+                          'sk.seek(pt.time)\nsk.timeline("addKeyframe")\n'
+                          'sk.rpc("inspector.set", {property = "volume", value = pt.volume})\n')
+                path.write_text(legacy)
+                for candidate in ("examples/audio_ducking.lua", str(path)):
+                    self.assertIn("audio_ducking_4_1.lua", self.server.lua_execute_file(candidate))
+                self.assertEqual(path.read_text(), legacy)
+                self.assertEqual(helper.read_text(), library)
+                call.assert_not_called()
+            path.write_text('require("skducking_4_1")')
+            self.assertEqual(self.server.lua_execute_file(str(path)), "ok")
+            call.assert_called_once_with("lua.executeFile", path=str(path))
+
+    def test_mixer_distinguishes_unavailable_gain_and_incomplete_writes(self):
+        fader = {"index": 0, "lane": 1, "volumeAvailable": False, "volumeDB": 0}
+        gain = {"ok": True, "handle": "h", "volumeLinear": 0.501187, "volumeDB": -6}
+        batch = {"ok": True, "results": [gain]}
+        with patch.object(self.bridge, "call", side_effect=[
+                {"faders": [fader]}, gain, batch, dict(gain, partial=True), dict(batch, warning="unconfirmed")]) as call:
+            self.assertIn("gain unavailable", self.server.mixer_get_state())
+            self.assertIn("-6.0 dB", self.server.mixer_set_volume("h", -6))
+            request = [{"handle": "h", "volumeDB": -6}]
+            self.assertIn("-6.0 dB", self.server.mixer_set_all_volumes(request))
+            self.assertIsInstance(self.server.mixer_set_volume("h", -6), self.server.FailedResult)
+            self.assertIsInstance(self.server.mixer_set_all_volumes(request), self.server.FailedResult)
+            self.assertEqual(call.call_count, 5)
+
+    def test_mixer_rollback_diagnostics_survive_the_rpc_boundary(self):
+        self.bridge.sock = self.sock
+        data = {"status": "partial", "partial": True, "failedIndex": 1,
+                "completedIndices": [], "skippedIndices": [2],
+                "results": [{"ok": False, "status": "restored"},
+                            {"ok": False, "status": "unconfirmed", "error": "restore failed"},
+                            {"ok": False, "status": "skipped"}]}
+        error = {"code": -32000, "message": "Rollback failed", "data": data}
+        replies = [{"id": i, "error": error} for i in (1, 2)]
+        replies.append({"id": 3, "error": {"code": -32000, "message": "Handle not found"}})
+        self.sock.recv.return_value = b"".join(json.dumps(r).encode() + b"\n" for r in replies)
+        for result in (self.server.mixer_set_volume("h", -6),
+                       self.server.mixer_set_all_volumes([{"handle": "h", "volumeDB": -6}])):
+            self.assertIsInstance(result, self.server.FailedResult)
+            self.assertEqual(json.loads(result)["data"], data)
+            self.assertIn("Rollback failed", result)
+        self.assertEqual(self.server.mixer_set_volume("h", -6), "Error: Handle not found")
+        self.assertEqual(self.sock.sendall.call_count, 3)
 
     def test_raw_params_must_be_an_object(self):
         self.bridge.sock = self.sock
@@ -88,7 +156,9 @@ class BridgeTests(unittest.TestCase):
         position = {"frameRate": 30000 / 1001, "seconds": 4, "duration": {"seconds": 20}}
         for ai in (False, True):
             with self.subTest(ai=ai):
-                responses = ([{"actions": actions}] if ai else []) + [position, {}, position, {}]
+                def seek(t):
+                    return {"status": "ok", "verified": True, "actualTime": t, "seconds": t, "time": {"seconds": t}}
+                responses = ([{"actions": actions}] if ai else []) + [position, seek(5.001), position, seek(0)]
                 with patch.object(self.bridge, "call", side_effect=responses) as call:
                     if ai:
                         self.server.ai_command("move playhead")
@@ -99,16 +169,124 @@ class BridgeTests(unittest.TestCase):
                 self.assertAlmostEqual(call.call_args_list[-3].kwargs["seconds"], 5.001)
                 self.assertEqual(call.call_args_list[-1].kwargs["seconds"], 0)
 
+    def test_verified_seek_allows_frame_rounding_and_aliases_return_native_selectors(self):
+        seek = {"status": "ok", "seconds": 2.003, "actualTime": 2, "verified": True, "time": {"seconds": 2}}
+        actions = [{"type": "playback", "action": "goToStart"}, {"action": "selectClipAtPlayhead"}]
+        replies = [seek, {"status": "ok", "action": "gotoStart:"},
+                   {"status": "ok", "action": "selectClipAtPlayhead:"}]
+        with patch.object(self.bridge, "call", side_effect=replies) as call:
+            self.assertEqual(json.loads(self.server.seek_to_time(2.003)), seek)
+            self.assertIn("Executed 2 actions", self.server.batch_timeline_actions(json.dumps(actions)))
+        self.assertEqual([c.kwargs.get("action") for c in call.call_args_list], [None, "goToStart", "selectClipAtPlayhead"])
+
     def test_failed_repeat_is_not_masked_by_later_success(self):
         with patch.object(self.bridge, "call", side_effect=[{"error": "lost reply"}, {}]) as call:
             result = self.server.batch_timeline_actions('[{"action":"blade","repeat":2}]')
         self.assertIn("FAILED: lost reply", result)
         call.assert_called_once()
 
+    def test_invalid_tail_is_rejected_before_first_edit(self):
+        for tail in (None, {"type": "wait", "seconds": -1}, {"type": "wait", "repeat": "oops"},
+                     {"type": "unknown"}, {"action": "cut", "repeat": True}):
+            with patch.object(self.bridge, "call") as call:
+                self.assertIn("Error:", self.server.batch_timeline_actions(json.dumps([{"action": "blade"}, tail])))
+                call.assert_not_called()
+
+    def test_unconfirmed_prerequisite_never_reaches_delete(self):
+        seek = {"type": "playback", "action": "nextFrame", "repeat": 10}
+        select = {"action": "selectClipAtPlayhead"}
+        position = {"seconds": 0, "frameRate": 25}
+        for actions, replies in (
+            ([select], [{}]), ([select], [{"error": "No selection"}]), ([select], [{"status": "ok", "ok": False}]),
+            ([seek, select], [position, {"status": "ok", "seconds": 2, "verified": True,
+                                         "actualTime": 2, "time": {"seconds": 2}}]),
+            ([seek, select], [position, {"status": "ok", "seconds": 0.4, "time": {"seconds": 0.4}}]),
+            ([seek, select], [position, {"status": "ok", "seconds": 0.4, "verified": True,
+                                         "actualTime": 0.4, "time": {"seconds": 0}}]),
+        ):
+            with patch.object(self.bridge, "call", side_effect=replies) as call:
+                report = self.server.batch_timeline_actions(json.dumps(actions + [{"action": "delete"}]))
+            self.assertIsInstance(report, self.server.FailedResult)
+            self.assertEqual(json.loads(report)["skippedIndices"], list(range(1, len(actions) + 1)))
+            self.assertEqual(call.call_count, len(replies))
+        with patch.object(self.bridge, "call", side_effect=[
+                {"actions": [{"type": "seek", "seconds": 4}, {"action": "delete"}]}, {"status": "ok"}]) as call:
+            self.assertIsInstance(self.server.ai_command("edit"), self.server.FailedResult)
+            self.assertEqual(call.call_count, 2)
+
+    def test_batch_diagnostics_include_unconfirmed_names_failed_cuts_and_partial_queue(self):
+        warning = {"status": "partial", "applied": 1, "count": 1, "failedIndex": 0, "completedIndices": [],
+                   "skippedIndices": [], "markers": [{"success": True, "warning": "name unverified", "time": 1}]}
+        cases = [(self.server.add_markers_at_times, '[{"time":1,"name":"A"}]', warning),
+                 (self.server.import_srt_as_markers, "1\n00:00:01,000 --> 00:00:02,000\nA", warning),
+                 (self.server.blade_at_times, "[1]", {"status": "ok", "applied": 0, "count": 1,
+                                                      "cuts": [{"success": False, "error": "no blade"}]}),
+                 (self.server.batch_export, "all", {"status": "partial", "total": 2, "exported": 1,
+                                                    "clips": [{"status": "queued"}, {"error": "bad range"}]}),
+                 (self.server.mixer_set_all_volumes, [{"handle": "h", "volumeDB": -6}],
+                  {"ok": True, "results": [{"error": "missing handle"}]})]
+        for method, arg, reply in cases:
+            with self.subTest(method=method.__name__), patch.object(self.bridge, "call", return_value=reply) as call:
+                report = method(arg)
+                self.assertIsInstance(report, self.server.FailedResult)
+                details = json.loads(report)
+                if method == self.server.batch_export:
+                    self.assertIn("submitted and unconfirmed", details.pop("submission"))
+                self.assertEqual(details, reply)
+                call.assert_called_once()
+        queued = {"status": "queued", "total": 1, "exported": 1, "completedIndices": [0], "skippedIndices": [],
+                  "queueConfirmed": True, "clips": [{"status": "queued", "success": True, "queueConfirmed": True}]}
+        with patch.object(self.bridge, "call", return_value=queued):
+            report = self.server.batch_export()
+            self.assertNotIsInstance(report, self.server.FailedResult)
+            self.assertEqual(json.loads(report)["status"], "queued")
+
+    def test_old_and_void_share_submissions_are_unconfirmed_without_retry(self):
+        for flag in (False, None):
+            reply = {"status": "queued", "total": 1, "exported": 1, "clips": [{"status": "queued", "success": True}],
+                     "completedIndices": [0], "skippedIndices": []}
+            if flag is not None:
+                reply["queueConfirmed"] = flag
+            with patch.object(self.bridge, "call", return_value=reply) as call:
+                report = self.server.batch_export()
+                self.assertIsInstance(report, self.server.FailedResult)
+                self.assertIn("submitted and unconfirmed", report)
+                call.assert_called_once()
+
+    def test_trimmed_scene_times_and_verified_mixed_scale_range(self):
+        # Source starts at 10s. The clip starts at 1h + one 24fps frame.
+        start, duration = 3600 + 1 / 24, 1001 / 30000
+        scene = {"time": 10.5, "timelineTime": start + 0.5}
+        reply = {"status": "ok", "sceneChanges": [scene], "count": 1, "applied": 1,
+                 "detectedCount": 3, "excludedCount": 2}
+        with patch.object(self.bridge, "call", return_value=reply) as call:
+            self.assertEqual(json.loads(self.server.blade_scene_changes()), reply)
+            call.assert_called_once_with("scene.detect", threshold=0.35, action="blade", sampleInterval=0.1)
+        with patch.object(self.bridge, "call", return_value=dict(reply, sceneChanges=[{"time": 10.5}])):
+            self.assertIn("Error:", self.server.mark_scene_changes())
+        with patch.object(self.bridge, "call", return_value=dict(reply, excludedCount=1)):
+            self.assertIn("Error:", self.server.mark_scene_changes())
+        verified = {"status": "ok", "rangeStartSet": True, "rangeEndSet": True, "startSeconds": start,
+                    "endSeconds": start + duration, "verified": True}
+        with patch.object(self.bridge, "call", side_effect=[verified, dict(verified, verified=1)]):
+            self.assertEqual(json.loads(self.server.set_timeline_range(start, start + duration)), verified)
+            self.assertIsInstance(self.server.set_timeline_range(start, start + duration), self.server.FailedResult)
+
+    def test_batch_effects_stop_when_selection_fails(self):
+        replies = [{"seconds": 1}, {"status": "ok"}, {"status": "ok", "effect": "Blur"},
+                   {"status": "ok"}, {"seconds": 2}, {"error": "No selection"}]
+        with patch.object(self.bridge, "call", side_effect=replies) as call:
+            report = self.server.batch_apply_effect("Blur", clip_count=3)
+        self.assertIsInstance(report, self.server.FailedResult)
+        self.assertEqual(json.loads(report)["completedIndices"], [0])
+        self.assertEqual(sum(c.args[0] == "effects.apply" for c in call.call_args_list), 1)
+
     def test_beat_cuts_use_project_fps_and_respect_range_after_shift(self):
         with patch.object(self.server, "_run_structure_analyzer", return_value={"bars": [1, 2]}), \
-                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50}, {"applied": 1}]) as call:
-            self.server.beat_sync_blade("音楽.wav", offset_frames=5, range_end=2)
+                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50}, {
+                    "status": "ok", "applied": 1, "count": 1, "cuts": [{"success": True}],
+                    "completedIndices": [0], "skippedIndices": []}]) as call:
+            self.assertIn("Applied 1/1", self.server.beat_sync_blade("音楽.wav", offset_frames=5, range_end=2))
         self.assertEqual(call.call_args_list[0].args, ("playback.getPosition",))
         call.assert_called_with("timeline.bladeAtTimes", times=[1.1])
 

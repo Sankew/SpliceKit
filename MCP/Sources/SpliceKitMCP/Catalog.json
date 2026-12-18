@@ -599,7 +599,7 @@
     },
     {
       "name": "detect_scene_changes",
-      "description": "Use this read-only tool to inspect scene changes before deciding whether to mark or blade them.\n\nArgs:\n    threshold: Sensitivity (0.0-1.0). Lower = more sensitive. Default 0.35.\n    action: Deprecated compatibility argument. Only \"detect\" is accepted here.\n    sample_interval: Seconds between sampled frames. Default 0.1.\n\nReturns list of scene change timestamps with confidence scores.\nUses GPU-style histogram comparison (same approach as FCP internally).\n",
+      "description": "Use this read-only tool to inspect scene changes before deciding whether to mark or blade them.\n\nArgs:\n    threshold: Sensitivity (0.0-1.0). Lower = more sensitive. Default 0.35.\n    action: Deprecated compatibility argument. Only \"detect\" is accepted here.\n    sample_interval: Seconds between sampled frames. Default 0.1.\n\nReturns source-file seconds and confidence scores. Use the scene edit tools to account for trims and project start time.\nUses GPU-style histogram comparison (same approach as FCP internally).\n",
       "inputSchema": {
         "properties": {
           "threshold": {
@@ -644,7 +644,7 @@
     },
     {
       "name": "mark_scene_changes",
-      "description": "Use this tool to add markers at detected scene changes without cutting the timeline.",
+      "description": "Add markers at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions.",
       "inputSchema": {
         "properties": {
           "threshold": {
@@ -684,7 +684,7 @@
     },
     {
       "name": "blade_scene_changes",
-      "description": "Use this tool to blade the timeline at detected scene changes.",
+      "description": "Blade at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions.",
       "inputSchema": {
         "properties": {
           "threshold": {
@@ -825,7 +825,7 @@
     },
     {
       "name": "set_timeline_range",
-      "description": "Set the timeline in/out range (mark in/out) to specific times in seconds.\nThis positions the playhead and marks the range start and end points.\nUseful for defining export ranges or reviewing specific sections.\n",
+      "description": "Set the timeline in/out range (mark in/out) to specific times in seconds.\nRequires a verified range with live startSeconds and endSeconds in project time.\nUseful for defining export ranges or reviewing specific sections.\n",
       "inputSchema": {
         "properties": {
           "start_seconds": {
@@ -867,7 +867,7 @@
     },
     {
       "name": "batch_export",
-      "description": "Batch export every clip from the active timeline as individual files.\nA folder picker appears once, then all clips are exported automatically\nwith effects/color grading baked in. No further interaction needed.\n\nArgs:\n    scope: \"all\" exports every clip, \"selected\" exports only selected clips\n    folder: Optional output folder path. If empty, a folder picker dialog appears.\n",
+      "description": "Batch export every clip from the active timeline as individual files.\nA folder picker appears once. exported counts submissions only. Verify output in\nFinal Cut Pro. Missing or false queueConfirmed means submission was unconfirmed. Do not retry automatically.\n\nArgs:\n    scope: \"all\" exports every clip, \"selected\" exports only selected clips\n    folder: Optional output folder path. If empty, a folder picker dialog appears.\n",
       "inputSchema": {
         "properties": {
           "scope": {
@@ -1114,7 +1114,7 @@
     },
     {
       "name": "import_fcpxml",
-      "description": "Import FCPXML into FCP. If internal=True, uses PEAppController's import method\n(imports into the running instance without restart). If internal=False, opens via NSWorkspace.\nProvide valid FCPXML as a string.\n",
+      "description": "Import FCPXML into FCP. If internal=True, uses PEAppController's import method\n(imports into the running instance without restart). If internal=False, opens via NSWorkspace.\nProvide valid FCPXML as a string. Internal project imports require capabilities.fcpxmlImportAcknowledgement. An accepted handoff does not prove completion.\n",
       "inputSchema": {
         "properties": {
           "xml": {
@@ -2962,7 +2962,7 @@
     },
     {
       "name": "set_inspector_property",
-      "description": "Set a property on the selected clip's effect parameters.\n\nArgs:\n    property: Property name to set:\n              \"opacity\" - 0.0 to 1.0 (0% to 100%)\n              \"positionX\" - horizontal position in pixels (0 = center)\n              \"positionY\" - vertical position in pixels (0 = center)\n              \"positionZ\" - Z depth\n              \"rotation\" - rotation in degrees\n              \"scaleX\" - horizontal scale (100 = 100%)\n              \"scaleY\" - vertical scale (100 = 100%)\n              \"anchorX\" - anchor point X\n              \"anchorY\" - anchor point Y\n              \"volume\" - audio volume (linear gain, 1.0 = 0dB)\n              \"handle:<handle_id>\" - set any channel directly by handle\n    value: New numeric value to set\n    at_playhead: For volume only, write one keyframe at the playhead using non-negative linear gain. Requires capabilities.volumeAtPlayhead. The default is a constant write.\n    clip_handle: Optional selected clip handle to verify for a timed write.\n\nChanges are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.\nRequires a clip to be selected first.\n",
+      "description": "Set a property on the selected clip's effect parameters.\n\nArgs:\n    property: Property name to set:\n              \"opacity\" - 0.0 to 1.0 (0% to 100%)\n              \"positionX\" - horizontal position in pixels (0 = center)\n              \"positionY\" - vertical position in pixels (0 = center)\n              \"positionZ\" - Z depth\n              \"rotation\" - rotation in degrees\n              \"scaleX\" - horizontal scale (100 = 100%)\n              \"scaleY\" - vertical scale (100 = 100%)\n              \"anchorX\" - anchor point X\n              \"anchorY\" - anchor point Y\n              \"volume\" - audio volume (linear gain, 1.0 = 0dB)\n              \"handle:<handle_id>\" - set any channel directly by handle\n    value: New numeric value to set\n    at_playhead: For volume only, write one keyframe at the playhead using non-negative linear gain. Requires capabilities.volumeAtPlayhead and capabilities.volumeKeyframeVerified. The default is a constant write.\n    clip_handle: Optional selected clip handle to verify for a timed write.\n\nChanges are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.\nRequires a clip to be selected first.\n",
       "inputSchema": {
         "properties": {
           "property": {
@@ -4340,11 +4340,16 @@
     },
     {
       "name": "export_xml",
-      "description": "Export the current project/sequence as FCPXML to a file — no save dialog.\n\nProgrammatically serializes the active timeline's sequence to FCPXML format\nand writes it to the specified path. Unlike timeline_action(\"exportXML\")\nwhich opens FCP's save dialog, this writes directly.\n\nArgs:\n    path: Output file path for the FCPXML.\n          Default: /tmp/splicekit_export.fcpxml\n\nThe exported FCPXML contains the full project structure including clips,\neffects, titles, markers, and timing. Useful for:\n- Inspecting the project structure (e.g. finding Custom Speed keyframes)\n- Backing up before destructive edits\n- Transferring projects between systems\n",
+      "description": "Export the current project/sequence as FCPXML to a file — no save dialog.\n\nProgrammatically serializes the active timeline's sequence to FCPXML format\nand writes it to the specified path. Unlike timeline_action(\"exportXML\")\nwhich opens FCP's save dialog, this writes directly.\n\nArgs:\n    path: Output file path for the FCPXML.\n          Omit for a unique temporary file. Set replace_existing to false to refuse replacement.\n\nThe exported FCPXML contains the full project structure including clips,\neffects, titles, markers, and timing. Useful for:\n- Inspecting the project structure (e.g. finding Custom Speed keyframes)\n- Backing up before destructive edits\n- Transferring projects between systems\n",
       "inputSchema": {
         "properties": {
+          "replace_existing": {
+            "default": true,
+            "title": "Replace Existing",
+            "type": "boolean"
+          },
           "path": {
-            "default": "/tmp/splicekit_export.fcpxml",
+            "default": "",
             "title": "Path",
             "type": "string"
           }
@@ -4368,18 +4373,18 @@
       "annotations": {
         "title": "Export FCPXML",
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false
       }
     },
     {
       "name": "export_otio",
-      "description": "Export the current timeline to the format selected by its file extension. FCPXML uses Final Cut Pro’s native exporter. Other formats require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported output formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)\n  .otioz  — OpenTimelineIO bundled with media references (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (uses Final Cut Pro’s native exporter)\n  .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path: Output file path. Extension determines format.\n          Default: /tmp/splicekit_export.otio\n    rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).\n          A value of 0 uses the timeline’s frame rate.\n\nReturns:\n    JSON with status, output path, timeline name, track/clip counts, and duration.\n",
+      "description": "Export the current timeline to the format selected by its file extension. FCPXML uses Final Cut Pro’s native exporter. Other formats require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported output formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)\n  .otioz  — OpenTimelineIO bundled with media references (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (uses Final Cut Pro’s native exporter)\n  .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path: Output file path. Extension determines format.\n          Omit for a unique temporary .otio file. Named files may be replaced.\n    rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).\n          A value of 0 uses the timeline’s frame rate.\n\nReturns:\n    JSON with status, output path, timeline name, track/clip counts, and duration.\n",
       "inputSchema": {
         "properties": {
           "path": {
-            "default": "/tmp/splicekit_export.otio",
+            "default": "",
             "title": "Path",
             "type": "string"
           },
@@ -4408,14 +4413,14 @@
       "annotations": {
         "title": "Export OpenTimelineIO",
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false
       }
     },
     {
       "name": "import_otio",
-      "description": "Import a timeline into Final Cut Pro. FCPXML and single-timeline OTIO JSON import natively. Other formats and OTIO collections require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported input formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)\n  .otioz  — OpenTimelineIO bundle (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (sent directly to FCP's native importer\n            for full fidelity — effects, transitions, titles all preserved)\n  .fcpxmld — Final Cut Pro XML package (loads `Info.fcpxml` for native import)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path:      Path to the file to import. Extension determines format.\n    otio_json: Alternatively, pass raw OTIO JSON string directly.\n               If both path and otio_json are provided, path takes priority.\n    rate:      Frame rate for EDL import (e.g. 23.98, 24, 29.97, 30).\n               Required for .edl files with drop-frame timecodes. If 0, defaults to 24.\n\nReturns:\n    JSON with import status, timeline name, track/clip counts.\n",
+      "description": "Import a timeline into Final Cut Pro. Project imports require capabilities.fcpxmlImportAcknowledgement. Accepted means handoff only. Single-timeline OTIO JSON uses native conversion only with capabilities.otioTimelineConversionV2. Other formats and OTIO collections require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported input formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)\n  .otioz  — OpenTimelineIO bundle (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (sent directly to FCP's native importer\n            for full fidelity — effects, transitions, titles all preserved)\n  .fcpxmld — Final Cut Pro XML package (loads `Info.fcpxml` for native import)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path:      Path to the file to import. Extension determines format.\n    otio_json: Alternatively, pass raw OTIO JSON string directly.\n               If both path and otio_json are provided, path takes priority.\n    rate:      Frame rate for EDL import (e.g. 23.98, 24, 29.97, 30).\n               Required for .edl files with drop-frame timecodes. If 0, defaults to 24.\n\nReturns:\n    JSON with import status, timeline name, track/clip counts.\n",
       "inputSchema": {
         "properties": {
           "path": {
@@ -5418,9 +5423,14 @@
     },
     {
       "name": "flexmusic_render_to_file",
-      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
+      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file. Set replace_existing to true to replace an existing regular file after successful rendering. Replacement requires capabilities.flexMusicSafePublication. On older bridges choose a new filename.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
       "inputSchema": {
         "properties": {
+          "replace_existing": {
+            "default": false,
+            "title": "Replace Existing",
+            "type": "boolean"
+          },
           "song_uid": {
             "title": "Song Uid",
             "type": "string"

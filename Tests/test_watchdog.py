@@ -6,6 +6,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+if __package__:
+    from .deploy_support import deploy, fixture
+else:
+    from deploy_support import deploy, fixture
+
 spec = importlib.util.spec_from_file_location(
     "watchdog", Path(__file__).resolve().parents[1] / "Tools" / "splicekit-watchdog.py")
 watchdog = importlib.util.module_from_spec(spec)
@@ -42,6 +47,21 @@ class WatchdogTests(unittest.TestCase):
                     patch.object(watchdog, "relaunch_fcp") as launch, patch("builtins.print"):
                 self.assertEqual(watchdog.main(["--relaunch-fcp"]), 0)
             return [json.loads(p.read_text()) for p in directory.glob("crash_*.json")], launch.call_count
+
+    def test_relaunch_uses_crashed_edition_and_respects_pending_recovery(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(Path, "home", return_value=Path(tmp)), \
+                patch("subprocess.run", return_value=Mock(stdout="", returncode=0)) as run:
+            parent = Path(tmp) / "Applications/SpliceKit"
+            fixture(parent / "Final Cut Pro.app")
+            creator = parent / "Creator 版本.app"
+            executable = fixture(creator, "creator")
+            self.assertFalse(watchdog.relaunch_fcp())
+            self.assertTrue(watchdog.relaunch_fcp(str(executable)))
+            self.assertEqual(run.call_args.args[0], ["/usr/bin/open", str(creator)])
+            (parent / deploy.PENDING).mkdir()
+            run.reset_mock()
+            self.assertFalse(watchdog.relaunch_fcp(str(executable)))
+            run.assert_not_called()
 
     def test_never_relaunch_for_initial_outage_stall_or_unrelated_crash(self):
         for live, pid in ((False, 42), (True, None), (True, 54)):

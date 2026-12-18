@@ -23,6 +23,7 @@ Design:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import math
 import socket
@@ -152,6 +153,7 @@ def parse_ips_summary(path: Path) -> dict[str, Any]:
     return {
         "path": str(path),
         "pid": body.get("pid"),
+        "executable": body.get("procPath"),
         "timestamp": header.get("timestamp") or header.get("captureTime"),
         "app_version": header.get("app_version"),
         "os_version": header.get("os_version"),
@@ -174,19 +176,26 @@ def write_crash_report(info: dict[str, Any]) -> Path:
     return dest
 
 
-def relaunch_fcp() -> bool:
-    """Relaunch the modded FCP. Looks for the shim under ~/Applications/SpliceKit."""
-    candidates = [
-        Path.home() / "Applications" / "SpliceKit" / "Final Cut Pro.app",
-        Path.home() / "Applications" / "SpliceKit" / "Final Cut Pro Creator Studio.app",
-    ]
-    for app in candidates:
-        if app.exists():
-            try:
-                return subprocess.run(["open", str(app)], timeout=10).returncode == 0
-            except (OSError, subprocess.TimeoutExpired):
+def relaunch_fcp(executable=None) -> bool:
+    """Only reopen the managed edition identified by this crash, or a sole managed copy."""
+    try:
+        path = Path(__file__).resolve().parents[1] / "Scripts/deploy.py"
+        spec = importlib.util.spec_from_file_location("splicekit_deploy", path)
+        deploy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(deploy)
+        parent = deploy.installation()
+        deploy.check_parents(parent, Path.home())
+        requested = None
+        if executable is not None:
+            if not isinstance(executable, str) or not executable.endswith("/" + deploy.BINARY):
                 return False
-    return False
+            requested = Path(executable).parents[2]
+        with deploy.install_lock(parent) as verify:
+            app, stamp, _ = deploy.select(parent, requested=requested)
+            verify()
+            return deploy.launch(app, stamp).returncode == 0
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return False
 
 
 def print_history() -> int:
@@ -241,7 +250,7 @@ def run(args: argparse.Namespace) -> int:
                         last_alive = None
                         in_flight = None
                         print(f"[watchdog] wrote crash report: {dest}")
-                        if args.relaunch_fcp and not relaunch_fcp():
+                        if args.relaunch_fcp and not relaunch_fcp(crash.get("executable")):
                             print("[watchdog] failed to relaunch FCP")
             else:
                 last_alive = time.time()

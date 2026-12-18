@@ -121,10 +121,10 @@ A built-in webcam booth that records straight to your library or active timeline
 Paste a YouTube, Vimeo, or Twitter link and pull it into your library as a real clip. Auto-discovers `yt-dlp` and `ffmpeg` from your shell PATH.
 
 ### Batch Export
-Queue separate exports for clips using your default share destination. Check the queue results for missed clips and confirm completion in Final Cut Pro’s Background Tasks.
+Submit separate exports for clips using your default share destination. The exported count measures submissions. If `queueConfirmed` is missing or false, check Background Tasks and the output files before retrying. A queue acknowledgement alone cannot confirm completion.
 
 ### Native VP9 and MKV/WebM Support
-The source checkout includes a VP9 decoder and an MKV/WebM format reader for development. Developers can install these prototypes into an existing patched copy with `make -f Scripts/Makefile deploy`.
+The source checkout includes a VP9 decoder and an MKV/WebM format reader for development. Developers can install these prototypes into an existing enhanced copy with [the developer deployment workflow](#developer-deployment-and-recovery).
 
 For Blackmagic RAW (`.braw`), use [BRAW Toolbox](https://brawtoolbox.io) — SpliceKit no longer includes its own BRAW support.
 
@@ -188,11 +188,29 @@ If you can’t locate the original or verify a saved copy, keep the hidden `.Spl
 
 ### Updating Lua examples
 
-Updates keep existing files in `~/Library/Application Support/SpliceKit/lua/`. If you use audio ducking, quit the enhanced editor and back up that folder outside the Lua directory. Compare your copies of [examples/audio_ducking.lua](Lua%20Scripts/examples/audio_ducking.lua) and [lib/skutil.lua](Lua%20Scripts/lib/skutil.lua) with the matching files in `/Applications/SpliceKit.app/Contents/Resources/Scripts/lua/`. Merge both updates together, keeping your custom settings and functions. Reopen the enhanced editor to load the updated helper.
+**Do not run a preserved 4.0.1 `audio_ducking.lua`.** It can set a whole clip to silence. Updates keep custom files under `~/Library/Application Support/SpliceKit/lua/`. Use the new [examples/audio_ducking_4_1.lua](Lua%20Scripts/examples/audio_ducking_4_1.lua) and [lib/skducking_4_1.lua](Lua%20Scripts/lib/skducking_4_1.lua) together. They work independently of a preserved `skutil.lua`.
 
-Try the example on a disposable project first. It treats every primary-storyline clip except gaps and transitions as dialogue. Set `MUSIC_LANE` (default `1`), pause over the connected music clip and use `lua_execute_file("examples/audio_ducking.lua")` in the Python developer server. The script converts its dB settings to linear gain and stops if it cannot confirm a timed edit. Check any points already written before retrying.
+Quit the enhanced editor and back up the Lua folder outside that directory. Compare the installed files with `/Applications/SpliceKit.app/Contents/Resources/Scripts/lua/` and merge your dB and lane settings into the new example. If keeping the unversioned entry point, merge both [examples/audio_ducking.lua](Lua%20Scripts/examples/audio_ducking.lua) and [lib/skutil.lua](Lua%20Scripts/lib/skutil.lua) with the bundled versions and keep the new versioned helper. Reopen the enhanced editor to reload modules.
+
+Try this on a disposable project first. Set `MUSIC_LANE` (default `1`), pause over the connected music clip and run `lua_execute_file("examples/audio_ducking_4_1.lua")` in the Python developer server. It treats every primary-storyline clip except gaps and transitions as dialogue. It converts dB settings to linear gain and stops if a seek or keyframe cannot be verified. Check any points already written before retrying.
 
 Both MCP servers accept `at_playhead=true` and an optional `clip_handle` for `set_inspector_property` with property `volume`. Select one clip first. A value of `1` is unity and `0.5` is about −6 dB. Omitting `at_playhead` keeps the whole-clip volume operation.
+
+---
+
+### Developer deployment and recovery
+
+Save your edits and close enhanced Final Cut Pro copies and shared tools before using `make -f Scripts/Makefile deploy`. With two enhanced editions installed, pass the exact copy you intend to update. Renamed copies under `~/Applications/SpliceKit` work too.
+
+```sh
+make -f Scripts/Makefile deploy MODDED_APP="$HOME/Applications/SpliceKit/Final Cut Pro Creator Studio.app"
+```
+
+Use the `launch` target to open the same verified app after deployment. The Python developer server’s `deploy_and_restart()` asks a running enhanced editor to quit normally after checking its bridge PID. For two closed copies, specify `edition="standard"` or `edition="creator"`. Close any save dialog yourself. Existing Lua files and media helpers (`yt-dlp`, `ffmpeg`, `ffprobe`) stay in place. Keep the enhanced app and its companion destinations on the same volume and allow space for a separate copy.
+
+The Patcher and developer commands share a persistent `.splicekit-install.lock`. Leave that file in place. If a command reports contention, wait for the other operation to finish and retry. For a pending Patcher installation, reopen SpliceKit to finish recovery.
+
+If developer deployment reports an incomplete rollback or leaves `~/Applications/SpliceKit/.SpliceKit-deploy-pending`, keep that directory intact. Quit both enhanced editors and shared tools, then run `make -f Scripts/Makefile recover-deploy` from this checkout. This restores only the recorded originals whose identities can be verified. On success the command prints the path of a retained recovery archive. Check the restored installation before retrying. If recovery cannot verify a file, leave the marker and backups in place and contact support with the exact error.
 
 ---
 

@@ -161,7 +161,8 @@ set_inspector_property("positionX", 100.0)    # move clip position
 
 Inspector volume is linear in both directions. Convert dB to gain with
 `10 ** (dB / 20)`. Use `20 * log10(gain)` for positive gain. Zero is silence.
-Timed writes require a bridge advertising `capabilities.volumeAtPlayhead`.
+Timed writes require both `capabilities.volumeAtPlayhead` and
+`capabilities.volumeKeyframeVerified`, followed by `keyframeVerified=true`.
 Seek inside the selected clip and optionally pass `clip_handle` from
 `select_clip_in_lane()` to verify the target. Never retry an unconfirmed
 timed write as a constant volume change.
@@ -264,13 +265,10 @@ batch_export()                    # export all clips using default share destina
 batch_export(scope="selected")    # export only selected clips
 ```
 
-Each clip is exported individually with all effects/color grading baked in.
-For each clip, SpliceKit:
-1. Computes the clip's exact position in the timeline
-2. Sets the in/out range (mark in/out) to the clip boundaries
-3. Triggers FCP's share dialog — click "Share" to confirm
-
-Set your default share destination in FCP first (File > Share > Add Destination).
+Choose a file-based share destination in Final Cut Pro first. `exported` counts
+submissions. A missing or false `queueConfirmed` means Final Cut Pro has not
+confirmed queueing. Check Background Tasks and the destination folder before
+retrying. Even a confirmed queue does not prove a finished file.
 
 ### Set in/out range programmatically
 ```
@@ -411,14 +409,19 @@ set_viewer_zoom(2.0)                 # 200% — any float value accepted
 
 ## Export FCPXML (No Dialog)
 ```
-export_xml()                                       # export to /tmp/splicekit_export.fcpxml
+export_xml()                                       # unique temporary FCPXML file
 export_xml(path="/tmp/my_project.fcpxml")           # export to custom path
 ```
-Programmatic export — no save dialog. Returns the FCPXML file path.
+Programmatic export returns the FCPXML file path. A named regular file may be
+replaced. Pass `replace_existing=False` to `export_xml` to refuse replacement.
+For `flexmusic_render_to_file` the default is to refuse replacement. To update a
+regular audio file, set `replace_existing=True` on a bridge with
+`capabilities.flexMusicSafePublication`. This lets the renderer check for
+conflicts with its source media. On older bridges choose a new filename.
 
 ## OpenTimelineIO Import & Export
 ```
-export_otio()                                      # export to /tmp/splicekit_export.otio
+export_otio()                                      # unique temporary OTIO file
 export_otio(path="/tmp/my_project.otio")           # export as .otio (DaVinci Resolve native)
 export_otio(path="/tmp/my_project.fcpxml")         # export as .fcpxml (native FCP exporter)
 export_otio(path="/tmp/my_project.edl")            # export as EDL (Premiere/Resolve/Avid)
@@ -442,7 +445,9 @@ Supported formats:
 - `.aaf` — Avid AAF (requires Avid-specific metadata on clips)
 - `.otioz` / `.otiod` — OTIO bundles (media files must exist on disk)
 
-FCPXML and single-timeline OTIO JSON import run natively. For other conversions,
+Project import requires `capabilities.fcpxmlImportAcknowledgement`. Treat
+`accepted` as handoff only and check Final Cut Pro before retrying a lost reply.
+Native OTIO conversion requires `capabilities.otioTimelineConversionV2`. For other conversions,
 the Swift MCP server can call the checkout’s optional `MCP/otio-adapter`. Set
 `SPLICEKIT_OTIO_ADAPTER` to its absolute path in the MCP client, or link it at
 `~/.local/bin/splicekit-otio-adapter` for the installed app and Final Cut Pro’s
@@ -451,9 +456,13 @@ formats. [FCPXML 1.14 test setup](Tests/fixtures/upstream_otio_fcpxml/README.md)
 
 ## Deploy & Restart FCP
 ```
-deploy_and_restart()                 # build, deploy, kill FCP, relaunch, wait for bridge
-deploy_and_restart(skip_build=True)  # just restart FCP (skip make -f Scripts/Makefile deploy)
+deploy_and_restart()                   # verify the active edition, request quit, deploy and relaunch
+deploy_and_restart(edition="creator")  # choose Creator Studio with both enhanced copies closed
+deploy_and_restart(skip_build=True)    # restart the verified copy without deployment
 ```
+
+Save work first. Never force a quit or remove a pending installation marker. See
+[developer deployment and recovery](README.md#developer-deployment-and-recovery).
 
 ## Dialog Automation
 **Note:** The "video properties of this clip are not recognized" dialog is now
@@ -473,10 +482,13 @@ dismiss_dialog(action="cancel")      # cancel/escape
 ```
 detect_scene_changes()                              # list scene change timestamps
 detect_scene_changes(threshold=0.2)                 # more sensitive
-detect_scene_changes(action="markers")              # add markers at cuts
-detect_scene_changes(action="blade")                # blade at every scene change
+mark_scene_changes()              # add markers at cuts
+blade_scene_changes()                # blade at every scene change
 detect_scene_changes(threshold=0.5, sample_interval=0.25) # less sensitive, faster
 ```
+
+Detection times are file-relative. Scene edits use the trimmed clip and project start. Read
+`timelineTime` for absolute project seconds and `time` for source-file seconds.
 
 ## Beat Detection
 ```

@@ -55,14 +55,11 @@ LUA_DIR = $(BUILD_DIR)/lua-$(LUA_VERSION)/src
 LUA_LIB = $(LUA_DIR)/liblua.a
 LUA_LICENSE = $(BUILD_DIR)/Lua-LICENSE.txt
 
-# Modded app paths — auto-detect standard or Creator Studio edition
-MODDED_APP_STANDARD = $(HOME)/Applications/SpliceKit/Final Cut Pro.app
-MODDED_APP_CREATOR = $(HOME)/Applications/SpliceKit/Final Cut Pro Creator Studio.app
-MODDED_APP = $(shell if [ -d "$(MODDED_APP_STANDARD)" ]; then echo "$(MODDED_APP_STANDARD)"; elif [ -d "$(MODDED_APP_CREATOR)" ]; then echo "$(MODDED_APP_CREATOR)"; else echo "$(MODDED_APP_STANDARD)"; fi)
-FW_DIR = $(MODDED_APP)/Contents/Frameworks/SpliceKit.framework
+# Only an explicit target or one unambiguous managed copy may be deployed.
+# Leave the final identity and running checks to the publisher under the shared lock.
+export MODDED_APP
 ENTITLEMENTS = Patcher/SpliceKit/Resources/entitlements.plist
-REGISTER_PRO_EXTENSION_APP = $(MODDED_APP)/Contents/Helpers/RegisterProExtension.app
-PROAPP_SUPPORT_FRAMEWORK = $(MODDED_APP)/Contents/Frameworks/ProAppSupport.framework
+DEPLOY_PYTHON ?= python3
 
 SILENCE_DETECTOR = $(BUILD_DIR)/silence-detector
 STRUCTURE_ANALYZER = $(BUILD_DIR)/structure-analyzer
@@ -76,7 +73,6 @@ AUDIO_BUS_PROBE_BINARY = $(AUDIO_BUS_PROBE_COMPONENT)/Contents/MacOS/SpliceKitAu
 AUDIO_BUS_PROBE_INFO = $(AUDIO_BUS_PROBE_DIR)/Info.plist
 AUDIO_BUS_PROBE_SOURCE = $(AUDIO_BUS_PROBE_DIR)/SpliceKitAudioBusProbe.c
 AUDIO_BUS_PROBE_INSTALL_DIR = $(HOME)/Library/Audio/Plug-Ins/Components
-TOOLS_DIR = $(HOME)/Applications/SpliceKit/tools
 
 # --- VP9 codec bundle (Plugins/VP9 → FCP.app/Contents/PlugIns/Codecs) --------
 VP9_SOURCE_DIR = Plugins/VP9/Sources
@@ -108,7 +104,7 @@ MKV_FRAMEWORKS = -framework Foundation -framework CoreFoundation -framework Core
 MKV_CFLAGS = $(ARCHS) $(MIN_VERSION) -fno-objc-arc -fmodules -fmodules-cache-path="$(abspath $(MODULE_CACHE_DIR))" -std=c++17 $(DEBUG_FLAGS) -fvisibility=hidden -Wno-deprecated-declarations -I $(MKV_SOURCE_DIR) -I $(MKV_PRIVATE_DIR) -I $(MKV_LIBWEBM_DIR)
 MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
-.PHONY: all clean deploy launch tools url-import-tools audio-bus-probe install-audio-bus-probe uninstall-audio-bus-probe symbols vp9-prototype mkv-prototype mcp-setup mcp-doctor
+.PHONY: all clean deploy launch recover-deploy tools url-import-tools audio-bus-probe install-audio-bus-probe uninstall-audio-bus-probe symbols vp9-prototype mkv-prototype mcp-setup mcp-doctor
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
@@ -227,28 +223,7 @@ mcp-doctor:
 	fi
 
 url-import-tools:
-	@mkdir -p "$(TOOLS_DIR)"
-	@YTDLP_PATH="$$(command -v yt-dlp || true)"; \
-	if [ -n "$$YTDLP_PATH" ]; then \
-		ln -sf "$$YTDLP_PATH" "$(TOOLS_DIR)/yt-dlp"; \
-		echo "Linked yt-dlp -> $$YTDLP_PATH"; \
-	else \
-		echo "yt-dlp not found in PATH. Install with: brew install yt-dlp"; \
-	fi
-	@FFMPEG_PATH="$$(command -v ffmpeg || true)"; \
-	if [ -n "$$FFMPEG_PATH" ]; then \
-		ln -sf "$$FFMPEG_PATH" "$(TOOLS_DIR)/ffmpeg"; \
-		echo "Linked ffmpeg -> $$FFMPEG_PATH"; \
-	else \
-		echo "ffmpeg not found in PATH. Install with: brew install ffmpeg"; \
-	fi
-	@FFPROBE_PATH="$$(command -v ffprobe || true)"; \
-	if [ -n "$$FFPROBE_PATH" ]; then \
-		ln -sf "$$FFPROBE_PATH" "$(TOOLS_DIR)/ffprobe"; \
-		echo "Linked ffprobe -> $$FFPROBE_PATH"; \
-	else \
-		echo "ffprobe not found in PATH. Install with: brew install ffmpeg"; \
-	fi
+	@"$(DEPLOY_PYTHON)" Scripts/deploy.py helpers
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -375,105 +350,17 @@ $(FRAMEWORK_INFO): $(VERSION_FILE) FORCE
 		plutil -insert CFBundleExecutable -string SpliceKit "$$tmp"; \
 		mv "$$tmp" "$@"
 
-deploy: $(OUTPUT) $(LUA_LICENSE) $(FRAMEWORK_INFO) tools vp9-prototype mkv-prototype
-	@test ! -L "$(MODDED_APP)" && test -x "$(MODDED_APP)/Contents/MacOS/Final Cut Pro" || \
-		{ echo "No patched Final Cut Pro installation at $(MODDED_APP). Run the patcher first." >&2; exit 1; }
-	@echo "=== Deploying SpliceKit to modded FCP ==="
-		@rm -rf "$(FW_DIR)"
-		@mkdir -p "$(FW_DIR)/Versions/A/Resources"
-	cp $(OUTPUT) "$(FW_DIR)/Versions/A/SpliceKit"
-	@cp "$(LUA_LICENSE)" "$(FW_DIR)/Versions/A/Resources/"
-		@# Create framework symlinks. Use -n so repeated deploys replace the
-		@# symlink itself instead of following it into Versions/A.
-		@cd "$(FW_DIR)/Versions" && ln -sfn A Current
-		@cd "$(FW_DIR)" && ln -sfn Versions/Current/SpliceKit SpliceKit
-		@cd "$(FW_DIR)" && ln -sfn Versions/Current/Resources Resources
-	@cp "$(FRAMEWORK_INFO)" "$(FW_DIR)/Versions/A/Resources/Info.plist"
-	@# Add privacy usage descriptions for transcript, LiveCam, and palette voice dictation.
-	@/usr/libexec/PlistBuddy -c "Set :NSSpeechRecognitionUsageDescription 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSSpeechRecognitionUsageDescription string 'SpliceKit uses speech recognition for transcript editing and command palette voice dictation inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true
-	@/usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription 'SpliceKit LiveCam uses the camera for native webcam recording inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string 'SpliceKit LiveCam uses the camera for native webcam recording inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true
-	@/usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription 'SpliceKit uses the microphone for LiveCam capture and command palette voice dictation inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || /usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string 'SpliceKit uses the microphone for LiveCam capture and command palette voice dictation inside Final Cut Pro.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true
-	@# Local network + Bonjour for Vision Pro preview (required on macOS 15+).
-	@# `_ivtpreviewclient._tcp` is Apple's service type for Vision Pro remote preview peers.
-	@/usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string 'SpliceKit discovers nearby Vision Pro headsets on your local network to send immersive preview video.'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true
-	@/usr/libexec/PlistBuddy -c "Add :NSBonjourServices array" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true
-	@/usr/libexec/PlistBuddy -c "Add :NSBonjourServices: string '_ivtpreviewclient._tcp'" "$(MODDED_APP)/Contents/Info.plist" 2>/dev/null || true
-	@# Deploy tools
-	@mkdir -p "$(TOOLS_DIR)"
-	@$(MAKE) -f Scripts/Makefile url-import-tools
-	@cp $(SWIFT_TOOLS) "$(TOOLS_DIR)/"
-	@set -e; for tool in parakeet-transcriber whisper-transcriber; do \
-		for config in release apple/Products/Release debug; do \
-			binary="Tools/$$tool/.build/$$config/$$tool"; \
-			if [ -f "$$binary" ]; then \
-				for destination in "$(TOOLS_DIR)" "$(FW_DIR)/Versions/A/Resources"; do \
-					rsync -a --include="/$$tool" --include='/*.bundle/***' --exclude='*' "$${binary%/*}/" "$$destination/"; \
-				done; \
-				break; \
-			fi; \
-		done; \
-	done
-	@# Create plugins directory
-	@mkdir -p "$(HOME)/Library/Application Support/SpliceKit/plugins"
-	@# Copy Lua example scripts
-	@mkdir -p "$(HOME)/Library/Application Support/SpliceKit/lua/auto"
-	@rsync -r --ignore-existing --exclude '.*' "Lua Scripts/" "$(HOME)/Library/Application Support/SpliceKit/lua/"
-	@# SpliceKit no longer ships BRAW support (use BRAW Toolbox instead). Remove
-	@# bundles left behind by older SpliceKit versions so they don't compete with
-	@# third-party BRAW Media Extensions.
-	@rm -rf "$(MODDED_APP)/Contents/PlugIns/Codecs/SpliceKitBRAWDecoder.bundle" \
-		"$(MODDED_APP)/Contents/PlugIns/FormatReaders/SpliceKitBRAWImport.bundle" \
-		"$(MODDED_APP)/Contents/Extensions/SpliceKitBRAWRAWProcessor.appex"
-	@mkdir -p "$(MODDED_APP)/Contents/PlugIns/Codecs"
-	@rm -rf "$(MODDED_APP)/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle"
-	@cp -R "$(VP9_DECODER_BUNDLE)" "$(MODDED_APP)/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle"
-	@echo "VP9 decoder bundle copied into FCP.app/Contents/PlugIns"
-	@mkdir -p "$(MODDED_APP)/Contents/PlugIns/FormatReaders"
-	@rm -rf "$(MODDED_APP)/Contents/PlugIns/FormatReaders/SpliceKitMKVImport.bundle"
-	@cp -R "$(MKV_IMPORT_BUNDLE)" "$(MODDED_APP)/Contents/PlugIns/FormatReaders/SpliceKitMKVImport.bundle"
-	@echo "MKV/WebM format reader copied into FCP.app/Contents/PlugIns"
-	@sign_identity=$$(security find-identity -v -p codesigning 2>/dev/null | awk '/"Apple Development:/ { print $$2; exit } /"Developer ID Application:/ && developer == "" { developer = $$2 } /[0-9]+\) [0-9A-F]+ "/ && first == "" { first = $$2 } END { if (developer != "") print developer; else if (first != "") print first }'); \
-	if [ -n "$$sign_identity" ]; then \
-		echo "Using signing identity: $$sign_identity"; \
-	else \
-		sign_identity="-"; \
-		echo "No local codesigning identity found; falling back to ad-hoc signing"; \
-	fi; \
-	if [ -d "$(MODDED_APP)/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle" ]; then \
-		codesign --force --sign "$$sign_identity" "$(MODDED_APP)/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle"; \
-	fi; \
-	if [ -d "$(PROAPP_SUPPORT_FRAMEWORK)" ]; then \
-		codesign --force --sign "$$sign_identity" "$(PROAPP_SUPPORT_FRAMEWORK)"; \
-	fi; \
-	if [ -d "$(REGISTER_PRO_EXTENSION_APP)" ]; then \
-		codesign --force --sign "$$sign_identity" --entitlements $(ENTITLEMENTS) "$(REGISTER_PRO_EXTENSION_APP)"; \
-	fi; \
-	if ! codesign --force --options runtime --sign "$$sign_identity" "$(FW_DIR)" || \
-	   ! codesign --force --options runtime --sign "$$sign_identity" --entitlements $(ENTITLEMENTS) "$(MODDED_APP)"; then \
-		if [ "$$sign_identity" = "-" ]; then \
-			exit 1; \
-		fi; \
-		echo "Developer signing failed; retrying with ad-hoc signature"; \
-		if [ -d "$(MODDED_APP)/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle" ]; then \
-			codesign --force --sign - "$(MODDED_APP)/Contents/PlugIns/Codecs/SpliceKitVP9Decoder.bundle"; \
-		fi; \
-		if [ -d "$(PROAPP_SUPPORT_FRAMEWORK)" ]; then \
-			codesign --force --sign - "$(PROAPP_SUPPORT_FRAMEWORK)"; \
-		fi; \
-		if [ -d "$(REGISTER_PRO_EXTENSION_APP)" ]; then \
-			codesign --force --sign - --entitlements $(ENTITLEMENTS) "$(REGISTER_PRO_EXTENSION_APP)"; \
-		fi; \
-		codesign --force --options runtime --sign - "$(FW_DIR)"; \
-		codesign --force --options runtime --sign - --entitlements $(ENTITLEMENTS) "$(MODDED_APP)"; \
-	fi
-	@codesign --verify --verbose "$(MODDED_APP)" 2>&1
-	@echo "=== Deployed successfully ==="
+DEPLOY_INPUTS = $(OUTPUT) $(LUA_LICENSE) $(FRAMEWORK_INFO) tools vp9-prototype mkv-prototype
+deploy: $(DEPLOY_INPUTS)
+	@"$(DEPLOY_PYTHON)" Scripts/deploy.py deploy $(DEPLOY_LAUNCH) \
+		--framework "$(OUTPUT)" --license "$(LUA_LICENSE)" --info "$(FRAMEWORK_INFO)" \
+		--vp9 "$(VP9_DECODER_BUNDLE)" --mkv "$(MKV_IMPORT_BUNDLE)" --entitlements "$(ENTITLEMENTS)" \
+		$(foreach tool,$(SWIFT_TOOLS),--tool "$(tool)")
 
+launch: DEPLOY_LAUNCH = --launch
 launch: deploy
-	@echo "=== Launching modded FCP with SpliceKit ==="
-	DYLD_INSERT_LIBRARIES="$(FW_DIR)/Versions/A/SpliceKit" \
-		"$(MODDED_APP)/Contents/MacOS/Final Cut Pro" &
-	@echo "FCP launched. Check Console.app for [SpliceKit] messages."
-	@echo "JSON-RPC bridge: 127.0.0.1:9876"
+
+recover-deploy:
+	@"$(DEPLOY_PYTHON)" Scripts/deploy.py recover
 
 endif
