@@ -118,7 +118,9 @@ static id rbm_clipFor(id root, NSString *uuid) {
         m = [mm copy];
         @synchronized (lock) { cMap = m; cRoot = root; cGen = gRBGen; cAt = now; }
     }
-    return m[uuid];
+    id clip = m[uuid];
+    return isBusClip(clip) && msg0(clip, "sequence") == msg0(root, "sequence") &&
+        [busKeyOfClip(clip) isEqual:uuid] ? clip : nil;
 }
 static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key] (loads the file on first use)
     NSString *key = seqKeyOf(root); if (!key) return nil;

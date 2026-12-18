@@ -95,6 +95,16 @@ static void nativeTests(void) {
         [asset addChild:rbn_el(@"media-rep", @{@"src": @"file:///MyBusSilenceRecording.mov"})];
         return !rbn_isSilentAsset(asset);
     });
+    test("a learned ID cannot exclude real media, another representation or a marker", ^BOOL{
+        NSXMLElement *asset = rbn_el(@"asset", @{@"uid": @"silence"});
+        [asset addChild:rbn_el(@"media-rep", @{@"src": @"file:///Rushes/BusSilence.m4a"})];
+        if (rbn_isSilentAsset(asset)) return NO;
+        [asset addChild:rbn_el(@"media-rep", @{@"src": [NSURL fileURLWithPath:silenceFile()].absoluteString})];
+        NSXMLElement *item = rbn_el(@"asset-clip", @{@"name": @"Mix", @"lane": @"-1"});
+        if (rbn_isSilentAsset(asset) || !rbn_mixElement(item)) return NO;
+        [item addChild:rbn_el(@"marker", @{})];
+        return !rbn_mixElement(item);
+    });
     test("an unrelated new project is not the Duplicate result", ^BOOL{
         FixtureProject *orig = project(YES);
         FixtureLibrary *lib = [FixtureLibrary new]; lib.projects = @[orig];

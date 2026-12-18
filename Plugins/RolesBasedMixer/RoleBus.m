@@ -212,33 +212,13 @@ static BOOL rbsw_on(void); static void rbsw_tile(NSString *uid, int mode); stati
 static int gODOn = -1; static BOOL gODTx, gODFull; static BOOL gODUseFull; static BOOL rbod_on(void);      /* 2026-12-12 one redraw per click, RoleBusFocus.m */ static void rbui_resetOnHide(void);
 static long gUIVer; static void rbRefreshLiveMix(void); static void rbui_isolateSub(NSString *uid); static void rbui_toggleAllSubs(void); static BOOL rbui_applyFilter(NSString *why); static BOOL gEnforcing; static BOOL rbui_mixesOn(void); static BOOL rbui_hideClips(void); static BOOL rbui_hideClipsRaw(void); static BOOL rbui_hasMixClip(NSString *key); static BOOL rbExtrasOn(void); static NSString *doShowSubsOnlyUser(void); static void rbui_prepareShow(BOOL subsOnly); static BOOL gUIForceHC; static int gUIHold; static void rbui_reloadKeepingAnchor(NSSet *leaving); static BOOL rbui_showClipsOnShow(void); static void rbui_setHideClips(BOOL on); static BOOL rbui_subHidden(NSString *uid); static void rbui_toggleSub(NSString *uid); static BOOL rbui_fxMarked(NSString *uid); static int rbby_tag(NSString *uid); static NSString *rbby_tip(NSString *uid, int tag); static NSString *rbby_click(NSString *uid, BOOL group); static void rbby_badge(NSButton *b); static NSMutableDictionary *gBYTags; static void rbby_register(Class meta); static void rbui_resetOnHide(void); static BOOL rbui_audioOnly(id x); static NSSet *rbui_hiddenSubSet(void); static void rbui_register(Class meta); static void rbui_reloadTimeline(void); static BOOL rbRowFaderOn(void);
 static BOOL rbMediaIsSilence(id item);
-static const void *kMixCacheKey = &kMixCacheKey;
-// A mix clip = name match AND its media is the plugin's silent bus file (v242; a user clip that merely carries such a name is NOT a mix clip).
-static const void *kMixFastKey = &kMixFastKey;
 static _Atomic(long) gRBGen;
-static BOOL gPerfOff;      // v458: rb_pf_off:YES switches the speed caches off (A/B measurement)
-// v458: O(1) answer for the hot paths (dupe detector, item layer colour/height/appearance hooks): the verdict is cached per object, valid for one generation (sequence edit / undo / redo / project switch bump gRBGen) and 2 s.
+static BOOL gPerfOff;
 static inline long rbFastKey(void) { return (gRBGen << 24) + (long)(CACurrentMediaTime() / 2.0) + 1; }
-static BOOL isBusClipSlow(id item);
+// Names and IDs are hints only. A relink or an attachment need not change
+// either the title or the sequence generation.
 static BOOL isBusClip(id item) {
-    if (!item) return NO;
-    if (gPerfOff) return isBusClipSlow(item);
-    NSNumber *f = objc_getAssociatedObject(item, kMixFastKey); long k = rbFastKey();
-    if (f) { long v = f.longValue; if ((v >> 1) == k) return v & 1; }
-    BOOL r = isBusClipSlow(item);
-    if (rbFastKey() == k && (r || !rbIsNameMatch(str(msg0(item, "displayName"))) || objc_getAssociatedObject(item, kMixCacheKey))) objc_setAssociatedObject(item, kMixFastKey, @(((long)k << 1) | (r ? 1 : 0)), OBJC_ASSOCIATION_RETAIN);
-    return r;
-}
-static BOOL isBusClipSlow(id item) {
-    NSString *n = str(msg0(item, "displayName"));
-    if (!rbIsNameMatch(n)) return NO;
-    NSDictionary *c = objc_getAssociatedObject(item, kMixCacheKey);
-    if (c && [c[@"n"] isEqual:n]) return [c[@"r"] boolValue];
-    BOOL r = rbMediaIsSilence(item);
-    if (r) objc_setAssociatedObject(item, kMixCacheKey, @{ @"n": n, @"r": @YES }, OBJC_ASSOCIATION_RETAIN);
-    // A project can expose the name and references before the media is ready.
-    // A negative result must not permanently hide the clip from the off sweep.
-    return r;
+    return item && rbIsNameMatch(str(msg0(item, "displayName"))) && rbMediaIsSilence(item);
 }
 static BOOL rbIsMixSubrole(id r);
 static id rbFirstRole(id clip) { for (id r in [msg0(clip, "roles") copy]) return r; return nil; }
@@ -258,17 +238,7 @@ static NSString *mainUUIDOfClip(id clip) {
 // v278: subrole mix clips ("<Subrole> Mix", on the subrole itself) are keyed by the SUBROLE uid; role / master mixes by main uuid / kMasterUID
 // Role mix vs subrole mix is decided by the ROLE the clip carries, not by parsing the name: a role mix carries the "<Role> Mix" subrole (or, before migration,
 // still the default subrole while named "Mix - <MainRole>" / "<Role> Role Mix" / "BUS · ..."); a subrole mix carries a real subrole.
-static const void *kSubFastKey = &kSubFastKey;
-static BOOL isSubMixClipSlow(id c);
-static BOOL isSubMixClip(id c) {      // v458: cached per object for one generation / 2 s (called per item from the height/appearance hooks, the meter ticks, the layout checks)
-    if (!c) return NO; if (gPerfOff) return isSubMixClipSlow(c);
-    NSNumber *f = objc_getAssociatedObject(c, kSubFastKey); long k = rbFastKey();
-    if (f) { long v = f.longValue; if ((v >> 1) == k) return v & 1; }
-    BOOL r = isSubMixClipSlow(c);
-    if (rbFastKey() == k) objc_setAssociatedObject(c, kSubFastKey, @(((long)k << 1) | (r ? 1 : 0)), OBJC_ASSOCIATION_RETAIN);
-    return r;
-}
-static BOOL isSubMixClipSlow(id c) {
+static BOOL isSubMixClip(id c) {
     NSString *n = str(msg0(c, "displayName")); if (!n || !isBusClip(c) || isMasterClip(c)) return NO;
     if ([n isEqual:kRoleMixName] || [n hasPrefix:kBusPrefix] || [n hasSuffix:kRoleMixSuffix]) return NO;
     id r = rbFirstRole(c); if (!r) return NO;
@@ -307,7 +277,7 @@ static NSDictionary *rb_liveByKey(NSArray *clips) {
     for (NSDictionary *record in clips) {
         id clip = record[@"clip"];
         NSString *uid = busKeyOfClip(clip);
-        if (!uid.length || byKey[uid]) return nil;
+        if ([msg0(clip, "roles") count] != 1 || !uid.length || byKey[uid]) return nil;
         byKey[uid] = clip;
     }
     return byKey;
@@ -1294,40 +1264,68 @@ static RBMD5 rb_audioMD5(id self, SEL _cmd, int opts) {
 // Deleting a bus clip removes the last reference to the silent file; Final Cut then shows "Media Moving to Trash"
 // and drops the asset, which leaves saved bus clips offline. We answer "still referenced" for that media.
 static NSMutableSet *gSilenceIDs;
-static NSString *silenceIDsPath(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/RoleBus/silence.ids"]; }
-static void loadSilenceIDs(void) {
-    NSString *t = [NSString stringWithContentsOfFile:silenceIDsPath() encoding:NSUTF8StringEncoding error:nil];
-    for (NSString *l in [t componentsSeparatedByString:@"\n"]) if (l.length) @synchronized (gSilenceIDs) { [gSilenceIDs addObject:l]; }
-}
-static void noteMedia(id clip) {
-    @try {
-        BOOL added = NO;
-        for (id ref in [msg0(clip, "assetRefs") copy]) {
-            NSString *mid = str(msg0(ref, "mediaIdentifier"));
-            if (mid) @synchronized (gSilenceIDs) { if (![gSilenceIDs containsObject:mid]) { [gSilenceIDs addObject:mid]; added = YES; } }
-        }
-        if (added) { NSString *all; @synchronized (gSilenceIDs) { all = [[gSilenceIDs allObjects] componentsJoinedByString:@"\n"]; } [all writeToFile:silenceIDsPath() atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
-    } @catch (id e) { rb_log(@"noteMedia exception %@", e); }
-}
 static NSString *silenceFile(void);
-// A filename alone is not proof of ownership. Known media IDs also cover managed copies.
+static BOOL rb_silentURL(NSURL *url) {
+    return [url isKindOfClass:[NSURL class]] && url.isFileURL &&
+        (!url.host.length || [url.host isEqual:@"localhost"]) &&
+        [url.path.stringByStandardizingPath isEqual:silenceFile().stringByStandardizingPath];
+}
+// The old silence.ids included all references in any matching collection.
+// Never import that list. Only a single resolved reference to our own file
+// can qualify, even if the library has already seen this media identifier.
+static NSString *rb_silentSource(id item) {
+    id refs = [msg0(item, "assetRefs") copy], assets = [msg0(item, "assets") copy];
+    if ([refs count] != 1 || [assets count] != 1) return nil;
+    id ref = [refs objectEnumerator].nextObject, asset = [assets objectEnumerator].nextObject;
+    NSString *mid = str(msg0(ref, "mediaIdentifier"));
+    if (!mid.length) return nil;
+    NSString *aid = str(msg0(asset, "mediaIdentifier"));
+    if (aid && ![aid isEqual:mid]) return nil;
+    BOOL resolved = NO;
+    for (id object in @[asset, ref]) {
+        for (NSString *selector in @[@"originalMediaURL", @"fileURL", @"URL"]) {
+            id url = msg0(object, selector.UTF8String);
+            if (!url) continue;
+            if (!rb_silentURL(url)) return nil;
+            if (object == asset) resolved = YES;
+        }
+    }
+    return resolved ? mid : nil;
+}
+static char rbSourceID;
 static BOOL rbMediaIsSilence(id item) {
     @try {
-        id refs = msg0(item, "assetRefs");
-        for (id ref in [refs copy]) {
-            NSString *mid = str(msg0(ref, "mediaIdentifier")); if (!mid) continue;
-            BOOL k; @synchronized (gSilenceIDs) { k = [gSilenceIDs containsObject:mid]; }
-            if (k) return YES;
+        NSString *cn = NSStringFromClass([item class]);
+        if (![cn isEqual:@"FFAnchoredCollection"] && ![cn isEqual:@"FFAnchoredClip"]) return NO;
+        NSString *mid = rb_silentSource(item);
+        if (!mid) return NO;
+        // The only possible child of our single-file template is its own
+        // lane-zero audio component. Preserve markers and connected edits,
+        // including silent ones and anything we cannot inspect.
+        id anchors = [msg0(item, "anchoredItems") copy], children = [msg0(item, "containedItems") copy];
+        if (!anchors || (!children && [cn isEqual:@"FFAnchoredCollection"]) ||
+            [anchors count] + [children count] > 1 || [msg0(item, "markers") count]) return NO;
+        for (id list in @[anchors, children ?: @[]]) for (id child in list) {
+            if (![NSStringFromClass([child class]) isEqual:@"FFAnchoredMediaComponent"] ||
+                ![child respondsToSelector:SEL_("actualAnchoredLane")] ||
+                ((long(*)(id,SEL))objc_msgSend)(child, SEL_("actualAnchoredLane")) != 0 ||
+                ![rb_silentSource(child) isEqual:mid] || !msg0(child, "anchoredItems") ||
+                [msg0(child, "anchoredItems") count] || [msg0(child, "containedItems") count] ||
+                [msg0(child, "markers") count]) return NO;
         }
-        for (id a in [msg0(item, "assets") copy]) {
-            id u = msg0(a, "originalMediaURL") ?: msg0(a, "fileURL") ?: msg0(a, "URL");
-            NSString *p = [u isKindOfClass:[NSURL class]] ? [(NSURL *)u path] : nil;
-            if (p && [p.stringByStandardizingPath isEqual:silenceFile().stringByStandardizingPath]) {
-                noteMedia(item); return YES;
-            }
+        @synchronized (item) {
+            NSString *original = objc_getAssociatedObject(item, &rbSourceID);
+            if (original && ![original isEqual:mid]) return NO;
+            if (!original) objc_setAssociatedObject(item, &rbSourceID, mid, OBJC_ASSOCIATION_COPY);
         }
-    } @catch (id e) {}
-    return NO;
+        return YES;
+    } @catch (id e) { return NO; }
+}
+static void noteMedia(id clip) {
+    // Reference protection only, never a classification or deletion permit.
+    if (!rbMediaIsSilence(clip)) return;
+    NSString *mid = objc_getAssociatedObject(clip, &rbSourceID);
+    if (mid) @synchronized (gSilenceIDs) { [gSilenceIDs addObject:mid]; }
 }
 static BOOL isOffline(id clip) {
     @try { return [msg0(clip, "assetRefs") count] > 0 && [msg0(clip, "assets") count] == 0; } @catch (id e) { return NO; }
@@ -1437,6 +1435,7 @@ static id newBusClip(id seq, id subRole, NSString *clipName) {
     id clipSeq = ((id(*)(id,SEL,id,int))objc_msgSend)(ep, mk, [NSURL fileURLWithPath:path], 0);
     id clip = [msg0(clipSeq, "primaryObject") copy];
     if (!clip) { rb_log(@"could not make a clip from the silent file"); return nil; }
+    if (!rbMediaIsSilence(clip)) { rb_log(@"Show stopped. Cannot verify the silent clip template."); return nil; }
     noteMedia(clip);
     ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), clipName);
     ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setAudioRoleIdentifier:"), msg0(subRole, "uuid"));
@@ -1502,6 +1501,7 @@ static NSString *doShowCore(void); static NSString *rbsm_addInShow(id root); sta
 static NSString *doShow(void) { if (rbIsNative(seqKeyOf(msg0(activeSequence(), "primaryObject")))) { rb_log(@"show refused: Native Mix project"); return @"This is a Native Mix project: its mix lives in its compound clips, so it gets no role mixes."; } BOOL was = gOwnEdit; gOwnEdit = YES; @try { return doShowCore(); } @finally { gOwnEdit = was; } }
 static NSString *rbrg_heal(void);
 static BOOL rb_removeClips(id seq, id root, NSArray *items);
+static __weak id gAnchorRollback;
 static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NSDictionary *entry) {
     BOOL ok = rbHasRole(clip, role);
     @try {
@@ -1516,7 +1516,9 @@ static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NS
     } @catch (id e) { rb_log(@"anchor setup exception %@", e); }
     // Only roll back the object created by this attempt. Leaving it on the
     // default role can mask another bus and duplicate it on every retry.
-    rb_removeClips(seq, root, @[clip]);
+    gAnchorRollback = clip;
+    @try { rb_removeClips(seq, root, @[clip]); }
+    @finally { gAnchorRollback = nil; }
     return NO;
 }
 static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRoleGuard.m
@@ -1567,7 +1569,7 @@ static NSString *doShowCore(void) {
         if (subRoleMap(root)[u]) continue;      // saved SUBROLE busses: shown by the subrole-mix layer (RoleBusSubMix.m), not here
         id clip = nil; BOOL wasSaved = NO;
         if (saved[u][@"clipData"]) { clip = unarchive(saved[u][@"clipData"]); wasSaved = clip != nil; }
-        if (clip && isOffline(clip)) { rb_log(@"saved clip for %@ is offline, rebuilding it", saved[u][@"name"]); clip = nil; wasSaved = NO; }
+        if (clip && (isOffline(clip) || !rbMediaIsSilence(clip))) { rb_log(@"saved clip for %@ is offline, rebuilding it", saved[u][@"name"]); clip = nil; wasSaved = NO; }
         if (!clip && subRoleFor[u]) {
             clip = newBusClip(seq, subRoleFor[u], mixClipNameFor(u, subRoleFor[u]));
             id savedStack = unarchive(saved[u][@"stackData"]);      // a private copy to move the effects from
@@ -1627,11 +1629,32 @@ static void rbGrave(NSArray *objs) { @synchronized ([NSNull null]) { if (!gGrave
 static NSSet *gHideAllow;      // v321: the clips Hide is removing right now (the delete guard lets exactly these through even if gOwnEdit gets reset by a nested run loop)
 // Only remove the exact anchored objects we inspected. A failed model edit must
 // never fall back to Delete on a selection that Final Cut might have changed.
+static BOOL rb_busRoleMatchesTitle(id clip) {
+    if ([msg0(clip, "roles") count] != 1) return NO;
+    id role = rbFirstRole(clip);
+    NSString *title = str(msg0(clip, "displayName")), *main = mainNameOfRole(role);
+    if (!uidOfRole(role).length || !mainUUIDOfRole(role).length) return NO;
+    if ([main isEqual:kMasterMixName]) return isMasterClip(clip);
+    if (!isAudioRole(role)) return NO;
+    if (isSubMixClip(clip)) {
+        if (!isSubRoleObj(role)) return NO;
+        NSString *name = nameOfRole(role);
+        return [title isEqual:kSubMixName] || [title isEqual:[kSubMixPrefix stringByAppendingString:name]] ||
+            [title isEqual:[kMixPrefix stringByAppendingString:name]] || [title isEqual:[name stringByAppendingString:@" Mix"]];
+    }
+    return ([title isEqual:kRoleMixName] && rbIsMixSubrole(role)) ||
+        [title isEqual:[kBusPrefix stringByAppendingString:main]] ||
+        [title isEqual:[kMixPrefix stringByAppendingString:main]] ||
+        [title isEqual:[main stringByAppendingString:kRoleMixSuffix]];
+}
 static BOOL rb_removable(id clip, id seq) {
-    NSString *cn = NSStringFromClass([clip class]);
-    return ([cn isEqual:@"FFAnchoredCollection"] || [cn isEqual:@"FFAnchoredClip"]) &&
-           msg0(clip, "sequence") == seq &&
-           [seq respondsToSelector:SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:")];
+    if (!isBusClip(clip) || (clip != gAnchorRollback && !rb_busRoleMatchesTitle(clip)) ||
+        msg0(clip, "sequence") != seq ||
+        ![seq respondsToSelector:SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:")]) return NO;
+    id root = msg0(seq, "primaryObject");
+    NSUInteger hits = 0;
+    for (NSDictionary *record in scanBusClips(root)) if (record[@"clip"] == clip) hits++;
+    return hits == 1 && rbMediaIsSilence(clip);
 }
 static BOOL rb_removeClips(id seq, id root, NSArray *items) {
     if (!items.count || activeSequence() != seq || msg0(seq, "primaryObject") != root) return NO;
@@ -1641,6 +1664,8 @@ static BOOL rb_removeClips(id seq, id root, NSArray *items) {
         gOwnEdit = YES;
         gHideAllow = [NSSet setWithArray:items];
         rbGrave(items);
+        for (id item in items) if (!rb_removable(item, seq)) return NO;
+        if (activeSequence() != seq || msg0(seq, "primaryObject") != root) return NO;
         NSError *error = nil;
         BOOL ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)
             (seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), items, NO, 0, root, &error);
@@ -2123,7 +2148,7 @@ static void rb_boot(void) {
     if (!ma || !mn) { rb_log(@"class or methods missing"); return; }
     if (!resolveSyms() || !makeMixClass()) { rb_log(@"setup failed, not hooking"); return; }
     gStore = [NSMutableDictionary dictionary]; gStartRec = [NSMutableDictionary dictionary];
-    gSilenceIDs = [NSMutableSet set]; loadSilenceIDs(); gMasterPending = [NSMutableDictionary dictionary]; gSubPending = [NSMutableDictionary dictionary];
+    gSilenceIDs = [NSMutableSet set]; gMasterPending = [NSMutableDictionary dictionary]; gSubPending = [NSMutableDictionary dictionary];
     Method mr = class_getInstanceMethod(objc_getClass("FFLibrary"), SEL_("referencesExistForMediaIdentifier:excludingThisLibraryItem:"));
     if (mr) { gOrigRefsExist = (BOOL(*)(id,SEL,id,id))method_getImplementation(mr); method_setImplementation(mr, (IMP)rb_refsExist); rb_log(@"media hook installed (%s)", method_getTypeEncoding(mr)); }
     else rb_log(@"media hook NOT installed: the trash alert can appear on Hide");

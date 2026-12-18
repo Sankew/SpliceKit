@@ -230,13 +230,16 @@ static void rbn_shiftKeys(NSXMLElement *e, RBNTime delta) {
 }
 static BOOL rbn_isSilentAsset(NSXMLElement *r) {
     if (![r.name isEqualToString:@"asset"]) return NO;
-    NSString *uid = rbn_attr(r, @"uid");
-    if (uid) { @synchronized (gSilenceIDs) { if ([gSilenceIDs containsObject:uid]) return YES; } }
-    for (NSXMLElement *m in [r elementsForName:@"media-rep"]) {
-        NSURL *url = [NSURL URLWithString:rbn_attr(m, @"src") ?: @""];
-        if (url.isFileURL && [url.path.stringByStandardizingPath isEqual:silenceFile().stringByStandardizingPath]) return YES;
-    }
-    return NO;
+    NSArray *reps = [r elementsForName:@"media-rep"];
+    if (reps.count != 1 || [rbn_attr(r, @"hasVideo") boolValue]) return NO;
+    return rb_silentURL([NSURL URLWithString:rbn_attr(reps.firstObject, @"src") ?: @""]);
+}
+static BOOL rbn_mixElement(NSXMLElement *e) {
+    if (![e.name isEqual:@"asset-clip"] || !rbIsNameMatch(rbn_attr(e, @"name")) ||
+        ![rbn_attr(e, @"lane") integerValue]) return NO;
+    for (NSXMLNode *child in e.children) if ([child isKindOfClass:[NSXMLElement class]] &&
+        ![rbn_payloadOrder() containsObject:child.name] && ![child.name isEqual:@"audio-channel-source"]) return NO;
+    return YES;
 }
 // returns nil on success (out params filled), else a reason
 static NSString *rbn_transform(NSXMLDocument *doc, NSString *newName, NSXMLDocument **outDoc, NSString **canonOrig, int *origCount, NSMutableArray *notes, NSString **innerName) {
@@ -248,7 +251,7 @@ static NSString *rbn_transform(NSXMLDocument *doc, NSString *newName, NSXMLDocum
 
     // 1. collect the mix clips
     NSMutableArray *mixes = [NSMutableArray array];
-    for (NSXMLElement *e in [seq nodesForXPath:@".//*[@ref]" error:nil]) if ([silent containsObject:rbn_attr(e, @"ref")]) [mixes addObject:e];
+    for (NSXMLElement *e in [seq nodesForXPath:@".//*[@ref]" error:nil]) if ([silent containsObject:rbn_attr(e, @"ref")] && rbn_mixElement(e)) [mixes addObject:e];
     NSXMLElement *masterKids = nil; BOOL masterOff = NO;
     NSMutableArray *roleSrc = [NSMutableArray array], *subSrc = [NSMutableArray array];
     NSMutableSet *seenRoles = [NSMutableSet set];
@@ -647,7 +650,20 @@ static NSString *rbn2_captureOriginal(id seq) {
     if (!res || !sq) return @"the original's export has no sequence";
     NSMutableSet *silent = [NSMutableSet set];
     for (NSXMLElement *r in res.children) if ([r isKindOfClass:[NSXMLElement class]] && rbn_isSilentAsset(r) && rbn_attr(r, @"id")) [silent addObject:rbn_attr(r, @"id")];
-    for (NSXMLElement *e in [sq nodesForXPath:@".//*[@ref]" error:nil]) if ([silent containsObject:rbn_attr(e, @"ref")]) [e detach];
+    // Exclude only the exact multiset of currently verified anchors. A
+    // shared resource, by itself, says nothing about an individual edit.
+    NSCountedSet *names = [NSCountedSet set];
+    NSArray *live = scanBusClips(msg0(seq, "primaryObject"));
+    if (!live) return @"could not inspect the original";
+    for (NSDictionary *record in live) [names addObject:msg0(record[@"clip"], "displayName")];
+    for (NSXMLElement *e in [sq nodesForXPath:@".//*[@ref]" error:nil]) {
+        if (![silent containsObject:rbn_attr(e, @"ref")] || !rbn_mixElement(e)) continue;
+        NSString *name = rbn_attr(e, @"name");
+        if (![names countForObject:name]) return @"ambiguous silent edit in the original";
+        [names removeObject:name];
+        [e detach];
+    }
+    if (names.count) return @"could not match every mix clip in the original export";
     rbn2_normLanes(sq);
     gRBN2OrigSeq = sq; gRBN2OrigSig = rbn_idsig(res);
     // audio-only sources: Final Cut re-sorts audio lanes when the mix clips are taken out (sound unchanged), so only above/below counts for them
@@ -1033,7 +1049,7 @@ static NSString *rbn_c_markNative(id s, SEL c) {
     [@{ @"id": sf, @"project": str(msg0(seq, "displayName")) ?: @"", @"native": @YES, @"busses": @{} } writeToFile:sf atomically:YES];
     @synchronized (gStore) { [gStore removeObjectForKey:sf]; } rbNativeForget(sf); gRBGen++;
     NSArray *mix = [findBusClips(root) valueForKey:@"clip"]; BOOL ok = YES; NSError *e = nil;
-    if (mix.count) { gOwnEdit = YES; rbGrave(mix); ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)(seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), mix, NO, 0, root, &e); gOwnEdit = NO; }
+    if (mix.count) ok = rb_removeClips(seq, root, mix);
     return [NSString stringWithFormat:@"marked native %@, removed %lu mix clip(s) ok=%d err=%@ left=%lu", sf.lastPathComponent, (unsigned long)mix.count, ok, e, (unsigned long)findBusClips(root).count];
 }
 static void rbn_register(Class meta) {

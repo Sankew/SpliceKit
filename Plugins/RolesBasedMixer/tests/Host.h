@@ -70,21 +70,29 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL isPlaybackEnabled, badCopy;
 @property NSString *mediaIdentifier;
 @property NSURL *fileURL;
+@property NSArray *refs, *sources, *anchoredItems, *containedItems;
+@property BOOL relinkOnCopy;
 @property long actualAnchoredLane;
 @property CMTimeRange clippedRange;
 @end
 @implementation FFAnchoredClip
-- (NSArray *)assetRefs { return self.mediaIdentifier ? @[self] : @[]; }
-- (NSArray *)assets { return @[self]; }
+- (NSArray *)assetRefs { return self.refs ?: (self.mediaIdentifier ? @[self] : @[]); }
+- (NSArray *)assets { return self.sources ?: @[self]; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
-- (id)copyWithZone:(NSZone *)zone { return self.badCopy ? nil : self; }
+- (id)copyWithZone:(NSZone *)zone {
+    if (self.relinkOnCopy) self.fileURL = [NSURL fileURLWithPath:@"/Rushes/recording.wav"];
+    return self.badCopy ? nil : self;
+}
 - (void)encodeWithCoder:(NSCoder *)coder {
+    [coder encodeObject:self.fileURL forKey:@"url"];
     [coder encodeObject:self.mediaIdentifier forKey:@"media"];
     [coder encodeObject:self.localAudioEffects forKey:@"stack"];
     [coder encodeBool:self.isPlaybackEnabled forKey:@"enabled"];
 }
 - (instancetype)initWithCoder:(NSCoder *)coder {
     if ((self = [super init])) {
+        self.fileURL = [coder decodeObjectForKey:@"url"];
+        self.anchoredItems = @[]; self.containedItems = @[];
         self.mediaIdentifier = [coder decodeObjectForKey:@"media"];
         self.localAudioEffects = [coder decodeObjectForKey:@"stack"];
         self.isPlaybackEnabled = [coder decodeBoolForKey:@"enabled"];
@@ -197,6 +205,8 @@ static FFAnchoredClip *makeClip(NSString *title, NSString *uid, double gain) {
     clip.roles = uid ? [NSSet setWithObject:host.roleMap[uid]] : [NSSet set];
     clip.isPlaybackEnabled = YES;
     clip.mediaIdentifier = @"silence";
+    clip.fileURL = [NSURL fileURLWithPath:silenceFile()];
+    clip.anchoredItems = @[]; clip.containedItems = @[];
     clip.sequence = host; clip.localAudioEffects = [FixtureStack new]; clip.localAudioEffects.gain = gain;
     clip.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1));
     return clip;
@@ -221,6 +231,7 @@ static FixtureProject *project(BOOL shown) {
     FixtureRoot *root = host.primaryObject = [FixtureRoot new];
     root.sequence = host; root.anchoredItems = [NSMutableArray array];
     FFAnchoredClip *real = makeClip(@"User Mix", @"alice", 1); real.mediaIdentifier = @"recording";
+    real.fileURL = [NSURL fileURLWithPath:@"/Rushes/Dialogue.wav"];
     root.containedItems = @[real]; root.roles = real.roles;
     if (shown) showFixture(0.5);
     gRBGen++;

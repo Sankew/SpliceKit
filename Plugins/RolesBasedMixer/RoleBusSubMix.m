@@ -92,7 +92,7 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
         if (activeSequence() != seq) break;
         id role = want[u][@"role"]; NSString *cname = kSubMixName; id clip = nil; BOOL wasSaved = NO;
         if (saved[u][@"clipData"]) { clip = unarchive(saved[u][@"clipData"]); wasSaved = clip != nil; }
-        if (clip && isOffline(clip)) { clip = nil; wasSaved = NO; }
+        if (clip && (isOffline(clip) || !rbMediaIsSilence(clip))) { clip = nil; wasSaved = NO; }
         if (!clip) { clip = newBusClip(seq, role, cname); id ss = unarchive(saved[u][@"stackData"]);
             if (clip && ss) @try { id dst = msg0(clip, "localAudioEffects"); for (id fx in [msg0(ss, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]); } @catch (id e) {} }
         if (!clip) { failed++; continue; }
@@ -150,10 +150,19 @@ static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh sub
         gSMActName = @"Add Subrole Mix"; rbsm_show(one); gSMActName = nil; rbm_rebuild(); return; }
     // remove + forget
     NSString *seqKey = seqKeyOf(root); NSMutableDictionary *ents = rbm_entries(root, NO);
-    if (clip) { rbGrave(@[clip]); NSError *err = nil; BOOL ok = NO; NSSet *keep = gHideAllow; gHideAllow = [NSSet setWithObject:clip]; BOOL w = gOwnEdit; gOwnEdit = YES;
-        @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Remove Subrole Mix"); ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)(seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), @[clip], NO, 0, root, &err);
-            NSError *e2 = nil; ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Remove Subrole Mix", YES, &e2); } @catch (id e) { rb_log(@"remove submix exception %@", e); }
-        gOwnEdit = w; gHideAllow = keep; rb_log(@"submix remove ok=%d err=%@", ok, err); }
+    if (clip) {
+        BOOL ok = NO;
+        @try {
+            ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Remove Subrole Mix");
+            @try { ok = rb_removeClips(seq, root, @[clip]); }
+            @finally {
+                NSError *err = nil;
+                BOOL saved = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Remove Subrole Mix", YES, &err);
+                ok = ok && saved && !err;
+            }
+        } @catch (id e) { rb_log(@"remove submix exception %@", e); return; }
+        if (!ok) return;
+    }
     if (ents[uid]) { [ents removeObjectForKey:uid]; writeStore(seqKey, seqNameOf(root), ents); }
     rbm_rebuild();
 }
@@ -197,10 +206,8 @@ static BOOL gNoReplant; static NSMutableArray *gReplantBatch;      /* 2026-12-13
 static NSString *rbsm_noReplant(id s, SEL c, BOOL on) { gNoReplant = on; return @"ok"; }
 static void rbsm_replant(id seq, id container, id clip, NSString *key, id role, BOOL main) {
     id root = rbm_root(); if (!root || gNoReplant || (!gReplantLane && rbsm_mixAbove(root, clip, key, main))) return;
-    rbGrave(@[clip]);
-    NSError *err = nil; BOOL ok = NO; NSSet *keep = gHideAllow; gHideAllow = [NSSet setWithObject:clip];
-    @try { ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)(seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), @[clip], NO, 0, root, &err); } @catch (id e) { rb_log(@"replant remove exception %@", e); }
-    gHideAllow = keep; if (!ok) { rb_log(@"replant: remove failed %@", err); return; }
+    if (!rb_removeClips(seq, root, @[clip])) { rb_log(@"replant: removal refused"); return; }
+    NSError *err = nil;
     err = nil; BOOL ok2 = NO;
     @try { ok2 = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)(seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, container, (gReplantLane ? gReplantLane : (!main && key && rbsm_subLaneFor(rbm_root(), role) == -2 ? (long)-2 : (long)-1)), &err); } @catch (id e) { rb_log(@"replant anchor exception %@", e); }
     BOOL r = NO; if (ok2 && !(roleCountOf(clip))) { @try { r = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), role, @[clip], &err); } @catch (id e) {} }

@@ -225,6 +225,42 @@ static void switchTests(void) {
         toggle();
         return host.primaryObject.anchoredItems.count == 1 && !host.removeCalls;
     });
+    test("legacy or reused silence IDs cannot hide a conflicting or unresolved source", ^BOOL{
+        project(NO);
+        FFAnchoredClip *clip = makeClip(@"Mix", @"mix", 1);
+        clip.fileURL = [NSURL fileURLWithPath:@"/Rushes/BusSilence.m4a"];
+        [host.primaryObject.anchoredItems addObject:clip];
+        toggle();
+        clip.fileURL = nil; rb_sweepWhileOff();
+        if (host.removeCalls || file()) return NO;
+        clip.fileURL = [NSURL fileURLWithPath:silenceFile()]; rb_sweepWhileOff();
+        return host.removeCalls == 1 && host.primaryObject.anchoredItems.count == 0;
+    });
+    test("mixed assets, unresolved references and connected user edits survive off", ^BOOL{
+        project(NO);
+        FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
+        FFAnchoredClip *real = host.primaryObject.containedItems.firstObject;
+        [host.primaryObject.anchoredItems addObject:mix];
+        mix.sources = @[mix, real]; mix.refs = @[mix, real];
+        toggle(); noteMedia(mix);
+        if ([gSilenceIDs containsObject:real.mediaIdentifier]) return NO;
+        mix.sources = nil; rb_sweepWhileOff();
+        mix.refs = nil; mix.anchoredItems = @[real]; rb_sweepWhileOff();
+        mix.anchoredItems = @[]; mix.containedItems = @[real]; rb_sweepWhileOff();
+        mix.containedItems = @[]; mix.roles = real.roles; rb_sweepWhileOff();
+        return !host.removeCalls && host.primaryObject.anchoredItems.firstObject == mix;
+    });
+    test("a media replacement after discovery and during archival blocks removal", ^BOOL{
+        project(NO);
+        FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
+        [host.primaryObject.anchoredItems addObject:mix];
+        if (rbm_clipFor(rbm_root(), @"dialogue") != mix) return NO;
+        mix.fileURL = [NSURL fileURLWithPath:@"/Rushes/live.wav"];
+        if (isBusClip(mix) || rbm_clipFor(rbm_root(), @"dialogue")) return NO;
+        mix.fileURL = [NSURL fileURLWithPath:silenceFile()];
+        mix.relinkOnCopy = YES; toggle();
+        return !host.removeCalls && host.primaryObject.anchoredItems.firstObject == mix;
+    });
     test("edit guard protects only mixer clips in a mixed selection", ^BOOL{
         project(YES);
         id real = host.primaryObject.containedItems.firstObject;
