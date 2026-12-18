@@ -75,16 +75,19 @@ static NSNumber *SpliceKitLua_elapsedMilliseconds(NSDate *startTime);
 
 static void *SpliceKitLua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
     (void)ud;
+    // On first allocation Lua passes a type tag instead of a previous size.
+    if (!ptr) osize = 0;
     if (nsize == 0) {
         sLuaMemoryUsed -= osize;
         free(ptr);
         return NULL;
     }
-    if (sLuaMemoryUsed - osize + nsize > kLuaMemoryLimit) {
+    if (nsize > kLuaMemoryLimit - (sLuaMemoryUsed - osize)) {
         return NULL;  // Lua treats NULL return as out-of-memory error
     }
-    sLuaMemoryUsed = sLuaMemoryUsed - osize + nsize;
-    return realloc(ptr, nsize);
+    void *resized = realloc(ptr, nsize);
+    if (resized) sLuaMemoryUsed = sLuaMemoryUsed - osize + nsize;
+    return resized;
 }
 
 // ============================================================================
@@ -95,7 +98,7 @@ static void SpliceKitLua_timeoutHook(lua_State *L, lua_Debug *ar) {
     (void)ar;
     if (sExecutionStartTime &&
         [[NSDate date] timeIntervalSinceDate:sExecutionStartTime] > kExecutionTimeout) {
-        luaL_error(L, "execution timed out (%.0f second limit)", kExecutionTimeout);
+        luaL_error(L, "execution timed out (%d second limit)", (int)kExecutionTimeout);
     }
 }
 
@@ -236,7 +239,7 @@ static id SpliceKitLua_toObjC(lua_State *L, int idx) {
         case LUA_TNIL:
             return [NSNull null];
         case LUA_TBOOLEAN:
-            return @(lua_toboolean(L, idx));
+            return lua_toboolean(L, idx) ? @YES : @NO;
         case LUA_TNUMBER:
             if (lua_isinteger(L, idx))
                 return @(lua_tointeger(L, idx));
@@ -1096,6 +1099,7 @@ static int sk_index(lua_State *L) {
 
 // Track Lua function refs for registered plugin methods so we can clean up
 static NSMutableDictionary<NSString *, NSNumber *> *sLuaPluginRefs = nil;
+static NSUInteger sLuaGeneration;
 
 // sk.register("methodName", handler_function, optional_metadata_table)
 // Registers a JSON-RPC method backed by a Lua function.
@@ -1141,14 +1145,17 @@ static int sk_register_method(lua_State *L) {
     // Capture what we need for the handler block
     NSString *capturedMethod = [fullMethod copy];
     int capturedRef = funcRef;
+    NSUInteger generation = sLuaGeneration;
 
     // Create a handler block that marshals NSDictionary → Lua table → NSDictionary
     SpliceKitMethodHandler handler = ^NSDictionary *(NSDictionary *params) {
+        if (dispatch_get_specific(&sLuaQueue))
+            return @{@"error": @"Nested Lua plug-in calls are unsupported"};
         __block NSDictionary *result = nil;
         dispatch_sync(sLuaQueue, ^{
             lua_State *Ls = sLuaState;
-            if (!Ls) {
-                result = @{@"error": @"Lua VM not initialized"};
+            if (!Ls || generation != sLuaGeneration || sLuaPluginRefs[capturedMethod].intValue != capturedRef) {
+                result = @{@"error": @"Lua method is no longer registered"};
                 return;
             }
 
@@ -1172,8 +1179,7 @@ static int sk_register_method(lua_State *L) {
             // Call the function
             int status = lua_pcall(Ls, 1, 1, 0);
 
-            // Clear timeout hook
-            lua_sethook(Ls, NULL, 0, 0);
+            // The VM's timeout hook is shared with future scripts.
             sExecutionStartTime = nil;
 
             if (status != LUA_OK) {
@@ -1186,14 +1192,8 @@ static int sk_register_method(lua_State *L) {
             // Convert return value to NSDictionary
             if (lua_istable(Ls, -1)) {
                 result = SpliceKitLua_toNSDictionary(Ls, -1) ?: @{};
-            } else if (lua_isstring(Ls, -1)) {
-                result = @{@"result": @(lua_tostring(Ls, -1))};
-            } else if (lua_isnumber(Ls, -1)) {
-                result = @{@"result": @(lua_tonumber(Ls, -1))};
-            } else if (lua_isboolean(Ls, -1)) {
-                result = @{@"result": @(lua_toboolean(Ls, -1))};
-            } else if (lua_isnil(Ls, -1)) {
-                result = @{@"status": @"ok"};
+            } else if (lua_type(Ls, -1) == LUA_TSTRING || lua_type(Ls, -1) == LUA_TNUMBER || lua_isboolean(Ls, -1)) {
+                result = @{@"result": SpliceKitLua_toObjC(Ls, -1)};
             } else {
                 result = @{@"status": @"ok"};
             }
@@ -1449,6 +1449,7 @@ static void SpliceKitLua_sandboxStdlibs(lua_State *L) {
 // ============================================================================
 
 static void SpliceKitLua_createVM(void) {
+    dispatch_queue_set_specific(sLuaQueue, &sLuaQueue, &sLuaQueue, NULL);
     sLuaMemoryUsed = 0;
     sLuaState = lua_newstate(SpliceKitLua_alloc, NULL);
     if (!sLuaState) {
@@ -1531,6 +1532,9 @@ void SpliceKitLua_initialize(void) {
 
 void SpliceKitLua_reset(void) {
     dispatch_sync(sLuaQueue, ^{
+        for (NSString *method in sLuaPluginRefs) SpliceKit_unregisterPluginMethod(method);
+        [sLuaPluginRefs removeAllObjects];
+        sLuaGeneration++;
         if (sLuaState) {
             lua_close(sLuaState);
             sLuaState = NULL;

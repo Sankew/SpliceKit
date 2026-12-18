@@ -104,6 +104,38 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
+.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence
+test-native: test-plugins test-runtime test-bridge test-lua test-silence
+
+test-silence: | $(BUILD_DIR)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
+		Tests/silence_helper.m -o "$(BUILD_DIR)/test-silence"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-silence"
+
+test-lua: $(LUA_LIB)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit -framework CoreServices \
+		-undefined dynamic_lookup -I $(LUA_DIR) Tests/lua_lifecycle.m $(LUA_LIB) -o "$(BUILD_DIR)/test-lua"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-lua"
+
+# Include the handlers without the dylib's launch constructor or UI modules.
+test-bridge: | $(BUILD_DIR)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
+		Tests/native_bridge.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-bridge"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-bridge"
+
+test-runtime: | $(BUILD_DIR)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit \
+		Tests/runtime_lifecycle.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-runtime"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-runtime"
+
+# Isolate the fixture plugins from the user's Application Support directory.
+# Set TEST_RUNNER="arch -x86_64" to run the Intel slice under Rosetta.
+test-plugins: | $(BUILD_DIR)
+	@set -eu; tmp=$$(mktemp -d "$(BUILD_DIR)/plugins.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
+		$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation -dynamiclib Tests/plugin_probe.m -o "$$tmp/probe.dylib"; \
+		$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation Tests/plugin_loader.m -o "$$tmp/loader"; \
+		$(TEST_RUNNER) "$$tmp/loader" "$$PWD/$$tmp"
+
 .PHONY: FORCE
 
 # Only change the timestamp when the effective version changes, including Xcode build overrides.
@@ -254,6 +286,7 @@ $(LUA_LICENSE): $(LUA_DIR)/lua.h
 
 $(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitDebugUI.o: Sources/SpliceKitMenuResolver.h
 $(BUILD_DIR)/obj/SpliceKitLua.o: $(LUA_DIR)/lua.h
+$(BUILD_DIR)/obj/SpliceKitCommandPalette.o: Sources/SpliceKitSilenceDetector.h
 $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitWindowCapture.o: Sources/SpliceKitWindowCapture.h
 
 $(BUILD_DIR)/obj/%.o: Sources/%.m Sources/SpliceKit.h $(VERSION_FILE) | $(BUILD_DIR)/obj
