@@ -379,6 +379,7 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         #expect(imported["details"].list.first?["tracks"] == 2)
     }
     #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["requireProject"] == true)
     #expect(requests.last?["params"]["xml"].stringValue == xml)
 }
 
@@ -388,6 +389,9 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, importedProject)]) { bridge in
         let exchange = TimelineExchange(bridge: bridge)
         await #expect(throws: ToolFailure.self) { try await exchange.importDocuments([], format: "otio") }
+        await #expect(throws: ToolFailure.self) {
+            try await exchange.importDocuments([["xml": "<fcpxml><clip/></fcpxml>"]], format: "edl")
+        }
         do {
             _ = try await exchange.importDocuments(documents, format: "otio")
             Issue.record("A partial import was reported as successful")
@@ -422,6 +426,7 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
         #expect(summary["details"].list.first?["converter"] == "python_adapter")
     }
     #expect(requests.map { $0["method"].text } == ["system.version", "system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["requireProject"] == true)
     let xml = try #require(requests.last?["params"]["xml"].stringValue)
     let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
     #expect(try document.nodes(forXPath: "//transition").count == 2)

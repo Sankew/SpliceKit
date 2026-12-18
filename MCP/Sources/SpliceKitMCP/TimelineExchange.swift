@@ -242,19 +242,25 @@ struct TimelineExchange {
 
     static func kind(_ document: XMLDocument) throws -> String {
         guard document.rootElement()?.name == "fcpxml" else { throw ToolFailure("Expected FCPXML.") }
-        let projects = try document.nodes(forXPath: "//project")
+        let projects = try document.nodes(forXPath: "/fcpxml/project | /fcpxml/event/project | /fcpxml/library/event/project")
+        guard try projects.count == document.nodes(forXPath: "//project").count else {
+            throw ToolFailure("Unexpected FCPXML project location.")
+        }
         if !projects.isEmpty {
             for project in projects {
-                guard try !project.nodes(forXPath: "sequence/spine").isEmpty else {
+                guard try project.nodes(forXPath: "sequence").count == 1,
+                      try project.nodes(forXPath: "sequence/spine").count == 1 else {
                     throw ToolFailure("Each FCPXML project requires a sequence and spine.")
                 }
             }
             return "project"
         }
         let clips: Set<String> = ["asset-clip", "clip", "ref-clip", "sync-clip", "mc-clip", "audition",
-                                  "video", "audio", "title", "gap", "generator", "caption", "storyline"]
-        let items = try document.nodes(forXPath: "/fcpxml/* | //event/* | /fcpxml/library/*")
-        guard items.contains(where: { clips.contains($0.name ?? "") }) else {
+                                  "video", "audio", "title", "gap"]
+        let items = try document.nodes(forXPath: "/fcpxml/* | /fcpxml/event/* | /fcpxml/library/* | /fcpxml/library/event/*")
+        let tags = Set(items.compactMap(\.name)).subtracting(["resources", "import-options", "library", "event",
+                                                             "smart-collection", "keyword-collection", "collection-folder"])
+        guard !tags.isEmpty, tags.isSubset(of: clips) else {
             throw ToolFailure("FCPXML has no project or browser items.")
         }
         return "clips"
@@ -263,7 +269,8 @@ struct TimelineExchange {
     private func insert(_ xml: String, internalImport: Bool = true, requireProject: Bool = false) async throws -> Value {
         let kind = try Self.kind(XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever]))
         guard !requireProject || kind == "project" else { throw ToolFailure("Expected a converted project.") }
-        let request = BridgeRequest("fcpxml.import", ["xml": .string(xml), "internal": .bool(internalImport)])
+        let request = BridgeRequest("fcpxml.import", ["xml": .string(xml), "internal": .bool(internalImport),
+                                                        "requireProject": .bool(kind == "project")])
         let result: Value
         if internalImport && kind == "project" {
             result = try await bridge.guardedCall(request, requiring: ["fcpxmlImportAcknowledgement"])

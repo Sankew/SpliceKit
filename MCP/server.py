@@ -1555,12 +1555,16 @@ def _xml_kind(xml):
         raise ValueError("Expected FCPXML")
     projects = list(root.iter("project"))
     if projects:
-        if any(project.find("sequence/spine") is None for project in projects):
+        valid = root.findall("project") + root.findall("event/project") + root.findall("library/event/project")
+        if len(valid) != len(projects) or any(len(project.findall("sequence")) != 1
+                                             or len(project.findall("sequence/spine")) != 1 for project in projects):
             raise ValueError("Each FCPXML project requires a sequence and spine")
         return "project"
-    if any(child.tag in ("asset-clip", "clip", "ref-clip", "sync-clip", "mc-clip", "audition", "video", "audio",
-                         "title", "gap", "generator", "caption", "storyline")
-           for parent in (root, *root.iter("event"), *root.iter("library")) for child in parent):
+    containers = [root] + root.findall("event") + root.findall("library") + root.findall("library/event")
+    tags = {child.tag for parent in containers for child in parent} - {
+        "resources", "import-options", "library", "event", "smart-collection", "keyword-collection", "collection-folder"}
+    if tags and tags <= {"asset-clip", "clip", "ref-clip", "sync-clip", "mc-clip", "audition",
+                         "video", "audio", "title", "gap"}:
         return "clips"
     raise ValueError("FCPXML has no project or browser items")
 
@@ -1570,9 +1574,9 @@ def _insert_xml(xml, internal=True, *, require_project=False):
     if require_project and kind != "project":
         raise ValueError("Timeline conversion did not produce a project")
     if internal and kind == "project":
-        r = bridge.guarded_call("fcpxml.import", ["fcpxmlImportAcknowledgement"], xml=xml, internal=True)
+        r = bridge.guarded_call("fcpxml.import", ["fcpxmlImportAcknowledgement"], xml=xml, internal=True, requireProject=True)
     else:
-        r = bridge.call("fcpxml.import", xml=xml, internal=internal)
+        r = bridge.call("fcpxml.import", xml=xml, internal=internal, requireProject=kind == "project")
     if isinstance(r, dict) and _err(r):
         raise BridgeError(r["error"])
     if (not isinstance(r, dict) or r.get("importOK") is not True or r.get("importKind") != kind

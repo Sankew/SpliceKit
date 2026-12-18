@@ -145,7 +145,7 @@ class OTIOCompatTests(unittest.TestCase):
                     return {"status": "ok", "bytes": len(xml.encode()), "path": params["path"]}
                 else:
                     self.assertEqual(method, "fcpxml.import")
-                    self.assertEqual(params, {"xml": xml, "internal": True})
+                    self.assertEqual(params, {"xml": xml, "internal": True, "requireProject": True})
                 return IMPORTED
 
             with patch.object(self.module.bridge, "call", call):
@@ -181,6 +181,7 @@ class OTIOCompatTests(unittest.TestCase):
         clips = "<fcpxml><event><asset-clip/></event></fcpxml>"
         with patch.object(self.module.bridge, "call", return_value=dict(IMPORTED, importKind="clips", status="accepted")) as call:
             self.assertEqual(json.loads(self.module.import_fcpxml(clips))["status"], "accepted")
+            self.assertIs(call.call_args.kwargs["requireProject"], False)
             call.assert_called_once()
 
     def test_adapter_only_host_accepts_without_claiming_completion(self):
@@ -195,6 +196,11 @@ class OTIOCompatTests(unittest.TestCase):
         self.assertEqual((report["timelines_imported"], report["timelines_accepted"]), (0, 1))
         self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "system.version", "fcpxml.import"])
         self.assertIn(timeline, call.call_args.kwargs["xml"])
+        self.assertIs(call.call_args.kwargs["requireProject"], True)
+        with patch.object(self.module.otio_adapter, "convert", return_value=[{"xml": "<fcpxml><clip/></fcpxml>"}]), \
+                patch.object(self.module.bridge, "call") as call:
+            self.assertIsInstance(self.module.import_otio(path="clips.edl"), self.module.FailedResult)
+            call.assert_not_called()
 
     def test_partial_collection_import_identifies_the_failed_project(self):
         docs = [{"summary": {"name": "One"}, "xml": PROJECT},
