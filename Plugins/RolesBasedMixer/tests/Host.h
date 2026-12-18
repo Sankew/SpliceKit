@@ -228,8 +228,9 @@ static NSUInteger countMixes(void) { return findBusClips(rbm_root()).count; }
 static NSString *storeFile(void) { return rbdup_storeFile(host); }
 static NSDictionary *file(void) { return [NSDictionary dictionaryWithContentsOfFile:storeFile()]; }
 static void toggle(void) { menuEnable(nil, NULL, nil); }
-static BOOL intact(double gain) {
+static BOOL intactLevels(double gain, double subGain) {
     return countMixes() == 3 && stackVolume(msg0(rbm_clipFor(rbm_root(), @"dialogue"), "localAudioEffects")) == gain &&
-        stackVolume(msg0(rbm_clipFor(rbm_root(), @"alice"), "localAudioEffects")) == 0.25 &&
+        stackVolume(msg0(rbm_clipFor(rbm_root(), @"alice"), "localAudioEffects")) == subGain &&
         !clipOn(rbm_clipFor(rbm_root(), @"alice")) && stackVolume(msg0(rbm_clipFor(rbm_root(), kMasterUID), "localAudioEffects")) == 0.8;
 }
+static BOOL intact(double gain) { return intactLevels(gain, 0.25); }

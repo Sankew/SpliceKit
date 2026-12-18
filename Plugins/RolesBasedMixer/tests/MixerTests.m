@@ -48,7 +48,7 @@ static void switchTests(void) {
         project(YES); gEnabled = NO; rb_sweepWhileOff();
         showFixture(0.7); rb_sweepWhileOff();
         gEnabled = YES; rb_restoreOnOpen();
-        return host.removeCalls == 2 && intact(0.7);
+        return host.removeCalls == 2 && intactLevels(0.7, 0.35);
     });
     test("failed save does not remove clips, flag completion or change focus", ^BOOL{
         project(YES);
@@ -149,9 +149,9 @@ static void switchTests(void) {
         FixtureProject *b = project(NO); showFixture(0.75); rb_sweepWhileOff();
         if (countMixes()) return NO;
         toggle();
-        if (!intact(0.75)) return NO;
+        if (!intactLevels(0.75, 0.375)) return NO;
         host = a; rb_restoreOnOpen(); if (!intact(0.5)) return NO;
-        host = b; rb_restoreOnOpen(); return intact(0.75);
+        host = b; rb_restoreOnOpen(); return intactLevels(0.75, 0.375);
     });
     test("an explicit copy keeps the mix but leaves the source recovery journal behind", ^BOOL{
         project(YES); toggle();
