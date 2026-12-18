@@ -1014,7 +1014,12 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                             master = plan[@"master"];
                             // A full mix contains the root's roles. A solo/mute
                             // playback filter must keep exactly its own subset.
-                            masterRoles = incoming.count ? incoming : msg0(obj, "roles");
+                            if (incoming.count) masterRoles = incoming;
+                            else {
+                                NSMutableSet *allRoles = [NSMutableSet set];
+                                for (id role in [msg0(obj, "roles") copy]) [allRoles addObject:role];
+                                masterRoles = allRoles;
+                            }
                         }
                     }
                     if (gLogAll) rb_log(@"root request seq='%@' id=%@ obj=%p playback=%d busses=%lu master=%d fromClips=%d caller=%s", seqNameOf(obj), seqIDOf(obj), obj,
@@ -1025,7 +1030,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                         if (tBuildDepth >= 6) rb_log(@"SAFETY: nested build depth %d, request passed through plain", tBuildDepth);
                         else if (master) {
                             NSSet *roles = rbRequestRoles(self, masterRoles, @{@"master":plan}, epoch);
-                            if (!roles) return NULL;
+                            if (!roles) { rb_log(@"Cannot identify Master request roles"); return NULL; }
                             __attribute__((objc_precise_lifetime)) NSMutableDictionary *request = [@{@"stack":master, @"roles":roles, @"handoff":@YES} mutableCopy];
                             tMasterRequest = (__bridge void *)request; tMasterSrc = (__bridge void *)self; tMasterOuter++;
                             void *r = NULL;
@@ -1305,7 +1310,8 @@ static BOOL rbMediaIsSilence(id item) {
         // lane-zero audio component. Preserve markers and connected edits,
         // including silent ones and anything we cannot inspect.
         id anchors = [msg0(item, "anchoredItems") copy], children = [msg0(item, "containedItems") copy];
-        if (!anchors || (!children && [cn isEqual:@"FFAnchoredCollection"]) ||
+        if (!anchors || (!children && ([cn isEqual:@"FFAnchoredCollection"] ||
+            [item respondsToSelector:SEL_("containedItems")])) ||
             [anchors count] + [children count] > 1 || [msg0(item, "markers") count]) return NO;
         for (id list in @[anchors, children ?: @[]]) for (id child in list) {
             if (![NSStringFromClass([child class]) isEqual:@"FFAnchoredMediaComponent"] ||
@@ -1725,7 +1731,8 @@ static BOOL rb_busRoleMatchesTitle(id clip) {
         [title isEqual:[main stringByAppendingString:kRoleMixSuffix]];
 }
 static BOOL rb_removable(id clip, id seq) {
-    if (!isBusClip(clip) || (clip != gAnchorRollback && !rb_busRoleMatchesTitle(clip)) ||
+    if (!isBusClip(clip) || (clip != gAnchorRollback && (!rb_busRoleMatchesTitle(clip) ||
+        !rb_playback(clip) || !rbm_stackState(msg0(clip, "localAudioEffects")))) ||
         msg0(clip, "sequence") != seq ||
         ![seq respondsToSelector:SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:")]) return NO;
     id root = msg0(seq, "primaryObject");

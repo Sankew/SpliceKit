@@ -147,6 +147,20 @@ static void nativeTests(void) {
         plan = rbn2_plan(root, &failure);
         return !failure && [plan[@"subs"][@"alice"][@"silent"] boolValue] && plan[@"master"][@"stack"];
     });
+    test("native preflight skips exact unity, retains a small change and refuses a missing assignment", ^BOOL{
+        project(YES);
+        FFAnchoredClip *bus = rbm_clipFor(rbm_root(), @"dialogue");
+        NSString *failure = nil;
+        bus.localAudioEffects.gain = 1;
+        NSDictionary *plan = rbn2_plan(rbm_root(), &failure);
+        if (!plan || plan[@"roles"][@"dialogue"]) return NO;
+        bus.localAudioEffects.gain = 0.9999;
+        plan = rbn2_plan(rbm_root(), &failure);
+        if (!plan[@"roles"][@"dialogue"]) return NO;
+        FFAnchoredClip *real = host.primaryObject.containedItems.firstObject;
+        real.roles = [NSSet set];
+        return !rbn2_plan(rbm_root(), &failure) && failure && !host.removeCalls;
+    });
     test("native preflight refuses unreadable active buses and unresolved role mappings", ^BOOL{
         project(YES); NSString *failure = nil;
         FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");

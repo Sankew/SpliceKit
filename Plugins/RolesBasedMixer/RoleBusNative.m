@@ -661,7 +661,8 @@ static BOOL rbn2_content(id item, int depth, NSMutableDictionary *roles) {
     BOOL own = NO;
     if (depth && [item respondsToSelector:SEL_("roles")]) {
         id assigned = [msg0(item, "roles") copy];
-        if (!assigned) return NO;
+        if (!assigned || (![assigned count] && [msg0(item, "assetRefs") count] &&
+            ![msg0(item, "containedItems") count])) return NO;
         for (id role in assigned) {
             NSString *uid = uidOfRole(role);
             if (!uid.length) return NO;
@@ -748,7 +749,13 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
         if (!isMaster && (sub == [main isEqual:uid] || (clip && ![main isEqual:mainUUIDOfClip(clip)]))) {
             *failure = [NSString stringWithFormat:@"Cannot resolve the role for %@", name]; return nil;
         }
-        if (enabled.boolValue && !stackActive(copy)) continue;
+        // The playback fast path has a small display tolerance. For a
+        // permanent conversion omit only a proven flat, unity bus.
+        NSDictionary *state = rbm_stackState(copy);
+        if (!state) { *failure = @"Could not inspect the copied bus"; return nil; }
+        if (enabled.boolValue && ![state[@"effects"] count] && ![state[@"panner"] count] &&
+            ![state[@"level"][@"points"] count] && [state[@"level"][@"zero"] doubleValue] == 1 &&
+            [state[@"level"][@"initial"] doubleValue] == 1) continue;
         NSDictionary *config = enabled.boolValue ? @{@"name":name, @"stack":copy} : @{@"name":name, @"silent":@YES};
         if (isMaster) master = config;
         else (sub ? subs : roles)[uid] = config;
