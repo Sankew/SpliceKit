@@ -42,7 +42,34 @@ except ModuleNotFoundError as exc:
 SPLICEKIT_HOST = "127.0.0.1"
 SPLICEKIT_PORT = 9876
 
-mcp = FastMCP(
+class FailedResult(str):
+    """A failure report that can include counts and details of partial edits."""
+
+
+class SpliceKitMCP(FastMCP):
+    def tool(self, *args, **kwargs):
+        """Preserve Python callers' text results and signal failures to MCP clients."""
+        register = super().tool(*args, **kwargs)
+
+        def decorator(fn):
+            @functools.wraps(fn)
+            def checked(*args, **kwargs):
+                result = fn(*args, **kwargs)
+                # The SDK turns exceptions into CallToolResult(isError=True).
+                # These prefixes are the developer server's existing error responses.
+                if isinstance(result, FailedResult) or (
+                        isinstance(result, str) and result.startswith(
+                            ("Error:", "Invalid JSON:", "Invalid JSON params:", "SpliceKit NOT connected:"))):
+                    raise BridgeError(result)
+                return result
+
+            register(checked)
+            return fn
+
+        return decorator
+
+
+mcp = SpliceKitMCP(
     "splicekit",
     instructions="""Direct in-process control of Final Cut Pro via injected SpliceKit dylib.
 Connects to a JSON-RPC server running INSIDE the FCP process with access to 78,000+ ObjC classes.
@@ -1782,7 +1809,8 @@ def batch_timeline_actions(actions: str) -> str:
     summary = f"Executed {len(action_list)} actions"
     if errors:
         summary += f" ({errors} failed)"
-    return summary + ":\n" + "\n".join(results)
+    report = summary + ":\n" + "\n".join(results)
+    return FailedResult(report) if errors else report
 
 
 # ============================================================
@@ -4279,7 +4307,7 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     if xml is not None:
         reply = bridge.call("fcpxml.import", xml=xml, internal=True)
         if _err(reply):
-            return _fmt({**summary, "status": "error", "error": reply["error"]})
+            return FailedResult(_fmt({**summary, "status": "error", "error": reply["error"]}))
         try:
             timelines = otio_adapter._otio_all_timelines(otio_adapter._otio_read_fcpx_string(xml))
             summary["timelines_total"] = len(timelines)
@@ -4311,8 +4339,9 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
                 entry["status"] = "ok"
         entries.append(entry)
     status = "ok" if imported == len(entries) else "partial" if imported else "error"
-    return _fmt({**summary, "status": status, "timelines_imported": imported,
-                 "timelines_total": len(entries), "details": entries})
+    report = _fmt({**summary, "status": status, "timelines_imported": imported,
+                   "timelines_total": len(entries), "details": entries})
+    return report if status == "ok" else FailedResult(report)
 
 
 # ============================================================

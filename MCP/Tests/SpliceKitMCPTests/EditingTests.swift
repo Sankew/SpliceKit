@@ -95,6 +95,20 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.first?["params"] == ["property": "volume", "value": 0.5])
 }
 
+@Test func failedBatchReportsCompletedEditsAndDoesNotReplayTheFailedAction() async throws {
+    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2}]"#])
+    let requests = try await recordedRequests(replies: [reply(1, [:]), reply(2, ["error": "Rejected"])]) { bridge in
+        do {
+            _ = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
+            Issue.record("Expected a partial failure")
+        } catch let failure as ToolFailure {
+            #expect(failure.message.contains("blade -> OK"))
+            #expect(failure.message.contains("FAILED: Rejected"))
+        }
+    }
+    #expect(requests.count == 2)
+}
+
 @Test func generatedXMLPreservesProjectNamesAndClipRelativeMarkerTimes() throws {
     let items: Value = [["type": "gap", "duration": 3], ["type": "title", "duration": 5, "text": "A < B"],
                         ["type": "marker", "time": 5, "kind": "chapter", "name": "Act & Two"]]

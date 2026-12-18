@@ -145,7 +145,9 @@ struct EditingWorkflows {
             catch { failures += 1; lines.append("\(label) -> FAILED: \(error.localizedDescription)") }
         }
         let failed = failures == 0 ? "" : " (\(failures) failed)"
-        return (["Executed \(actions.count) actions\(failed):"] + lines).joined(separator: "\n")
+        let report = (["Executed \(actions.count) actions\(failed):"] + lines).joined(separator: "\n")
+        if failures > 0 { throw ToolFailure(report) }
+        return report
     }
 
     private func batchEffects(_ name: String, _ a: Arguments) async throws -> String {
