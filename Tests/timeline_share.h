@@ -104,19 +104,52 @@ static id fixtureDestination;
 }
 @end
 
+@interface FixtureLegacyRangeTimeline : FixtureShareTimeline
+@property NSUInteger marks;
+@end
+@implementation FixtureLegacyRangeTimeline
+- (BOOL)respondsToSelector:(SEL)sel {
+    if (sel == @selector(_selectRange:extendRange:selectedItem:)) return NO;
+    return [super respondsToSelector:sel];
+}
+- (void)setRangeStart:(id)sender {
+    self.marks++;
+    CMTime start = CMTimeMake(self.playhead.value, self.playhead.timescale);
+    self.marked = [NSValue valueWithCMTimeRange:CMTimeRangeMake(start, CMTimeMake(1, 24))];
+}
+- (void)setRangeEnd:(id)sender {
+    self.marks++;
+    CMTime last = CMTimeMake(self.playhead.value, self.playhead.timescale);
+    self.marked = [NSValue valueWithCMTimeRange:CMTimeRangeFromTimeToTime(
+        self.marked.CMTimeRangeValue.start, CMTimeAdd(last, CMTimeMake(1, 24)))];
+}
+@end
+
 static void checkExportCleanup(void) {
     CHECK(SpliceKit_handleBatchExport(@{@"scope":@"unrecognized"})[@"error"]);
     CMTimeRange mixed = CMTimeRangeMake(CMTimeMake(5, 1), CMTimeMake(1001, 24000));
     NSDictionary *times = SpliceKit_exportTimes(mixed);
     CHECK([times[@"endTime"][@"value"] longLongValue] == 121001 && [times[@"endTime"][@"timescale"] intValue] == 24000);
 
+    NSDictionary *mark = @{@"startSeconds":@1, @"endSeconds":@2};
+    for (NSString *mode in @[@"refuseSeek", @"ignoreSeek", @"clamp", @"switchProject", @"ok"]) {
+        FixtureLegacyRangeTimeline *legacy = [FixtureLegacyRangeTimeline new];
+        timeline = legacy;
+        legacy.clips = @[piece(0, 12, 0)];
+        legacy.selectedItems = @[];
+        legacy.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
+        BOOL ok = [mode isEqual:@"ok"];
+        if (!ok) [legacy setValue:@YES forKey:mode];
+        NSDictionary *result = SpliceKit_handleSetRange(mark);
+        CHECK([result[@"verified"] boolValue] == ok && legacy.marks == (ok ? 2 : 0));
+        if (ok) CHECK([result[@"endSeconds"] isEqual:@2]);
+    }
     FixtureShareTimeline *host = [FixtureShareTimeline new];
     timeline = host;
     host.clips = @[piece(0, 12, 0), piece(12, 3, 20)];
     host.selectedItems = @[host.clips.lastObject];
     host.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
     host.shareHelper = [FFSequenceExporter new];
-    NSDictionary *mark = @{@"startSeconds":@1, @"endSeconds":@2};
     host.ignoreMark = YES;
     CHECK(SpliceKit_handleSetRange(mark)[@"error"] && !host.marked);
     host.ignoreMark = NO;

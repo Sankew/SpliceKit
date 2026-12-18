@@ -160,6 +160,10 @@ static FixtureTimeline *editFixture(void) {
 }
 
 static void checkTranscriptEdits(void) {
+    CHECK(SpliceKit_handleTranscriptDeleteWords(@{@"count":@1})[@"error"]);
+    CHECK(SpliceKit_handleTranscriptMoveWords(@{@"startIndex":@1, @"count":@1, @"destIndex":@0.5})[@"error"]);
+    for (id invalid in @[@"all", @YES, NSNull.null, @(-1), @(NAN)])
+        CHECK(SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":invalid})[@"error"]);
     NSArray *pauses = @[@{@"start":@2, @"end":@3}, @{@"start":@8, @"end":@10},
                         @{@"start":@8, @"end":@9}];
     FixtureTimeline *host = editFixture();

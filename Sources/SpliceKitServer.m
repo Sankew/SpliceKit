@@ -6477,7 +6477,13 @@ static NSDictionary *SpliceKit_handleTranscriptGetState(NSDictionary *params) {
     return [panel getState] ?: @{@"status": @"idle"};
 }
 
+static BOOL SpliceKit_validTranscriptIndex(NSNumber *value) {
+    return SpliceKit_validSeconds(value) && value.doubleValue == value.unsignedIntegerValue;
+}
+
 static NSDictionary *SpliceKit_handleTranscriptDeleteWords(NSDictionary *params) {
+    if (!SpliceKit_validTranscriptIndex(params[@"startIndex"]) || !SpliceKit_validTranscriptIndex(params[@"count"]))
+        return @{@"error":@"Word index and count must be nonnegative integers"};
     NSUInteger startIndex = [params[@"startIndex"] unsignedIntegerValue];
     NSUInteger count = [params[@"count"] unsignedIntegerValue];
     if (count == 0) return @{@"error": @"count must be > 0"};
@@ -6490,6 +6496,9 @@ static NSDictionary *SpliceKit_handleTranscriptDeleteWords(NSDictionary *params)
 }
 
 static NSDictionary *SpliceKit_handleTranscriptMoveWords(NSDictionary *params) {
+    if (!SpliceKit_validTranscriptIndex(params[@"startIndex"]) || !SpliceKit_validTranscriptIndex(params[@"count"]) ||
+        !SpliceKit_validTranscriptIndex(params[@"destIndex"]))
+        return @{@"error":@"Word indices and count must be nonnegative integers"};
     NSUInteger startIndex = [params[@"startIndex"] unsignedIntegerValue];
     NSUInteger count = [params[@"count"] unsignedIntegerValue];
     NSUInteger destIndex = [params[@"destIndex"] unsignedIntegerValue];
@@ -6510,10 +6519,13 @@ static NSDictionary *SpliceKit_handleTranscriptSearch(NSDictionary *params) {
 }
 
 static NSDictionary *SpliceKit_handleTranscriptDeleteSilences(NSDictionary *params) {
+    if (params[@"minDuration"] && !SpliceKit_validSeconds(params[@"minDuration"]))
+        return @{@"error":@"minDuration must be a nonnegative number"};
     double minDuration = [params[@"minDuration"] doubleValue]; // 0 = delete all
-
     __block NSDictionary *result = nil;
-    result = [[SpliceKitTranscriptPanel sharedPanel] deleteSilencesLongerThan:minDuration];
+    SpliceKit_executeOnMainThread(^{
+        result = [[SpliceKitTranscriptPanel sharedPanel] deleteSilencesLongerThan:minDuration];
+    });
     return result ?: @{@"error": @"Operation failed"};
 }
 

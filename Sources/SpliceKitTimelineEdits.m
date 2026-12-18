@@ -2,6 +2,9 @@
 #import "SpliceKit.h"
 #import <objc/message.h>
 #import <AVFoundation/AVFoundation.h>
+#import <AppKit/AppKit.h>
+#include <math.h>
+#include <string.h>
 
 #if defined(__x86_64__)
 #define SK_EDIT_STRET objc_msgSend_stret
