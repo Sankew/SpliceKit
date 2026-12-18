@@ -98,7 +98,8 @@ return function(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
             property = "volume", value = gain, atPlayhead = true, clipHandle = music.handle,
             expectedPlayheadSeconds = target,
         })
-        if not result or result.error or result.status ~= "ok" or result.atPlayhead ~= true or
+        if not result or result.error or result.warning or result.status ~= "ok" or
+                result.property ~= "volume" or result.atPlayhead ~= true or
                 result.keyframeVerified ~= true or result.clipHandle ~= music.handle or not finite(result.value) or
                 math.abs(result.value - gain) > 0.000001 or
                 not result.playheadTime or type(result.playheadTime.seconds) ~= "number" or

@@ -3489,12 +3489,14 @@ def set_inspector_property(property: str, value: float | str | bool,
     else:
         r = bridge.call("inspector.set", **params)
     if _err(r):
+        if r.get("data") is not None:
+            return FailedResult(_fmt(r))
         return f"Error: {r.get('error', r)}"
     if at_playhead:
         values = [r.get("value")]
         for key in ("playheadTime", "localTime"):
             values.append(r[key].get("seconds") if isinstance(r.get(key), dict) else None)
-        if (r.get("status") != "ok" or r.get("warning") or r.get("atPlayhead") is not True
+        if (r.get("status") != "ok" or r.get("property") != "volume" or r.get("warning") or r.get("atPlayhead") is not True
                 or r.get("keyframeVerified") is not True
                 or not isinstance(r.get("clipHandle"), str) or not r["clipHandle"]
                 or (clip_handle and r.get("clipHandle") != clip_handle)

@@ -56,7 +56,8 @@ class BridgeTests(unittest.TestCase):
     def test_timed_gain_requires_explicit_support_and_confirmation(self):
         gain = 10 ** (-6 / 20)
         ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}
-        result = {"status": "ok", "value": gain, "atPlayhead": True, "clipHandle": "obj_1", "keyframeVerified": True,
+        result = {"status": "ok", "property": "volume", "value": gain, "atPlayhead": True,
+                  "clipHandle": "obj_1", "keyframeVerified": True,
                   "playheadTime": {"seconds": 5}, "localTime": {"seconds": 2}}
         with patch.object(self.bridge, "call", side_effect=[ready, result]) as call:
             self.assertEqual(json.loads(self.server.set_inspector_property("volume", gain, True, "obj_1")), result)
@@ -65,7 +66,7 @@ class BridgeTests(unittest.TestCase):
                         [{"capabilities": {"volumeAtPlayhead": True}}],
                         [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": 1}}],
                         [ready, {"error": "lost"}], [ready, None], [ready, dict(result, warning="Verify key")],
-                        [ready, dict(result, keyframeVerified=1)],
+                        [ready, dict(result, property="opacity")], [ready, dict(result, keyframeVerified=1)],
                         [ready, dict(result, keyframeVerified=False)],
                         [ready, dict(result, localTime=None)], [ready, dict(result, clipHandle="obj_2")],
                         [ready, dict(result, atPlayhead=False)], [ready, dict(result, value=1)]):
@@ -86,6 +87,13 @@ class BridgeTests(unittest.TestCase):
             call.reset_mock()
             self.server.set_inspector_property("volume", 0.0)
             call.assert_called_once_with("inspector.set", property="volume", value=0.0)
+        for partial in (False, True):
+            error = {"error": "Gain rejected", "data": {"partial": partial, "error": "Inspect the curve"}}
+            with patch.object(self.bridge, "call", return_value=error) as call:
+                result = self.server.set_inspector_property("volume", 0.5)
+                self.assertIsInstance(result, self.server.FailedResult)
+                self.assertEqual(json.loads(result), error)
+                call.assert_called_once_with("inspector.set", property="volume", value=0.5)
 
     def test_legacy_ducking_is_blocked_even_with_custom_settings(self):
         from tempfile import TemporaryDirectory

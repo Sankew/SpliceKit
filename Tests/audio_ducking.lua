@@ -48,8 +48,11 @@ local function run(fault, clips, example)
         writes[#writes + 1] = params.value
         assert(#seeks == #writes and seeks[#seeks] >= 1 and seeks[#seeks] < 5)
         if fault == "write" then return {error = "cannot write"} end
-        local result = {status = "ok", value = params.value, atPlayhead = true, keyframeVerified = fault ~= "noKey", clipHandle = params.clipHandle,
+        local result = {status = "ok", property = "volume", value = params.value, atPlayhead = true,
+                        keyframeVerified = fault ~= "noKey", clipHandle = params.clipHandle,
                         playheadTime = {seconds = seeks[#seeks]}, localTime = {seconds = seeks[#seeks] - 1}}
+        if fault == "wrongProperty" then result.property = "opacity" end
+        if fault == "warning" then result.warning = "Inspect the curve" end
         if fault == "missing" then result.localTime = nil end
         if fault == "handle" then result.clipHandle = "obj_other" end
         if fault == "constant" then result.atPlayhead = nil end
@@ -67,7 +70,7 @@ local function run(fault, clips, example)
 end
 
 for _, fault in ipairs({"oldLibrary", "old", "integer", "unverifiedHost", "noKey", "unverified", "noReadback", "bounds", "seek", "stale", "edge", "noTarget",
-                        "write", "missing", "handle", "constant", "gain", "moved"}) do
+                        "write", "missing", "handle", "constant", "gain", "moved", "wrongProperty", "warning"}) do
     local calls, seeks, writes = run(fault)
     if fault == "oldLibrary" then
         assert(#calls == 0 and #seeks == 0 and #writes == 0)
@@ -105,4 +108,4 @@ for _, installed in ipairs({{}, {db_to_gain = function() error("custom helper in
     assert(package.loaded.skutil == installed)
 end
 package.loaded.skutil = u
-print("PASS signed gain conversions, 18 safe stops, timed envelopes and independent versioned upgrades")
+print("PASS signed gain conversions, 20 safe stops, timed envelopes and independent versioned upgrades")
