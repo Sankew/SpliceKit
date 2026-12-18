@@ -128,6 +128,14 @@ static void switchTests(void) {
         host.rejectAnchor = nil; rb_restoreOnOpen();
         return intact(0.5) && !rb_flagged(storeFile());
     });
+    test("a confirmed main can be edited while its subrole waits for a retry", ^BOOL{
+        project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
+        FFAnchoredClip *main = rbm_clipFor(rbm_root(), @"dialogue");
+        if (!main || countMixes() != 2 || !file()[kOffRecovery]) return NO;
+        main.localAudioEffects.gain = 0.7;
+        host.rejectAnchor = nil; rb_restoreOnOpen();
+        return intact(0.7) && !file()[kOffRecovery];
+    });
     test("failed role assignment rolls back only its own new clip", ^BOOL{
         project(YES); toggle(); host.rejectRole = @"mix"; toggle();
         if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
@@ -303,6 +311,47 @@ static void switchTests(void) {
         mix.anchoredItems = @[]; mix.containedItems = @[real]; rb_sweepWhileOff();
         mix.containedItems = @[]; mix.roles = real.roles; rb_sweepWhileOff();
         return !host.removeCalls && host.primaryObject.anchoredItems.firstObject == mix;
+    });
+    test("a collection must contain only the template component with no independent attachments", ^BOOL{
+        project(NO);
+        FFAnchoredCollection *mix = [FFAnchoredCollection new];
+        FFAnchoredClip *silent = makeClip(@"Mix", @"mix", 1);
+        FFAnchoredClip *real = host.primaryObject.containedItems.firstObject;
+        mix.sequence = host; mix.displayName = @"Mix"; mix.roles = silent.roles; mix.localAudioEffects = silent.localAudioEffects;
+        mix.mediaIdentifier = silent.mediaIdentifier; mix.fileURL = silent.fileURL; mix.isPlaybackEnabled = YES;
+        mix.anchoredItems = @[]; mix.containedItems = @[real]; mix.refs = @[silent, real]; mix.sources = @[silent, real];
+        [host.primaryObject.anchoredItems addObject:mix]; toggle();
+        if (host.removeCalls || [gSilenceIDs containsObject:@"recording"]) return NO;
+        mix.refs = @[real]; mix.sources = @[silent]; rb_sweepWhileOff();
+        mix.refs = @[silent]; rb_sweepWhileOff();
+        FFAnchoredMediaComponent *component = [FFAnchoredMediaComponent new];
+        component.mediaIdentifier = silent.mediaIdentifier; component.fileURL = silent.fileURL;
+        component.anchoredItems = @[real]; component.containedItems = @[];
+        mix.containedItems = @[component]; rb_sweepWhileOff();
+        component.anchoredItems = @[]; component.actualAnchoredLane = -1; rb_sweepWhileOff();
+        if (host.removeCalls || file()) return NO;
+        component.actualAnchoredLane = 0; rb_sweepWhileOff();
+        return host.removeCalls == 1 && !host.primaryObject.anchoredItems.count && host.sawSnapshot;
+    });
+    test("role healing cannot turn an ambiguous edit into a removable bus", ^BOOL{
+        project(NO);
+        FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
+        [host.primaryObject.anchoredItems addObject:clip];
+        rbrg_heal(); toggle();
+        return !host.removeCalls && [clip.roles containsObject:host.roleMap[@"alice"]];
+    });
+    test("a changed reference or stack during the save invalidates the removal", ^BOOL{
+        project(NO);
+        FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
+        [host.primaryObject.anchoredItems addObject:mix];
+        if (!isBusClip(mix)) return NO;
+        mix.mediaIdentifier = @"replacement"; toggle();
+        if (host.removeCalls || file()) return NO;
+        mix.mediaIdentifier = @"silence"; mix.changeLevelOnCopy = YES;
+        rb_sweepWhileOff();
+        if (host.removeCalls || file()) return NO;
+        mix.changeLevelOnCopy = NO; rb_sweepWhileOff();
+        return host.removeCalls == 1 && stackVolume(unarchive(file()[@"busses"][@"dialogue"][@"stackData"])) == 1.25;
     });
     test("a media replacement after discovery and during archival blocks removal", ^BOOL{
         project(NO);

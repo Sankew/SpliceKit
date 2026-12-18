@@ -1259,21 +1259,27 @@ static BOOL rb_silentURL(NSURL *url) {
 static NSString *rb_silentSource(id item) {
     id refs = [msg0(item, "assetRefs") copy], assets = [msg0(item, "assets") copy];
     if ([refs count] != 1 || [assets count] != 1) return nil;
-    id ref = [refs objectEnumerator].nextObject, asset = [assets objectEnumerator].nextObject;
+    id ref = [[refs objectEnumerator] nextObject], asset = [[assets objectEnumerator] nextObject];
+    if (!ref || !asset || bool0(asset, "hasVideo")) return nil;
     NSString *mid = str(msg0(ref, "mediaIdentifier"));
     if (!mid.length) return nil;
     NSString *aid = str(msg0(asset, "mediaIdentifier"));
     if (aid && ![aid isEqual:mid]) return nil;
-    BOOL resolved = NO;
+    id linked = msg0(ref, "asset");
+    if (linked && linked != asset) return nil;
+    BOOL resolved = NO, refResolved = NO;
     for (id object in @[asset, ref]) {
         for (NSString *selector in @[@"originalMediaURL", @"fileURL", @"URL"]) {
             id url = msg0(object, selector.UTF8String);
             if (!url) continue;
             if (!rb_silentURL(url)) return nil;
             if (object == asset) resolved = YES;
+            if (object == ref) refResolved = YES;
         }
     }
-    return resolved ? mid : nil;
+    // A distinct unresolved reference must at least be tied to this
+    // specific asset. Two unrelated one-element lists are not proof.
+    return resolved && (aid || linked == asset || refResolved) ? mid : nil;
 }
 static char rbSourceID;
 static BOOL rbMediaIsSilence(id item) {
@@ -1538,6 +1544,7 @@ static BOOL rb_showBlocked(id root) {
 static void rb_beginShow(id root) {
     objc_setAssociatedObject(root, &rbNewAnchors, [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+static NSString *const kVerifyAnchors = @"verifyAnchors";
 static BOOL rb_endShow(id seq, id root, NSString *title) {
     NSDictionary *attempt = objc_getAssociatedObject(root, &rbNewAnchors);
     objc_setAssociatedObject(root, &rbNewAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1548,13 +1555,26 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
     NSDictionary *after = nil;
     @try { if (activeSequence() == seq && msg0(seq, "primaryObject") == root) after = rb_liveByKey(scanBusClips(root)); }
     @catch (id e) { rb_log(@"post-save inspection failed %@", e); }
-    NSMutableArray *bad = [NSMutableArray array];
+    NSMutableArray *bad = [NSMutableArray array], *confirmed = [NSMutableArray array];
     for (NSString *uid in attempt) {
         NSDictionary *want = attempt[uid];
         id clip = after[uid];
         if (!saved || err || clip != want[@"clip"] || ![uidOfRole(rbFirstRole(clip)) isEqual:want[@"role"]] ||
             ![rb_playback(clip) isEqual:want[@"on"]] ||
             ![rbm_stackState(msg0(clip, "localAudioEffects")) isEqual:want[@"state"]]) [bad addObject:want];
+        else [confirmed addObject:uid];
+    }
+    if (confirmed.count && bad.count) {
+        // The successful siblings of a failed anchor now belong to the
+        // editor. Later retries must not reject newer edits on those clips.
+        NSString *key = seqKeyOf(root);
+        NSMutableDictionary *file = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
+        if ([file[kVerifyAnchors] isKindOfClass:NSArray.class]) {
+            NSMutableArray *left = [file[kVerifyAnchors] mutableCopy];
+            [left removeObjectsInArray:confirmed];
+            file[kVerifyAnchors] = left;
+            if (![file writeToFile:key atomically:YES]) rb_log(@"Show: could not record partial progress");
+        }
     }
     if (!bad.count && saved && !err && after) return YES;
     if (!gUnconfirmedShows) gUnconfirmedShows = [NSHashTable weakObjectsHashTable];
@@ -1563,7 +1583,6 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
     rb_log(@"Show incomplete. Preserving the saved mix (%@)", err);
     return NO;
 }
-static NSString *const kVerifyAnchors = @"verifyAnchors";
 static BOOL rb_verifyRestored(NSDictionary *file, NSDictionary *live, NSDictionary *saved) {
     id verify = file[kVerifyAnchors];
     if (verify && ![verify isKindOfClass:[NSArray class]]) return NO;
@@ -1678,7 +1697,8 @@ static BOOL rb_busRoleMatchesTitle(id clip) {
     id role = rbFirstRole(clip);
     NSString *title = str(msg0(clip, "displayName")), *main = mainNameOfRole(role);
     if (!uidOfRole(role).length || !mainUUIDOfRole(role).length) return NO;
-    if ([main isEqual:kMasterMixName]) return isMasterClip(clip);
+    if ([main isEqual:kMasterMixName]) return isMasterClip(clip) &&
+        [[role description] rangeOfString:@">: A: "].location != NSNotFound;
     if (!isAudioRole(role)) return NO;
     if (isSubMixClip(clip)) {
         if (!isSubRoleObj(role)) return NO;
@@ -1700,7 +1720,7 @@ static BOOL rb_removable(id clip, id seq) {
     for (NSDictionary *record in scanBusClips(root)) if (record[@"clip"] == clip) hits++;
     return hits == 1 && rbMediaIsSilence(clip);
 }
-static BOOL rb_removeClips(id seq, id root, NSArray *items) {
+static BOOL rb_removeChecked(id seq, id root, NSArray *items, NSDictionary *saved) {
     if (!items.count || activeSequence() != seq || msg0(seq, "primaryObject") != root) return NO;
     for (id item in items) if (!rb_removable(item, seq)) return NO;
     BOOL prevOwn = gOwnEdit; NSSet *prevAllow = gHideAllow;
@@ -1708,7 +1728,14 @@ static BOOL rb_removeClips(id seq, id root, NSArray *items) {
         gOwnEdit = YES;
         gHideAllow = [NSSet setWithArray:items];
         rbGrave(items);
-        for (id item in items) if (!rb_removable(item, seq)) return NO;
+        for (id item in items) {
+            if (saved) {
+                NSDictionary *entry = saved[busKeyOfClip(item)];
+                if (!entry || ![rb_playback(item) isEqual:entry[@"enabled"]] ||
+                    !rbm_channelsMatch(msg0(item, "localAudioEffects"), entry[@"stack"])) return NO;
+            }
+            if (!rb_removable(item, seq)) return NO;
+        }
         if (activeSequence() != seq || msg0(seq, "primaryObject") != root) return NO;
         NSError *error = nil;
         BOOL ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)
@@ -1717,6 +1744,9 @@ static BOOL rb_removeClips(id seq, id root, NSArray *items) {
         return ok && !error;
     } @catch (id e) { rb_log(@"model removal exception %@", e); return NO; }
     @finally { gOwnEdit = prevOwn; gHideAllow = prevAllow; gRBGen++; }
+}
+static BOOL rb_removeClips(id seq, id root, NSArray *items) {
+    return rb_removeChecked(seq, root, items, nil);
 }
 static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
@@ -1754,7 +1784,7 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
         !rb_writeStore(seqID, seqName, entries, switchingOff ? requested.allKeys : nil))
         return @"could not save the busses into the library. Nothing was hidden.";
     @synchronized (gStore) { gStore[seqID] = entries; }
-    if (!rb_removeClips(seq, root, [clips valueForKey:@"clip"])) return @"busses saved, removal incomplete";
+    if (!rb_removeChecked(seq, root, [clips valueForKey:@"clip"], entries)) return @"busses saved, removal incomplete";
     NSDictionary *remaining = rb_liveByKey(scanBusClips(root));
     if (!remaining || (switchingOff && remaining.count)) return @"busses saved, removal unconfirmed";
     for (NSString *u in requested) if (remaining[u]) return @"busses saved, removal incomplete";

@@ -149,7 +149,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSString *mediaIdentifier;
 @property NSURL *fileURL;
 @property NSArray *refs, *sources, *anchoredItems, *containedItems;
-@property BOOL relinkOnCopy;
+@property BOOL relinkOnCopy, changeLevelOnCopy;
 @property long actualAnchoredLane;
 @property CMTimeRange clippedRange;
 @end
@@ -163,6 +163,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
 - (id)copyWithZone:(NSZone *)zone {
     if (self.relinkOnCopy) self.fileURL = [NSURL fileURLWithPath:@"/Rushes/recording.wav"];
+    if (self.changeLevelOnCopy) self.localAudioEffects.gain += 0.25;
     return self.badCopy ? nil : self;
 }
 - (void)encodeWithCoder:(NSCoder *)coder {
@@ -182,6 +183,15 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     }
     return self;
 }
+@end
+
+@interface FFAnchoredCollection : FFAnchoredClip
+@end
+@implementation FFAnchoredCollection
+@end
+@interface FFAnchoredMediaComponent : FFAnchoredClip
+@end
+@implementation FFAnchoredMediaComponent
 @end
 
 @interface FixtureRoot : NSObject

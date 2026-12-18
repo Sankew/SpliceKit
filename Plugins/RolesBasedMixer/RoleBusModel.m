@@ -43,7 +43,7 @@ static NSArray *rbm_points(id ch) {
     if (![ch respondsToSelector:SEL_("keyframeCount")] ||
         ![ch respondsToSelector:SEL_("getFirstKeyframeTime:curveDoubleValue:")]) return nil;
     long count = ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount"));
-    if (count < 0) return nil;
+    if (count < 0 || (count && ![ch respondsToSelector:SEL_("getKeyframeAfterTime:time:curveDoubleValue:")])) return nil;
     CMTime t = kCMTimeInvalid, prev = kCMTimeInvalid;
     double v = NAN;
     NSMutableArray *points = [NSMutableArray array];
@@ -183,6 +183,7 @@ static id rbm_stack(id root, NSString *uuid, BOOL create, BOOL *isClip) {
     NSString *nm = rbm_nameOf(root, uuid) ?: @"?";
     NSMutableDictionary *e = [@{ @"stack": st, @"name": [kBusPrefix stringByAppendingString:nm] } mutableCopy];
     e[@"stackData"] = archive(st) ?: [NSData data];
+    if (subRoleMap(root)[uuid]) e[@"subMix"] = @YES;
     ents[uuid] = e;
     rb_log(@"rbm: created empty stack for %@ (%@)", nm, how);
     return st;

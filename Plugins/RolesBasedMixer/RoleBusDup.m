@@ -69,7 +69,7 @@ static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOO
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
     d[@"id"] = dst;
     if (![d[@"busses"] isKindOfClass:NSDictionary.class]) return @"source has no mixer settings";
-    if (!move) [d removeObjectForKey:kOffRecovery];
+    if (!move) { [d removeObjectForKey:kOffRecovery]; [d removeObjectForKey:kVerifyAnchors]; }
     NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:dst];
     if (existing) {
         if ((existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
