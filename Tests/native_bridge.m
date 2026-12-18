@@ -27,9 +27,25 @@ static NSString *importedXML;
 }
 + (instancetype)pasteboardWithUniqueName { return (id)[TestBoardContents new]; }
 @end
+// Capture the file handoff without opening a real application or library.
+static NSURL *lastImportURL;
+static BOOL rejectFile;
+@interface TestImportWorkspace : NSObject
+@end
+@implementation TestImportWorkspace
++ (instancetype)sharedWorkspace { return [self new]; }
+- (void)openURLs:(NSArray<NSURL *> *)urls withApplicationAtURL:(NSURL *)app
+   configuration:(NSWorkspaceOpenConfiguration *)config
+completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
+    lastImportURL = urls.firstObject;
+    completion(nil, rejectFile ? [NSError errorWithDomain:@"fixture" code:1 userInfo:nil] : nil);
+}
+@end
+#define NSWorkspace TestImportWorkspace
 #define NSPasteboard TestPasteboard
 #import "../Sources/SpliceKitServer.m"
 #undef NSPasteboard
+#undef NSWorkspace
 
 // The dispatch table references UI types even for system.version. Satisfy
 // their class symbols without linking or initializing any editor panels.
@@ -180,6 +196,22 @@ static void checkImports(void) {
     CHECK(SpliceKit_handleOTIOToFCPXML(raw)[@"fcpxml"]);
     CHECK(![lastOTIOPath isEqual:first] && ![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
     puts("PASS inline OTIO input uses isolated temporary files");
+
+    // The app may not have consumed the first URL by the next request.
+    NSDictionary *second = @{@"xml":@"<fcpxml><project name='two'/></fcpxml>"};
+    CHECK([SpliceKit_handleFCPXMLImport(input)[@"status"] isEqual:@"ok"]);
+    NSURL *firstURL = lastImportURL;
+    CHECK([SpliceKit_handleFCPXMLImport(second)[@"status"] isEqual:@"ok"]);
+    CHECK(firstURL && lastImportURL && ![firstURL isEqual:lastImportURL]);
+    CHECK([[NSString stringWithContentsOfURL:firstURL encoding:NSUTF8StringEncoding error:nil] isEqual:input[@"xml"]]);
+    CHECK([[NSString stringWithContentsOfURL:lastImportURL encoding:NSUTF8StringEncoding error:nil] isEqual:second[@"xml"]]);
+    [NSFileManager.defaultManager removeItemAtURL:firstURL error:nil];
+    [NSFileManager.defaultManager removeItemAtURL:lastImportURL error:nil];
+    rejectFile = YES;
+    lastImportURL = nil;
+    CHECK(SpliceKit_handleFCPXMLImport(input)[@"error"]);
+    CHECK(lastImportURL && ![NSFileManager.defaultManager fileExistsAtPath:lastImportURL.path]);
+    puts("PASS outstanding FCPXML imports keep separate contents and rejected handoffs clean up");
 }
 
 @interface TestMenuApp : NSObject
