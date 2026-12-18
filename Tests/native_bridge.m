@@ -74,10 +74,17 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 @property (copy) NSString *displayName;
 @end
 @implementation FFAnchoredSequence @end
+@interface FFLibrary : NSObject @end
+@implementation FFLibrary
++ (id)eventClipForSequence:(id)sequence { return sequence; }
+@end
+static BOOL (^xmlWriter)(NSURL *);
 @interface FFXMLTranslationTask : NSObject
 @property BOOL attempted;
 @end
 @implementation FFXMLTranslationTask
++ (id)translationTaskForClips:(NSArray *)clips { return [self new]; }
+- (BOOL)exportToFile:(NSURL *)url withOptions:(id)options { return xmlWriter(url); }
 - (instancetype)initForPasteboard:(TestBoardContents *)board {
     CHECK(board.containsXML);
     importedXML = [[NSString alloc] initWithData:board.data encoding:NSUTF8StringEncoding];
@@ -185,7 +192,12 @@ static TestTimeline *timeline;
 static NSString *lastOTIOPath;
 void SpliceKit_log(NSString *format, ...) {}
 NSDictionary *SpliceKit_getSwizzleResults(void) { return @{}; }
-void SpliceKit_executeOnMainThread(dispatch_block_t block) { block(); }
+static BOOL timeoutMain;
+static dispatch_block_t deferredMain;
+void SpliceKit_executeOnMainThread(dispatch_block_t block) {
+    if (timeoutMain) deferredMain = block;
+    else block();
+}
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
 BOOL SpliceKit_isDualTimelineInstalled(void) { return YES; }
 id SpliceKit_dualTimelineFocusedEditorContainer(void) { return timeline; }
@@ -229,9 +241,12 @@ static void checkRangeEnds(void) {
     puts("PASS detailed, browser and selection ranges share exact mixed-scale ends");
 }
 
+#import "native_exchange_exports.h"
+
 static void checkImports(void) {
     checkRangeEnds();
     timeline = [TestTimeline new];
+    checkXMLExports();
     NSDictionary *input = @{@"xml": @"<fcpxml><library><event><asset-clip/><project name='Edit'><sequence><spine>"
         "<asset-clip name='Other'><adjust-volume amount='-6dB'/><adjust-blend amount='0.4'/></asset-clip>"
         "</spine></sequence></project></event></library></fcpxml>"};

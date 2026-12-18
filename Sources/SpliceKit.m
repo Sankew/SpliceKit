@@ -30,6 +30,7 @@
 
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
+extern NSDictionary *SpliceKit_publishFCPXMLCopy(NSString *source, NSString *path);
 extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params);
 extern void SpliceKit_installMixerSkimHooks(void);
@@ -1725,11 +1726,11 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSString *tmpFcpxml = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
         NSDictionary *exportResult = SpliceKit_handleFCPXMLExport(@{@"path": tmpFcpxml});
-        if (exportResult[@"error"]) {
+        if (![exportResult[@"status"] isEqual:@"ok"] || ![exportResult[@"bytes"] unsignedLongLongValue]) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSAlert *alert = [[NSAlert alloc] init];
                 alert.messageText = @"Export Failed";
-                alert.informativeText = [NSString stringWithFormat:@"Could not export timeline: %@", exportResult[@"error"]];
+                alert.informativeText = exportResult[@"error"] ?: @"Failed to export a complete FCPXML timeline.";
                 alert.alertStyle = NSAlertStyleWarning;
                 [alert addButtonWithTitle:@"OK"];
                 [alert runModal];
@@ -1765,31 +1766,10 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
                 NSFileManager *fm = [NSFileManager defaultManager];
 
                 if ([ext isEqualToString:@"fcpxml"] || [ext isEqualToString:@"fcpxmld"]) {
-                    NSError *fileErr = nil;
-                    [fm removeItemAtPath:outPath error:nil];
-
-                    if ([ext isEqualToString:@"fcpxml"]) {
-                        [fm copyItemAtPath:tmpFcpxml toPath:outPath error:&fileErr];
-                    } else {
-                        NSString *infoPath = [outPath stringByAppendingPathComponent:@"Info.fcpxml"];
-                        [fm createDirectoryAtPath:outPath withIntermediateDirectories:YES attributes:nil error:&fileErr];
-                        if (!fileErr) {
-                            [fm copyItemAtPath:tmpFcpxml toPath:infoPath error:&fileErr];
-                        }
-                    }
-
+                    NSDictionary *published = SpliceKit_publishFCPXMLCopy(tmpFcpxml, outPath);
                     [fm removeItemAtPath:tmpFcpxml error:nil];
-
-                    if (fileErr) {
-                        SpliceKit_log(@"[OTIO] Export error: %@", fileErr.localizedDescription);
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            NSAlert *alert = [[NSAlert alloc] init];
-                            alert.messageText = @"Export Failed";
-                            alert.informativeText = fileErr.localizedDescription ?: @"Could not write the exported file.";
-                            alert.alertStyle = NSAlertStyleWarning;
-                            [alert addButtonWithTitle:@"OK"];
-                            [alert runModal];
-                        });
+                    if (published[@"error"]) {
+                        SpliceKit_showTimelineConversionError(@"Export Failed", published[@"error"]);
                     } else {
                         SpliceKit_log(@"[OTIO] Exported to %@ (%@)", outPath, ext.uppercaseString);
                     }
