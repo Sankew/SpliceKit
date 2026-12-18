@@ -83,17 +83,17 @@ Describe the editing workflow you want and give your coding assistant the projec
 
 ---
 
-## Example Plugins (What Ships in the Box)
+## Editing features and optional plug-ins
 
-Every one of these is a plugin. They're bundled so you can use SpliceKit the day you install it, and they double as working examples for anyone building their own.
+The enhanced copy includes the built-in editing panels. Some features need extra software, a model download or a separate source install.
 
 ### Text-Based Editor
-Transcribe every clip on your timeline with on-device speech recognition (NVIDIA Parakeet — 25 languages, no cloud, with speaker diarization). Click a word to jump there. Select a sentence, hit Delete, and the video gets cut to match. Drag words to reorder clips. Export as SRT or plain text.
+Use on-device speech recognition to transcribe timeline clips. The release build includes Parakeet and Whisper helpers. They download missing models on first use, and performance and model support depend on your Mac. Click a word to jump there. Select a sentence and hit Delete to cut the video to match. Export as SRT or plain text.
 
 [![Text-Based Editor Demo](https://img.youtube.com/vi/JxxDSH4Ly0I/maxresdefault.jpg)](https://www.youtube.com/watch?v=JxxDSH4Ly0I)
 
 ### Audio Mixer
-Mix by **role**, not clip-by-clip. Drop a compressor, EQ, or reverb on your Dialogue bus and every clip tagged Dialogue inherits it — past, present, and future. Retag a clip's role and it instantly picks up the new bus's processing. Set volumes, solo, and mute per role from one panel.
+Open the built-in **Audio Mixer** to adjust levels, solo and mute by role. The [Roles Based Mixer](Plugins/RolesBasedMixer/) adds a separate workflow with role, subrole and master effect busses. It requires an [optional plug-in install](#optional-plug-ins).
 
 [![Audio Mixer Demo](https://img.youtube.com/vi/k_HL35lXFOA/maxresdefault.jpg)](https://www.youtube.com/watch?v=k_HL35lXFOA)
 
@@ -121,7 +121,7 @@ A built-in webcam booth that records straight to your library or active timeline
 Paste a YouTube, Vimeo, or Twitter link and pull it into your library as a real clip. Auto-discovers `yt-dlp` and `ffmpeg` from your shell PATH.
 
 ### Batch Export
-One command, every clip on your timeline exports as its own file — all effects, color grades, and transitions baked in.
+Queue separate exports for clips using your default share destination. Check the queue results for missed clips and confirm completion in Final Cut Pro’s Background Tasks.
 
 ### Native VP9 and MKV/WebM Support
 The source checkout includes a VP9 decoder and an MKV/WebM format reader for development. Developers can install these prototypes into an existing patched copy with `make -f Scripts/Makefile deploy`.
@@ -162,6 +162,8 @@ If the installer is already open, finish it first. If no window appears or macOS
 
 [Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Download and expand this repository’s **Code → Download ZIP** to keep the shared build scripts together. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
 
+To update Roles Based Mixer, quit Final Cut Pro and run the plug-in installer again from the updated source. Run Final Cut Pro natively on Apple silicon. In **Splices → Roles Based Mixer**, **Hide Role Mixes** leaves processing active. Turning the mixer off bypasses processing and saves visible mixes as you open each project. If cleanup is incomplete, leave the project open and check that the library is writable. **Convert to Native Mix** works on a duplicate. Read the report and listen to the copy before sharing it.
+
 ### Updating or removing SpliceKit
 
 Quit the enhanced Final Cut Pro copies. Choose **SpliceKit → View Releases on GitHub**, open the new app ZIP from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases), quit the patcher and replace `SpliceKit.app` in Applications. Open it and click **Update SpliceKit** if offered. After updating Final Cut Pro, choose **Rebuild** to make a fresh copy from the original. Allow room for a temporary copy during either operation. If setup stops, resolve the reported issue and click **Retry**.
@@ -169,6 +171,14 @@ Quit the enhanced Final Cut Pro copies. Choose **SpliceKit → View Releases on 
 If setup was interrupted, reopen SpliceKit before launching the enhanced copy. Choose **Repair SpliceKit** to finish updating the shared tools or **Continue** if the first installation didn’t finish. Keep any recovery folder shown in an error message.
 
 **Uninstall** moves only the selected enhanced Final Cut Pro copy to the Trash. Your original app, other editions, libraries, scripts and shared tools stay in place.
+
+### Updating Lua examples
+
+Updates keep existing files in `~/Library/Application Support/SpliceKit/lua/`. If you use audio ducking, quit the enhanced editor and back up that folder outside the Lua directory. Compare your copies of [examples/audio_ducking.lua](Lua%20Scripts/examples/audio_ducking.lua) and [lib/skutil.lua](Lua%20Scripts/lib/skutil.lua) with the matching files in `/Applications/SpliceKit.app/Contents/Resources/Scripts/lua/`. Merge both updates together, keeping your custom settings and functions. Reopen the enhanced editor to load the updated helper.
+
+Try the example on a disposable project first. It treats every primary-storyline clip except gaps and transitions as dialogue. Set `MUSIC_LANE` (default `1`), pause over the connected music clip and use `lua_execute_file("examples/audio_ducking.lua")` in the Python developer server. The script converts its dB settings to linear gain and stops if it cannot confirm a timed edit. Check any points already written before retrying.
+
+Both MCP servers accept `at_playhead=true` and an optional `clip_handle` for `set_inspector_property` with property `volume`. Select one clip first. A value of `1` is unity and `0.5` is about −6 dB. Omitting `at_playhead` keeps the whole-clip volume operation.
 
 ---
 
@@ -282,7 +292,9 @@ open Patcher/SpliceKit.xcodeproj
 
 The first build resolves the Swift packages and downloads Lua 5.4.9. It verifies the Lua archive’s SHA-256 and links Lua into the universal SpliceKit dylib. Subsequent builds reuse the copy under `build/`. To build offline, cache the resolved Swift packages and supply a local Lua archive with the Xcode build setting `LUA_URL=file:///absolute/path/to/lua-5.4.9.tar.gz`.
 
-Build the **SpliceKit** scheme in Xcode. Both Debug and Release build without Python. Release builds the MCP server and the transcription helpers for Apple silicon and Intel. Xcode invokes `Scripts/Makefile` for the bridge and companion executables. Run the native server tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` from the checkout root with Lua 5.4 to check the example against a mock bridge.
+Build the **SpliceKit** scheme in Xcode. Both Debug and Release build without Python. Release builds the MCP server and both transcription helpers for Apple silicon and Intel. Xcode invokes `Scripts/Makefile` for the bridge and companion executables.
+
+From the checkout root, run the native bridge and standalone mixer client fixtures with `make -f Scripts/Makefile test-native`, the Swift MCP tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` with Lua 5.4 to check the example against a mock bridge. The optional [Roles Based Mixer has a separate test suite](Plugins/RolesBasedMixer/#test-the-mixer-locally).
 
 The programs in `Tests/live/` require a running Final Cut Pro and can change projects and settings. Use a disposable setup. The AI suite requests action plans from the standard engine. A single query using `--engine agentic` or `--engine gemma` requires `--execute` because those engines can perform edits.
 

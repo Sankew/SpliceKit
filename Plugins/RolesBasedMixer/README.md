@@ -5,7 +5,7 @@ Per-role and master effect busses for Final Cut Pro without compound clips. Load
 ## Requirements
 - Final Cut Pro patched by [SpliceKit](https://github.com/elliotttate/SpliceKit) (Elliott Tate's v3.3.9, free) or [latenitefilms/SpliceKit](https://github.com/latenitefilms/SpliceKit) 4.x.
 - Apple silicon Mac, macOS 14 or later.
-- Tested with Final Cut Pro 12.4 and 13.0. The plugin reaches deep into Final Cut's internals, so a new Final Cut version can break it.
+- Earlier builds were tested with Final Cut Pro 12.4 and 13.0. The plugin uses private Final Cut interfaces. Check your version on a disposable project before working in a production library.
 
 ## Build and install from source
 

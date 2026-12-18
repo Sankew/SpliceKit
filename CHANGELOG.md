@@ -2,6 +2,14 @@
 
 Download signed, notarized SpliceKit ZIPs from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases).
 
+## [4.1.0] — Build 3 (unreleased)
+
+- **Installation and recovery.** The patcher can open Apple’s Command Line Tools installer when needed and checks readiness on Retry. Updates and rebuilds stage a separate copy and can recover interrupted replacements. Keep the recovery folder if one is reported. Uninstall moves only the selected enhanced copy to the Trash. [Setup and recovery](README.md#install-splicekit)
+- **Optional Roles Based Mixer.** Thanks to [Brian Cassin (bcassin)](https://github.com/bcassin) of InnerParakeet for [#6](https://github.com/latenitefilms/SpliceKit/pull/6). Switching off saves visible mixes and cleans up projects as you open them. Switching on restores affected mixes. Follow-up fixes protect saved edits across project switches, retry incomplete changes and restore lane layouts. Convert to Native Mix requests subroles inside and roles outside the compound on a duplicate. Review the report and audition the copy. [Update the plug-in separately on Apple silicon](Plugins/RolesBasedMixer/#build-and-install-from-source).
+- **Audio automation.** The Swift and Python MCP servers support opt-in volume points at the playhead using linear gain. The Lua ducking example checks bridge support, clip identity and playhead position. [Merge the updated example and helper together](README.md#updating-lua-examples) if you have existing scripts.
+- **Editing and interchange.** Improvements cover frame rounding, silence detection, marker placement, FCPXML generation, optional OpenTimelineIO conversion and reporting partial imports. Batch export reports which jobs were queued. Check Final Cut Pro for render completion.
+- **Reliability.** The bridge handles delayed edits, plug-in lifetimes and Lua resets more carefully. The standalone mixer handles lost connections and late replies. Background helpers drain their output while running. Developer deployment waits for the selected enhanced editor to quit.
+
 ## [4.0.1] — 2026-12-18
 
 - **Localized menus.** SpliceKit now finds Final Cut Pro menu commands across supported interface languages. Thanks to [p0page](https://github.com/p0page) for [#4](https://github.com/latenitefilms/SpliceKit/pull/4).
