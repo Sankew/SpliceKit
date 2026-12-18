@@ -40,5 +40,14 @@ int main(int argc, const char **argv) {
         CHECK([detect(@"empty") isEqual:@[]]);
         CHECK(!detect(@"failed") && !detect(@"malformed") && !detect(@"overlap"));
         puts("PASS empty, failed and malformed analysis results are distinct");
+        NSDictionary *item = @{@"selected":@YES, @"lane":@0, @"startTime":@{@"seconds":@3601},
+                               @"endTime":@{@"seconds":@3603}};
+        NSDictionary *state = @{@"selectedCount":@1, @"items":@[item]};
+        CHECK(SpliceKit_silenceSelectionMatches(state, 3601, 3603, 24));
+        CHECK(!SpliceKit_silenceSelectionMatches(state, 3601, 3602, 24));
+        CHECK(!SpliceKit_silenceSelectionMatches(state, 3601 + 1.0 / 24, 3603, 24));
+        CHECK(!SpliceKit_silenceSelectionMatches(@{@"selectedCount":@2, @"items":@[item]}, 3601, 3603, 24));
+        CHECK(!SpliceKit_silenceSelectionMatches(@{}, 3601, 3603, 24));
+        puts("PASS ripple deletion requires one selected segment with the expected timeline boundaries");
     }
 }

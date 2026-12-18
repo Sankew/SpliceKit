@@ -35,3 +35,17 @@ static NSArray<NSDictionary *> *SpliceKit_detectSilentRanges(NSTask *task) {
     }
     return ranges;
 }
+
+// A successful action dispatch is not proof that FCP split and selected
+// the intended segment. Check both boundaries before issuing a ripple delete.
+static BOOL SpliceKit_silenceSelectionMatches(NSDictionary *state, double start, double end, double fps) {
+    if (![state[@"selectedCount"] isEqual:@1] || !isfinite(fps) || fps <= 0 || end <= start) return NO;
+    for (NSDictionary *item in state[@"items"]) {
+        if (![item[@"selected"] boolValue]) continue;
+        NSNumber *left = item[@"startTime"][@"seconds"], *right = item[@"endTime"][@"seconds"];
+        return left && right && [item[@"lane"] integerValue] == 0 &&
+               fabs(left.doubleValue - start) < 0.5 / fps &&
+               fabs(right.doubleValue - end) < 0.5 / fps;
+    }
+    return NO;
+}

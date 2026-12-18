@@ -27,6 +27,8 @@
 // going through the TCP socket when executing commands from within the process.
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handlePlayback(NSDictionary *params);
+extern NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params);
+extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
 
 #pragma mark - SpliceKitCommand
@@ -3744,9 +3746,8 @@ static NSString *FCPStripStopWords(NSString *query) {
             }
 
             __block NSArray *items = nil;
-            __block double fps = 24.0;
+            __block double fps = 0;
             SpliceKit_executeOnMainThread(^{
-                extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
                 NSDictionary *s = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @500});
                 if (s[@"error"]) return;
                 items = s[@"items"];
@@ -3767,7 +3768,6 @@ static NSString *FCPStripStopWords(NSString *query) {
             NSString *padStr = [NSString stringWithFormat:@"%.2f", padding];
 
             NSMutableArray *silRanges = [NSMutableArray array];
-            double tlOff = 0;
             NSInteger analyzed = 0;
             NSInteger failed = 0;
 
@@ -3775,15 +3775,17 @@ static NSString *FCPStripStopWords(NSString *query) {
                 NSString *cls = item[@"class"] ?: @"";
                 double dur = [item[@"duration"][@"seconds"] doubleValue];
                 long long lane = [item[@"lane"] longLongValue];
-                if (lane != 0 || [cls containsString:@"Transition"]) {
-                    if (lane == 0) tlOff += dur;
+                if (lane != 0 || [cls containsString:@"Transition"]) continue;
+                NSNumber *position = item[@"startTime"][@"seconds"];
+                if (!position || !isfinite(fps) || fps <= 0 || dur <= 0) {
+                    failed++;
                     continue;
                 }
-                NSString *mp = nil;
+                double tlOff = position.doubleValue;
+                __block NSString *mp = nil;
                 NSString *handle = item[@"handle"];
                 double trim = [item[@"trimmedOffset"][@"seconds"] doubleValue];
-                if (handle) {
-                    extern id SpliceKit_resolveHandle(NSString *handleId);
+                SpliceKit_executeOnMainThread(^{
                     id obj = SpliceKit_resolveHandle(handle);
                     if (obj) {
                         @try {
@@ -3804,10 +3806,8 @@ static NSString *FCPStripStopWords(NSString *query) {
                             }
                         } @catch (NSException *e) {}
                     }
-                }
-                if (!mp || ![[NSFileManager defaultManager] fileExistsAtPath:mp]) {
-                    tlOff += dur; continue;
-                }
+                });
+                if (!mp || ![[NSFileManager defaultManager] fileExistsAtPath:mp]) continue;
 
                 NSTask *t = [[NSTask alloc] init];
                 t.executableURL = [NSURL fileURLWithPath:detector];
@@ -3827,7 +3827,6 @@ static NSString *FCPStripStopWords(NSString *query) {
                 } else {
                     failed++;
                 }
-                tlOff += dur;
             }
 
             if (!silRanges.count) {
@@ -3850,35 +3849,36 @@ static NSString *FCPStripStopWords(NSString *query) {
             }];
 
             __block NSInteger done = 0;
+            __block double totSil = 0;
             NSInteger total = silRanges.count;
             SpliceKit_executeOnMainThread(^{
-                id app = [NSApplication sharedApplication];
-                SEL gs = @selector(gotoStart:), s10 = @selector(stepForward10Frames:), s1 = @selector(stepForward:);
+                // Analysis runs in the background. An editor can switch
+                // projects or trim a clip while the detector is running.
+                NSDictionary *current = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @500});
+                if (![items isEqual:current[@"items"]]) return;
                 for (NSDictionary *rng in silRanges) {
-                    double silEnd = [rng[@"end"] doubleValue], silStart = [rng[@"start"] doubleValue];
-                    [app sendAction:gs to:nil from:nil];
-                    int f = (int)round(silEnd * fps);
-                    for (int j=0;j<f/10;j++) [app sendAction:s10 to:nil from:nil];
-                    for (int j=0;j<f%10;j++) [app sendAction:s1 to:nil from:nil];
-                    SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                    [app sendAction:gs to:nil from:nil];
-                    f = (int)round(silStart * fps);
-                    for (int j=0;j<f/10;j++) [app sendAction:s10 to:nil from:nil];
-                    for (int j=0;j<f%10;j++) [app sendAction:s1 to:nil from:nil];
-                    SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                    [NSThread sleepForTimeInterval:0.03];
-                    SpliceKit_handleTimelineAction(@{@"action": @"selectClipAtPlayhead"});
-                    SpliceKit_handleTimelineAction(@{@"action": @"delete"});
+                    double silEnd = round([rng[@"end"] doubleValue] * fps) / fps;
+                    double silStart = round([rng[@"start"] doubleValue] * fps) / fps;
+                    if (silEnd <= silStart) continue;
+                    if (![SpliceKit_handlePlaybackSeek(@{@"seconds": @(silEnd)})[@"status"] isEqual:@"ok"] ||
+                        ![SpliceKit_handleTimelineAction(@{@"action": @"blade"})[@"status"] isEqual:@"ok"] ||
+                        ![SpliceKit_handlePlaybackSeek(@{@"seconds": @(silStart)})[@"status"] isEqual:@"ok"] ||
+                        ![SpliceKit_handleTimelineAction(@{@"action": @"blade"})[@"status"] isEqual:@"ok"] ||
+                        ![SpliceKit_handleTimelineAction(@{@"action": @"selectClipAtPlayhead"})[@"status"] isEqual:@"ok"])
+                        break;
+                    NSDictionary *selected = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @502});
+                    if (!SpliceKit_silenceSelectionMatches(selected, silStart, silEnd, fps)) break;
+                    if (![SpliceKit_handleTimelineAction(@{@"action": @"delete"})[@"status"] isEqual:@"ok"]) break;
                     done++;
+                    totSil += silEnd - silStart;
                 }
             });
 
             [self dismissProcessingHUD:hud];
-            double totSil = 0;
-            for (NSDictionary *r in silRanges) totSil += [r[@"end"] doubleValue] - [r[@"start"] doubleValue];
             dispatch_async(dispatch_get_main_queue(), ^{
                 NSAlert *a = [[NSAlert alloc] init];
-                a.messageText = failed ? @"Silences Removed From Analyzed Clips" : @"Silences Removed";
+                a.messageText = done < total ? @"Silence Removal Incomplete" :
+                    (failed ? @"Silences Removed From Analyzed Clips" : @"Silences Removed");
                 a.informativeText = [NSString stringWithFormat:
                     @"Removed %ld of %ld silent segment%@ (%.1fs total).\nThreshold: %@, Min: %@s, Pad: %@s%@\n\nUse Cmd+Z to undo.",
                     (long)done, (long)total, total==1?@"":@"s", totSil, threshold, minDurStr, padStr,
