@@ -70,6 +70,10 @@ final class InstallationLock: Sendable {
         do {
             _ = try InstallationFile(fd, at: path)
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                let failure = errno
+                if failure != EWOULDBLOCK {
+                    throw PatchError.msg("Can’t lock \(path.path). Check the volume and retry.\n\(String(cString: strerror(failure)))")
+                }
                 throw PatchError.msg("Can’t lock the SpliceKit installation. Wait for any other setup, deployment or launch to finish, then retry.")
             }
             _ = try InstallationFile(fd, at: path)
@@ -371,7 +375,8 @@ struct PatchInstallation: Sendable {
     var move: PatchTransaction.Move = PatchTransaction.move
     var volume: PatchTransaction.Volume = PatchTransaction.device
 
-    private var folder: URL { home.appendingPathComponent("Applications/SpliceKit") }
+    static func folder(in home: URL) -> URL { home.appendingPathComponent("Applications/SpliceKit") }
+    private var folder: URL { Self.folder(in: home) }
     var destination: URL { folder.appendingPathComponent(source.lastPathComponent) }
 
     private func checkDestination(matching expected: ManagedCopy?) throws -> ManagedCopy? {
@@ -441,7 +446,9 @@ struct PatchInstallation: Sendable {
         let files = FileManager.default
         await step(.checkPrereqs)
         try Task.checkCancellation()
-        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        if try !hasInstallationEntry(folder) {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
         let lock = try InstallationLock(in: folder)
         defer { withExtendedLifetime(lock) {} }
         try await checkRunning()

@@ -108,7 +108,7 @@ struct StatusPanel: View {
                 } label: {
                     Label("Uninstall", systemImage: "trash")
                 }
-                .disabled(model.inspection.recovery != nil)
+                .disabled(model.inspection.pending != nil || model.inspection.recovery != nil || model.isLaunchInProgress)
                 .alert("Move this copy to the Trash?", isPresented: $confirmUninstall) {
                     Button("Move to Trash", role: .destructive) {
                         if let copyForRemoval { model.uninstall(copyForRemoval) }

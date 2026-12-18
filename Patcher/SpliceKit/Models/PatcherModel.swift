@@ -197,7 +197,7 @@ class PatcherModel: ObservableObject {
         } else {
             sourceApp = Self.standardApp
         }
-        destDir = NSHomeDirectory() + "/Applications/SpliceKit"
+        destDir = PatchInstallation.folder(in: fm.homeDirectoryForCurrentUser).path
 
         // Use only this patcher's bundled resources, including its setup script.
         repoDir = Bundle.main.resourcePath ?? Bundle.main.bundlePath + "/Contents/Resources"
@@ -591,6 +591,7 @@ class PatcherModel: ObservableObject {
         }
         launchMonitorTask?.cancel()
         launchMonitorTask = nil
+        errorMessage = nil
         isLaunchRequestPending = true
         isModdedFCPRunning = false
         isLaunchInProgress = true
@@ -665,6 +666,9 @@ class PatcherModel: ObservableObject {
             let lock = try InstallationLock(in: selected.deletingLastPathComponent())
             defer { withExtendedLifetime(lock) {} }
             try requireClosedCopies()
+            guard installedCopy == confirmed else {
+                throw PatchError.msg("The selected Final Cut Pro copy changed. Refresh and check the installation.")
+            }
             try lock.checkAccess(to: selected, source: URL(fileURLWithPath: sourceApp), confirmed: confirmed)
             try FileManager.default.trashItem(at: selected, resultingItemURL: nil)
             appendLog("Moved \(selected.path) to the Trash.")
