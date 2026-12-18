@@ -8,6 +8,7 @@ NSString *kFFAudioClipPrimaryComponentsLayoutKey = @"primary";
 @property (nonatomic) BOOL enabled, refuseMode, refuseMute, throwOnChange;
 @property NSInteger begins, ends;
 @property BOOL invalidFlags;
+@property FixtureLayout *working;
 @end
 @implementation FixtureLayout
 - (id)audioComponentsLayoutMap { return self; }
@@ -29,7 +30,7 @@ NSString *kFFAudioClipPrimaryComponentsLayoutKey = @"primary";
 }
 - (void)setEnabled:(BOOL)v { if (!self.refuseMute) _enabled = v; }
 - (id)demandMutableLayoutItemForKey:(NSString *)key layoutItemKey:(id)item {
-    return [key isEqual:@"primary"] && item == self ? self : nil;
+    return [key isEqual:@"primary"] && item == self ? (self.working ?: self) : nil;
 }
 - (id)effectStackForKey:(id)key layoutItemKey:(id)item { return self.effectStack; }
 @end
@@ -133,6 +134,60 @@ static void nativeTests(void) {
         safe = safe && rbn2_copyCandidate(lib, before, orig) == copy;
         gRBNTransfer = nil; gRBN2Orig = nil; fixtureTask = nil;
         return safe && !backup.removeCalls && !copy.removeCalls;
+    });
+    test("native preflight skips a dormant muted subrole and resumes it on reintroduction", ^BOOL{
+        project(YES); doHideUser();
+        FixtureRoot *root = host.primaryObject; NSString *failure = nil;
+        NSArray *content = root.containedItems;
+        root.containedItems = @[makeClip(@"Real dialogue", @"dialogue", 1)];
+        NSDictionary *plan = rbn2_plan(root, &failure);
+        if (failure || !plan[@"roles"][@"dialogue"] || [plan[@"roles"] count] != 1 ||
+            [plan[@"subs"] count] || ![plan[@"notes"] count] || !file()[@"busses"][@"alice"]) return NO;
+        root.containedItems = content;
+        plan = rbn2_plan(root, &failure);
+        return !failure && [plan[@"subs"][@"alice"][@"silent"] boolValue] && plan[@"master"][@"stack"];
+    });
+    test("native preflight refuses unreadable active buses and unresolved role mappings", ^BOOL{
+        project(YES); NSString *failure = nil;
+        FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+        clip.throwPlayback = YES;
+        if (rbn2_plan(rbm_root(), &failure) || !failure) return NO;
+        clip.throwPlayback = NO; clip.localAudioEffects.noState = YES;
+        if (rbn2_plan(rbm_root(), &failure)) return NO;
+        clip.localAudioEffects.noState = NO; doHideUser();
+        gStore[storeFile()][@"dialogue"][@"subMix"] = @YES;
+        return !rbn2_plan(rbm_root(), &failure) && file()[@"busses"][@"dialogue"];
+    });
+    test("working item changes and post-save reversion cannot confirm a native bus", ^BOOL{
+        FixtureLayout *map = layout(@"alice"); map.working = layout(@"alice");
+        if (apply(map, 1, @"alice", YES) || !map.enabled || map.working.enabled) return NO;
+        map.working = nil;
+        if (!apply(map, 1, @"alice", NO)) return NO;
+        FixtureStack *want = [FixtureStack new]; want.gain = 0.6;
+        NSDictionary *buses = @{@"alice":@{@"stack":want}};
+        if (!rbn2_verifyComponents(map, 1, buses)) return NO;
+        map.effectStack.gain = 1;
+        return !rbn2_verifyComponents(map, 1, buses);
+    });
+    test("matching inner edits do not excuse twelve extra outer frames or displaced media", ^BOOL{
+        NSXMLElement *res = rbn_el(@"resources", @{});
+        [res addChild:rbn_el(@"format", @{@"id":@"v", @"frameDuration":@"1/24s", @"width":@"1920"})];
+        NSXMLElement *original = rbn_el(@"sequence", @{@"tcStart":@"5s", @"duration":@"10s", @"format":@"v"});
+        NSXMLElement *outer = [original copy], *inner = [original copy];
+        NSXMLElement *ref = rbn_el(@"ref-clip", @{@"duration":@"240/24s", @"offset":@"5s", @"start":@"5s"});
+        NSDictionary *fmt = rbn2_format(original, res);
+        if (rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        rbn_set(outer, @"duration", @"252/24s");
+        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        rbn_set(outer, @"duration", @"10s"); rbn_set(ref, @"offset", @"6s");
+        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        rbn_set(ref, @"offset", @"5s"); rbn_set(inner, @"format", @"missing");
+        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        NSXMLElement *gap = rbn_el(@"gap", @{@"duration":@"1s", @"offset":@"14s"});
+        NSXMLElement *last = rbn_el(@"asset-clip", @{@"duration":@"9s", @"offset":@"5s"});
+        if (!rbn2_padding(gap, last, original)) return NO;
+        [gap addChild:rbn_el(@"marker", @{})];
+        return !rbn2_padding(gap, last, original);
     });
     test("Native Mix requests subroles inside and roles outside by named flags", ^BOOL{
         FixtureLayout *inner = layout(@"alice"), *outer = layout(@"dialogue");
