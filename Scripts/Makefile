@@ -61,6 +61,7 @@ SILENCE_DETECTOR = $(BUILD_DIR)/silence-detector
 STRUCTURE_ANALYZER = $(BUILD_DIR)/structure-analyzer
 BEAT_DETECTOR = $(BUILD_DIR)/beat-detector
 MIXER_APP = $(BUILD_DIR)/SpliceKitMixer
+MIXER_BRIDGE_TEST = $(BUILD_DIR)/test-mixer-bridge
 SWIFT_TOOLS = $(SILENCE_DETECTOR) $(STRUCTURE_ANALYZER) $(BEAT_DETECTOR) $(MIXER_APP)
 AUDIO_BUS_PROBE_DIR = Tools/audio-bus-probe-au
 AUDIO_BUS_PROBE_COMPONENT = $(BUILD_DIR)/SpliceKitAudioBusProbe.component
@@ -104,8 +105,11 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
-.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence test-task-output
-test-native: test-plugins test-runtime test-bridge test-lua test-silence test-task-output
+.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge
+test-native: test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge
+
+test-mixer-bridge: $(MIXER_BRIDGE_TEST)
+	$(TEST_RUNNER) "$(MIXER_BRIDGE_TEST)"
 
 test-task-output: | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
@@ -249,9 +253,10 @@ $(SILENCE_DETECTOR): Tools/silence-detector.swift
 $(STRUCTURE_ANALYZER): Tools/structure-analyzer.swift
 $(BEAT_DETECTOR): Tools/beat-detector.swift
 $(MIXER_APP): $(wildcard Tools/mixer-app/*.swift)
-$(MIXER_APP): SWIFT_FLAGS = -parse-as-library
+$(MIXER_BRIDGE_TEST): Tools/mixer-app/SpliceKitBridge.swift Tests/mixer_bridge.swift
+$(MIXER_APP) $(MIXER_BRIDGE_TEST): SWIFT_FLAGS = -parse-as-library
 
-$(SWIFT_TOOLS): Scripts/Makefile | $(BUILD_DIR)
+$(SWIFT_TOOLS) $(MIXER_BRIDGE_TEST): Scripts/Makefile | $(BUILD_DIR)
 	@set -eu; tmp=$$(mktemp -d "$@.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
 		for arch in $(filter-out -arch,$(ARCHS)); do \
 			swiftc -O $(SWIFT_FLAGS) -target "$$arch-apple-macosx$(MACOSX_DEPLOYMENT_TARGET)" \
