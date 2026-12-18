@@ -58,14 +58,27 @@ struct PatcherSetupProbe {
                     signingIdentity: { nil }, locateTool: { _ in nil },
                     move: { source, target, flags in
                         // Fail the second tool and optionally the reverse move of the first.
-                        let rollback = target.path.contains("/.SpliceKit-")
+                        let inStaging = target.path.contains("/.SpliceKit-")
+                        let rollback = inStaging && flags == UInt32(RENAME_SWAP)
+                        if scenario.contains("fallback-") && flags == UInt32(RENAME_SWAP) {
+                            errno = ENOTSUP
+                            return -1
+                        }
+                        if scenario == "fallback-failure" && !inStaging &&
+                            target.lastPathComponent == "silence-detector" && source.lastPathComponent != "silence-detector" {
+                            errno = EIO
+                            return -1
+                        }
                         if (scenario == "rollback" || scenario == "failed-rollback") &&
                             (target.lastPathComponent == "structure-analyzer" || (rollback && scenario == "failed-rollback")) {
                             errno = EIO
                             return -1
                         }
                         let status = PatchTransaction.move(source, target, flags)
-                        if status == 0 && scenario == "interrupt-" + target.lastPathComponent {
+                        if inStaging && status == 0 && scenario == "interrupt-fallback-" + target.lastPathComponent {
+                            _exit(86) // Old item is in staging and the new item is still pending.
+                        }
+                        if !inStaging && status == 0 && scenario == "interrupt-" + target.lastPathComponent {
                             _exit(86) // Simulate process death without running any cleanup.
                         }
                         return status

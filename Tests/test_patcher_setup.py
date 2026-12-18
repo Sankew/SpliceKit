@@ -163,7 +163,9 @@ class PatcherSetupTests(unittest.TestCase):
 
     def test_revert_published_item_if_next_rename_fails(self):
         (self.root / "old").write_text("old")
-        self.assertIn("preserved", self.invoke("rollback", success=False))
+        message = self.invoke("rollback", success=False)
+        self.assertIn("second", message)
+        self.assertIn("preserved", message)
         self.assertEqual((self.root / "old").read_text(), "old")
 
     def test_interrupted_first_install_resumes_and_preserves_custom_script(self):
@@ -209,6 +211,41 @@ class PatcherSetupTests(unittest.TestCase):
         self.assertEqual(self.invoke("pending"), "false")
         self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
         self.assertEqual(backup.read_text(), "previous version")
+
+    def test_exclusive_rename_failure_restores_previous_item(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous version")
+        message = self.invoke("update", "fallback-failure", success=False)
+        self.assertIn("silence-detector", message)
+        self.assertIn("preserved", message)
+        self.assertEqual(tool.read_text(), "previous version")
+        self.assertFalse(list(self.destination.parent.glob(".SpliceKit-*")))
+
+    def test_interrupt_between_exclusive_renames_keeps_recovery_data(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous version")
+        self.interrupt("update", "fallback-silence-detector")
+        self.assertFalse(tool.exists())
+        backup, = self.destination.parent.glob(".SpliceKit-*/silence-detector")
+        self.invoke("update", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+        self.assertEqual(backup.read_text(), "previous version")
+
+        leftovers = set(self.destination.parent.glob(".SpliceKit-*"))
+        self.interrupt("update", "fallback-FCP.app")
+        self.assertFalse(self.destination.exists())
+        recovery, = {item for item in self.destination.parent.glob(".SpliceKit-*")
+                     if item.is_dir() and item not in leftovers}
+        old = recovery / "FCP.app/Contents/Resources/fixture.txt"
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertTrue(self.destination.is_dir())
+        self.assertEqual(old.read_text(), "original")
 
     def test_unrecognized_pending_file_is_never_overwritten(self):
         self.fixture()

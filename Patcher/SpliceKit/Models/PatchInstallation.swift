@@ -19,7 +19,7 @@ private func fileType(_ url: URL) -> FileAttributeType? {
 }
 
 /// Keep old files intact until all copies and signature checks have succeeded.
-/// Atomic swaps leave the originals in staging until the last swap succeeds.
+/// Keep the originals in staging until every replacement succeeds.
 struct PatchTransaction {
     let directory: URL
     typealias Move = @Sendable (URL, URL, UInt32) -> Int32
@@ -48,6 +48,35 @@ struct PatchTransaction {
 
     mutating func add(_ source: URL, to target: URL, replacing: Bool) {
         changes.append((source, target, replacing))
+    }
+
+    /// Return the original errno if replacement fails. HFS+ supports exclusive
+    /// renames but not RENAME_SWAP. The pending marker covers the short gap
+    /// between moves on such volumes, including an interruption during rollback.
+    private mutating func transfer(_ source: URL, to target: URL, replacing: Bool, using move: Move) -> Int32? {
+        let exclusive = UInt32(RENAME_EXCL)
+        let flags = replacing ? UInt32(RENAME_SWAP) : exclusive
+        if move(source, target, flags) == 0 { return nil }
+        let failure = errno
+        guard replacing, failure == ENOTSUP || failure == EOPNOTSUPP else { return failure }
+
+        // Leave the old item at the staged path, just as a successful swap
+        // would. Never overwrite another file that appeared between moves.
+        let temporary = directory.appendingPathComponent(UUID().uuidString)
+        guard move(source, temporary, exclusive) == 0 else { return errno }
+        guard move(target, source, exclusive) == 0 else {
+            let reason = errno
+            if move(temporary, source, exclusive) != 0 { needsRecovery = true }
+            return reason
+        }
+        guard move(temporary, target, exclusive) == 0 else {
+            let reason = errno
+            if move(source, target, exclusive) != 0 || move(temporary, source, exclusive) != 0 {
+                needsRecovery = true
+            }
+            return reason
+        }
+        return nil
     }
 
     mutating func publish(using move: Move = PatchTransaction.move) throws {
@@ -86,12 +115,10 @@ struct PatchTransaction {
         }
 
         for (index, change) in changes.enumerated() {
-            let flags = change.replacing ? RENAME_SWAP : RENAME_EXCL
-            guard move(change.source, change.target, UInt32(flags)) == 0 else {
-                let reason = String(cString: strerror(errno))
+            if let code = transfer(change.source, to: change.target, replacing: change.replacing, using: move) {
+                let reason = String(cString: strerror(code))
                 for previous in changes.prefix(index).reversed() {
-                    let flags = previous.replacing ? RENAME_SWAP : RENAME_EXCL
-                    if move(previous.target, previous.source, UInt32(flags)) != 0 {
+                    if transfer(previous.target, to: previous.source, replacing: previous.replacing, using: move) != nil {
                         needsRecovery = true
                     }
                 }
