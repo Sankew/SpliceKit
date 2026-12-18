@@ -198,6 +198,13 @@ def consumers(parent):
     return running
 
 
+def matches_consumer(app, path):
+    # HFS+ can return decomposed names from directory enumeration even when
+    # the process table spells the same app with composed characters.
+    actual = identity(app)
+    return actual is not None and path is not None and path.parent == app.parent and identity(path) == actual
+
+
 def select(parent, *, edition="", requested=None, allow_running=False):
     """Choose only an installed copy under this home, before changing any state."""
     check_pending(parent)
@@ -222,7 +229,7 @@ def select(parent, *, edition="", requested=None, allow_running=False):
             continue
         if not edition or stamp[0] == EDITIONS[edition]:
             candidates.append((path, stamp))
-    if len(candidates) != 1 or any(p != candidates[0][0] for p in running.values()):
+    if len(candidates) != 1 or any(not matches_consumer(candidates[0][0], p) for p in running.values()):
         raise RuntimeError("Cannot identify one managed Final Cut Pro copy. Check the running edition, "
                            "choose an edition explicitly or specify MODDED_APP under ~/Applications/SpliceKit.")
     return (*candidates[0], set(running))

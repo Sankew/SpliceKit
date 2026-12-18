@@ -4609,7 +4609,9 @@ def deploy_and_restart(skip_build: bool = False, edition: str = "") -> str:
                         return "Error: cannot verify the running patched copy. Quit it before deploying."
                     verify()
                     deploy.check_pending(parent)
-                    if deploy.managed_identity(app) != stamp or deploy.consumers(parent) != {version["pid"]: app}:
+                    current = deploy.consumers(parent)
+                    if (deploy.managed_identity(app) != stamp or len(current) != 1
+                            or not deploy.matches_consumer(app, current.get(version["pid"]))):
                         return "Error: the running installation changed. Check the selected edition."
                     # Termination can close the socket before a reply. Never repeat it.
                     bridge.call("system.callMethodWithArgs", target="NSApplication", classMethod=False,
@@ -4651,7 +4653,7 @@ def deploy_and_restart(skip_build: bool = False, edition: str = "") -> str:
                 with deploy.install_lock(parent) as verify:
                     deploy.check_pending(parent)
                     if (deploy.managed_identity(app, runnable=True)[0] == stamp[0]
-                            and deploy.consumers(parent).get(version["pid"]) == app):
+                            and deploy.matches_consumer(app, deploy.consumers(parent).get(version["pid"]))):
                         results.append(f"Bridge connected ({time.monotonic() - start:.1f}s)")
                         return "\n".join(results)
             bridge.close()

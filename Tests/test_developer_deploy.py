@@ -173,7 +173,7 @@ class DeveloperDeploymentTests(unittest.TestCase):
             deploy.deploy(self.parent, self.args)
         self.assertNotEqual(deploy.managed_identity(self.app), self.saved)
         self.assertEqual(self.tool.read_text(), "new payload")
-        self.assertEqual((self.shared / "yt-dlp").resolve(), self.bin / "yt-dlp")
+        self.assertTrue((self.shared / "yt-dlp").samefile(self.bin / "yt-dlp"))
         self.assertEqual((self.scripts / "examples/audio_ducking.lua").read_text(), "old custom script")
         self.assertEqual((self.scripts / "lib/skutil.lua").read_text(), "old custom helper")
         for relative in ("examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua"):
@@ -203,7 +203,11 @@ class DeveloperDeploymentTests(unittest.TestCase):
         self.assert_preserved()
 
     def test_all_patcher_records_and_unexpected_lock_links_are_preserved(self):
-        self.assertEqual(deploy.recovery_path(self.app), deploy.recovery_path(self.parent / "E\u0301dition 版本.app"))
+        decomposed = self.parent / "E\u0301dition 版本.app"
+        self.assertEqual(deploy.recovery_path(self.app), deploy.recovery_path(decomposed))
+        self.assertTrue(deploy.matches_consumer(self.app, next(self.parent.glob("*.app"))))
+        self.assertEqual(deploy.matches_consumer(self.app, decomposed), decomposed.exists())
+        self.assertFalse(deploy.matches_consumer(self.app, None))
         for path in (self.parent / ".SpliceKit-install-pending", deploy.recovery_path(self.app), self.pending):
             path.symlink_to("absent")
             with self.assertRaises(RuntimeError):
@@ -278,7 +282,7 @@ with patch.object(subprocess, 'run', side_effect=run):
                 patch.object(server.bridge, "call", return_value={"pid": 404}):
             result = server.deploy_and_restart()
         self.assertIn("Bridge connected", result)
-        self.assertEqual(launched.read_text(), str(self.app))
+        self.assertTrue(Path(launched.read_text()).samefile(self.app))
         self.assertEqual(self.tool.read_text(), "new payload")
 
     def test_real_make_recipe_preserves_user_helpers_and_obeys_cross_process_lock(self):
@@ -297,7 +301,7 @@ with patch.object(subprocess, 'run', side_effect=run):
             self.assertEqual(self.tool.read_text(), "prior helper")
         result = self.run_make("launch")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual((self.root / "opened").read_text(), str(self.app))
+        self.assertTrue(Path((self.root / "opened").read_text()).samefile(self.app))
         self.assertEqual(deploy.identity(self.parent / ".splicekit-install.lock"), inode)
         self.assertEqual(custom.read_text(), "user helper")
         self.assertEqual(os.readlink(self.shared / "yt-dlp"), "gone")
