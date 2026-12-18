@@ -166,7 +166,9 @@ static NSString *rbtb_shot(id s, SEL c, NSString *path) { __block NSString *r = 
     [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
     r = [NSString stringWithFormat:@"%@ %@ btn state=%ld", NSStringFromClass([best class]), NSStringFromRect(best.bounds), (long)b.state]; }; if ([NSThread isMainThread]) blk(); else dispatch_sync(dispatch_get_main_queue(), blk); return r; }
 static void rbtb_start(void) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_tb_shot:"), (IMP)rbtb_shot, "@@:@");
+#endif
     static NSTimer *t; if (t) return; static int tries;
     t = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *tm) {
         static BOOL done; if (!done && (++tries % 2 == 0)) done = rbtb_install() || tries > 240;

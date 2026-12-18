@@ -286,9 +286,13 @@ static NSString *f_keyParam(id s, SEL c, NSString *name, double v, double t, int
                 @catch (id e) { r = [NSString stringWithFormat:@"ERR exception %@", e]; } } }
         r; }));
 }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static void rbf_install(Class meta) {
 #define M(sel, fn, enc) class_replaceMethod(meta, SEL_(sel), (IMP)fn, enc)
     M("rb_f_presetMode:", f_presetMode, "@@:i"); M("rb_f_keyParam:value:at:index:role:", f_keyParam, "@@:@ddi@"); M("rb_f_presets:role:", f_presets, "@@:i@"); M("rb_f_setPreset:index:role:", f_setPreset, "@@:ii@");
     M("rb_f_open:role:", f_open, "@@:i@"); M("rb_f_watchOff:", f_watchOff, "@@:B"); M("rb_f_fxId:", f_fxId, "@@:@"); M("rb_f_info:role:", f_info, "@@:i@"); M("rb_f_chans:role:", f_chans, "@@:i@"); M("rb_f_hash:", f_hash, "@@:@"); M("rb_f_setParam:value:index:role:", f_setParam, "@@:@di@"); M("rb_f_status", f_status, "@@:"); M("rb_f_fileChans:role:", f_fileChans, "@@:i@"); M("rb_f_auSet:value:index:role:", f_auSet, "@@:idi@"); M("rb_f_auCheck:role:", f_auCheck, "@@:i@"); M("rb_f_keepSave:path:", f_keepSave, "@@:@@"); M("rb_f_keepApply:", f_keepApply, "@@:@"); M("rb_f_rebind:role:", f_rebind, "@@:i@");
 #undef M
 }
+#else
+static void rbf_install(Class meta) { (void)meta; }
+#endif

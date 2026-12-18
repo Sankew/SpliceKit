@@ -56,10 +56,14 @@ static NSString *rbrm_select(id s, SEL c, NSString *name) {
         [NSString stringWithFormat:@"selected %lu", (unsigned long)sel.count]; }));
 }
 static void rbrm_register(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_c_select:"), (IMP)rbrm_select, "@@:@");
     class_replaceMethod(meta, SEL_("rb_c_scrollY:"), (IMP)rbrm_scrollY, "@@:d");
     class_replaceMethod(meta, SEL_("rb_v_scroll:"), (IMP)rbrm_vscroll, "@@:d");
     class_replaceMethod(meta, SEL_("rb_c_lanes"), (IMP)rbrm_lanes, "@@:");
     class_replaceMethod(meta, SEL_("rb_c_setLaneMode:"), (IMP)rbrm_setLane, "v@:i");
     class_replaceMethod(meta, SEL_("rb_c_probeRole"), (IMP)rbrm_probe, "@@:");
+#else
+    (void)meta;
+#endif
 }

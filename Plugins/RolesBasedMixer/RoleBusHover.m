@@ -1,11 +1,12 @@
 // RoleBusHover (v463+): hover/dim/waveform-swap for clips drawn on a Dialogue subrole mix (design "mix as a real clip", Brian 2026-11-19).
+// v475: overlay and hover/dim hooks are no longer installed at boot; kept under ROLEBUS_TEST_ACCESSORS for debugging.
+#ifdef ROLEBUS_TEST_ACCESSORS
 static void rbh_tree(CALayer *l, int d, int max, NSMutableString *o, CALayer *root) { if (d > max) return; CGRect r = [root convertRect:l.bounds fromLayer:l];
     [o appendFormat:@"%*s%@ [%@] r=%@ op=%.2f z=%.0f hid=%d subs=%lu\n", d * 2, "", NSStringFromClass(l.class), l.name ?: @"", NSStringFromRect(r), l.opacity, l.zPosition, l.hidden, (unsigned long)l.sublayers.count];
     for (CALayer *s in l.sublayers) rbh_tree(s, d + 1, max, o, root); }
 static NSString *rbh_pTree(id s, SEL c, NSString *name, int idx, int depth) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); NSMutableArray *ls = [NSMutableArray array]; if (tv.layer) rbst_collect(tv.layer, 0, ls); int k = 0; NSMutableString *o = [NSMutableString string];
     for (CALayer *l in ls) { id it = rbc_item(l); if (![str(msg0(it, "displayName")) isEqual:name]) continue; if (k++ != idx) continue; rbh_tree(l, 0, depth, o, tv.layer); [o appendFormat:@"superlayer idx=%ld of %lu\n", (long)[l.superlayer.sublayers indexOfObject:l], (unsigned long)l.superlayer.sublayers.count]; }
     return o.length ? o : @"none"; }); }
-__attribute__((constructor)) static void rbh_ctor(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_hv_tree:idx:depth:"), (IMP)rbh_pTree, "@@:@ii"); }
 
 // ================= hover / rest dimming of the clips on a Dialogue subrole mix =================
 // Rest: such a clip is drawn slightly grey (item layer 0.85, body fill 0.5 so the mix's own post-mix waveform shows through, clip waveform + clip volume line hidden).
@@ -43,11 +44,16 @@ static void rbh_setRoll(id self, SEL c, id item) { gHvSetRoll(self, c, item); gH
     @try { rbh_hoverTo(item); } @catch (id e) {} }
 static void (*gHvMouseUp)(id, SEL, id);
 static void rbh_mouseUp(id self, SEL c, id ev) { gHvMouseUp(self, c, ev); if (!gHvDeferred) return; gHvDeferred = NO; dispatch_async(dispatch_get_main_queue(), ^{ @try { NSView *tv = rbl2_tv(); rbh_hoverTo(((id(*)(id,SEL))objc_msgSend)(tv, SEL_("rolloverItem"))); } @catch (id e) {} }); }
+static void (*gHvOrigSetZ)(id, SEL, CGFloat); static BOOL gHvZPending;
+static void rbh_setZ(id self, SEL c, CGFloat z) { gHvOrigSetZ(self, c, z); if (gHvInZ || gHvZPending || !gEnabled || !gOvOn || !gHvOn) return; gHvZPending = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gHvZPending = NO; @try { if (rbh_subUIDs().count) rbh_refreshAll(NO); } @catch (id e) {} }); }
 static BOOL gHvInstalled;
 static void rbh_install(void) { if (gHvInstalled) return; Class q = objc_getClass("PETimelineItemLayer"), t = objc_getClass("TLKTimelineView"), d = objc_getClass("TLKEventDispatcher"); if (!q || !t || !d) return;
     { SEL s = SEL_("layoutSublayers"); Method m = class_getInstanceMethod(q, s); if (m) { gHvOrigLayout = (void *)method_getImplementation(m); if (!class_addMethod(q, s, (IMP)rbh_layout, method_getTypeEncoding(m))) method_setImplementation(m, (IMP)rbh_layout); } }
     { Method m = class_getInstanceMethod(t, SEL_("setRolloverItem:")); if (m) { gHvSetRoll = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbh_setRoll); } }
     { Method m = class_getInstanceMethod(d, SEL_("mouseUp:")); if (m) { gHvMouseUp = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbh_mouseUp); } }
+    { SEL s = SEL_("setZPosition:"); IMP orig = class_getMethodImplementation([CALayer class], s); gHvOrigSetZ = (void *)orig;
+      Method m = class_getInstanceMethod(q, s); if (m && method_getImplementation(m) != orig) { gHvOrigSetZ = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbh_setZ); } else class_addMethod(q, s, (IMP)rbh_setZ, "v@:d"); }
     gHvInstalled = YES; rb_log(@"hover: hooks installed (layout %d, rollover %d, mouseUp %d)", gHvOrigLayout != NULL, gHvSetRoll != NULL, gHvMouseUp != NULL); }
 static NSString *rbh_pOn(id s, SEL c, BOOL on) { return rbmn_main(^NSString *{ gHvOn = on; rbh_refreshAll(NO); return [NSString stringWithFormat:@"hover on=%d", on]; }); }
 static NSString *rbh_pStat(id s, SEL c) { gHvGen = -1; NSString *dbg = rbmn_main(^NSString *{ id root = rbm_root(); NSMutableString *o = [NSMutableString stringWithFormat:@"root=%@ gEnabled=%d gOvOn=%d ", root ? @"y" : @"nil", gEnabled, gOvOn]; for (NSDictionary *cd in findBusClips(root)) { id cl = cd[@"clip"]; [o appendFormat:@"[%@ sub=%d master=%d key=%@] ", str(msg0(cl, "displayName")), isSubMixClip(cl), isMasterClip(cl), busKeyOfClip(cl)]; } (void)rbh_subUIDs(); return o; });
@@ -55,7 +61,6 @@ static NSString *rbh_pStat(id s, SEL c) { gHvGen = -1; NSString *dbg = rbmn_main
 // test: make the named item the hovered one as if FCP's rollover said so (no mouse); "" clears
 static NSString *rbh_pHover(id s, SEL c, NSString *name, int idx) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); id found = nil; int k = 0; if (name.length) { NSMutableArray *ls = [NSMutableArray array]; rbst_collect(tv.layer, 0, ls);
     for (CALayer *l in ls) { id it = rbc_item(l); if (![str(msg0(it, "displayName")) isEqual:name]) continue; if (k++ == idx) { found = it; break; } } } rbh_hoverTo(found); return [NSString stringWithFormat:@"hover=%@", str(msg0(gHvItem, "displayName")) ?: @"-"]; }); }
-__attribute__((constructor)) static void rbh_ctor2(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) { Class m = object_getClass(c); class_replaceMethod(m, SEL_("rb_hv_on:"), (IMP)rbh_pOn, "@@:B"); class_replaceMethod(m, SEL_("rb_hv_stat"), (IMP)rbh_pStat, "@@:"); class_replaceMethod(m, SEL_("rb_hv_hover:idx:"), (IMP)rbh_pHover, "@@:@i"); } }
 // v472: rb_hv_roll:idx:fx:fy: = what FCP does on mouse movement: itemAtPoint: -> -[TLKTimelineView setRolloverItem:] (our hook). fx<0: clear (nil item)
 static NSString *rbh_pRoll(id s, SEL c, NSString *name, int idx, double fx, double fy) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); NSMutableArray *ls = [NSMutableArray array]; if (tv.layer) rbst_collect(tv.layer, 0, ls); int k = 0; int s0 = gHvSets;
     if (fx < 0) { ((void(*)(id,SEL,id))objc_msgSend)(tv, SEL_("setRolloverItem:"), nil); return [NSString stringWithFormat:@"cleared sets+%d hover=%@", gHvSets - s0, str(msg0(gHvItem, "displayName")) ?: @"-"]; }
@@ -65,12 +70,11 @@ static NSString *rbh_pRoll(id s, SEL c, NSString *name, int idx, double fx, doub
         id cur = ((id(*)(id,SEL))objc_msgSend)(tv, SEL_("rolloverItem"));
         return [NSString stringWithFormat:@"hit=%@ (%@) same-as-layer-item=%d; setRolloverItem calls+%d; tv.rolloverItem=%@ (%@); our gHvItem=%@ equal=%d", str(msg0(hit, "displayName")), [hit class], hit == it || [hit isEqual:it], gHvSets - s0, str(msg0(cur, "displayName")), [cur class], str(msg0(gHvItem, "displayName")), gHvItem == cur || [gHvItem isEqual:cur]]; }
     return @"no such layer"; }); }
-__attribute__((constructor)) static void rbh_ctor3(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_hv_roll:idx:fx:fy:"), (IMP)rbh_pRoll, "@@:@idd"); }
-
-// v474: FCP re-sets zPosition of item layers outside layoutSublayers (after a paste/reload every clip is back at z 6 and the grown mix covers its clips). Post-hook on PETimelineItemLayer setZPosition:
-// schedules ONE coalesced re-apply (refreshAll) shortly after; our own z writes (gHvInZ) are ignored.
-static void (*gHvOrigSetZ)(id, SEL, CGFloat); static BOOL gHvZPending;
-static void rbh_setZ(id self, SEL c, CGFloat z) { gHvOrigSetZ(self, c, z); if (gHvInZ || gHvZPending || !gEnabled || !gOvOn || !gHvOn) return; gHvZPending = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gHvZPending = NO; @try { if (rbh_subUIDs().count) rbh_refreshAll(NO); } @catch (id e) {} }); }
-__attribute__((constructor)) static void rbh_ctor4(void) { Class q = objc_getClass("PETimelineItemLayer"); if (!q) return; SEL s = SEL_("setZPosition:"); IMP orig = class_getMethodImplementation([CALayer class], s); gHvOrigSetZ = (void *)orig;
-    Method m = class_getInstanceMethod(q, s); if (m && method_getImplementation(m) != orig) { gHvOrigSetZ = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbh_setZ); } else class_addMethod(q, s, (IMP)rbh_setZ, "v@:d"); }
+static void rbh_registerTestAccessors(Class m) {
+    class_replaceMethod(m, SEL_("rb_hv_tree:idx:depth:"), (IMP)rbh_pTree, "@@:@ii");
+    class_replaceMethod(m, SEL_("rb_hv_on:"), (IMP)rbh_pOn, "@@:B");
+    class_replaceMethod(m, SEL_("rb_hv_stat"), (IMP)rbh_pStat, "@@:");
+    class_replaceMethod(m, SEL_("rb_hv_hover:idx:"), (IMP)rbh_pHover, "@@:@i");
+    class_replaceMethod(m, SEL_("rb_hv_roll:idx:fx:fy:"), (IMP)rbh_pRoll, "@@:@idd");
+}
+#endif /* ROLEBUS_TEST_ACCESSORS */

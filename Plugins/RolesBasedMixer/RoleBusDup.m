@@ -318,9 +318,13 @@ static id rbdup_c_apply(id self, SEL _cmd, NSString *path) {
     return o;
 }
 static void rbdup_install(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_d_copy:to:"), (IMP)rbdup_c_copy, "@@:@@");
-    class_replaceMethod(meta, SEL_("rb_d_info:"), (IMP)rbdup_c_info, "@@:@");
+    class_replaceMethod(meta, SEL_("rb_dup_info:"), (IMP)rbdup_c_info, "@@:@");
     class_replaceMethod(meta, SEL_("rb_d_apply:"), (IMP)rbdup_c_apply, "@@:@");
+#else
+    (void)meta;
+#endif
     gDupOrigin = [NSMutableDictionary dictionary];
     Method rm = class_getInstanceMethod(objc_getClass("FFAnchoredSequence"), SEL_("resetMediaIdentifier:"));
     if (rm) { gRBResetOrig = (void(*)(id,SEL,id))method_getImplementation(rm); method_setImplementation(rm, (IMP)rbdup_reset); }

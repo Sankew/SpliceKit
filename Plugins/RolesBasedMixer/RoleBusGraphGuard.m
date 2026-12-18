@@ -23,12 +23,13 @@ static void gg_node(id self, SEL c, id node) {
     gGGOrigNode(self, c, node); }
 static void gg_install(void) { static BOOL done; if (done) return; Class q = objc_getClass("TLKReloadLayoutGraphOperation"); Method a = q ? class_getInstanceMethod(q, SEL_("_reloadDependenciesForLayoutGraphNodes:")) : NULL, n = q ? class_getInstanceMethod(q, SEL_("reloadDependenciesForNode:")) : NULL; if (!a || !n) return; done = YES;
     gGGOrigAll = (void(*)(id,SEL,id))method_getImplementation(a); method_setImplementation(a, (IMP)gg_all); gGGOrigNode = (void(*)(id,SEL,id))method_getImplementation(n); method_setImplementation(n, (IMP)gg_node); rb_log(@"graph: row-order guard installed"); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *gg_pLanes(id s, SEL c) { return rbmn_main(^NSString *{ id db = msg0(rbl2_tv(), "layoutDatabase"); NSMutableString *o = [NSMutableString stringWithFormat:@"checks=%d resorted=%d skipped=%d\n", gGGChecks, gGGResort, gGGSkip];
     NSArray *ls = [[msg0(db, "itemLaneInfoRecords") allObjects] sortedArrayUsingComparator:^(id a, id b) { return [@(((long(*)(id,SEL))objc_msgSend)(b, SEL_("laneIndex"))) compare:@(((long(*)(id,SEL))objc_msgSend)(a, SEL_("laneIndex")))]; }];
     for (id li in ls) { NSMutableArray *it = [NSMutableArray array]; for (id ci in [msg0(li, "itemComponentInfoRecords") allObjects]) { if (it.count < 6) [it addObject:str(msg0(ci, "displayName")) ?: @"?"]; } [o appendFormat:@"%ld %@ parent=%@ n=%lu [%@]\n", (long)((long(*)(id,SEL))objc_msgSend)(li, SEL_("laneIndex")), str(msg0(li, "name")), str(msg0(msg0(li, "parentLaneInfo"), "name")) ?: @"-", (unsigned long)[msg0(li, "itemComponentInfoRecords") count], [it componentsJoinedByString:@", "]]; }
     for (id ci in [msg0(db, "containerInfoRecords") copy]) { id t = [ci respondsToSelector:SEL_("verticalIndexTableBelowSpine")] ? msg0(ci, "verticalIndexTableBelowSpine") : nil; NSArray *k = t ? msg0(t, "orderedVerticalIndexTableKeys") : nil; if (k.count) [o appendFormat:@"rows sorted=%d: %@\n", gg_sorted(k), gg_list(k)]; }
     return o; }); }
-__attribute__((constructor)) static void gg_ctor(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_v_graph"), (IMP)gg_pLanes, "@@:"); }
+#endif
 // Lane recorder: 0.15 s and 0.9 s after every timeline reload the lane rows (lane name, index, top/bottom of its items, focus modes) go to the log when they changed, so a hand repro shows what moved.
 static BOOL gGGRecOff = YES;      // off since 2026-11-29 (bug fixed); rb_v_rec:YES turns the recorder on
 static NSString *gg_rows(void) { NSView *tv = rbl2_tv(); id db = msg0(tv, "layoutDatabase"); if (!db) return nil; NSMutableArray *a = [NSMutableArray array];
@@ -40,5 +41,10 @@ static NSString *gg_rows(void) { NSView *tv = rbl2_tv(); id db = msg0(tv, "layou
     return [NSString stringWithFormat:@"%@ || focus %@", [a componentsJoinedByString:@" | "], [fo componentsJoinedByString:@" "]]; }
 static void gg_recNow(const char *why) { static NSString *last; @try { NSString *s = gg_rows(); if (s && ![s isEqual:last]) { last = s; rb_log(@"rec %s: %@", why, s); } } @catch (id e) {} }
 static void gg_recSoon(void) { if (gGGRecOff || !gEnabled) return; static int gen; int my = ++gen; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (my == gen) gg_recNow("0.15"); }); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (my == gen) gg_recNow("0.9"); }); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *gg_pRec(id s, SEL c, BOOL on) { gGGRecOff = !on; return on ? @"recorder on" : @"recorder off"; }
-__attribute__((constructor)) static void gg_ctor2(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_v_rec:"), (IMP)gg_pRec, "@@:B"); }
+static void gg_registerTestAccessors(Class m) {
+    class_replaceMethod(m, SEL_("rb_v_graph"), (IMP)gg_pLanes, "@@:");
+    class_replaceMethod(m, SEL_("rb_v_rec:"), (IMP)gg_pRec, "@@:B");
+}
+#endif

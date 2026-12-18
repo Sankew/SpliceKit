@@ -1,5 +1,6 @@
 static NSString *rbmn_main(NSString *(^b)(void)) { __block NSString *r = nil; if ([NSThread isMainThread]) r = b(); else dispatch_sync(dispatch_get_main_queue(), ^{ r = b(); }); return r; }
 // RoleBusMinimize (v292): how FCP minimizes / focuses role lanes and how the mix clips stay full height.
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbmn_state(id s, SEL c) { return rbmn_main(^NSString *{ id mgr = rbl2_laneMgr(), f = rbo_audioFolder(); NSMutableString *o = [NSMutableString string];
     if (!mgr || !f) [o appendString:@"no lane manager"]; else { [o appendFormat:@"hasFocusedLanes=%d\\n", ((BOOL(*)(id,SEL))objc_msgSend)(mgr, SEL_("hasFocusedLanes"))];
         for (id L in rbo_childLanes(f)) { [o appendFormat:@"%@ (%@) focusState=%d focusMode=%d pinned=%d hidden=%d\\n", rbo_laneID(L), msg0(L, "name"), ((int(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("focusedStateForOrganizedLane:"), L), ((int(*)(id,SEL))objc_msgSend)(L, SEL_("focusMode")), bool0(L, "pinned"), bool0(L, "isHidden")];
@@ -26,25 +27,44 @@ static NSString *rbmn_focusKid(id s, SEL c, NSString *kidUID) { return rbmn_main
     for (id L in rbo_childLanes(f)) { BOOL has = NO; id kids = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), L); for (id k in ([kids isKindOfClass:[NSArray class]] ? kids : @[])) { BOOL me = kidUID.length && [rbo_laneID(k) isEqual:kidUID]; if (me) has = YES; ((void(*)(id,SEL,int,id))objc_msgSend)(mgr, SEL_("setFocusedState:forOrganizedLane:"), kidUID.length ? (me ? 2 : 1) : 0, k); }
         ((void(*)(id,SEL,int,id))objc_msgSend)(mgr, SEL_("setFocusedState:forOrganizedLane:"), kidUID.length ? (has ? 2 : 1) : 0, L); }
     ((void(*)(id,SEL))objc_msgSend)(mgr, SEL_("endTransaction")); return kidUID.length ? @"focused kid" : @"focus cleared"; }); }
+#else
+static void rbmn_register2(Class meta);
+#endif
 static void rbmn_register(Class meta) {
-    class_replaceMethod(meta, SEL_("rb_mn_focusKid:"), (IMP)rbmn_focusKid, "@@:@");
     rbmn_register2(meta);
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_mn_focusKid:"), (IMP)rbmn_focusKid, "@@:@");
     class_replaceMethod(meta, SEL_("rb_mn_click:btn:"), (IMP)rbmn_click, "@@:i@");
     class_replaceMethod(meta, SEL_("rb_mn_arr:on:"), (IMP)rbmn_arr, "@@:@B");
     class_replaceMethod(meta, SEL_("rb_mn_cells"), (IMP)rbmn_cells, "@@:");
-    class_replaceMethod(meta, SEL_("rb_mn_hide:on:"), (IMP)rbmn_hide, "@@:@B"); class_replaceMethod(meta, SEL_("rb_mn_state"), (IMP)rbmn_state, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_set:state:"), (IMP)rbmn_set, "@@:@i"); }
+    class_replaceMethod(meta, SEL_("rb_mn_hide:on:"), (IMP)rbmn_hide, "@@:@B"); class_replaceMethod(meta, SEL_("rb_mn_state"), (IMP)rbmn_state, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_set:state:"), (IMP)rbmn_set, "@@:@i");
+#endif
+}
 
 // ---- v298 probe: log the height decisions while a lane is minimized ----
+#ifdef ROLEBUS_TEST_ACCESSORS
 static BOOL gMnLog; static int gMnN; static id (*gMnOrigBox)(id, SEL, id); static double (*gMnOrigH)(id, SEL, id, double); static double (*gMnOrigDyn)(id, SEL, id, double);
 static id rbmn_box(id self, SEL c, id lane) { id r = gMnOrigBox(self, c, lane); if (gMnLog && gMnN++ < 60) { id nm = msg0(lane, "name") ?: msg0(msg0(lane, "itemLaneInfo"), "name"); { double (*dd)(id,SEL) = (void *)objc_msgSend; rb_log(@"mn box lane=%@ h=%.1f min=%.1f max=%.1f total=%.1f top=%.1f/%.1f bot=%.1f/%.1f disp=%lu", nm, dd(r, SEL_("height")), dd(r, SEL_("minHeight")), dd(r, SEL_("maxHeight")), dd(r, SEL_("totalHeight")), dd(r, SEL_("topMargin")), dd(r, SEL_("topPadding")), dd(r, SEL_("bottomMargin")), dd(r, SEL_("bottomPadding")), (unsigned long)((NSUInteger(*)(id,SEL))objc_msgSend)(r, SEL_("displayType"))); } } return r; }
 static double rbmn_h(id self, SEL c, id comp, double h) { double r = gMnOrigH(self, c, comp, h); if (gMnLog && gMnN++ < 60) rb_log(@"mn heightForItemComponent: comp=%@ [%@] proposed=%.1f -> %.1f", str(msg0(msg0(comp, "item"), "displayName")), [comp class], h, r); return r; }
 static void rbmn_setLog(id s, SEL c, BOOL on) { gMnLog = on; gMnN = 0; Class q = objc_getClass("PETimelineLayoutMetrics"); if (!q) return;
     if (!gMnOrigBox) { Method m = class_getInstanceMethod(q, SEL_("boxMetricsForLane:")); if (m) { gMnOrigBox = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_box); }
         Method h = class_getInstanceMethod(q, SEL_("heightForItemComponent:proposedHeight:")); if (h) { gMnOrigH = (void *)method_getImplementation(h); method_setImplementation(h, (IMP)rbmn_h); } } }
-static void rbmn_installHeight(void); static void rbmn_installTabSync(void); static void rbmn_installAppearance(void); static void rbmn_installAnch(void); static void rbmn_installSecComp(void); static int gMnSecCalls, gMnSecDropped; static NSString *rbmn_secStat(id s0, SEL c0);
+#endif
+static void rbmn_installHeight(void); static void rbmn_installTabSync(void); static void rbmn_installAppearance(void); static void rbmn_installAnch(void); static void rbmn_installSecComp(void); static void rbmn_installSel(void); static int gMnSecCalls, gMnSecDropped;
+#ifdef ROLEBUS_TEST_ACCESSORS
+static NSString *rbmn_secStat(id s0, SEL c0);
 static void rbmn_register4(Class meta); static void rbmn_register5(Class meta); static void rbmn_register6(Class meta); static void rbmn_register7(Class meta);
-static void rbmn_register3(Class meta); static NSString *rbmn_callCtl(id s, SEL c, NSString *which);
-static void rbmn_register2(Class meta) { rbmn_register3(meta); rbmn_register4(meta); rbmn_register5(meta); rbmn_register6(meta); rbmn_register7(meta); rbmn_installHeight(); rbmn_installAppearance(); rbmn_installAnch(); rbmn_installSecComp(); rbmn_installTabSync(); class_replaceMethod(meta, SEL_("rb_mn_secStat"), (IMP)rbmn_secStat, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_log:"), (IMP)rbmn_setLog, "v@:B"); }
+static NSString *rbmn_callCtl(id s, SEL c, NSString *which);
+#endif
+static void rbmn_register3(Class meta);
+static void rbmn_register2(Class meta) {
+    rbmn_register3(meta);
+    rbmn_installHeight(); rbmn_installAppearance(); rbmn_installAnch(); rbmn_installSecComp(); rbmn_installTabSync(); rbmn_installSel();
+#ifdef ROLEBUS_TEST_ACCESSORS
+    rbmn_register4(meta); rbmn_register5(meta); rbmn_register6(meta); rbmn_register7(meta);
+    class_replaceMethod(meta, SEL_("rb_mn_secStat"), (IMP)rbmn_secStat, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_log:"), (IMP)rbmn_setLog, "v@:B");
+#endif
+}
 
 // ---- (v299 made mix clips ignore Minimize / Focus; removed 2026-11-29, they follow FCP.) How FCP does it, PER ITEM: while a lane's focusState is 1 (another role focused) -[PETimelineLayoutMetrics heightForItemComponent:proposedHeight:]
 // answers 6.0 instead of the normal audio height (33.0) for every item in it; lane boxMetricsForLane: carry no height (lanes size to their items). Mix clips get the normal height back. ----
@@ -144,11 +164,13 @@ static void rbm_ensureAudioLanes(void) { @try { NSUInteger off = rbm_lanesOff();
     NSUInteger after = rbm_lanesOff(); if (after >= off) ((void(*)(id,SEL,id))objc_msgSend)(activeTimeline(), t, nil); rb_log(@"lanes: Audio Lanes turned on (off before %lu, after %lu)", (unsigned long)off, (unsigned long)rbm_lanesOff()); } @catch (id e) {} }
 
 // ---- v310 probe: click a Roles-index row and report the timeline selection ----
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbmn_names(id items) { NSMutableArray *a = [NSMutableArray array]; for (id x in ([items respondsToSelector:@selector(countByEnumeratingWithState:objects:count:)] ? items : @[])) [a addObject:[NSString stringWithFormat:@"%@%@", str(msg0(x, "displayName")) ?: NSStringFromClass([x class]), isBusClip(x) ? @"[MIX]" : @""]]; return [a componentsJoinedByString:@", "]; }
 static NSString *rbmn_selRow(id s, SEL c, int idx) { return rbmn_main(^NSString *{ NSView *ov = rbr_outline(); if (![ov respondsToSelector:@selector(selectRowIndexes:byExtendingSelection:)]) return @"no outline";
     NSOutlineView *o = (NSOutlineView *)ov; if (idx < 0) { [o deselectAll:nil]; return @"deselected"; } [o selectRowIndexes:[NSIndexSet indexSetWithIndex:idx] byExtendingSelection:NO]; return [NSString stringWithFormat:@"selected row %d of %ld", idx, (long)o.numberOfRows]; }); }
 static NSString *rbmn_sel(id s, SEL c) { return rbmn_main(^NSString *{ return rbmn_names(msg0(activeTimeline(), "selectedItems")); }); }
 static NSString *rbmn_clearSel(id s, SEL c) { return rbmn_main(^NSString *{ id tl = activeTimeline(); ((void(*)(id,SEL,id))objc_msgSend)(tl, SEL_("setSelectedItems:"), @[]); return rbmn_names(msg0(tl, "selectedItems")); }); }
+#endif
 // 2026-12-17 (Brian): switching the Timeline Index to the Roles tab showed FCP's bar first and our row up to 1 s later (only the poll added it).
 // Post-hooks on FFDataListModule's mode switch run the sync on the next main-queue turn (the new tab's views are in the window then) and once more 0.15 s later.
 static void (*gMnModeVCOrig)(id, SEL, id); static void (*gMnModeOrig)(id, SEL, NSInteger);
@@ -161,12 +183,24 @@ static void rbmn_installTabSync(void) { if (gMnModeVCOrig || gMnModeOrig) return
     Method b = class_getInstanceMethod(q, SEL_("setCurMode:")); if (b && !gMnModeOrig) { gMnModeOrig = (void *)method_getImplementation(b); method_setImplementation(b, (IMP)rbmn_mode); }
     rb_log(@"bar: tab-switch sync installed (vc=%d mode=%d)", gMnModeVCOrig != NULL, gMnModeOrig != NULL); }
 
-static NSString *rbmn_stackProbe(id s, SEL c); static NSString *rbfm_setReload(id s, SEL c, BOOL on); static NSString *rbsf_setLog(id s, SEL c, BOOL on); static NSString *rbsf_stat(id s, SEL c); static void rbsf_install(void); static void rbsf_installP(void); static void rbsf_installGet(void); static NSString *rbsm_liftProbe(id s, SEL c, NSString *name); static NSString *rbsm_nudgeProbe(id s, SEL c, NSString *name, NSString *sel); static NSString *rbsm_noReplant(id s, SEL c, BOOL on); static NSString *rbsm_enProbe(id s, SEL c, NSString *name, NSString *act); static NSString *rbsm_arrangeSubs(id s, SEL c, BOOL expand); static NSString *rbmn_setSubH(id s, SEL c, double h); static NSString *rbfm_lanesP(id s, SEL c); static NSString *rbfm_state(id s, SEL c); static NSString *rbfm_applyP(id s, SEL c, NSString *uid);
-static void rbmn_register3(Class meta) { class_replaceMethod(meta, SEL_("rb_mn_ctl:"), (IMP)rbmn_callCtl, "@@:@"); class_replaceMethod(meta, SEL_("rb_mn_selRow:"), (IMP)rbmn_selRow, "@@:i"); class_replaceMethod(meta, SEL_("rb_mn_sel"), (IMP)rbmn_sel, "@@:"); class_replaceMethod(meta, SEL_("rb_f_lanes"), (IMP)rbfm_lanesP, "@@:"); class_replaceMethod(meta, SEL_("rb_f_apply:"), (IMP)rbfm_applyP, "@@:@"); class_replaceMethod(meta, SEL_("rb_mn_stack"), (IMP)rbmn_stackProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_sel_log:"), (IMP)rbsf_setLog, "@@:B"); class_replaceMethod(meta, SEL_("rb_sel_stat"), (IMP)rbsf_stat, "@@:"); rbsf_install(); rbsf_installGet(); rbsf_installP(); class_replaceMethod(meta, SEL_("rb_f_reload:"), (IMP)rbfm_setReload, "@@:B"); class_replaceMethod(meta, SEL_("rb_c_liftProbe:"), (IMP)rbsm_liftProbe, "@@:@"); class_replaceMethod(meta, SEL_("rb_c_nudge:sel:"), (IMP)rbsm_nudgeProbe, "@@:@@"); class_replaceMethod(meta, SEL_("rb_c_noReplant:"), (IMP)rbsm_noReplant, "@@:B"); class_replaceMethod(meta, SEL_("rb_c_en:act:"), (IMP)rbsm_enProbe, "@@:@@"); class_replaceMethod(meta, SEL_("rb_o_arrangeSubs:"), (IMP)rbsm_arrangeSubs, "@@:B"); class_replaceMethod(meta, SEL_("rb_mn_subH:"), (IMP)rbmn_setSubH, "@@:d"); class_replaceMethod(meta, SEL_("rb_f_state"), (IMP)rbfm_state, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_clearSel"), (IMP)rbmn_clearSel, "@@:"); }
+static void rbsf_install(void); static void rbsf_installP(void); static void rbsf_installGet(void);
+#ifdef ROLEBUS_TEST_ACCESSORS
+static NSString *rbmn_stackProbe(id s, SEL c); static NSString *rbfm_setReload(id s, SEL c, BOOL on); static NSString *rbsf_setLog(id s, SEL c, BOOL on); static NSString *rbsf_stat(id s, SEL c); static NSString *rbsm_liftProbe(id s, SEL c, NSString *name); static NSString *rbsm_nudgeProbe(id s, SEL c, NSString *name, NSString *sel); static NSString *rbsm_noReplant(id s, SEL c, BOOL on); static NSString *rbsm_enProbe(id s, SEL c, NSString *name, NSString *act); static NSString *rbsm_arrangeSubs(id s, SEL c, BOOL expand); static NSString *rbmn_setSubH(id s, SEL c, double h); static NSString *rbfm_lanesP(id s, SEL c); static NSString *rbfm_state(id s, SEL c); static NSString *rbfm_applyP(id s, SEL c, NSString *uid);
+#endif
+static void rbmn_register3(Class meta) {
+    rbsf_install(); rbsf_installGet(); rbsf_installP();
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_mn_ctl:"), (IMP)rbmn_callCtl, "@@:@"); class_replaceMethod(meta, SEL_("rb_mn_selRow:"), (IMP)rbmn_selRow, "@@:i"); class_replaceMethod(meta, SEL_("rb_mn_sel"), (IMP)rbmn_sel, "@@:"); class_replaceMethod(meta, SEL_("rb_f_lanes"), (IMP)rbfm_lanesP, "@@:"); class_replaceMethod(meta, SEL_("rb_f_apply:"), (IMP)rbfm_applyP, "@@:@"); class_replaceMethod(meta, SEL_("rb_mn_stack"), (IMP)rbmn_stackProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_sel_log:"), (IMP)rbsf_setLog, "@@:B"); class_replaceMethod(meta, SEL_("rb_sel_stat"), (IMP)rbsf_stat, "@@:"); class_replaceMethod(meta, SEL_("rb_f_reload:"), (IMP)rbfm_setReload, "@@:B"); class_replaceMethod(meta, SEL_("rb_c_liftProbe:"), (IMP)rbsm_liftProbe, "@@:@"); class_replaceMethod(meta, SEL_("rb_c_nudge:sel:"), (IMP)rbsm_nudgeProbe, "@@:@@"); class_replaceMethod(meta, SEL_("rb_c_noReplant:"), (IMP)rbsm_noReplant, "@@:B"); class_replaceMethod(meta, SEL_("rb_c_en:act:"), (IMP)rbsm_enProbe, "@@:@@"); class_replaceMethod(meta, SEL_("rb_o_arrangeSubs:"), (IMP)rbsm_arrangeSubs, "@@:B"); class_replaceMethod(meta, SEL_("rb_mn_subH:"), (IMP)rbmn_setSubH, "@@:d"); class_replaceMethod(meta, SEL_("rb_f_state"), (IMP)rbfm_state, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_clearSel"), (IMP)rbmn_clearSel, "@@:");
+#else
+    (void)meta;
+#endif
+}
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbmn_callCtl(id s, SEL c, NSString *which) { return rbmn_main(^NSString *{ NSView *ov = rbr_outline(); id ctl = [(NSOutlineView *)ov delegate]; id dm = rbr_dataListModule(); NSString *r = @"?";
     @try { if ([which isEqual:@"selChange"]) { ((void(*)(id,SEL,id))objc_msgSend)(ctl, SEL_("outlineViewSelectionDidChange:"), [NSNotification notificationWithName:NSOutlineViewSelectionDidChangeNotification object:ov]); r = @"outlineViewSelectionDidChange called"; }
          } @catch (id e) { r = [NSString stringWithFormat:@"exc %@", e]; }
     return [NSString stringWithFormat:@"%@ ctl=%@ dm=%@", r, [ctl class], [dm class]]; }); }
+#endif
 
 // ---- v312: clicking a Roles-index row selects that role's clips in the timeline; the plugin mix clips must not be part of that selection ----
 static void (*gMnSelOrig)(id, SEL, id);
@@ -180,20 +214,26 @@ static void rbmn_setSel(id self, SEL c, id items) {
 }
 static void rbmn_installSel(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("setSelectedItems:")) : NULL; if (!m || gMnSelOrig) return;
     gMnSelOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_setSel); rb_log(@"select: Roles-index selection hook installed"); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbmn_rows(id s, SEL c) { return rbmn_main(^NSString *{ NSView *ov = rbr_outline(); if (![ov isKindOfClass:[NSOutlineView class]]) return @"no outline"; NSOutlineView *o = (NSOutlineView *)ov; NSMutableString *r = [NSMutableString string];
     for (NSInteger i = 0; i < o.numberOfRows; i++) { id it = [o itemAtRow:i]; id lane = msg0(it, "representedObject") ?: it; [r appendFormat:@"%ld: %@ (%@)\\n", (long)i, str(msg0(lane, "name")) ?: [lane description], [lane class]]; } return r; }); }
-// real mouse click (synthesized NSEvents through the window) on the NAME area of a Roles-index row
+// direct NSOutlineView row selection (no synthetic mouse events)
 static NSString *rbmn_clickRow(id s, SEL c, int idx) { return rbmn_main(^NSString *{ NSView *ov = rbr_outline(); if (![ov isKindOfClass:[NSOutlineView class]]) return @"no outline"; NSOutlineView *o = (NSOutlineView *)ov; if (idx < 0 || idx >= o.numberOfRows) return @"bad row";
-    NSRect rr = [o rectOfRow:idx]; NSPoint pv = NSMakePoint(rr.origin.x + 60, NSMidY(rr)); NSPoint pw = [o convertPoint:pv toView:nil]; NSWindow *w = o.window; if (!w) return @"no window";
-    NSEvent *d = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:pw modifierFlags:0 timestamp:[NSProcessInfo processInfo].systemUptime windowNumber:w.windowNumber context:nil eventNumber:1 clickCount:1 pressure:1];
-    NSEvent *u = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:pw modifierFlags:0 timestamp:[NSProcessInfo processInfo].systemUptime windowNumber:w.windowNumber context:nil eventNumber:2 clickCount:1 pressure:0];
-    [w sendEvent:d]; [w sendEvent:u]; return [NSString stringWithFormat:@"clicked row %d at %@", idx, NSStringFromPoint(pw)]; }); }
+    [o selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)idx] byExtendingSelection:NO];
+    id ctl = o.delegate;
+    if ([ctl respondsToSelector:SEL_("outlineViewSelectionDidChange:")]) {
+        ((void(*)(id,SEL,id))objc_msgSend)(ctl, SEL_("outlineViewSelectionDidChange:"), [NSNotification notificationWithName:NSOutlineViewSelectionDidChangeNotification object:o]);
+    }
+    return [NSString stringWithFormat:@"selected row %d of %ld", idx, (long)o.numberOfRows]; }); }
 static void rbmn_register4(Class meta) { class_replaceMethod(meta, SEL_("rb_mn_rows"), (IMP)rbmn_rows, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_clickRow:"), (IMP)rbmn_clickRow, "@@:i"); }
+#endif
 static void rbmn_findBtns(NSView *v, NSMutableArray *o) { if ([v isKindOfClass:[NSButton class]]) { NSString *t = [(NSButton *)v title]; if ([t isEqual:@"Edit Roles…"] || [t isEqual:@"Edit Roles..."] || [t hasSuffix:@"Audio Lanes"] || [t hasSuffix:@"Subroles"]) [o addObject:v]; } for (NSView *x in v.subviews) rbmn_findBtns(x, o); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbmn_btnProbe(id s, SEL c) { return rbmn_main(^NSString *{ NSMutableArray *b = [NSMutableArray array]; for (NSWindow *w in NSApp.windows) rbmn_findBtns(w.contentView, b); NSMutableString *o = [NSMutableString string];
     for (NSButton *x in b) { [o appendFormat:@"'%@' %@ frame=%@ super=%@ superFrame=%@ bezel=%ld size=%ld font=%@ translates=%d target=%@ action=%@ constraints=%lu\\n", x.title, [x class], NSStringFromRect(x.frame), [x.superview class], NSStringFromRect(x.superview.frame), (long)x.bezelStyle, (long)x.controlSize, x.font, x.translatesAutoresizingMaskIntoConstraints, [x.target class], NSStringFromSelector(x.action), (unsigned long)x.superview.constraints.count];
         for (NSLayoutConstraint *k in x.superview.constraints) if (k.firstItem == x || k.secondItem == x) [o appendFormat:@"   %@\\n", k]; } return o; }); }
 static void rbmn_register5(Class meta) { class_replaceMethod(meta, SEL_("rb_mn_btns"), (IMP)rbmn_btnProbe, "@@:"); }
+#endif
 
 // ---- v475: bottom bar of Timeline Index > Roles in TWO ROWS (design 2026-11-20):
 //   row 1 (FCP's own):  [ Edit Roles… ] [ Collapse/Show Subroles ]
@@ -278,9 +318,10 @@ static void rbmn_syncButton(void) {
     NSString *w2 = rbui_hideClips() ? @"Show Clips" : @"Hide Clips"; if (![clips.title isEqual:w2]) clips.title = w2; clips.enabled = root != nil && on; clips.toolTip = @"Show only the role and subrole mixes";
 }
 
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbmn_stackProbe(id s, SEL c) { return rbmn_main(^NSString *{ NSMutableArray *b = [NSMutableArray array]; for (NSWindow *w in NSApp.windows) rbmn_findBtns(w.contentView, b); NSMutableString *o = [NSMutableString stringWithFormat:@"gEnabled=%d target=%@\n", gEnabled, gMnBtnTarget]; for (NSButton *x in b) { NSView *st = x.superview; if (![st isKindOfClass:[NSStackView class]]) continue; for (NSView *v in [(NSStackView *)st arrangedSubviews]) [o appendFormat:@"%@ %@ tag=%ld frame=%@ hidden=%d target=%@\n", NSStringFromClass(v.class), [v respondsToSelector:@selector(title)] ? [(id)v title] : @"", (long)v.tag, NSStringFromRect(v.frame), v.hidden, [v respondsToSelector:@selector(target)] ? [(id)v target] : nil]; break; } return o; }); }
 static NSString *rbmn_syncNow(id s, SEL c) { return rbmn_main(^NSString *{ @try { rbmn_syncButton(); return @"synced"; } @catch (id e) { return [NSString stringWithFormat:@"exception %@", e]; } }); }
-static NSString *rbmn_optProbe(id s, SEL c, BOOL down) { return rbmn_main(^NSString *{ NSEvent *e = [NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSZeroPoint modifierFlags:(down ? NSEventModifierFlagOption : 0) timestamp:[NSProcessInfo processInfo].systemUptime windowNumber:gMnMixBtn.window.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:58]; [NSApp postEvent:e atStart:NO]; return [NSString stringWithFormat:@"posted, title now '%@'", gMnMixBtn.title]; }); }
+static NSString *rbmn_optProbe(id s, SEL c, BOOL down) { return rbmn_main(^NSString *{ rbmn_mixTitleFor(down); return [NSString stringWithFormat:@"updated, title now '%@'", gMnMixBtn.title]; }); }
 static NSString *rbmn_titleProbe(id s, SEL c) { return rbmn_main(^NSString *{ NSButton *m = gMnMixBtn; id root = rbm_root(); NSMutableString *o = [NSMutableString stringWithFormat:@"title='%@' plain='%@' option='%@' subsView=%d active=%d", m.title, rbui_mixTitle(NO), rbui_mixTitle(YES), root ? rbui_inSubsView(root) : -1, NSApp.isActive]; for (NSView *v in m.superview.subviews) [o appendFormat:@" | %@ %@", NSStringFromRect(v.frame), [v respondsToSelector:@selector(title)] ? [(id)v title] : @""]; return o; }); }
 static void rbmn_register6(Class meta) { class_replaceMethod(meta, SEL_("rb_mn_opt:"), (IMP)rbmn_optProbe, "@@:B"); class_replaceMethod(meta, SEL_("rb_mn_title"), (IMP)rbmn_titleProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_sync"), (IMP)rbmn_syncNow, "@@:"); }
 
@@ -292,3 +333,4 @@ static NSString *rbmn_btn2Click(id s, SEL c) { return rbmn_main(^NSString *{ NSM
 static NSString *rbmn_lanesClick(id s, SEL c) { return rbmn_main(^NSString *{ NSMutableArray *b = [NSMutableArray array]; for (NSWindow *w in NSApp.windows) rbmn_findBtns(w.contentView, b);
     for (NSButton *x in b) if ([x.title hasSuffix:@"Audio Lanes"] || [x.title hasSuffix:@"Subroles"]) { NSString *t = x.title; [x performClick:nil]; return [NSString stringWithFormat:@"clicked '%@' -> '%@'", t, x.title]; } return @"no lanes button"; }); }
 static void rbmn_register7(Class meta) { class_replaceMethod(meta, SEL_("rb_mn_btnClick"), (IMP)rbmn_btnClick, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_btn2Click"), (IMP)rbmn_btn2Click, "@@:"); class_replaceMethod(meta, SEL_("rb_mn_lanesClick"), (IMP)rbmn_lanesClick, "@@:"); }
+#endif /* ROLEBUS_TEST_ACCESSORS */

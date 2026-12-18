@@ -167,11 +167,15 @@ static NSString *rbrg_hover(id s, SEL c, NSString *name, BOOL cancel) { return R
                 NSView *cell = [ov viewAtColumn:0 row:r makeIfNecessary:NO]; id b = msg0(cell, "removeButton"); [o appendFormat:@"hover %@ -> removeHidden=%d enabled=%d\n", name, [(NSView *)b isHidden], [(NSControl *)b isEnabled]]; } } } }
     o; })); }
 static void rbrg_register(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_h_hover:cancel:"), (IMP)rbrg_hover, "@@:@B");
     class_replaceMethod(meta, SEL_("rb_h_editor"), (IMP)rbrg_editorProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_h_trySub:main:name:shape:"), (IMP)rbrg_trySub, "@@:@@@i");
     class_replaceMethod(meta, SEL_("rb_h_ui"), (IMP)rbrg_ui, "@@:");
     class_replaceMethod(meta, SEL_("rb_h_heal:"), (IMP)rbrg_healProbe, "@@:@"); class_replaceMethod(meta, SEL_("rb_h_probe"), (IMP)rbrg_probe, "@@:");
     class_replaceMethod(meta, SEL_("rb_h_try:what:name:to:"), (IMP)rbrg_try, "@@:@@@@");
+#else
+    (void)meta;
+#endif
 }
 // v274 probe: try to create a library subrole under main role `main` with argument shape 0 (NSSet of roles) / 1 (dict mainUID -> set) / 2 (dict mainRole -> set) / 3 (dict mainUID -> array)
 static NSString *rbrg_trySub(id s, SEL c, NSString *pid, NSString *main, NSString *name, int shape) { return RBM_ON_MAIN(({ NSString *r; id seq = activeSequence();

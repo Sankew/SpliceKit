@@ -1,4 +1,5 @@
 // RoleBusAudit: read-only clipping audit helpers (bridge-only). rb_q_pop -> real popover window geometry; rb_q_tips -> tip text widths.
+#ifdef ROLEBUS_TEST_ACCESSORS
 static void rbq_dump(NSView *v, int d, NSMutableString *o, NSView *base) {
     NSRect f = [v convertRect:v.bounds toView:base];
     [o appendFormat:@"%*s%@ %@ txt=%@\n", d * 2, "", NSStringFromClass([v class]), NSStringFromRect(f), [v respondsToSelector:@selector(stringValue)] ? [(id)v stringValue] : @""];
@@ -82,7 +83,7 @@ static NSString *rbq_module(id s, SEL c) {
 static NSString *rbq_seg(id s, SEL c, int idx) {
     return RBX_MAIN(({ NSString *r = @"no seg"; id mod = rbr_dataListModule(); NSView *v = mod ? [mod valueForKey:@"view"] : nil;
         NSMutableArray *q = v ? [NSMutableArray arrayWithObject:v] : [NSMutableArray array];
-        while (q.count) { NSView *x = q[0]; [q removeObjectAtIndex:0]; if ([NSStringFromClass([x class]) isEqual:@"LKSegmentedControl"] && ((NSSegmentedControl *)x).segmentCount == 3) { NSSegmentedControl *sc = (NSSegmentedControl *)x; sc.selectedSegment = idx; [NSApp activateIgnoringOtherApps:YES]; { NSRect cr = [sc bounds]; CGFloat segW = cr.size.width / 3; NSPoint lp = NSMakePoint(segW * (idx + 0.5), NSMidY(cr)); NSPoint wp = [sc convertPoint:lp toView:nil]; NSWindow *ww = sc.window; [ww sendEvent:rbx_mouse(NSEventTypeLeftMouseDown, wp, ww, 1)]; [ww sendEvent:rbx_mouse(NSEventTypeLeftMouseUp, wp, ww, 1)]; } r = [NSString stringWithFormat:@"act=%@ tgt=%@ selected %d", NSStringFromSelector(sc.action), NSStringFromClass([sc.target class]), idx]; break; } [q addObjectsFromArray:x.subviews]; }
+        while (q.count) { NSView *x = q[0]; [q removeObjectAtIndex:0]; if ([NSStringFromClass([x class]) isEqual:@"LKSegmentedControl"] && ((NSSegmentedControl *)x).segmentCount == 3) { NSSegmentedControl *sc = (NSSegmentedControl *)x; sc.selectedSegment = idx; [sc sendAction:sc.action to:sc.target]; r = [NSString stringWithFormat:@"act=%@ tgt=%@ selected %d", NSStringFromSelector(sc.action), NSStringFromClass([sc.target class]), idx]; break; } [q addObjectsFromArray:x.subviews]; }
         r; }));
 }
 
@@ -111,3 +112,6 @@ static NSString *rbq_focus(id s, SEL c) {
 static void rbq_install(Class meta) {
     class_replaceMethod(meta, SEL_("rb_q_pop"), (IMP)rbq_pop, "@@:"); class_replaceMethod(meta, SEL_("rb_q_popContent"), (IMP)rbq_popContent, "@@:"); class_replaceMethod(meta, SEL_("rb_q_cgshot:"), (IMP)rbq_cgshot, "@@:@"); class_replaceMethod(meta, SEL_("rb_q_outline"), (IMP)rbq_outline, "@@:"); class_replaceMethod(meta, SEL_("rb_q_module"), (IMP)rbq_module, "@@:"); class_replaceMethod(meta, SEL_("rb_q_seg:"), (IMP)rbq_seg, "@@:i"); class_replaceMethod(meta, SEL_("rb_q_winshot:"), (IMP)rbq_winshot, "@@:@"); class_replaceMethod(meta, SEL_("rb_q_activate"), (IMP)rbq_activate, "@@:"); class_replaceMethod(meta, SEL_("rb_q_wins"), (IMP)rbq_wins, "@@:"); class_replaceMethod(meta, SEL_("rb_q_focus"), (IMP)rbq_focus, "@@:"); class_replaceMethod(meta, SEL_("rb_q_tips"), (IMP)rbq_tips, "@@:");
 }
+#else
+static void rbq_install(Class meta) { (void)meta; }
+#endif /* ROLEBUS_TEST_ACCESSORS */

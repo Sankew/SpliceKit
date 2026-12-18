@@ -81,6 +81,11 @@ static NSString *rbn_filePan(id s, SEL c, NSString *role) {      // pan read fro
         st ? [NSString stringWithFormat:@"file pan=%.2f level0=%.3f", rbn_panOf(st), rbm_levelAt(st, 0)] : @"not in file"; }));
 }
 static void rbn_install(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_n_setPan:atSeconds:role:"), (IMP)rbn_setPanAt, "@@:dd@"); class_replaceMethod(meta, SEL_("rb_n_panAt:role:"), (IMP)rbn_panAt, "@@:d@"); class_replaceMethod(meta, SEL_("rb_n_clearPanKeys:"), (IMP)rbn_clearPanKeys, "@@:@");
     class_replaceMethod(meta, SEL_("rb_n_filePan:"), (IMP)rbn_filePan, "@@:@");
-    class_replaceMethod(meta, SEL_("rb_n_setPan:role:"), (IMP)rbn_setPan, "@@:d@"); class_replaceMethod(meta, SEL_("rb_n_pan:"), (IMP)rbn_getPan, "@@:@"); class_replaceMethod(meta, SEL_("rb_n_add:kind:str:num:"), (IMP)rbn_add, "@@:@i@i"); class_replaceMethod(meta, SEL_("rb_n_probe:"), (IMP)rbn_probe, "@@:@"); }
+    class_replaceMethod(meta, SEL_("rb_n_setPan:role:"), (IMP)rbn_setPan, "@@:d@"); class_replaceMethod(meta, SEL_("rb_n_pan:"), (IMP)rbn_getPan, "@@:@"); class_replaceMethod(meta, SEL_("rb_n_add:kind:str:num:"), (IMP)rbn_add, "@@:@i@i"); class_replaceMethod(meta, SEL_("rb_n_probe:"), (IMP)rbn_probe, "@@:@");
+#else
+    (void)meta;
+#endif
+}

@@ -1,4 +1,5 @@
-// RoleBusDrop (v422): drag-and-drop of effects onto a subrole mix container. See hooks below.
+// RoleBusDrop (v422): test-harness-only drag-and-drop probes (v463: no production hooks).
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSView *rbd_findView(NSView *v, NSString *cn, int d) { if (d > 40) return nil; if ([NSStringFromClass(v.class) isEqual:cn]) return v; for (NSView *s in v.subviews) { NSView *r = rbd_findView(s, cn, d + 1); if (r) return r; } return nil; }
 static id rbd_effectModule(NSString **why) {
     for (NSWindow *w in [NSApp windows]) { NSView *iv = rbd_findView(w.contentView, @"FFEffectLibraryItemView", 0); if (!iv) continue; NSMutableString *ch = [NSMutableString string];
@@ -9,11 +10,9 @@ static id rbd_effectModule(NSString **why) {
 static NSString *rbd_pPB(id s, SEL c) { return RBM_ON_MAIN(({ NSString *why = nil; id m = rbd_effectModule(&why); NSMutableString *o = [NSMutableString stringWithFormat:@"module=%@ via %@\n", m ? NSStringFromClass([m class]) : @"nil", why];
     if (m) { NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName]; [pb clearContents]; @try { ((void(*)(id,SEL,id))objc_msgSend)(m, SEL_("writeSelectionToPasteboard:"), pb); } @catch (id e) { [o appendFormat:@"EXC %@\n", e]; }
         for (NSString *t in pb.types) { NSData *d = [pb dataForType:t]; [o appendFormat:@"type %@ bytes=%lu\n", t, (unsigned long)d.length]; } [pb releaseGlobally]; } o; })); }
-__attribute__((constructor)) static void rbd_ctorPB(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_d_pb"), (IMP)rbd_pPB, "@@:"); }
 static void rbd_allViews(NSView *v, NSString *cn, NSMutableArray *out, int d) { if (d > 40) return; if ([NSStringFromClass(v.class) isEqual:cn]) [out addObject:v]; for (NSView *s in v.subviews) rbd_allViews(s, cn, out, d + 1); }
 static NSString *rbd_itemName(NSView *iv) { id it = nil; @try { it = msg0(iv, "effectItem"); } @catch (id e) {} NSString *n = nil; for (NSString *k in @[@"itemDisplayName", @"name"]) { @try { id v = [it valueForKey:k]; if ([v isKindOfClass:[NSString class]]) { n = v; break; } } @catch (id e) {} } return n ?: [NSString stringWithFormat:@"%@", it]; }
 static NSString *rbd_pItems(id s, SEL c) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; for (NSWindow *w in [NSApp windows]) { NSMutableArray *a = [NSMutableArray array]; rbd_allViews(w.contentView, @"FFEffectLibraryItemView", a, 0); for (NSView *v in a) [o appendFormat:@"%@ [%@] sel=%d\n", rbd_itemName(v), NSStringFromClass([msg0(v, "effectItem") class]), (int)bool0(v, "selected")]; } o; })); }
-__attribute__((constructor)) static void rbd_ctorItems(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_d_items"), (IMP)rbd_pItems, "@@:"); }
 // ---- pasteboard of a named library effect (same data FCP's drag writes: itemPasteboardData / itemPasteboardDataTypes) ----
 // FCP's own drag source builds the NSDraggingItems; we call it with a synthetic event while a one-shot hook on NSView -beginDraggingSessionWithItems:event:source: captures the items and refuses the session.
 static BOOL gRbdCapture; static NSArray *gRbdCaptured; static id (*gRbdBeginOrig)(id, SEL, NSArray *, NSEvent *, id);
@@ -33,16 +32,13 @@ static NSPasteboard *rbd_makePB(NSString *name, NSString **err) { rbd_installBeg
         if (!pb.types.count && err) *err = [NSString stringWithFormat:@"empty pasteboard, writers=%@", ws]; return pb; }
     if (err) *err = @"effect not found in browser"; return nil; }
 static NSString *rbd_pMakePB(id s, SEL c, NSString *name) { return RBM_ON_MAIN(({ NSString *err = nil; NSPasteboard *pb = nil; @try { pb = rbd_makePB(name, &err); } @catch (id e) { err = [NSString stringWithFormat:@"EXC %@ %@", e, [[e callStackSymbols] subarrayWithRange:NSMakeRange(0, MIN(8, [[e callStackSymbols] count]))]]; } NSMutableString *o = [NSMutableString stringWithFormat:@"err=%@\n", err]; for (NSString *t in pb.types) [o appendFormat:@"type %@ %lu bytes, plist=%@\n", t, (unsigned long)[pb dataForType:t].length, [[[pb propertyListForType:t] description] substringToIndex:MIN(1500, [[[pb propertyListForType:t] description] length])]]; o; })); }
-__attribute__((constructor)) static void rbd_ctorMk(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_d_mkpb:"), (IMP)rbd_pMakePB, "@@:@"); }
 static NSString *rbd_pItemInfo(id s, SEL c, NSString *name) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSMutableArray *a = [NSMutableArray array]; for (NSWindow *w in [NSApp windows]) rbd_allViews(w.contentView, @"FFEffectLibraryItemView", a, 0);
     for (NSView *v in a) { id it = msg0(v, "effectItem"); if (![str(msg0(it, "itemDisplayName")) isEqual:name]) continue; [o appendFormat:@"effectID=%@ types=%@ dataClass=%@ instance=%@ kind=%@\n", msg0(it, "effectID"), msg0(it, "itemPasteboardDataTypes"), [msg0(it, "itemPasteboardData") class], [msg0(it, "effectInstance") class], msg0(it, "itemKind")]; break; } o; })); }
-__attribute__((constructor)) static void rbd_ctorIi(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_d_info:"), (IMP)rbd_pItemInfo, "@@:@"); }
 static NSString *rbd_pTry(id s, SEL c, NSString *name, int mode) { return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; NSMutableArray *a = [NSMutableArray array]; for (NSWindow *w in [NSApp windows]) rbd_allViews(w.contentView, @"FFEffectLibraryItemView", a, 0);
     for (NSView *v in a) { id it = msg0(v, "effectItem"); if (![str(msg0(it, "itemDisplayName")) isEqual:name]) continue; id cv = nil; for (NSResponder *r = v; r; r = r.nextResponder) if ([r respondsToSelector:SEL_("writeSelectionToPasteboard:")]) { cv = r; break; }
         id prev = msg0(cv, "selectedView"); ((void(*)(id,SEL,id))objc_msgSend)(cv, SEL_("setSelectedView:"), v); id arg = mode == 0 ? (id)[NSMutableArray array] : mode == 1 ? (id)[NSMutableDictionary dictionary] : (id)[NSMutableSet set];
         @try { ((void(*)(id,SEL,id))objc_msgSend)(cv, SEL_("writeSelectionToPasteboard:"), arg); [o appendFormat:@"ok arg=%@\n", arg]; } @catch (id e) { [o appendFormat:@"EXC %@\n", e]; }
         ((void(*)(id,SEL,id))objc_msgSend)(cv, SEL_("setSelectedView:"), prev); break; } o; })); }
-__attribute__((constructor)) static void rbd_ctorTry(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_d_try:mode:"), (IMP)rbd_pTry, "@@:@i"); }
 // ---------------- redirect logic ----------------
 static id gRbdMix;                                   // mix clip under the current effects-drag point (inside a container box, not on a clip), nil otherwise
 static NSMutableArray *gRbdLog; static int gRbdRedirects, gRbdHooks; static BOOL gRbdOff, gRbdVerbose;
@@ -64,11 +60,11 @@ static NSUInteger rbd_upd(id self, SEL c, id info) { rbd_track(self, info, "upda
 static BOOL rbd_perf(id self, SEL c, id info) { rbd_track(self, info, "perform"); return gRbdPerfOrig(self, c, info); }
 static BOOL rbd_isContainer(id item) { if (!item) return YES; @try { id root = rbm_root(); return root && (item == root || [item isEqual:root]); } @catch (id e) {} return NO; }      // empty space: FCP hands the project's own collection (or nil) as the drop target
 // module delegate: the item under the pointer is replaced by the mix clip
-static NSUInteger (*gRbdValOrig)(id, SEL, id, id, id, long, id, void *); static id (*gRbdAccOrig)(id, SEL, id, id, id, long, id, CMTime, void *);
-static NSUInteger rbd_val(id self, SEL c, id tv, id info, id item, long idx, id lane, void *t) { id it = item; if (gRbdMix && rbd_isContainer(item)) { it = gRbdMix; idx = -1; gRbdRedirects++; } NSUInteger r = gRbdValOrig(self, c, tv, info, it, idx, lane, t); if (gRbdVerbose) rbd_log([NSString stringWithFormat:@"validateDrop onItem=%@ -> %@ op=%lu", item ? str(msg0(item, "displayName")) : @"nil", it && it != item ? @"(redirected to mix)" : @"-", (unsigned long)r]); return r; }
+static NSUInteger (*gRbdValOrig)(id, SEL, id, id, id, long, id, CMTime); static id (*gRbdAccOrig)(id, SEL, id, id, id, long, id, CMTime, void *);
+static NSUInteger rbd_val(id self, SEL c, id tv, id info, id item, long idx, id lane, CMTime t) { id it = item; if (gRbdMix && rbd_isContainer(item)) { it = gRbdMix; idx = -1; gRbdRedirects++; } NSUInteger r = gRbdValOrig(self, c, tv, info, it, idx, lane, t); if (gRbdVerbose) rbd_log([NSString stringWithFormat:@"validateDrop onItem=%@ -> %@ op=%lu", item ? str(msg0(item, "displayName")) : @"nil", it && it != item ? @"(redirected to mix)" : @"-", (unsigned long)r]); return r; }
 static id rbd_acc(id self, SEL c, id tv, id info, id item, long idx, id lane, CMTime t, void *hl) { id it = item; if (gRbdMix && rbd_isContainer(item)) { it = gRbdMix; idx = -1; gRbdRedirects++; } if (gRbdVerbose) rbd_log([NSString stringWithFormat:@"acceptDrop onItem=%@ idx=%ld lane=%@ -> %@", item ? str(msg0(item, "displayName")) : @"nil", idx, lane ? NSStringFromClass([lane class]) : @"nil", it && it != item ? str(msg0(it, "displayName")) : @"-"]); return gRbdAccOrig(self, c, tv, info, it, idx, lane, t, hl); }
 static id (*gRbdAcc2Orig)(id, SEL, id, id, CMTime, void *, void *); static NSUInteger (*gRbdVEOrig)(id, SEL, id, id, long); static NSUInteger (*gRbdVAOrig)(id, SEL, id, id);
-static id rbd_acc2(id self, SEL c, id a, id item, CMTime t, void *hl, void *err) { id r = gRbdAcc2Orig(self, c, a, item, t, hl, err); NSString *es = @""; if (err) { id e = *(__unsafe_unretained id *)err; if (e) es = [e description]; } if (gRbdVerbose) rbd_log([NSString stringWithFormat:@"  _acceptDrop onItem=%@ t=%.3f ret=%@ err=%@", item ? str(msg0(item, "displayName")) : @"nil", CMTimeGetSeconds(t), r ? [r class] : @"nil", es]); return r; }
+static id rbd_acc2(id self, SEL c, id a, id item, CMTime t, void *hl, void *err) { id r = gRbdAcc2Orig(self, c, a, item, t, hl, err); NSString *es = @""; if (err) { id e = *(__unsafe_unretained id *)err; if (e) es = [e description]; } if (gRbdVerbose) rbd_log([NSString stringWithFormat:@"  _acceptDrop onItem=%@ t=%.3f ret=%@ err=%@", item ? str(msg0(item, "displayName")) : @"nil", CMTimeGetSeconds(t), r ? NSStringFromClass([r class]) : @"nil", es]); return r; }
 static NSUInteger rbd_ve(id self, SEL c, id a, id item, long idx) { NSUInteger r = gRbdVEOrig(self, c, a, item, idx); if (gRbdVerbose) rbd_log([NSString stringWithFormat:@"  _validateEffectsDrop onItem=%@ idx=%ld -> %lu", item ? str(msg0(item, "displayName")) : @"nil", idx, (unsigned long)r]); return r; }
 static NSUInteger rbd_va(id self, SEL c, id a, id item) { NSUInteger r = gRbdVAOrig(self, c, a, item); if (gRbdVerbose) rbd_log([NSString stringWithFormat:@"  _validateAudioEffectsDrop onItem=%@ -> %lu", item ? str(msg0(item, "displayName")) : @"nil", (unsigned long)r]); return r; }
 static void rbd_install(void) { if (gRbdHooks) return; Class tv = objc_getClass("TLKTimelineView"), md = objc_getClass("FFAnchoredTimelineModule"); if (!tv || !md) return; Method m;
@@ -114,9 +110,19 @@ static NSString *rbd_pExit(id s, SEL c) { return RBM_ON_MAIN(({ NSString *r = @"
 static NSString *rbd_pLog(id s, SEL c) { return [gRbdLog componentsJoinedByString:@"\n"] ?: @""; }
 static NSString *rbd_pVerbose(id s, SEL c, BOOL on) { gRbdVerbose = on; return @"ok"; }
 static NSString *rbd_pOff(id s, SEL c, BOOL off) { gRbdOff = off; return [NSString stringWithFormat:@"off=%d hooks=%d redirects=%d", gRbdOff, gRbdHooks, gRbdRedirects]; }
-__attribute__((constructor)) static void rbd_ctorSim(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (!c) return; Class m = object_getClass(c);
-    class_replaceMethod(m, SEL_("rb_d_sim:x:y:perform:"), (IMP)rbd_pSim, "@@:@ddB"); class_replaceMethod(m, SEL_("rb_d_exit"), (IMP)rbd_pExit, "@@:"); class_replaceMethod(m, SEL_("rb_d_log"), (IMP)rbd_pLog, "@@:"); class_replaceMethod(m, SEL_("rb_d_off:"), (IMP)rbd_pOff, "@@:B"); class_replaceMethod(m, SEL_("rb_d_verbose:"), (IMP)rbd_pVerbose, "@@:B");
-    /* v463: no production hooks; rbd_install runs only from the rb_d_sim test harness */ }
 static NSString *rbd_pPtClip(id s, SEL c, NSString *key) { return RBM_ON_MAIN(({ NSString *r = @"none"; NSView *tv = rbl2_tv(); NSMutableArray *ls = [NSMutableArray array]; if (tv.layer) rbst_collect(tv.layer, 0, ls);
     for (CALayer *l in ls) { id it = rbc_item(l); if (!it || isBusClip(it) || l.hidden || ![rbst_roleUIDs(it) containsObject:key]) continue; CGRect rr = [tv.layer convertRect:l.bounds fromLayer:l]; r = [NSString stringWithFormat:@"%.2f %.2f", CGRectGetMidX(rr), CGRectGetMidY(rr)]; break; } r; })); }
-__attribute__((constructor)) static void rbd_ctorPtClip(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_d_ptclip:"), (IMP)rbd_pPtClip, "@@:@"); }
+static void rbd_registerTestAccessors(Class m) {
+    class_replaceMethod(m, SEL_("rb_d_pb"), (IMP)rbd_pPB, "@@:");
+    class_replaceMethod(m, SEL_("rb_d_items"), (IMP)rbd_pItems, "@@:");
+    class_replaceMethod(m, SEL_("rb_d_mkpb:"), (IMP)rbd_pMakePB, "@@:@");
+    class_replaceMethod(m, SEL_("rb_d_info:"), (IMP)rbd_pItemInfo, "@@:@");
+    class_replaceMethod(m, SEL_("rb_d_try:mode:"), (IMP)rbd_pTry, "@@:@i");
+    class_replaceMethod(m, SEL_("rb_d_sim:x:y:perform:"), (IMP)rbd_pSim, "@@:@ddB");
+    class_replaceMethod(m, SEL_("rb_d_exit"), (IMP)rbd_pExit, "@@:");
+    class_replaceMethod(m, SEL_("rb_d_log"), (IMP)rbd_pLog, "@@:");
+    class_replaceMethod(m, SEL_("rb_d_off:"), (IMP)rbd_pOff, "@@:B");
+    class_replaceMethod(m, SEL_("rb_d_verbose:"), (IMP)rbd_pVerbose, "@@:B");
+    class_replaceMethod(m, SEL_("rb_d_ptclip:"), (IMP)rbd_pPtClip, "@@:@");
+}
+#endif /* ROLEBUS_TEST_ACCESSORS */

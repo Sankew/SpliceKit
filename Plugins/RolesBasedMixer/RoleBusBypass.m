@@ -122,4 +122,10 @@ static NSString *rbby_pState(id s, SEL c) {
         for (NSString *u in rbby_family(root, kMasterUID)) { [o appendFormat:@"%@ tag=%d", rbm_nameOf(root, u), rbby_tag(u)]; for (NSDictionary *d in rbm_effects(rbm_stack(root, u, NO, NULL))) [o appendFormat:@" %@=%@", d[@"name"], [d[@"enabled"] boolValue] ? @"on" : @"OFF"]; [o appendFormat:@" by=%@\n", rbui_state(k)[@"bypass"][u][@"by"] ?: @"-"]; }
         [o appendFormat:@"warning: %@", [rbby_bypassed() componentsJoinedByString:@", "]]; o; }));
 }
-static void rbby_register(Class meta) { class_replaceMethod(meta, SEL_("rb_by_click:option:"), (IMP)rbby_pClick, "@@:@B"); class_replaceMethod(meta, SEL_("rb_by_state"), (IMP)rbby_pState, "@@:"); }
+static void rbby_register(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_by_click:option:"), (IMP)rbby_pClick, "@@:@B"); class_replaceMethod(meta, SEL_("rb_by_state"), (IMP)rbby_pState, "@@:");
+#else
+    (void)meta;
+#endif
+}

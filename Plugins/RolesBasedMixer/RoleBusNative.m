@@ -890,6 +890,7 @@ static NSString *rbn_c_markNative(id s, SEL c) {
     return [NSString stringWithFormat:@"marked native %@, removed %lu mix clip(s) ok=%d err=%@ left=%lu", sf.lastPathComponent, (unsigned long)mix.count, ok, e, (unsigned long)findBusClips(root).count];
 }
 static void rbn_register(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_n_markNative"), (IMP)rbn_c_markNative, "@@:");
     class_replaceMethod(meta, SEL_("rb_n_probe:"), (IMP)rbn_c_probe, "@@:@");
     class_replaceMethod(meta, SEL_("rb_n_projects"), (IMP)rbn_c_projects, "@@:");
@@ -897,4 +898,7 @@ static void rbn_register(Class meta) {
     class_replaceMethod(meta, SEL_("rb_n_last"), (IMP)rbn_c_last, "@@:");
     class_replaceMethod(meta, SEL_("rb_n_exportTest:version:"), (IMP)rbn_c_exportTest, "@@:@@");
     class_replaceMethod(meta, SEL_("rb_n_transformFile:"), (IMP)rbn_c_transformFile, "@@:@");
+#else
+    (void)meta;
+#endif
 }

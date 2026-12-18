@@ -2233,6 +2233,7 @@ static void rbx_enabledChanged(BOOL on) {
 
 // ---------- bridge / test methods ----------
 #define RBX_MAIN(expr) ({ __block id rr = nil; void (^blk)(void) = ^{ rr = (expr); }; if ([NSThread isMainThread]) blk(); else dispatch_sync(dispatch_get_main_queue(), blk); rr; })
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *x_status(id s, SEL c) {
     return RBX_MAIN(({
         RBMixerCtl *ctl = [RBMixerCtl shared]; RBMixerView *mv = [ctl mixerView];
@@ -2420,7 +2421,9 @@ static NSString *x_pickFx(id s, SEL c, NSString *name, NSString *role) {
 static NSString *x_fxAct(id s, SEL c, NSString *act, int idx, NSString *role) {      // click the popover's checkbox / remove / edit button; "slider:<value>" moves the first slider of effect idx
     return RBX_MAIN(({ RBMixerStrip *st = [[[RBMixerCtl shared] mixerView] stripForRole:role]; NSString *r = @"no popover"; NSView *pv = st.popover.contentViewController.view;
         if ([act hasPrefix:@"slider:"]) { double v = [[act substringFromIndex:7] doubleValue]; r = @"no slider";
-            __block NSSlider *found = nil; __block void (^walk)(NSView *) = ^(NSView *x) { if (!found && [x isKindOfClass:[NSSlider class]] && (((NSControl *)x).tag >> 8) == idx) found = (NSSlider *)x; for (NSView *k in x.subviews) walk(k); }; walk(pv); walk = nil;
+            __block NSSlider *found = nil; __block void (^walk)(NSView *) = nil; __weak __block void (^weakWalk)(NSView *) = nil;
+            walk = ^(NSView *x) { if (!found && [x isKindOfClass:[NSSlider class]] && (((NSControl *)x).tag >> 8) == idx) found = (NSSlider *)x; void (^sw)(NSView *) = weakWalk; for (NSView *k in x.subviews) if (sw) sw(k); };
+            weakWalk = walk; walk(pv); walk = nil;
             if (found) { found.doubleValue = v; [found sendAction:found.action to:found.target]; r = [NSString stringWithFormat:@"slider -> %g", v]; } }
         else
         for (NSView *v in pv.subviews) for (NSView *b in v.subviews) if ([b isKindOfClass:[NSButton class]] && ((NSButton *)b).tag == idx) {
@@ -2553,13 +2556,13 @@ static NSString *x_probe(id s, SEL c, NSString *what) {
         } else if ([what isEqualToString:@"fx"]) {
             NSArray *l = rbx_fxList(); [o appendFormat:@"%lu audio effects\n", (unsigned long)l.count]; for (NSDictionary *e in l) [o appendFormat:@"%@ | %@ | %@\n", e[@"cat"], e[@"name"], e[@"id"]];
         } else if ([what isEqualToString:@"hier"]) {
-            for (NSView *sb in rbx_sidebars()) { NSView *mv = rbx_moduleView(sb); __block void (^dump)(NSView *, int) = nil;
-                dump = ^(NSView *v, int d) { [o appendFormat:@"%*s%@ %@ hid=%d ar=%lu tag=%ld\n", d * 2, "", NSStringFromClass([v class]), NSStringFromRect(v.frame), v.hidden, (unsigned long)v.autoresizingMask, (long)v.tag]; if (d < 3) for (NSView *sv in v.subviews) dump(sv, d + 1); };
-                dump(mv, 0); dump = nil; }
+            for (NSView *sb in rbx_sidebars()) { NSView *mv = rbx_moduleView(sb); __block void (^dump)(NSView *, int) = nil; __weak __block void (^weakDump)(NSView *, int) = nil;
+                dump = ^(NSView *v, int d) { [o appendFormat:@"%*s%@ %@ hid=%d ar=%lu tag=%ld\n", d * 2, "", NSStringFromClass([v class]), NSStringFromRect(v.frame), v.hidden, (unsigned long)v.autoresizingMask, (long)v.tag]; void (^sd)(NSView *, int) = weakDump; if (d < 3 && sd) for (NSView *sv in v.subviews) sd(sv, d + 1); };
+                weakDump = dump; dump(mv, 0); dump = nil; }
         } else if ([what isEqualToString:@"btn"]) {      // click our sidebar button
             for (NSView *sb in rbx_sidebars()) { NSButton *b = [[RBMixerCtl shared] ourButtonIn:sb]; if (b) { [b performClick:nil]; [o appendString:@"button clicked"]; } }
         } else if ([what isEqualToString:@"menunil"]) {      // View > Show Role Mixer: call the item's target selector with a NIL sender (never a menu item sender)
-            NSMenu *view = [[[NSApp mainMenu] itemWithTitle:@"View"] submenu]; for (NSMenuItem *it in view.itemArray) if (it.tag == 0x52425853) { [it.target performSelector:it.action withObject:nil]; [o appendFormat:@"menu target called, title now '%@'", it.title]; }
+            NSMenu *view = [[[NSApp mainMenu] itemWithTitle:@"View"] submenu]; for (NSMenuItem *it in view.itemArray) if (it.tag == 0x52425853) { if (it.target && it.action) ((void(*)(id,SEL,id))objc_msgSend)(it.target, it.action, nil); [o appendFormat:@"menu target called, title now '%@'", it.title]; }
         } else if ([what hasPrefix:@"wsnap:"]) {      // whole main window content view -> png
             NSWindow *w = nil; for (NSView *sb in rbx_sidebars()) w = sb.window; [o appendString:rbx_snapView(w.contentView, [what substringFromIndex:6])];
         } else if ([what hasPrefix:@"act:"]) {      // act:<selector:> sent to the responder chain / app delegate with a NIL sender
@@ -2575,9 +2578,9 @@ static NSString *x_probe(id s, SEL c, NSString *what) {
             NSWindow *w = nil; for (NSView *sb in rbx_sidebars()) w = sb.window;
             id mod = nil; for (NSView *sb in rbx_sidebars()) mod = rbx_moduleOf(sb);
             for (id m = mod; m; m = msg0(m, "supermodule")) { [o appendFormat:@"module %@ id=%@ view=%@ subs=%lu\n", NSStringFromClass([m class]), msg0(m, "moduleIdentifier") ?: msg0(m, "identifier"), NSStringFromClass([[m view] class]), (unsigned long)[msg0(m, "submodules") count]]; if ([NSStringFromClass([m class]) hasSuffix:@"MainContainerModule"]) break; }
-            __block void (^dump)(NSView *, int) = nil;
-            dump = ^(NSView *v, int d) { [o appendFormat:@"%*s%@ %@ hid=%d ar=%lu\n", d, "", NSStringFromClass([v class]), NSStringFromRect(v.frame), v.hidden, (unsigned long)v.autoresizingMask]; if (d < 14) for (NSView *sv in v.subviews) dump(sv, d + 1); };
-            dump(w.contentView, 0); dump = nil;
+            __block void (^dump)(NSView *, int) = nil; __weak __block void (^weakDump)(NSView *, int) = nil;
+            dump = ^(NSView *v, int d) { [o appendFormat:@"%*s%@ %@ hid=%d ar=%lu\n", d, "", NSStringFromClass([v class]), NSStringFromRect(v.frame), v.hidden, (unsigned long)v.autoresizingMask]; void (^sd)(NSView *, int) = weakDump; if (d < 14 && sd) for (NSView *sv in v.subviews) sd(sv, d + 1); };
+            weakDump = dump; dump(w.contentView, 0); dump = nil;
         } else if ([what isEqualToString:@"lanemgr"]) {
             id mgr = rbl2_laneMgr(); id lane = mgr ? ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("findLaneByID:"), rbx_roles().count ? rbx_roles()[0][@"uid"] : @"") : nil;
             [o appendFormat:@"mgr=%@ lane=%@ ip=%@ enabledState=%d\n", mgr, lane, msg0(lane, "indexPath"), lane ? (int)((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("enabledStateForOrganizedLane:"), lane) : -1];
@@ -2592,6 +2595,7 @@ static NSString *x_nativeClick(id s, SEL c, NSString *which) {
             if ([b respondsToSelector:@selector(performClick:)]) { [b performClick:nil]; r = @"clicked"; } }
         r; }));
 }
+#endif /* ROLEBUS_TEST_ACCESSORS */
 
 // 2026-11-22 (Brian): soloing a MIX clip played silence (a mix clip has no audio of its own; FCP muted every real clip). FCP's Solo (and anything else) ends in
 // -[FFAnchoredSequence setSoloedObjects:]; a mix clip in that set brings the clips it stands for: its role / subrole's audio items (incl. storyline clips), Master Mix = every audio item.
@@ -2629,6 +2633,7 @@ static void rbx_install(Class meta) {
     }
     Class ac = (gRBXFlags & 64) ? nil : objc_getClass("PEAppController");
     for (int i = 0; i < 4 && ac; i++) { Method m = class_getInstanceMethod(ac, NSSelectorFromString(kRBXWsSel[i])); if (m) { gXWs[i] = method_getImplementation(m); method_setImplementation(m, gXWsHooks[i]); } else rb_log(@"mixer: %@ not found", kRBXWsSel[i]); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 #define M(sel, fn, enc) class_replaceMethod(meta, SEL_(sel), (IMP)fn, enc)
     M("rb_x_setHost:", x_setHost, "@@:@"); M("rb_x_show", x_show, "@@:"); M("rb_x_hide", x_hide, "@@:"); M("rb_x_toggle", x_toggle, "@@:"); M("rb_x_status", x_status, "@@:");
     M("rb_x_snap:", x_snap, "@@:@"); M("rb_x_snapBrowser:", x_snapBrowser, "@@:@"); M("rb_x_viewsAt:", x_viewsAt, "@@:@"); M("rb_x_snapPopover:", x_snapPopover, "@@:@"); M("rb_x_closePopover", x_closePopover, "@@:"); M("rb_x_hover:on:", x_hover, "@@:@c"); M("rb_x_colorSource:", x_colorSource, "@@:@"); M("rb_x_tagProbe", x_tagProbe, "@@:"); M("rb_x_subColorSource:", x_subColorSource, "@@:@");
@@ -2638,6 +2643,7 @@ static void rbx_install(Class meta) {
     M("rb_x_master:", x_master, "@@:@"); M("rb_x_style:", x_style, "@@:@"); M("rb_x_vertical:", x_vertical, "@@:@"); M("rb_x_mixH:", x_mixH, "@@:d"); M("rb_x_tier", x_tier, "@@:"); M("rb_x_slotInfo:", x_slotInfo, "@@:@"); M("rb_x_pickAdd:role:", x_pickAdd, "@@:@@"); M("rb_x_cancelAdd:", x_cancelAdd, "@@:@"); M("rb_x_optClick:role:", x_optClick, "@@:@@"); M("rb_x_closeFxWindows", x_closeFxWindows, "@@:"); M("rb_x_scrollX:", x_scrollX, "@@:d");
     M("rb_x_probe:", x_probe, "@@:@"); M("rb_x_wheelOff:precise:role:", x_wheelOff, "@@:di@"); M("rb_x_fxAct:index:role:", x_fxAct, "@@:@i@"); M("rb_x_nativeClick:", x_nativeClick, "@@:@");
 #undef M
+#endif
     rbr_install(meta);
     dispatch_async(dispatch_get_main_queue(), ^{ [[RBMixerCtl shared] start]; });
     rb_log(@"mixer installed (vdl=%d sync=%d)", gXVDL != NULL, gXSync != NULL);

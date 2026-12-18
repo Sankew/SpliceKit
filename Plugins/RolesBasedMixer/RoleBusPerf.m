@@ -12,11 +12,15 @@ static NSString *rbw_report(id s, SEL c) {
 static NSString *rbw_stop(id s, SEL c) { NSString *r = rbw_report(s, c); RBX_MAIN(({ [gDriftT invalidate]; gDriftT = nil; @"x"; })); return r; }
 static void rbw_perfOff(id s, SEL c, BOOL on) { gPerfOff = on; gRBGen++; }
 static void rbw_install(Class meta) {
-    class_replaceMethod(meta, SEL_("rb_pf_poll:"), (IMP)rbw_pollLog, "v@:B"); class_replaceMethod(meta, SEL_("rb_pf_pollStat"), (IMP)rbw_pollStat, "@@:");
-    class_replaceMethod(meta, SEL_("rb_pf_off:"), (IMP)rbw_perfOff, "v@:B");
     static id gGenObs; if (!gGenObs) { NSMutableArray *obs = [NSMutableArray array];       // generation bump for the role caches (any build's observer only bumps its own counter)
         for (NSString *n in @[@"activeRootItemDidChange", @"PEActivePlayerModuleDidChangeNotification", @"FFSequenceEditedNotification", @"NSUndoManagerDidUndoChangeNotification", @"NSUndoManagerDidRedoChangeNotification"])
             [obs addObject:[[NSNotificationCenter defaultCenter] addObserverForName:n object:nil queue:nil usingBlock:^(NSNotification *x) { gRBGen++; }]];
         gGenObs = obs; }
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_pf_poll:"), (IMP)rbw_pollLog, "v@:B"); class_replaceMethod(meta, SEL_("rb_pf_pollStat"), (IMP)rbw_pollStat, "@@:");
+    class_replaceMethod(meta, SEL_("rb_pf_off:"), (IMP)rbw_perfOff, "v@:B");
     class_replaceMethod(meta, SEL_("rb_w_driftStart"), (IMP)rbw_start, "@@:"); class_replaceMethod(meta, SEL_("rb_w_driftReport"), (IMP)rbw_report, "@@:"); class_replaceMethod(meta, SEL_("rb_w_driftStop"), (IMP)rbw_stop, "@@:");
+#else
+    (void)meta;
+#endif
 }

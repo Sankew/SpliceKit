@@ -2,6 +2,7 @@
 // Layout path (FCP): TLKLayoutManager _layoutAnchoredItemComponents:inExpandedLane:/inCollapsedLane:layoutContext:usedRegion:
 // -> _requestFrameForItemComponentFragment:proposedFrame: / _reserveSpaceForItemComponentFragment(s):inUsedRegion:isFlipped:
 // Switch rb_ov_on: (default OFF). Probes: rb_ov_trace:, rb_ov_tdump.
+#ifdef ROLEBUS_TEST_ACCESSORS
 static BOOL gOvTrace; static NSMutableString *gOvLog; static int gOvLogN; static NSMutableDictionary *gOvCnt;
 static void ov_add(NSString *k) { if (!gOvCnt) gOvCnt = [NSMutableDictionary dictionary]; gOvCnt[k] = @([gOvCnt[k] intValue] + 1); }
 static void ov_log(NSString *fmt, ...) { if (!gOvTrace) return; va_list a; va_start(a, fmt); NSString *s = [[NSString alloc] initWithFormat:fmt arguments:a]; va_end(a); if (!gOvLog) gOvLog = [NSMutableString string]; if (gOvLogN++ < 4000) [gOvLog appendFormat:@"%@\n", s]; }
@@ -58,10 +59,7 @@ static void ov_install(void) { if (gOvInstalled) return; Class m = objc_getClass
 static NSString *ov_pTrace(id s, SEL c, BOOL on) { gOvTrace = on; if (on) { gOvLog = [NSMutableString string]; gOvLogN = 0; gOvCnt = [NSMutableDictionary dictionary]; } return RBM_ON_MAIN(({ ov_install(); @"ok"; })); }
 static NSString *ov_pTdump(id s, SEL c) { [[NSString stringWithFormat:@"%@\n%@", gOvCnt, gOvLog ?: @""] writeToFile:@"/tmp/ov.log" atomically:YES encoding:NSUTF8StringEncoding error:nil]; return [NSString stringWithFormat:@"%@\n%@", gOvCnt, gOvLog ?: @""]; }
 static NSString *ov_pOn(id s, SEL c, BOOL on) { gOvOn = on; return [NSString stringWithFormat:@"ov on=%d", on]; }
-__attribute__((constructor)) static void ov_ctor(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (!c) return; Class m = object_getClass(c);
-    class_replaceMethod(m, SEL_("rb_ov_trace:"), (IMP)ov_pTrace, "@@:B"); class_replaceMethod(m, SEL_("rb_ov_tdump"), (IMP)ov_pTdump, "@@:"); class_replaceMethod(m, SEL_("rb_ov_on:"), (IMP)ov_pOn, "@@:B"); }
 static NSString *ov_pReload(id s, SEL c) { return RBM_ON_MAIN(({ NSView *tv = rbl2_tv(); NSString *r = @"no tv"; if ([tv respondsToSelector:SEL_("reloadData")]) { ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); r = [NSString stringWithFormat:@"reloaded %@", NSStringFromClass(tv.class)]; } r; })); }
-__attribute__((constructor)) static void ov_ctor2(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_reload"), (IMP)ov_pReload, "@@:"); }
 static NSString *ov_rect(CGRect r) { return NSStringFromRect(r); }
 static NSString *ov_cons(id arr) { NSMutableString *o = [NSMutableString string]; for (id k in [arr isKindOfClass:[NSSet class]] ? [arr allObjects] : arr) [o appendFormat:@"{%@} ", [k description]]; return o; }
 static NSString *ov_pDb0(id s, SEL c) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); NSMutableString *o = [NSMutableString string]; id db = msg0(tv, "layoutDatabase");
@@ -74,11 +72,9 @@ static NSString *ov_pDb0(id s, SEL c) { return rbmn_main(^NSString *{ NSView *tv
         [o appendFormat:@"COMP %@ lane=%@ region=%ld h=%.0f cons=%@\n", str(msg0(ci, "displayName")), str(msg0(li, "name")) ?: @"-", (long)((long(*)(id,SEL))objc_msgSend)(ci, SEL_("layoutRegion")), dd(ci, SEL_("height")), ov_cons(msg0(ci, "layoutConstraints"))]; }
     return o; }); }
 static NSString *ov_pDb(id s, SEL c) { NSString *r = ov_pDb0(s, c); [r writeToFile:@"/tmp/ov.db" atomically:YES encoding:NSUTF8StringEncoding error:nil]; return [NSString stringWithFormat:@"%lu chars -> /tmp/ov.db", (unsigned long)r.length]; }
-__attribute__((constructor)) static void ov_ctor3(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_db"), (IMP)ov_pDb, "@@:"); }
 static id ov_itemOf(id ci) { id ro = msg0(ci, "representedObject"); if (ro && [ro respondsToSelector:SEL_("roles")]) return ro; id ii = msg0(ci, "itemInfo"); id r2 = msg0(ii, "representedObject"); if (r2 && [r2 respondsToSelector:SEL_("roles")]) return r2; return nil; }
 static NSString *ov_pWho(id s, SEL c) { return rbmn_main(^NSString *{ NSMutableString *o = [NSMutableString string]; id db = msg0(rbl2_tv(), "layoutDatabase"); for (id ci in [msg0(db, "itemComponentInfoRecords") allObjects]) { id ro = msg0(ci, "representedObject"), ii = msg0(ci, "itemInfo"); id it = ov_itemOf(ci);
     [o appendFormat:@"%@ ro=%@ ii=%@ ii.ro=%@ item=%@ sub=%d bus=%d roles=%@\n", str(msg0(ci, "displayName")), NSStringFromClass([ro class]), NSStringFromClass([ii class]), NSStringFromClass([msg0(ii, "representedObject") class]), NSStringFromClass([it class]), it ? isSubMixClip(it) : -1, it ? isBusClip(it) : -1, it ? [rbst_roleUIDs(it) allObjects] : @""]; } return o; }); }
-__attribute__((constructor)) static void ov_ctor4(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_who"), (IMP)ov_pWho, "@@:"); }
 // ---- Hook A (v446): drop the "towardsSpine" constraint that stacks a subrole clip above its own subrole's mix clip ----
 static int gOvDropped, gOvAddCalls; static void (*gOvAddOrig)(id, SEL, id), (*gOvAddsOrig)(id, SEL, id);
 static BOOL ov_dropThis(id ci, id k) { if (!gOvOn || gRBNBusy) return NO; if (![msg0(k, "identifier") isEqual:@"TLKLayoutOperationConstraint.towardsSpine"]) return NO; id ref = msg0(k, "referenceObject"); if (![ref isKindOfClass:objc_getClass("TLKItemComponentInfo")]) return NO;
@@ -97,7 +93,6 @@ static void ov_installA(void) { if (gOvHookA) return; Class q = objc_getClass("T
     Method m3 = class_getInstanceMethod(objc_getClass("TLKLayoutAnchorsOperation"), SEL_("_applyConstraintsForItemComponentFragment:proposedFrame:")); if (m3) { gOvA2Orig = (void *)method_getImplementation(m3); method_setImplementation(m3, (IMP)ov_a2); }
     Method m4 = class_getInstanceMethod(objc_getClass("TLKLayoutConstraint"), SEL_("constrainRect:inLayoutContext:")); if (m4) { gOvCOrig = (void *)method_getImplementation(m4); method_setImplementation(m4, (IMP)ov_con); } gOvHookA = YES; }
 static NSString *ov_pOn2(id s, SEL c, BOOL on) { return rbmn_main(^NSString *{ ov_installA(); gOvOn = on;  NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); return [NSString stringWithFormat:@"ov on=%d hooked=%d addCalls=%d dropped=%d skipped=%d", on, gOvHookA, gOvAddCalls, gOvDropped, gOvSkipped]; }); }
-__attribute__((constructor)) static void ov_ctor5(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_on:"), (IMP)ov_pOn2, "@@:B"); }
 // rb_ov_hit:name:idx:fx:fy: -> hit test (itemAtPoint:, partArrayAtPoint:) at fraction fx,fy of the idx-th item layer with that display name
 static NSString *ov_pHit(id s, SEL c, NSString *name, int idx, double fx, double fy) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); NSMutableArray *ls = [NSMutableArray array]; if (tv.layer) rbst_collect(tv.layer, 0, ls); int k = 0;
     for (CALayer *l in ls) { id it = rbc_item(l); if (![str(msg0(it, "displayName")) isEqual:name]) continue; if (k++ != idx) continue;
@@ -105,11 +100,9 @@ static NSString *ov_pHit(id s, SEL c, NSString *name, int idx, double fx, double
         id hit = ((id(*)(id,SEL,NSPoint))objc_msgSend)(tv, SEL_("itemAtPoint:"), pv); id parts = nil; @try { parts = ((id(*)(id,SEL,NSPoint))objc_msgSend)(tv, SEL_("partArrayAtPoint:"), pv); } @catch (id e) { parts = [e description]; }
         return [NSString stringWithFormat:@"layer %@ z=%.0f pt %@ -> item=%@ parts=%@", NSStringFromRect(rr), l.zPosition, NSStringFromPoint(pv), str(msg0(hit, "displayName")), parts]; }
     return @"no such layer"; }); }
-__attribute__((constructor)) static void ov_ctor6(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_hit:idx:fx:fy:"), (IMP)ov_pHit, "@@:@idd"); }
 static NSString *ov_pSelAt(id s, SEL c, NSString *name, double start) { return rbmn_main(^NSString *{ id root = rbm_root(); NSMutableArray *sel = [NSMutableArray array];
     for (NSDictionary *d in rbg_allAnchored(root)) { id it = d[@"item"]; if (![str(msg0(it, "displayName")) isEqual:name]) continue; double st = -1; @try { CMTimeRange q = ((CMTimeRange(*)(id,SEL))objc_msgSend)(it, SEL_("clippedRangeInGlobalSpace")); st = CMTimeGetSeconds(q.start); } @catch (id e) {} if (fabs(st - start) < 0.02) [sel addObject:it]; }
     ((void(*)(id,SEL,id))objc_msgSend)(activeTimeline(), SEL_("setSelectedItems:"), sel); return [NSString stringWithFormat:@"selected %lu", (unsigned long)sel.count]; }); }
-__attribute__((constructor)) static void ov_ctor7(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_selAt:start:"), (IMP)ov_pSelAt, "@@:@d"); }
 // ---- Hook B (v451): after a lane's frame is known, stretch the subrole mix fragment over the whole lane (rows of overlapping clips) ----
 static ovRect1Fn gOvBLaneOrig; static int gOvGrown; static NSString *gOvGrowLog;
 typedef CGRect (*ovGetR)(id, SEL); typedef void (*ovSetR)(id, SEL, CGRect);
@@ -120,7 +113,6 @@ static CGRect ov_blane(id self, SEL c, id lf) { CGRect o = gOvBLaneOrig(self, c,
         gOvGrowLog = [NSString stringWithFormat:@"frame %@ -> %@ layerFrame %@ -> %@ lane %@", NSStringFromRect(f), NSStringFromRect(n), NSStringFromRect(lfr), NSStringFromRect(nl), NSStringFromRect(o)]; } } @catch (id e) {} return o; }
 static BOOL gOvHookB; static void ov_installB(void) { if (gOvHookB) return; Method m = class_getInstanceMethod(objc_getClass("TLKLayoutAnchorsOperation"), SEL_("_calculatedFrameForLaneFragment:")); if (m) { gOvBLaneOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)ov_blane); } gOvHookB = YES; }
 static NSString *ov_pOn3(id s, SEL c, BOOL on) { return rbmn_main(^NSString *{ ov_installA(); ov_installB(); gOvOn = on;  NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); return [NSString stringWithFormat:@"ov on=%d skipped=%d grown=%d %@", on, gOvSkipped, gOvGrown, gOvGrowLog ?: @""]; }); }
-__attribute__((constructor)) static void ov_ctor8(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_on:"), (IMP)ov_pOn3, "@@:B"); }
 // ---- perf probes: main-loop turn counter (proxy for frame rate), reload/zoom timing ----
 static int gOvTurns; static CFRunLoopObserverRef gOvObs; static double gOvT0;
 static NSString *ov_pTurns(id s, SEL c, BOOL start) { return rbmn_main(^NSString *{ if (start) { gOvTurns = 0; gOvT0 = CFAbsoluteTimeGetCurrent(); if (!gOvObs) { gOvObs = CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeWaiting, YES, 0, ^(CFRunLoopObserverRef o, CFRunLoopActivity a) { gOvTurns++; }); CFRunLoopAddObserver(CFRunLoopGetMain(), gOvObs, kCFRunLoopCommonModes); } return @"started"; }
@@ -130,17 +122,11 @@ static NSString *ov_pBench(id s, SEL c) { return rbmn_main(^NSString *{ NSView *
     t = CFAbsoluteTimeGetCurrent(); for (int i = 0; i < 10; i++) { ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); ov_spin(0.15); } [o appendFormat:@"reloadData+spin0.15 x10: %.1f ms each (minus 150)\n", (CFAbsoluteTimeGetCurrent() - t) * 100.0 - 150.0 + 0.0];
     t = CFAbsoluteTimeGetCurrent(); for (int i = 0; i < 6; i++) { ((void(*)(id,SEL,id))objc_msgSend)(tv, SEL_("zoomIn:"), nil); ov_spin(0.1); } [o appendFormat:@"zoomIn x6: %.1f ms each (minus 100)\n", (CFAbsoluteTimeGetCurrent() - t) * 1000.0 / 6 - 100];
     t = CFAbsoluteTimeGetCurrent(); for (int i = 0; i < 6; i++) { ((void(*)(id,SEL,id))objc_msgSend)(tv, SEL_("zoomOut:"), nil); ov_spin(0.1); } [o appendFormat:@"zoomOut x6: %.1f ms each (minus 100)\n", (CFAbsoluteTimeGetCurrent() - t) * 1000.0 / 6 - 100]; return o; }); }
-__attribute__((constructor)) static void ov_ctor9(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) { Class m = object_getClass(c); class_replaceMethod(m, SEL_("rb_ov_turns:"), (IMP)ov_pTurns, "@@:B"); class_replaceMethod(m, SEL_("rb_ov_bench"), (IMP)ov_pBench, "@@:"); } }
-// test-only: poke a byte in an older stacked test dylib (their static switches cannot be reached otherwise)
-#include <mach-o/dyld.h>
-static NSString *ov_pPoke(id s, SEL c, NSString *name, long off, int val) { for (uint32_t i = 0; i < _dyld_image_count(); i++) { const char *n = _dyld_get_image_name(i); if (n && strstr(n, name.UTF8String)) { uint8_t *p = (uint8_t *)_dyld_get_image_header(i) + off; uint8_t old = *p; *p = (uint8_t)val; return [NSString stringWithFormat:@"%s +0x%lx %d -> %d", n, off, old, val]; } } return @"image not found"; }
-__attribute__((constructor)) static void ov_ctor10(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_poke:off:val:"), (IMP)ov_pPoke, "@@:@qi"); }
 static NSString *ov_pRectRole(id s, SEL c, NSString *uid) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); NSMutableArray *ls = [NSMutableArray array]; if (tv.layer) rbst_collect(tv.layer, 0, ls); CGRect best = CGRectNull; BOOL f = NO;
     for (CALayer *l in ls) { id it = rbc_item(l); if (!it || isBusClip(it) || ![rbst_roleUIDs(it) containsObject:uid]) continue; CGRect rr = [tv.layer convertRect:l.bounds fromLayer:l]; if (!f || rr.origin.x < best.origin.x) { best = rr; f = YES; } } return f ? NSStringFromRect(best) : @"none"; }); }
-__attribute__((constructor)) static void ov_ctor11(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_rectRole:"), (IMP)ov_pRectRole, "@@:@"); }
 static NSString *ov_pRl(id s, SEL c, int n) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); NSMutableArray *a = [NSMutableArray array]; for (int i = 0; i < n; i++) { uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); [CATransaction flush]; [a addObject:@((clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 1e6)]; CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false); }
     [a sortUsingSelector:@selector(compare:)]; return [NSString stringWithFormat:@"reloadData sync ms: min %.1f median %.1f max %.1f", [a.firstObject doubleValue], [a[n / 2] doubleValue], [a.lastObject doubleValue]]; }); }
-__attribute__((constructor)) static void ov_ctor12(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_rl:"), (IMP)ov_pRl, "@@:i"); }
+#endif /* ROLEBUS_TEST_ACCESSORS */
 
 // ---- v467: the mix row GROWS with its subrole's overlapping clips (height hook, inside FCP's own layout pass; no frame patching, so hit testing follows) ----
 // depth = longest chain of time-overlapping clips of that subrole (clips nearer the spine first); FCP stacks overlapping clips with the towardsSpine offset between rows.
@@ -158,9 +144,10 @@ static int rbov_depth(id mix) { NSArray *c = objc_getAssociatedObject(mix, &kOvD
     } @catch (id e) {}
     gOvDepthCalls++; if (depth > gOvDepthMax) gOvDepthMax = depth; objc_setAssociatedObject(mix, &kOvDepthKey, @[@(gen), @(depth), @(now)], OBJC_ASSOCIATION_RETAIN_NONATOMIC); return depth; }
 static double rbov_mixHeight(id mix, double r) { if (!gOvOn || r <= 0) return r; int d = rbov_depth(mix); return d <= 1 ? r : r * d + gOvRowGap * (d - 1); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbov_pDepth(id s, SEL c) { return rbmn_main(^NSString *{ NSMutableString *o = [NSMutableString stringWithFormat:@"calls=%d max=%d gap=%.1f\n", gOvDepthCalls, gOvDepthMax, gOvRowGap]; id root = rbm_root(); for (NSDictionary *d in findBusClips(root)) { id m = d[@"clip"]; if (isSubMixClip(m)) [o appendFormat:@"%@ depth=%d\n", str(msg0(m, "displayName")), rbov_depth(m)]; } return o; }); }
 static NSString *rbov_pGap(id s, SEL c, double g) { return rbmn_main(^NSString *{ gOvRowGap = g; NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); return @"ok"; }); }
-__attribute__((constructor)) static void ov_ctor13(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) { Class m = object_getClass(c); class_replaceMethod(m, SEL_("rb_ov_depth"), (IMP)rbov_pDepth, "@@:"); class_replaceMethod(m, SEL_("rb_ov_gap:"), (IMP)rbov_pGap, "@@:d"); } }
+#endif
 
 // ---- Hook C (2026-11-23): a ROLE MIX is the top row of its collapsed role lane, above that role's STORYLINE audio ----
 // Brian (a long test project): after Show Role Mixes the interview lav audio (audio of storyline clips, laid out as FFSplitAudioTimelineComponent rows) sat ABOVE "Mix - Dialogue".
@@ -168,7 +155,8 @@ __attribute__((constructor)) static void ov_ctor13(void) { Class c = objc_getCla
 //   1. the role mix ignores its "towardsSpine" constraints against storyline audio of its own main role (it takes the top row of the lane);
 //   2. that storyline audio is moved down by one mix row (+ FCP's 10 pt row offset), so connected clips constrained below it follow.
 // Only while the main role is COLLAPSED (expanded: the role mix has its own "<Role> Mix" subrole lane) and the role mix is shown. Hit testing follows FCP's layout.
-// Off: defaults RBMixTopOff = YES.
+// Enabled by default; set NSUserDefaults RBMixTopOff = YES to disable.
+typedef CGRect (*ovRectFn)(id, SEL, id, CGRect);
 static _Thread_local __unsafe_unretained id tOvCCur; static ovRectFn gOvCApplyOrig; static CGRect (*gOvCConOrig)(id, SEL, CGRect, id);
 static int gOvCDropped, gOvCShifted; static const char kOvCMainsKey;
 static BOOL ovc_isStoryAudio(id o) { static Class sp, cs; if (!sp) sp = objc_getClass("FFSplitAudioTimelineComponent"); if (!cs) cs = objc_getClass("FFAudioComponentSource"); return o && ((sp && [o isKindOfClass:sp]) || (cs && [o isKindOfClass:cs])); }
@@ -242,5 +230,23 @@ static void rbov_installC(void) { if (gOvCInst) return; Class a = objc_getClass(
     Method m1 = class_getInstanceMethod(a, SEL_("_applyConstraintsForItemComponentFragment:proposedFrame:")), m2 = class_getInstanceMethod(k, SEL_("constrainRect:inLayoutContext:")); if (!m1 || !m2) return;
     gOvCApplyOrig = (ovRectFn)method_getImplementation(m1); method_setImplementation(m1, (IMP)ovc_apply);
     gOvCConOrig = (void *)method_getImplementation(m2); method_setImplementation(m2, (IMP)ovc_con); gOvCInst = YES; rb_log(@"layout: role-mix-on-top hook installed"); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *ovc_stat(id s, SEL c) { return [NSString stringWithFormat:@"installed=%d dropped=%d shifted=%d connected=%d top=%@ h=%@", gOvCInst, gOvCDropped, gOvCShifted, gOvCConn, ovc_topKeys(), gOvCH]; }
-__attribute__((constructor)) static void ov_ctor14(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_ov_cstat"), (IMP)ovc_stat, "@@:"); }
+static void ov_registerTestAccessors(Class m) {
+    class_replaceMethod(m, SEL_("rb_ov_trace:"), (IMP)ov_pTrace, "@@:B");
+    class_replaceMethod(m, SEL_("rb_ov_tdump"), (IMP)ov_pTdump, "@@:");
+    class_replaceMethod(m, SEL_("rb_ov_reload"), (IMP)ov_pReload, "@@:");
+    class_replaceMethod(m, SEL_("rb_ov_db"), (IMP)ov_pDb, "@@:");
+    class_replaceMethod(m, SEL_("rb_ov_who"), (IMP)ov_pWho, "@@:");
+    class_replaceMethod(m, SEL_("rb_ov_hit:idx:fx:fy:"), (IMP)ov_pHit, "@@:@idd");
+    class_replaceMethod(m, SEL_("rb_ov_selAt:start:"), (IMP)ov_pSelAt, "@@:@d");
+    class_replaceMethod(m, SEL_("rb_ov_on:"), (IMP)ov_pOn3, "@@:B");
+    class_replaceMethod(m, SEL_("rb_ov_turns:"), (IMP)ov_pTurns, "@@:B");
+    class_replaceMethod(m, SEL_("rb_ov_bench"), (IMP)ov_pBench, "@@:");
+    class_replaceMethod(m, SEL_("rb_ov_rectRole:"), (IMP)ov_pRectRole, "@@:@");
+    class_replaceMethod(m, SEL_("rb_ov_rl:"), (IMP)ov_pRl, "@@:i");
+    class_replaceMethod(m, SEL_("rb_ov_depth"), (IMP)rbov_pDepth, "@@:");
+    class_replaceMethod(m, SEL_("rb_ov_gap:"), (IMP)rbov_pGap, "@@:d");
+    class_replaceMethod(m, SEL_("rb_ov_cstat"), (IMP)ovc_stat, "@@:");
+}
+#endif

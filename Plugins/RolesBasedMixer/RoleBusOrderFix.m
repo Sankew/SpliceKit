@@ -195,4 +195,12 @@ static NSString *rbl_auAct(id s0, SEL c0, NSString *needle) { NSMutableString *o
             [o appendFormat:@" -> activation requested, now activated=%d", rbl_actFlag(e)]; }
         [o appendString:@"\n"]; }
     return o; }
-static void rbl_register(Class meta) { class_replaceMethod(meta, SEL_("rb_ol_batch:"), (IMP)rbl_pBatch, "@@:B"); class_replaceMethod(meta, SEL_("rb_ol_auAct:"), (IMP)rbl_auAct, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_imp:sel:"), (IMP)rbl_imp, "@@:@@"); class_replaceMethod(meta, SEL_("rb_ol_auFresh:"), (IMP)rbl_auFresh, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_auReq:"), (IMP)rbl_auReq, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_auRel:"), (IMP)rbl_auRel, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_au:"), (IMP)rbl_auState, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_keys"), (IMP)rbl_keyState, "@@:"); class_replaceMethod(meta, SEL_("rb_ol_fx"), (IMP)rbl_fxState, "@@:"); class_replaceMethod(meta, SEL_("rb_ol_dbg"), (IMP)rbl_dbg, "@@:"); rbl_installUIRes(); (void)rbl_installSetLane; /* v508: lane-change stack logger (v504 diagnostic) kept but not installed */ class_replaceMethod(meta, SEL_("rb_ol_check:"), (IMP)rbl_probe, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_break:clip:lane:"), (IMP)rbl_break, "@@:@@i"); class_replaceMethod(meta, SEL_("rb_ol_fix:"), (IMP)rbl_fix, "@@:@"); }
+static void rbl_register(Class meta) {
+    rbl_installUIRes();
+    (void)rbl_installSetLane; /* v508: lane-change stack logger (v504 diagnostic) kept but not installed */
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_ol_batch:"), (IMP)rbl_pBatch, "@@:B"); class_replaceMethod(meta, SEL_("rb_ol_auAct:"), (IMP)rbl_auAct, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_imp:sel:"), (IMP)rbl_imp, "@@:@@"); class_replaceMethod(meta, SEL_("rb_ol_auFresh:"), (IMP)rbl_auFresh, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_auReq:"), (IMP)rbl_auReq, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_auRel:"), (IMP)rbl_auRel, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_au:"), (IMP)rbl_auState, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_keys"), (IMP)rbl_keyState, "@@:"); class_replaceMethod(meta, SEL_("rb_ol_fx"), (IMP)rbl_fxState, "@@:"); class_replaceMethod(meta, SEL_("rb_ol_dbg"), (IMP)rbl_dbg, "@@:"); class_replaceMethod(meta, SEL_("rb_ol_check:"), (IMP)rbl_probe, "@@:@"); class_replaceMethod(meta, SEL_("rb_ol_break:clip:lane:"), (IMP)rbl_break, "@@:@@i"); class_replaceMethod(meta, SEL_("rb_ol_fix:"), (IMP)rbl_fix, "@@:@");
+#else
+    (void)meta;
+#endif
+}

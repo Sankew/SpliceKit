@@ -356,14 +356,24 @@ static NSString *rbui_pSplit(id s, SEL c, NSString *mainUID, BOOL on) { return R
         if (on) ((void(*)(id,SEL,BOOL,id))objc_msgSend)(mgr, SEL_("setArrangedState:forOrganizedLane:"), YES, L); ((void(*)(id,SEL,BOOL,id))objc_msgSend)(mgr, SEL_("setShowsComponents:forOrganizedLane:"), on, L); r = on ? @"split on" : @"split off"; }
     r; })); }
 static NSString *rbui_pSetSY(id s, SEL c, double y) { return RBM_ON_MAIN(({ NSScrollView *sv = rbl2_tv().enclosingScrollView; NSString *r = @"no sv"; if (sv && isfinite(y)) { NSClipView *cv = sv.contentView; NSPoint p = cv.bounds.origin; p.y = y; [cv scrollToPoint:p]; [sv reflectScrolledClipView:cv]; r = [NSString stringWithFormat:@"sy=%.1f docFrameY=%.1f", cv.bounds.origin.y, ((NSView *)sv.documentView).frame.origin.y]; } r; })); }
+#ifdef ROLEBUS_TEST_ACCESSORS
+static NSString *rbui_pND(id s, SEL c, int mode);
+#endif
 static void rbui_register(Class meta) {
-    rbui_installLaneHooks(); rbui_installLog(); rbui_rlInstall(); class_replaceMethod(meta, SEL_("rb_u_fade:"), (IMP)rbui_pFade, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_speed:on:"), (IMP)rbui_pSpeed, "@@:iB"); class_replaceMethod(meta, SEL_("rb_u_fadeAll:"), (IMP)rbui_pFadeAll, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_sample:"), (IMP)rbui_pSample, "@@:d"); class_replaceMethod(meta, SEL_("rb_u_story"), (IMP)rbui_pStory, "@@:"); class_replaceMethod(meta, SEL_("rb_u_split:on:"), (IMP)rbui_pSplit, "@@:@B"); class_replaceMethod(meta, SEL_("rb_u_setsy:"), (IMP)rbui_pSetSY, "@@:d"); class_replaceMethod(meta, SEL_("rb_u_scroll"), (IMP)rbui_pScroll, "@@:"); class_replaceMethod(meta, SEL_("rb_u_dbg:"), (IMP)rbui_pDbg, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_anim:"), (IMP)rbui_pAnim, "@@:i"); class_replaceMethod(meta, SEL_("rb_u_delay:"), (IMP)rbui_pDelay, "@@:d");
+    rbui_installLaneHooks(); rbui_installLog(); rbui_rlInstall();
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_u_fade:"), (IMP)rbui_pFade, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_speed:on:"), (IMP)rbui_pSpeed, "@@:iB"); class_replaceMethod(meta, SEL_("rb_u_fadeAll:"), (IMP)rbui_pFadeAll, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_sample:"), (IMP)rbui_pSample, "@@:d"); class_replaceMethod(meta, SEL_("rb_u_story"), (IMP)rbui_pStory, "@@:"); class_replaceMethod(meta, SEL_("rb_u_split:on:"), (IMP)rbui_pSplit, "@@:@B"); class_replaceMethod(meta, SEL_("rb_u_setsy:"), (IMP)rbui_pSetSY, "@@:d"); class_replaceMethod(meta, SEL_("rb_u_scroll"), (IMP)rbui_pScroll, "@@:"); class_replaceMethod(meta, SEL_("rb_u_dbg:"), (IMP)rbui_pDbg, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_anim:"), (IMP)rbui_pAnim, "@@:i"); class_replaceMethod(meta, SEL_("rb_u_delay:"), (IMP)rbui_pDelay, "@@:d");
     class_replaceMethod(meta, SEL_("rb_u_odPaintNow:"), (IMP)rbod_pPaintNow, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_odPaint:"), (IMP)rbod_pPaint, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_odFull:"), (IMP)rbod_pFull, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_oneDraw:"), (IMP)rbod_pOn, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_reloadStat"), (IMP)rbui_pRlStat, "@@:"); class_replaceMethod(meta, SEL_("rb_u_reloadReset"), (IMP)rbui_pRlReset, "@@:");
     class_replaceMethod(meta, SEL_("rb_u_status"), (IMP)rbui_pStatus, "@@:"); class_replaceMethod(meta, SEL_("rb_u_compReload:"), (IMP)rbui_pCompReload, "@@:B"); class_replaceMethod(meta, SEL_("rb_u_hideClips:on:"), (IMP)rbui_pHide, "@@:@B"); class_replaceMethod(meta, SEL_("rb_u_toggleSub:uid:"), (IMP)rbui_pSub, "@@:@@");
     class_replaceMethod(meta, SEL_("rb_u_filterStat"), (IMP)rbui_pFilterStat, "@@:"); class_replaceMethod(meta, SEL_("rb_u_showSubs:"), (IMP)rbui_pShowSubs, "@@:@"); class_replaceMethod(meta, SEL_("rb_u_toggleMixes:"), (IMP)rbui_pShowNorm, "@@:@"); class_replaceMethod(meta, SEL_("rb_u_tile:mode:"), (IMP)rbui_pTile, "@@:@i");
+    class_replaceMethod(meta, SEL_("rb_u_nd:"), (IMP)rbui_pND, "@@:i");
+#else
+    (void)meta;
+#endif
 }
 
 // ---- 2026-11-23 probe: which reload entry point draws an item the view never had (dropped at its first insert)? ----
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbui_ndInfo(NSView *tv, id x) { NSMutableArray *ls = [NSMutableArray array]; if (tv.layer) rbst_collect(tv.layer, 0, ls); BOOL lay = NO; for (CALayer *l in ls) if (rbc_item(l) == x) { lay = YES; break; }
     NSRect f = ((NSRect(*)(id,SEL,id))objc_msgSend)(tv, SEL_("nonWrappingFrameForItem:"), x); id db = msg0(tv, "layoutDatabase"); id li = nil; @try { li = ((id(*)(id,SEL,id))objc_msgSend)(db, SEL_("layoutInfoForItem:"), x); } @catch (id e) {}
     id par = msg0(x, "anchoredToTimelineItem"); return [NSString stringWithFormat:@"%@ layer=%d frame=%@ info=%@ parent=%@(%@)", str(msg0(x, "displayName")), lay, NSStringFromRect(f), li ? NSStringFromClass([li class]) : @"nil", str(msg0(par, "displayName")), NSStringFromClass([par class])]; }
@@ -377,4 +387,4 @@ static NSString *rbui_pND(id s, SEL c, int mode) { return rbmn_main(^NSString *{
         else if (mode == 4) { ((void(*)(id,SEL,id,id))objc_msgSend)(tv, SEL_("queueDeletedObjectsForReload:ofType:"), par, @"TLKItemObjectType"); ((void(*)(id,SEL,id,id))objc_msgSend)(tv, SEL_("queueInsertedObjectsForReload:ofType:"), [par setByAddingObjectsFromSet:it], @"TLKItemObjectType"); ((void(*)(id,SEL,BOOL))objc_msgSend)(tv, SEL_("reloadPendingChangesWithAnimation:"), YES); }
     } @catch (id e) { [o appendFormat:@"exception %@\n", e]; }
     [CATransaction flush]; for (id x in it) [o appendFormat:@"after%d: %@\n", mode, rbui_ndInfo(tv, x)]; return o; }); }
-__attribute__((constructor)) static void rbui_ctorND(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_u_nd:"), (IMP)rbui_pND, "@@:i"); }
+#endif

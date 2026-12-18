@@ -44,7 +44,12 @@ static NSString *rbc_expand(id s, SEL c, NSString *name, BOOL on) { return RBM_O
 static void rbc_register2(Class meta);
 static void rbc_register(Class meta) {
     rbc_register2(meta);
-    class_replaceMethod(meta, SEL_("rb_cl_item:"), (IMP)rbc_item2, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_deep:"), (IMP)rbc_deep, "@@:i"); class_replaceMethod(meta, SEL_("rb_cl_reload"), (IMP)rbc_reload, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_expand:on:"), (IMP)rbc_expand, "@@:@B"); class_replaceMethod(meta, SEL_("rb_cl_dump:"), (IMP)rbc_dump, "@@:@"); }
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_cl_item:"), (IMP)rbc_item2, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_deep:"), (IMP)rbc_deep, "@@:i"); class_replaceMethod(meta, SEL_("rb_cl_reload"), (IMP)rbc_reload, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_expand:on:"), (IMP)rbc_expand, "@@:@B"); class_replaceMethod(meta, SEL_("rb_cl_dump:"), (IMP)rbc_dump, "@@:@");
+#else
+    (void)meta;
+#endif
+}
 
 // ---- v289: mix clips draw like FCP's audio role components: the scheme's itemBackgroundColor (normal clips use the lighter shade) ----
 // 2026-11-22 (Brian: "try it flipped"): defaults RBSubShadeFlip = YES -> subrole mix clips get the LIGHT clip shade and the clips in expanded subrole lanes the DARKEST shade (role mixes stay in between)
@@ -205,4 +210,11 @@ static void rbc_installHook(void) {
     { Method ms = class_getInstanceMethod(q, SEL_("colorScheme")); if (ms && !gOrigScheme) { gOrigScheme = (id(*)(id,SEL))method_getImplementation(ms); method_setImplementation(ms, (IMP)rbc_scheme); } } rb_log(@"color: fill hook installed");
 }
 static NSString *rbc_refresh(id s, SEL c) { return RBM_ON_MAIN(({ NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); @"reloaded"; })); }
-static void rbc_register2(Class meta) { class_replaceMethod(meta, SEL_("rb_cl_paint"), (IMP)rbc_paintNow, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_curveColors"), (IMP)rbc_curveColors, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_chain"), (IMP)rbc_chain, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_classes:"), (IMP)rbc_classes, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_tiles:"), (IMP)rbc_tiles, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_log:"), (IMP)rbc_setLog, "v@:B"); class_replaceMethod(meta, SEL_("rb_cl_grey:"), (IMP)rbc_setGrey, "v@:B"); rbc_installHook(); rbc_installCell(); rbc_installCurve(); rbc_installRole(); rbc_installTint(); rbc_installUpd(); class_replaceMethod(meta, SEL_("rb_cl_reloadAll"), (IMP)rbc_reloadAll, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_cellUpdate"), (IMP)rbc_cellUpdate, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_tintLog:"), (IMP)rbc_tintLog, "@@:B"); class_replaceMethod(meta, SEL_("rb_cl_btnClasses"), (IMP)rbc_btnClasses, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_expandClick:"), (IMP)rbc_expandClick, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_roleStat"), (IMP)rbc_roleStat, "@@:"); }
+static void rbc_register2(Class meta) {
+    rbc_installHook(); rbc_installCell(); rbc_installCurve(); rbc_installRole(); rbc_installTint(); rbc_installUpd();
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_cl_paint"), (IMP)rbc_paintNow, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_curveColors"), (IMP)rbc_curveColors, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_chain"), (IMP)rbc_chain, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_classes:"), (IMP)rbc_classes, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_tiles:"), (IMP)rbc_tiles, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_log:"), (IMP)rbc_setLog, "v@:B"); class_replaceMethod(meta, SEL_("rb_cl_grey:"), (IMP)rbc_setGrey, "v@:B"); class_replaceMethod(meta, SEL_("rb_cl_reloadAll"), (IMP)rbc_reloadAll, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_cellUpdate"), (IMP)rbc_cellUpdate, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_tintLog:"), (IMP)rbc_tintLog, "@@:B"); class_replaceMethod(meta, SEL_("rb_cl_btnClasses"), (IMP)rbc_btnClasses, "@@:"); class_replaceMethod(meta, SEL_("rb_cl_expandClick:"), (IMP)rbc_expandClick, "@@:@"); class_replaceMethod(meta, SEL_("rb_cl_roleStat"), (IMP)rbc_roleStat, "@@:");
+#else
+    (void)meta;
+#endif
+}

@@ -448,6 +448,7 @@ static void rbr_enabledChanged(BOOL on) {
 }
 
 // ---------- bridge ----------
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *r_status(id s, SEL c) {
     return RBR_MAIN(({
         NSView *ov = rbr_outline(); NSMutableString *o = [NSMutableString string];
@@ -605,6 +606,7 @@ static NSString *r_dump(id s, SEL c, int row) {
         if (cell) { rbr_dumpView(cell, 0, o); id nm = msg0(cell, "roleNameLabel"); [o appendFormat:@"roleNameLabel=%@ parentNameLabel=%@ container=%@ arrange=%@\n", nm, msg0(cell, "parentNameLabel"), msg0(cell, "containerView"), msg0(cell, "arrangeButton")]; }
         o; }));
 }
+#endif /* ROLEBUS_TEST_ACCESSORS */
 static void rbr_install(Class meta) {
     Class cc = objc_getClass("FFDataListLanesOutlineCellView"), vc = objc_getClass("FFDataListLanesOutlineViewController");
     if (cc && !(gRBXFlags & 128)) { Method m = class_getInstanceMethod(cc, SEL_("setObjectValue:")); if (m) { gRRSetOV = method_getImplementation(m); method_setImplementation(m, (IMP)rbr_hookSetOV); } else rb_log(@"roles: setObjectValue: not found"); }
@@ -612,11 +614,15 @@ static void rbr_install(Class meta) {
         Method m = class_getInstanceMethod(vc, SEL_("outlineView:viewForTableColumn:item:")); if (m) { gRRViewFor = method_getImplementation(m); method_setImplementation(m, (IMP)rbr_hookViewFor); }
         m = class_getInstanceMethod(vc, SEL_("timelineIndexOutlineViewDidReloadData:")); if (m) { gRRReload = method_getImplementation(m); method_setImplementation(m, (IMP)rbr_hookReload); }
     }
+#ifdef ROLEBUS_TEST_ACCESSORS
 #define M(sel, fn, enc) class_replaceMethod(meta, SEL_(sel), (IMP)fn, enc)
     M("rb_r_status", r_status, "@@:"); M("rb_r_open", r_open, "@@:"); M("rb_r_rebind", r_rebind, "@@:"); M("rb_r_count", r_count, "@@:"); M("rb_r_snap:", r_snap, "@@:@");
     M("rb_r_click:control:", r_click, "@@:@@"); M("rb_r_dblclick:", r_dblclick, "@@:@"); M("rb_r_dragHold:toDB:", r_dragHold, "@@:@d"); M("rb_r_drag:toDB:", r_dragDo, "@@:@d"); M("rb_r_release:", r_release, "@@:@");
     M("rb_r_native:role:", r_native, "@@:@@"); M("rb_r_dump:", r_dump, "@@:i"); M("rb_r_snapPopover:", r_snapPopover, "@@:@"); M("rb_r_closePopover", r_closePopover, "@@:"); M("rb_r_toggleIndex", r_toggleIndex, "@@:"); M("rb_r_workspace:", r_workspace, "@@:@"); M("rb_r_audioLanes", r_audioLanes, "@@:"); M("rb_r_reload:", r_reload, "@@:i"); M("rb_r_mode:", r_mode, "@@:i"); M("rb_r_testName:role:", r_testName, "@@:@@"); M("rb_r_fxToggle:", r_fxToggle, "@@:@");
 #undef M
+#else
+    (void)meta;
+#endif
     dispatch_async(dispatch_get_main_queue(), ^{ [[RBRoleCtl shared] start]; rbr_walk(NO); });
     rb_log(@"roles index installed (cell=%d vc=%d)", cc != nil, vc != nil);
 }

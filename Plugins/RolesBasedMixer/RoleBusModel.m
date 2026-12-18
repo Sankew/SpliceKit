@@ -701,6 +701,7 @@ static NSMutableDictionary *gBusObjs;
 @end
 
 // ---------- bridge methods (class methods on FFAnchoredSequenceAudioSource) ----------
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbm_busLine(RBBus *b) {
     NSMutableString *s = [NSMutableString stringWithFormat:@"%@ exists=%d lvl0=%.2fdB keys=[", b.roleName, b.exists, [b levelDBAtSeconds:0]];
     for (NSDictionary *k in b.keyframes) [s appendFormat:@"%.3f:%.2fdB ", [k[@"seconds"] doubleValue], [k[@"dB"] doubleValue]];
@@ -833,3 +834,6 @@ static void rbm_install(Class meta) {
     M("rb_m_probe:", m_probe, "@@:@");
 #undef M
 }
+#else
+static void rbm_install(Class meta) { (void)meta; }
+#endif /* ROLEBUS_TEST_ACCESSORS */

@@ -8,6 +8,7 @@
 //  - never wraps a class that implements methodSignatureForSelector:/forwardInvocation: itself.
 // Switch: +rb_g_traceTrim:(BOOL) (does not block, no dispatch to main); status: +rb_g_traceStatus.
 #include <pthread.h>
+#ifdef ROLEBUS_TEST_ACCESSORS
 static BOOL gTrOn, gTrInstalled; static NSMutableDictionary *gTrCount; static long gTrLines, gTrWrapped; static NSMutableArray *gTrReport;
 static pthread_key_t gTrKey; static pthread_once_t gTrKeyOnce = PTHREAD_ONCE_INIT; static void rbt_mkKey(void) { pthread_key_create(&gTrKey, NULL); }
 static NSString *rbt_argInfo(id x) {
@@ -94,3 +95,6 @@ static void rbt_setOn(id s, SEL c, BOOL on) {
 }
 static NSString *rbt_status(id s, SEL c) { return [NSString stringWithFormat:@"trace on=%d installed=%d wrapped=%ld lines=%ld\n%@", gTrOn, gTrInstalled, gTrWrapped, gTrLines, [gTrReport componentsJoinedByString:@"\n"]]; }
 static void rbt_register(Class meta) { class_replaceMethod(meta, SEL_("rb_g_traceTrim:"), (IMP)rbt_setOn, "v@:B"); class_replaceMethod(meta, SEL_("rb_g_traceStatus"), (IMP)rbt_status, "@@:"); }
+#else
+static void rbt_register(Class meta) { (void)meta; }
+#endif

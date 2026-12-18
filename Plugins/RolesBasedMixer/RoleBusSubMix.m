@@ -118,10 +118,13 @@ static void rbsm_reconcile(void) {
     if ([sig isEqual:gSMSig]) { if (++gSMTries > 3) return; } else { gSMSig = sig; gSMTries = 0; }
     rb_quiet(^{ if (rm.count) rb_log(@"submix hide: %@", hideClips(rm)); if (add.count) rb_log(@"%@", rbsm_show(add)); });
 }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbsm_probe(id s, SEL c) { return RBM_ON_MAIN(({ id root = rbm_root(); { id lib0 = msg0(activeSequence(), "library"); for (id r in [msg0(lib0, "mainRoles") copy]) if ([nameOfRole(r) isEqual:@"Dialogue"]) rb_log(@"dialogue main: builtin=%d dialogue=%d desc=%@", bool0(r, "isBuiltInMainRole"), rbsm_isDialogueMain(r), r); } NSDictionary *d = root ? rbsm_desired(root) : @{}; NSMutableString *o = [NSMutableString stringWithFormat:@"expandedMains=%@\ndesired=%@\npresent=", rbsm_expandedMains(), [d.allKeys componentsJoinedByString:@","]];
     for (NSDictionary *c2 in (root ? rbsm_present(root) : @[])) [o appendFormat:@"%@(%@) ", msg0(c2[@"clip"], "displayName"), busKeyOfClip(c2[@"clip"])]; o; })); }
 static NSString *rbsm_now(id s, SEL c, NSString *pid) { return RBM_ON_MAIN(([str(msg0(activeSequence(), "mediaIdentifier")) isEqual:pid] ? ({ rbsm_reconcile(); @"reconciled"; }) : @"REFUSED: wrong project")); }
 static NSString *rbsm_purge(id s, SEL c, NSString *pid);
+static NSString *rbrm_pRoles(id s, SEL c);
+#endif
 static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh subrole mix (one undo step "Add Subrole Mix"); off = remove it and forget its settings (one undo step "Remove Subrole Mix")
     id root = rbm_root(); if (!root || !uid) return; id seq = activeSequence();
     id clip = rbm_clipFor(root, uid);
@@ -141,17 +144,26 @@ static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh sub
     rbm_rebuild();
 }
 static void rbsm_toggleFlag(NSString *uid) { id root = rbm_root(); rbsm_setFlag(root, uid, !rbsm_flagged(root, uid)); gSMTries = 0; gSMSig = nil; rbsm_reconcile(); }
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbsm_toggleProbe(id s, SEL c, NSString *pid, NSString *uid) { return RBM_ON_MAIN(([str(msg0(activeSequence(), "mediaIdentifier")) isEqual:pid] ? ({ rbsm_tileClick(uid); [NSString stringWithFormat:@"flag=%d exists=%d enabled=%d lit=%d", rbsm_flagged(rbm_root(), uid), rbsm_busExists(rbm_root(), uid), rbsm_busEnabled(rbm_root(), uid), rbsm_tileLit(rbm_root(), uid)]; }) : @"REFUSED: wrong project")); }
+#endif
 static void rbsm_register(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_sm_lane:"), (IMP)rbsm_setLane, "v@:i");
     class_replaceMethod(meta, SEL_("rb_sm_toggle:uid:"), (IMP)rbsm_toggleProbe, "@@:@@");
-    class_replaceMethod(meta, SEL_("rb_sm_purge:"), (IMP)rbsm_purge, "@@:@"); class_replaceMethod(meta, SEL_("rb_sm_probe"), (IMP)rbsm_probe, "@@:"); class_replaceMethod(meta, SEL_("rb_sm_now:"), (IMP)rbsm_now, "@@:@"); }
+    class_replaceMethod(meta, SEL_("rb_sm_purge:"), (IMP)rbsm_purge, "@@:@"); class_replaceMethod(meta, SEL_("rb_sm_probe"), (IMP)rbsm_probe, "@@:"); class_replaceMethod(meta, SEL_("rb_sm_now:"), (IMP)rbsm_now, "@@:@");
+    class_replaceMethod(meta, SEL_("rb_rm_roles"), (IMP)rbrm_pRoles, "@@:");
+#else
+    (void)meta;
+#endif
+}
 
-// v291: remove saved subrole busses of every role except Dialogue from the store (the engine already ignores them)
+#ifdef ROLEBUS_TEST_ACCESSORS
+// v291: remove saved subrole busses of unsupported roles from the store
 static NSString *rbsm_purge(id s, SEL c, NSString *pid) { return RBM_ON_MAIN(({ NSString *r; id seq = activeSequence(), root = rbm_root();
     if (![str(msg0(seq, "mediaIdentifier")) isEqual:pid]) r = @"REFUSED: wrong project"; else { id lib = msg0(seq, "library"); NSMutableDictionary *ents = rbm_entries(root, NO); NSMutableArray *gone = [NSMutableArray array];
         for (NSString *u in [ents.allKeys copy]) { if ([u isEqual:kMasterUID]) continue; id role = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), u);
-            if (role && bool0(role, "isSubRole") && !rbsm_isDialogueMain(role)) { [gone addObject:[NSString stringWithFormat:@"%@(%@)", nameOfRole(role), mainNameOfRole(role)]]; [ents removeObjectForKey:u]; } }
+            if (role && bool0(role, "isSubRole") && !rbsm_subMixMain(role)) { [gone addObject:[NSString stringWithFormat:@"%@(%@)", nameOfRole(role), mainNameOfRole(role)]]; [ents removeObjectForKey:u]; } }
         if (gone.count) { BOOL ok = writeStore(seqKeyOf(root), seqNameOf(root), ents); @synchronized (gStore) { gStore[seqKeyOf(root)] = ents; } r = [NSString stringWithFormat:@"purged %@ saved=%d", gone, ok]; rbm_rebuild(); } else r = @"nothing to purge"; }
     r; })); }
 
@@ -160,6 +172,7 @@ static NSString *rbsm_liftProbe(id s, SEL c, NSString *name) { return RBM_ON_MAI
 
 static NSString *rbsm_nudgeProbe(id s, SEL c, NSString *name, NSString *sel) { return RBM_ON_MAIN(({ id root = rbm_root(), clip = nil; for (NSDictionary *d in rbg_allAnchored(root)) if ([str(msg0(d[@"item"], "displayName")) isEqual:name]) clip = d[@"item"];
     NSString *r = @"not found"; if (clip) { long l0 = rbg_lane(clip); BOOL w = gOwnEdit; gOwnEdit = YES; id tl = activeTimeline(); gFakeSel = @[clip]; ((void(*)(id,SEL,id))objc_msgSend)(tl, NSSelectorFromString(sel), nil); gFakeSel = nil; gOwnEdit = w; r = [NSString stringWithFormat:@"%@ lane %ld -> %ld", name, l0, rbg_lane(clip)]; } r; })); }
+#endif
 
 static NSUInteger roleCountOf(id c) { return [[msg0(c, "roles") allObjects] count]; }
 // v353: a role mix is anchored while it still has the DEFAULT role (Dialogue), so FCP resolves the lane conflict against the wrong role group and the mix lands below its own role's clips; Move Up needs the selection, which must not change. Instead: once the real role is on the clip, take it out and anchor it again at lane -1 -- now FCP resolves the conflict inside its own role group and pushes that role's clips down (as for Dialogue). Returns YES if the mix ended above all clips of its role.
@@ -227,6 +240,7 @@ static void rbrm_reconcile(void) {
     gRMPend = nil;
 }
 
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbrm_pRoles(id s, SEL c) { return RBM_ON_MAIN(({ id root = rbm_root(); NSMutableString *o = [NSMutableString string]; for (NSDictionary *d in rbg_allAnchored(root)) { id x = d[@"item"]; if (isBusClip(x)) continue; NSMutableArray *rn = [NSMutableArray array]; for (id r in [msg0(x, "roles") copy]) [rn addObject:nameOfRole(r)]; CMTimeRange rr = ((CMTimeRange(*)(id,SEL))objc_msgSend)(x, SEL_("clippedRangeInGlobalSpace")); [o appendFormat:@"%@ @%.3f roles=%@\n", str(msg0(x, "displayName")), CMTimeGetSeconds(rr.start), [rn componentsJoinedByString:@","]]; }
     [o appendFormat:@"usedMains=%@ mixes=%@", rbrm_usedMains(root).allObjects, [[findBusClips(root) valueForKeyPath:@"clip.displayName"] componentsJoinedByString:@","]]; o; })); }
-__attribute__((constructor)) static void rbrm_ctor(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (c) class_replaceMethod(object_getClass(c), SEL_("rb_rm_roles"), (IMP)rbrm_pRoles, "@@:"); }
+#endif

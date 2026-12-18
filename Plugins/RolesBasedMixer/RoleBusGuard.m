@@ -71,15 +71,20 @@ static void rbg_lateInstall(void) {
     if (d && h && e) { gLateAll = YES; rb_log(@"guard: late install complete (dupe, handlers, role editor)"); }
 }
 static void rbg_install(Class meta) {
-    class_replaceMethod(meta, SEL_("rb_g_fader:cur:role:"), (IMP)rbg_testFader, "@@:dd@"); class_replaceMethod(meta, SEL_("rb_g_arm:role:"), (IMP)rbg_testArm, "@@:B@"); class_replaceMethod(meta, SEL_("rb_g_liveKeys:"), (IMP)rbg_lkProbe, "@@:i");
-    rbg_installDeleteGuard(); rbg_installEditGuards2(); rbg_installProbes2(meta);
+    rbg_installDeleteGuard(); rbg_installEditGuards2();
     dispatch_async(dispatch_get_main_queue(), ^{ rbg_installObservers(); });
+    { BOOL ok = rbg_installDupeHooks(); rb_log(@"guard: dupe hooks installed=%d (retried from the poll if not)", ok); }
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(meta, SEL_("rb_g_fader:cur:role:"), (IMP)rbg_testFader, "@@:dd@"); class_replaceMethod(meta, SEL_("rb_g_arm:role:"), (IMP)rbg_testArm, "@@:B@"); class_replaceMethod(meta, SEL_("rb_g_liveKeys:"), (IMP)rbg_lkProbe, "@@:i");
+    rbg_installProbes2(meta);
     class_replaceMethod(meta, SEL_("rb_g_setLane:lane:"), (IMP)rbg_setLaneProbe, "@@:@i");
     class_replaceMethod(meta, SEL_("rb_g_select:"), (IMP)rbg_selectName, "@@:@");
     class_replaceMethod(meta, SEL_("rb_g_move:lane:"), (IMP)rbg_moveProbe, "@@:@i");
-    { BOOL ok = rbg_installDupeHooks(); rb_log(@"guard: dupe hooks installed=%d (retried from the poll if not)", ok); }
     class_replaceMethod(meta, SEL_("rb_g_proj"), (IMP)rbg_proj, "@@:"); class_replaceMethod(meta, SEL_("rb_g_undoName"), (IMP)rbg_undoName, "@@:"); class_replaceMethod(meta, SEL_("rb_g_undo1:"), (IMP)rbg_undo1, "@@:@"); class_replaceMethod(meta, SEL_("rb_g_pb:id:"), (IMP)rbg_pbEdit, "@@:@@"); class_replaceMethod(meta, SEL_("rb_g_range:start:dur:"), (IMP)rbg_range, "@@:@dd"); class_replaceMethod(meta, SEL_("rb_g_dragAnchor:names:start:lane:"), (IMP)rbg_dragAnchor, "@@:@@di"); class_replaceMethod(meta, SEL_("rb_g_rangeProbe"), (IMP)rbg_rangeProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_g_upfront"), (IMP)rbg_upfrontCount, "@@:"); class_replaceMethod(meta, SEL_("rb_g_rangeDelete:names:start:dur:"), (IMP)rbg_rangeDelete, "@@:@@dd"); class_replaceMethod(meta, SEL_("rb_g_should:name:"), (IMP)rbg_shouldProbe, "@@:@@"); class_replaceMethod(meta, SEL_("rb_g_handler:name:"), (IMP)rbg_handlerProbe, "@@:@@"); class_replaceMethod(meta, SEL_("rb_g_trimAct:name:sec:"), (IMP)rbg_trimAct, "@@:@@d"); class_replaceMethod(meta, SEL_("rb_g_media"), (IMP)rbg_mediaProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_g_dupeProbe:"), (IMP)rbg_setProbe, "v@:i");
     class_replaceMethod(meta, SEL_("rb_g_ranges"), (IMP)rbg_ranges, "@@:"); class_replaceMethod(meta, SEL_("rb_g_violation"), (IMP)rbg_mixViolationProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_g_endProbe"), (IMP)rbg_endProbe, "@@:"); class_replaceMethod(meta, SEL_("rb_g_refusals"), (IMP)rbg_refusals, "@@:");
+#else
+    (void)meta;
+#endif
 }
 
 // ---- v250 test helpers: safe undo (project id checked) ----
@@ -278,7 +283,9 @@ static BOOL rbg_anc1(id self, SEL c, id item, CMTime a, CMTime b, id cont, long 
 }
 static void rbg_setLogAnchor(id s, SEL c, BOOL b) { gLogAnchor = b; }
 static void rbg_installDeleteGuard(void) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_o_logAnchor:"), (IMP)rbg_setLogAnchor, "v@:B");
+#endif
     { Class q = objc_getClass("FFAnchoredSequence"); Method m = class_getInstanceMethod(q, SEL_("actionAnchorItem:withAnchorInLocalTime:atTime:inContainer:inContainerAnchorLane:error:"));
       if (m) { gOrigAnc1 = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbg_anc1); } }
     Class q = objc_getClass("FFAnchoredSequence");
@@ -484,7 +491,10 @@ static void rbg_installTitle(void) {
     Class k = objc_getClass("FFProTimelineItemTitleBuilder"); if (!k) return;
     Method a = class_getInstanceMethod(k, SEL_("namesOfItemRoles")), b = class_getInstanceMethod(k, SEL_("buildTitle")); if (!a || !b || gO_titleRoles) return;
     gO_titleRoles = method_getImplementation(a); method_setImplementation(a, (IMP)rbg_titleRoles); gO_buildTitle = method_getImplementation(b); method_setImplementation(b, (IMP)rbg_buildTitle);
-    class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_g_titles"), (IMP)rbg_titles, "@@:"); rb_log(@"guard: title hooks installed");
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_g_titles"), (IMP)rbg_titles, "@@:");
+#endif
+    rb_log(@"guard: title hooks installed");
 }
 // test: FFAssignRoleCommand's action on clips picked by name (the same call the Assign Audio Roles menu makes); role = another item's first role
 static NSString *rbg_assign(id s, SEL c, NSString *pid, NSString *names, NSString *roleName) { return RBM_ON_MAIN(({ NSString *r = @"role not found"; id seq = activeSequence(), root = rbm_root();
@@ -493,7 +503,10 @@ static NSString *rbg_assign(id s, SEL c, NSString *pid, NSString *names, NSStrin
         if (role) { NSError *e = nil; BOOL ok = ((BOOL(*)(id,SEL,id,id,unsigned,NSError **))objc_msgSend)((id)objc_getClass("FFAnchoredObjectOperations"), SEL_("actionSetRole:forObjects:withOptions:error:"), role, its, 0u, &e);
             NSMutableString *o = [NSMutableString stringWithFormat:@"ok=%d err=%@ ", ok, e]; for (id it in its) [o appendFormat:@"%@=%@ ", str(msg0(it, "displayName")), nameOfRole(rbFirstRole(it))]; r = o; } } r; })); }
 static void rbg_installEditGuards(void) {
-    rbg_installTitle(); class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_g_assign:names:role:"), (IMP)rbg_assign, "@@:@@@");
+    rbg_installTitle();
+#ifdef ROLEBUS_TEST_ACCESSORS
+    class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_g_assign:names:role:"), (IMP)rbg_assign, "@@:@@@");
+#endif
     rbg_hook("actionNudgeAnchoredItems:rootItem:nudgeAmount:error:", (IMP)rbg_nudgeA, &gO_nudgeA);
     rbg_hook("actionNudgeSpineItems:rootItem:nudgeAmount:error:", (IMP)rbg_nudgeS, &gO_nudgeS);
     rbg_hook("actionTrimEdit:endEdits:edgeType:byDelta:trimCommand:temporalResolutionMode:animationHint:error:", (IMP)rbg_trimEdit, &gO_trimEdit);

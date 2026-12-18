@@ -109,6 +109,11 @@ static void rbsw_setStyle(BOOL single) {
     if (on) dispatch_async(dispatch_get_main_queue(), ^{ @try { rbui_reloadKeepingAnchor([NSSet set]); } @catch (id e) {} });      // mix heights change with the style
 }
 // ---- probes ----
+#ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbsw_pStyle(id s, SEL c, BOOL single) { return RBM_ON_MAIN(({ rbsw_setStyle(single); rbsw_on() ? @"single" : @"standard"; })); }
 static NSString *rbsw_pState(id s, SEL c) { return RBM_ON_MAIN(({ id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; [NSString stringWithFormat:@"style=%@ swShown=%@ swHidden=%@ hiddenSet=%lu anySub=%d normalH=%.1f hFixed=%d appFixed=%d", rbsw_on() ? @"single" : @"standard", rbsw_list(k, @"swShown"), rbsw_list(k, @"swHidden"), (unsigned long)rbsw_hiddenSet(root).count, root ? rbsw_anySub(root) : -1, gMnNormalH, gMnHFixed, gMnAppFixed]; })); }
-__attribute__((constructor)) static void rbsw_ctor(void) { Class c = objc_getClass("FFAnchoredSequenceAudioSource"); if (!c) return; Class m = object_getClass(c); class_replaceMethod(m, SEL_("rb_w_style:"), (IMP)rbsw_pStyle, "@@:B"); class_replaceMethod(m, SEL_("rb_w_state"), (IMP)rbsw_pState, "@@:"); }
+static void rbsw_registerTestAccessors(Class m) {
+    class_replaceMethod(m, SEL_("rb_w_style:"), (IMP)rbsw_pStyle, "@@:B");
+    class_replaceMethod(m, SEL_("rb_w_state"), (IMP)rbsw_pState, "@@:");
+}
+#endif

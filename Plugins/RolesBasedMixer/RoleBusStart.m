@@ -100,7 +100,7 @@ static NSString *rbs_roleColor(id s, SEL c, NSString *name, int idx) {
             ((void(*)(id,SEL,long))objc_msgSend)(r, SEL_("setColorIndex:"), (long)idx);
             ((void(*)(id,SEL))objc_msgSend)(ctx, SEL_("endRoleChanges"));
             ((void(*)(id,SEL,id))objc_msgSend)((id)objc_getClass("FFColorForRole"), SEL_("clearRoleUIDColorIndexCacheForLibrary:"), msg0(activeSequence(), "library"));
-            o = [NSString stringWithFormat:@"colorIndex %ld -> %ld", old, idx]; }
+            o = [NSString stringWithFormat:@"colorIndex %ld -> %d", old, idx]; }
         o; }));
 }
 static NSString *rbs_roleInfo(id s, SEL c) {
@@ -175,6 +175,7 @@ static NSString *rbs_fxPreset(id s, SEL c, NSString *role, int idx) {      // te
         o; }));
 }
 static void rbs_install(Class meta) {
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_t_fxPreset:idx:"), (IMP)rbs_fxPreset, "@@:@i");
     class_replaceMethod(meta, SEL_("rb_t_actColor:idx:"), (IMP)rbs_actColor, "@@:@i");
     class_replaceMethod(meta, SEL_("rb_t_actRemove:"), (IMP)rbs_actRemove, "@@:@");
@@ -189,4 +190,7 @@ static void rbs_install(Class meta) {
     class_replaceMethod(meta, SEL_("rb_t_info"), (IMP)rbs_info, "@@:");
     class_replaceMethod(meta, SEL_("rb_t_setStart:"), (IMP)rbs_setStart, "@@:d");
     class_replaceMethod(meta, SEL_("rb_t_probe"), (IMP)rbs_probe, "@@:");
+#else
+    (void)meta;
+#endif
 }

@@ -1881,6 +1881,10 @@ static void rbw_pollLog(id s, SEL c, BOOL on) { gPollLog = on; }
 #include "RoleBusSingle.m"
 #include "RoleBusBypass.m"
 #include "RoleBusDup.m"
+#include "RoleBusDrop.m"
+#include "RoleBusOverlay.m"
+#include "RoleBusGraphGuard.m"
+#include "RoleBusHover.m"
 
 // gWantMeters: true while a view that shows meters is on screen (mixer pane, a Roles-index accessory, a role lane) -> engine builds a child per audio role
 static void rb_restoreMixerSoon(void) {     // restore the mixer pane the way the user left it (NSUserDefaults RBMixerWanted, default ON)
@@ -1943,13 +1947,18 @@ static void rb_boot(void) {
     if (mr) { gOrigRefsExist = (BOOL(*)(id,SEL,id,id))method_getImplementation(mr); method_setImplementation(mr, (IMP)rb_refsExist); rb_log(@"media hook installed (%s)", method_getTypeEncoding(mr)); }
     else rb_log(@"media hook NOT installed: the trash alert can appear on Hide");
     Class meta = object_getClass(c);
+#ifdef ROLEBUS_TEST_ACCESSORS
     installTestAccessors(meta);
+#endif
     rbm_install(meta);
     int rbxFlags = 0; if ([[NSUserDefaults standardUserDefaults] boolForKey:@"RBAllowTestFlags"]) { NSString *fs = [NSString stringWithContentsOfFile:@"/tmp/rbx.flags" encoding:NSUTF8StringEncoding error:nil]; rbxFlags = fs.intValue; }   // test flags only when explicitly allowed
     gRBXFlags = rbxFlags; rb_log(@"install flags=%d", rbxFlags);
     if (!(rbxFlags & 1)) rbl2_install(meta);
     if (!(rbxFlags & 2)) rbx_install(meta);
     rbs_install(meta); rbf_install(meta); rbn_install(meta); rbq_install(meta); rbw_install(meta);
+    rbrm_register(meta); rbo_installSub(meta); rbo_installTestHelpers(meta); rbsm_register(meta); rbl_register(meta); rbc_register(meta); rbmn_register(meta); rbui_register(meta); rbby_register(meta); rbst_register(meta); rbrg_register(meta); rbrg_install(); rbg_install(meta); rbtint_install(); rbo_install(meta); rbdup_install(meta); rbn_register(meta);
+    rbov_installC(); gg_install();
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_s_roles"), (IMP)c_roles, "@@:");
     class_replaceMethod(meta, SEL_("rb_s_items:sub:"), (IMP)c_subItems, "@@:@i");
     class_replaceMethod(meta, SEL_("rb_s_fxids:"), (IMP)c_fxids, "@@:@");
@@ -1959,7 +1968,6 @@ static void rb_boot(void) {
     class_replaceMethod(meta, SEL_("rb_c_show"), (IMP)c_show, "@@:");
     class_replaceMethod(meta, SEL_("rb_c_hide"), (IMP)c_hide, "@@:");
     class_replaceMethod(meta, SEL_("rb_c_status"), (IMP)c_status, "@@:");
-    rbrm_register(meta); rbo_installSub(meta); rbo_installTestHelpers(meta); rbsm_register(meta); rbl_register(meta); rbc_register(meta); rbmn_register(meta); rbui_register(meta); rbby_register(meta); rbst_register(meta); rbrg_register(meta); rbrg_install(); rbg_install(meta); rbtint_install(); rbo_install(meta); rbdup_install(meta); rbn_register(meta);
     class_replaceMethod(meta, SEL_("rb_show"), (IMP)c_show, "@@:");
     class_replaceMethod(meta, SEL_("rb_hide"), (IMP)c_hide, "@@:");
     class_replaceMethod(meta, SEL_("rb_toggle"), (IMP)c_toggle, "@@:");
@@ -1973,14 +1981,18 @@ static void rb_boot(void) {
     class_replaceMethod(meta, SEL_("rb_setMasterBus:"), (IMP)c_setMasterBus, "v@:B");
     class_replaceMethod(meta, SEL_("rb_setAllMeters:"), (IMP)c_setAllMeters, "v@:B");
     class_replaceMethod(meta, SEL_("rb_setIgnoreStacks:"), (IMP)c_setIgnoreStacks, "v@:B");
+    rbd_registerTestAccessors(meta); ov_registerTestAccessors(meta); gg_registerTestAccessors(meta); rbh_registerTestAccessors(meta); rbst_registerTestAccessors(meta); rbsw_registerTestAccessors(meta);
+#endif
     gOrigAdjust = (void *(*)(id, SEL, id))method_getImplementation(ma);
     method_setImplementation(ma, (IMP)rb_adjust);
     Method mw = class_getInstanceMethod(c, SEL_("newStreamForRenderWithOptions:"));
     if (mw) { gOrigRender = (void *(*)(id, SEL, id))method_getImplementation(mw); method_setImplementation(mw, (IMP)rb_render); }
     Method mpw = class_getInstanceMethod(objc_getClass("FFAudioWaveformGenerator"), SEL_("peaksDataForSkimmable:synchronously:hiRes:isFullyValid:"));
     if (mpw && !gOrigPkWhole) { gOrigPkWhole = (id(*)(id,SEL,id,BOOL,BOOL,BOOL *))method_getImplementation(mpw); method_setImplementation(mpw, (IMP)rb_pkWhole); }
+#ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_setWave:"), (IMP)c_setWave, "v@:B");
     class_replaceMethod(meta, SEL_("rb_refreshWave"), (IMP)c_refreshWave, "v@:");
+#endif
     Method mm = class_getInstanceMethod(objc_getClass("FFAnchoredCollection"), SEL_("audioMD5:"));
     if (mm) { gOrigMD5 = (RBMD5(*)(id,SEL,int))method_getImplementation(mm); method_setImplementation(mm, (IMP)rb_audioMD5); }
     gOrigNew = (void *(*)(id, SEL, void *, id))method_getImplementation(mn);
@@ -1989,7 +2001,3 @@ static void rb_boot(void) {
     booted = YES;
     rb_log(@"RoleBus loaded: hooks installed, mix class %@", gMixClass);
 }
-#include "RoleBusDrop.m"
-#include "RoleBusOverlay.m"
-#include "RoleBusGraphGuard.m"
-#include "RoleBusHover.m"
