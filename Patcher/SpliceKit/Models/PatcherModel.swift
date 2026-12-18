@@ -70,7 +70,7 @@ class PatcherModel: ObservableObject {
     var stockFcpVersion: String { inspection.stockVersion }
     @Published var bridgeConnected = false
     @Published private(set) var operation: PatchOperation = .install
-    var isUpdateMode: Bool { operation == .update }
+    var isUpdateMode: Bool { !operation.needsHelper }
     @Published var currentPanel: WizardPanel = .welcome
     @Published var isSharingCrashLog = false
     @Published var crashShareMessage: String?
@@ -206,6 +206,17 @@ class PatcherModel: ObservableObject {
             if !fcpFound, let found = discoverFinalCut() {
                 sourceApp = found
             }
+            // Prioritize an interrupted replacement even if this Mac now
+            // has only the other edition available in /Applications.
+            let folder = URL(fileURLWithPath: destDir)
+            if let recovery = PatchRecovery.pending(in: folder) {
+                let source = URL(fileURLWithPath: sourceApp)
+                selectedEdition = recovery.edition
+                if source.lastPathComponent != recovery.name ||
+                    FinalCutBundle.identifier(of: source) != recovery.edition {
+                    sourceApp = folder.appendingPathComponent(recovery.name).path
+                }
+            }
             checkStatus()
             if status != .notInstalled && status != .unknown {
                 currentPanel = .complete
@@ -253,6 +264,21 @@ class PatcherModel: ObservableObject {
             toolsIssue = await Task.detached { DeveloperToolsIssue.requestInstaller() }.value
             isRequestingTools = false
         }
+    }
+
+    func showRecoveryFolder() {
+        let app = URL(fileURLWithPath: moddedApp)
+        guard let saved = inspection.recovery, (try? PatchRecovery.read(for: app)) == saved else {
+            errorMessage = "Recovery information changed. Reopen SpliceKit to check the installation."
+            return
+        }
+        let parent = app.deletingLastPathComponent()
+        let folder = saved.folder(in: parent)
+        guard fileType(parent) == .typeDirectory, fileType(folder) == .typeDirectory else {
+            errorMessage = "The recovery folder is unavailable. Keep the files in \(parent.path) and contact support."
+            return
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([folder])
     }
 
     /// Evaluate install state: is SpliceKit injected? Is it the current build? Is FCP up to date?
@@ -452,7 +478,8 @@ class PatcherModel: ObservableObject {
 
     func start(_ operation: PatchOperation) {
         guard !isPatching, !isRequestingTools else { return }
-        guard selectionIssue == nil, operation == .install || installedCopy != nil else { return }
+        guard selectionIssue == nil, !operation.replacesCopy || installedCopy != nil,
+              operation != .restore || inspection.canRestore else { return }
         self.operation = operation
         isPatching = true
         toolsIssue = nil
@@ -466,7 +493,8 @@ class PatcherModel: ObservableObject {
             home: FileManager.default.homeDirectoryForCurrentUser,
             resources: URL(fileURLWithPath: repoDir),
             version: currentSpliceKitVersion(), build: currentBuild,
-            selectedEdition: selectedEdition, selectedCopy: installedCopy
+            selectedEdition: selectedEdition, selectedCopy: installedCopy,
+            selectedRecovery: inspection.recovery
         )
         patchTask = Task {
             defer {
@@ -621,6 +649,9 @@ class PatcherModel: ObservableObject {
         do {
             try requireClosedCopies()
             let selected = URL(fileURLWithPath: moddedApp)
+            guard try PatchRecovery.read(for: selected) == nil else {
+                throw PatchError.msg("Finish repairing this copy before moving it to the Trash.")
+            }
             _ = try ManagedCopy.selected(at: selected, source: URL(fileURLWithPath: sourceApp),
                                          edition: selectedEdition, matching: confirmed)
             try FileManager.default.trashItem(at: selected, resultingItemURL: nil)

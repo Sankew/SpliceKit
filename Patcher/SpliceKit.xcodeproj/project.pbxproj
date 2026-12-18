@@ -19,6 +19,7 @@
 		BB0000000000000000000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000008 /* Assets.xcassets */; };
 		BB0000000000000000000009 /* ShellHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000C /* ShellHelpers.swift */; };
 		BB0000000000000000000011 /* PatchInstallation.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000011 /* PatchInstallation.swift */; };
+		BB0000000000000000000012 /* PatchRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* PatchRecovery.swift */; };
 		BB0000000000000000000010 /* PatcherSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* PatcherSetup.swift */; };
 		BB000000000000000000000A /* LateNiteAppValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000E /* LateNiteAppValidator.swift */; };
 		BB000000000000000000000B /* LateNiteAccessPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000F /* LateNiteAccessPanel.swift */; };
@@ -38,6 +39,7 @@
 		AA0000000000000000000009 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		AA000000000000000000000C /* ShellHelpers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellHelpers.swift; sourceTree = "<group>"; };
 		AA0000000000000000000011 /* PatchInstallation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatchInstallation.swift; sourceTree = "<group>"; };
+		AA0000000000000000000012 /* PatchRecovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatchRecovery.swift; sourceTree = "<group>"; };
 		AA0000000000000000000010 /* PatcherSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherSetup.swift; sourceTree = "<group>"; };
 		AA000000000000000000000D /* entitlements.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = entitlements.plist; sourceTree = "<group>"; };
 		AA000000000000000000000E /* LateNiteAppValidator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LateNiteAppValidator.swift; sourceTree = "<group>"; };
@@ -102,6 +104,7 @@
 				AA0000000000000000000002 /* PatcherModel.swift */,
 				AA000000000000000000000C /* ShellHelpers.swift */,
 				AA0000000000000000000011 /* PatchInstallation.swift */,
+				AA0000000000000000000012 /* PatchRecovery.swift */,
 				AA0000000000000000000010 /* PatcherSetup.swift */,
 			);
 			path = Models;
@@ -243,6 +246,7 @@
 				BB0000000000000000000007 /* LogPanelView.swift in Sources */,
 				BB0000000000000000000009 /* ShellHelpers.swift in Sources */,
 				BB0000000000000000000011 /* PatchInstallation.swift in Sources */,
+				BB0000000000000000000012 /* PatchRecovery.swift in Sources */,
 				BB0000000000000000000010 /* PatcherSetup.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

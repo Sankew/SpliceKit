@@ -185,6 +185,8 @@ enum InstallState: Equatable {
 struct PatchStatus {
     var state: InstallState = .unknown
     var copy: ManagedCopy?
+    var recovery: PatchRecovery?
+    var canRestore: Bool { recovery != nil && copy == nil && selectionIssue == nil }
     var selectionIssue: String?
     var needsRepair = false
     var stockChanged = false
@@ -198,10 +200,18 @@ struct PatchStatus {
         result.needsRepair = PatchTransaction.needsRepair(in: app.deletingLastPathComponent())
         result.stockVersion = readBundleVersion(source.path)
         result.fcpVersion = result.stockVersion
-        guard fileType(app) != nil else { return result }
         do {
+            result.recovery = try PatchRecovery.read(for: app)
+            if let recovery = result.recovery {
+                result.needsRepair = true
+                try recovery.requireEdition(edition)
+                try recovery.requireEdition(FinalCutBundle.identifier(of: source))
+            }
+            guard fileType(app) != nil else { return result }
             result.copy = try ManagedCopy.selected(at: app, source: source, edition: edition)
+            try result.recovery?.requireEdition(result.copy?.edition)
         } catch {
+            result.copy = nil
             result.selectionIssue = error.localizedDescription
             return result
         }

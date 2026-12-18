@@ -26,7 +26,7 @@ class PatcherSetupTests(unittest.TestCase):
                         "-module-cache-path", directory / "modules",
                         "-import-objc-header", MODELS / "Patcher-Bridging-Header.h",
                         MODELS / "PatcherSetup.swift", MODELS / "ShellHelpers.swift",
-                        MODELS / "PatchInstallation.swift",
+                        MODELS / "PatchInstallation.swift", MODELS / "PatchRecovery.swift",
                         ROOT / "Tests/PatcherSetupProbe.swift", "-o", cls.probe], check=True)
         source = directory / "fixture.c"
         source.write_text("int main(void) { return 0; }\n")
@@ -337,6 +337,94 @@ class PatcherSetupTests(unittest.TestCase):
         marker.write_text("personal")
         self.invoke("update", "ok", success=False)
         self.assertEqual(marker.read_text(), "personal")
+
+    def two_offline_copies(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        creator = self.original.with_name("Other.app")
+        shutil.copytree(self.original, creator)
+        self.change_plist(creator, CFBundleIdentifier="com.apple.FinalCutApp")
+        (creator / "Contents/Resources/fixture.txt").write_text("other edition")
+        self.invoke("install", "other-ok")
+        self.original.parent.rename(self.root / "Offline")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.script = self.root / "Library/Application Support/SpliceKit/lua/example.lua"
+        self.script.write_text("custom")
+        return self.destination.with_name("Other.app")
+
+    def test_other_edition_repair_does_not_hide_interruption_before_old_app_moves(self):
+        other = self.two_offline_copies()
+        original = self.destination.stat().st_ino
+        self.interrupt("update", "fallback-incoming")
+        self.assertEqual(self.destination.stat().st_ino, original)
+        self.invoke("update", "other-ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(self.invoke("status"), "updateAvailable false false true")
+        self.assertEqual(self.invoke("recovery"), "false FCP.app")
+        self.invoke("update", "missing")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.assertEqual((other / "Contents/Resources/fixture.txt").read_text(), "other edition")
+        self.assertEqual(self.script.read_text(), "custom")
+
+    def test_restore_missing_copy_offline_after_other_edition_repair_and_second_exit(self):
+        other = self.two_offline_copies()
+        self.interrupt("update", "fallback-FCP.app")
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.invoke("status"), "notInstalled false false true")
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        backup, = self.destination.parent.glob(".SpliceKit-*/FCP.app")
+        saved, = self.destination.parent.glob(".SpliceKit-*/Replacement-*.app")
+        self.invoke("update", "other-ok")
+        other_inode = other.stat().st_ino
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.assertIn("verify the saved app", self.invoke("restore", "invalid", success=False))
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.interrupt("restore", "structure-analyzer")
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.invoke("restore", "missing")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.assertEqual(self.invoke("recovery"), "false none")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(other.stat().st_ino, other_inode)
+        self.assertEqual(self.script.read_text(), "custom")
+        for app in (backup, saved, self.destination):
+            self.assertEqual((app / "Contents/Resources/fixture.txt").read_text(), "original")
+
+    def test_offline_restore_after_failed_or_interrupted_compensation(self):
+        self.two_offline_copies()
+        self.interrupt("update", "fallback-rollback")
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.invoke("restore", "missing")
+        self.assertIn("recovery folder", self.invoke("update", "fallback-failed-rollback", success=False))
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.invoke("restore", "missing")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.assertEqual(self.script.read_text(), "custom")
+
+    def test_recovery_rejects_substituted_app_links_and_unrecognized_records(self):
+        other = self.two_offline_copies()
+        self.interrupt("update", "fallback-FCP.app")
+        record, = self.destination.parent.glob(".SpliceKit-recovery-*")
+        data = record.read_bytes()
+        saved, = self.destination.parent.glob(".SpliceKit-*/Replacement-*.app")
+        prior = self.root / "Retained.app"
+        saved.rename(prior)
+        saved.symlink_to(other, target_is_directory=True)
+        self.assertIn("verify the saved app", self.invoke("restore", "ok", success=False))
+        saved.unlink()
+        shutil.copytree(prior, saved, symlinks=True)
+        self.assertIn("verify the saved app", self.invoke("restore", "ok", success=False))
+        self.assertEqual(record.read_bytes(), data)
+        self.assertFalse(self.destination.exists())
+        record.write_bytes(b"unrecognized")
+        self.assertEqual(self.invoke("recovery"), "false none")
+        self.invoke("restore", "ok", success=False)
+        self.assertEqual(record.read_bytes(), b"unrecognized")
+        self.assertTrue(prior.is_dir())
+        self.assertEqual((other / "Contents/Resources/fixture.txt").read_text(), "other edition")
 
     def check_split_installation(self, prefix):
         self.fixture()

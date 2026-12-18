@@ -63,6 +63,9 @@ struct StatusPanel: View {
                     Button("Set Up MCP for a Project…", action: model.setUpMCPProject)
                     Button("Choose Another Copy…", action: model.browseForFCP)
                         .disabled(model.isLaunchInProgress || model.isModdedFCPRunning)
+                    if model.inspection.recovery != nil {
+                        Button("Show Recovery Folder", action: model.showRecoveryFolder)
+                    }
                 }
                 if let message = model.mcpSetupMessage {
                     Text(message)
@@ -105,6 +108,7 @@ struct StatusPanel: View {
                 } label: {
                     Label("Uninstall", systemImage: "trash")
                 }
+                .disabled(model.inspection.recovery != nil)
                 .alert("Move this copy to the Trash?", isPresented: $confirmUninstall) {
                     Button("Move to Trash", role: .destructive) {
                         if let copyForRemoval { model.uninstall(copyForRemoval) }

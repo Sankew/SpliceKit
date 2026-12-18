@@ -1,7 +1,12 @@
 import Darwin
 import Foundation
 
-enum PatchOperation { case install, update, rebuild }
+enum PatchOperation {
+    case install, update, rebuild, restore
+
+    var needsHelper: Bool { self == .install || self == .rebuild }
+    var replacesCopy: Bool { self == .rebuild || self == .update }
+}
 
 enum PatchStep: String, CaseIterable {
     case checkPrereqs = "Checking prerequisites"
@@ -55,6 +60,7 @@ struct ManagedCopy: Equatable, Sendable {
 /// Keep old files intact until all copies and signature checks have succeeded.
 /// Keep the originals in staging until every replacement succeeds.
 struct PatchTransaction {
+    private let identifier = UUID()
     let directory: URL
     typealias Move = @Sendable (URL, URL, UInt32) -> Int32
     typealias Volume = @Sendable (URL) throws -> dev_t
@@ -88,7 +94,7 @@ struct PatchTransaction {
 
     init(in parent: URL, volume: @escaping Volume = PatchTransaction.device) throws {
         self.volume = volume
-        directory = parent.appendingPathComponent(".SpliceKit-\(UUID().uuidString)")
+        directory = parent.appendingPathComponent(".SpliceKit-\(identifier.uuidString)")
         staging = [try volume(parent): directory]
         try Self.createStaging(directory)
     }
@@ -113,37 +119,42 @@ struct PatchTransaction {
         changes.append((source, target, replacing))
     }
 
-    /// Return the original errno if replacement fails. HFS+ supports exclusive
+    /// Preserve the original errno if replacement fails. HFS+ supports exclusive
     /// renames but not RENAME_SWAP. The pending marker covers the short gap
     /// between moves on such volumes, including an interruption during rollback.
     private mutating func transfer(_ source: URL, to target: URL, replacing: Bool,
-                                   stagingDirectory: URL, using move: Move) -> Int32? {
+                                   stagingDirectory: URL, using move: Move,
+                                   prepareFallback: () throws -> URL? = { nil }) throws {
         let exclusive = UInt32(RENAME_EXCL)
         let flags = replacing ? UInt32(RENAME_SWAP) : exclusive
-        if move(source, target, flags) == 0 { return nil }
+        if move(source, target, flags) == 0 { return }
         let failure = errno
-        guard replacing, failure == ENOTSUP || failure == EOPNOTSUPP else { return failure }
+        guard replacing, failure == ENOTSUP || failure == EOPNOTSUPP else {
+            throw PatchError.msg(String(cString: strerror(failure)))
+        }
 
         // Leave the old item at the staged path, just as a successful swap
         // would. Never overwrite another file that appeared between moves.
-        let temporary = stagingDirectory.appendingPathComponent(UUID().uuidString)
-        guard move(source, temporary, exclusive) == 0 else { return errno }
+        let temporary = try prepareFallback() ?? stagingDirectory.appendingPathComponent(UUID().uuidString)
+        guard move(source, temporary, exclusive) == 0 else {
+            throw PatchError.msg(String(cString: strerror(errno)))
+        }
         guard move(target, source, exclusive) == 0 else {
             let reason = errno
             if move(temporary, source, exclusive) != 0 { needsRecovery = true }
-            return reason
+            throw PatchError.msg(String(cString: strerror(reason)))
         }
         guard move(temporary, target, exclusive) == 0 else {
             let reason = errno
             if move(source, target, exclusive) != 0 || move(temporary, source, exclusive) != 0 {
                 needsRecovery = true
             }
-            return reason
+            throw PatchError.msg(String(cString: strerror(reason)))
         }
-        return nil
     }
 
-    mutating func publish(using move: Move = PatchTransaction.move, beforeLast: () throws -> Void = {}) throws {
+    mutating func publish(using move: Move = PatchTransaction.move, app: ManagedCopy? = nil,
+                          prior: PatchRecovery? = nil, beforeLast: () throws -> Void = {}) throws {
         let parent = directory.deletingLastPathComponent()
         let pending = parent.appendingPathComponent(Self.marker)
         let repairing = Self.needsRepair(in: parent)
@@ -178,29 +189,49 @@ struct PatchTransaction {
             }
         }
 
+        let transaction = identifier
+        var created: PatchRecovery?
         for (index, change) in changes.enumerated() {
+            let last = index == changes.count - 1
             do {
-                if index == changes.count - 1 { try beforeLast() }
-                if let code = transfer(change.source, to: change.target, replacing: change.replacing,
-                                       stagingDirectory: change.source.deletingLastPathComponent(), using: move) {
-                    throw PatchError.msg(String(cString: strerror(code)))
+                if last { try beforeLast() }
+                try transfer(change.source, to: change.target, replacing: change.replacing,
+                             stagingDirectory: change.source.deletingLastPathComponent(), using: move) {
+                    // The app is always last. The old copy is still live here.
+                    // Only the non-atomic fallback needs a recovery record.
+                    guard last, let app else { return nil }
+                    let record = PatchRecovery(name: change.target.lastPathComponent, edition: app.edition,
+                                               transaction: transaction, incomingInode: app.inode)
+                    try prior?.clear(in: parent)
+                    try record.save(in: parent)
+                    created = record
+                    return record.incoming(in: parent)
                 }
             } catch {
                 let reason = error.localizedDescription
                 for previous in changes.prefix(index).reversed() {
-                    if transfer(previous.target, to: previous.source, replacing: previous.replacing,
-                                stagingDirectory: previous.source.deletingLastPathComponent(), using: move) != nil {
+                    do {
+                        try transfer(previous.target, to: previous.source, replacing: previous.replacing,
+                                     stagingDirectory: previous.source.deletingLastPathComponent(), using: move)
+                    } catch {
                         needsRecovery = true
                     }
                 }
                 if needsRecovery {
                     throw PatchError.msg("Couldn’t restore every file. Keep each recovery folder below and contact support.\n\(recoveryPaths)\n\(reason)")
                 }
+                try created?.clear(in: parent)
                 if !repairing { try clearMarker() }
                 throw PatchError.msg("Couldn’t save \(change.target.path). The previous files were preserved.\n\(reason)")
             }
         }
-        try clearMarker()
+        do {
+            try (created ?? prior)?.clear(in: parent)
+            try clearMarker()
+        } catch {
+            needsRecovery = true
+            throw PatchError.msg("\(error.localizedDescription)\nKeep the recovery files at \(recoveryPaths).")
+        }
     }
 
     func cleanUp() throws {
@@ -223,6 +254,7 @@ struct PatchInstallation: Sendable {
     let build: String
     var selectedEdition: String?
     var selectedCopy: ManagedCopy?
+    var selectedRecovery: PatchRecovery?
     var run: CommandRunner = runCommand
     var signingIdentity: @Sendable () -> String? = preferredSigningIdentity
     var locateTool: @Sendable (String) -> String? = resolveExecutable(named:)
@@ -231,10 +263,9 @@ struct PatchInstallation: Sendable {
 
     private var folder: URL { home.appendingPathComponent("Applications/SpliceKit") }
     var destination: URL { folder.appendingPathComponent(source.lastPathComponent) }
-    private var input: URL { operation == .update ? destination : source }
 
     private func checkDestination(matching expected: ManagedCopy?) throws -> ManagedCopy? {
-        if operation == .install {
+        if !operation.replacesCopy {
             guard fileType(destination) == nil else {
                 throw PatchError.msg("Something already exists at \(destination.path). Choose a different filename. SpliceKit won’t overwrite it.")
             }
@@ -243,7 +274,7 @@ struct PatchInstallation: Sendable {
         return try ManagedCopy.selected(at: destination, source: source, edition: selectedEdition, matching: expected)
     }
 
-    private func validate() throws -> (copy: ManagedCopy?, edition: String) {
+    private func validate() throws -> (copy: ManagedCopy?, edition: String, input: URL, recovery: PatchRecovery?) {
         guard !version.isEmpty, !build.isEmpty,
               fileType(resources.appendingPathComponent("SpliceKit")) == .typeRegular,
               macho_best_slice(resources.appendingPathComponent("SpliceKit").path, nil) == 0,
@@ -254,6 +285,24 @@ struct PatchInstallation: Sendable {
             throw PatchError.msg("Please check the SpliceKit folder at \(folder.path).")
         }
         let copy = try checkDestination(matching: selectedCopy)
+        let recovery = try PatchRecovery.read(for: destination)
+        guard recovery == selectedRecovery else {
+            throw PatchError.msg("Recovery information changed. Go back and check the installation before retrying.")
+        }
+        try recovery?.requireEdition(selectedEdition)
+        try recovery?.requireEdition(FinalCutBundle.identifier(of: source))
+        let input: URL
+        switch operation {
+        case .install, .rebuild:
+            input = source
+        case .update:
+            input = destination
+        case .restore:
+            guard let recovery else {
+                throw PatchError.msg("No recovery record found for this app. Choose the original to install again.")
+            }
+            input = try recovery.verifiedInput(in: folder, run: run)
+        }
         guard let edition = FinalCutBundle.identifier(of: input),
               selectedEdition == nil || selectedEdition == edition,
               copy == nil || copy?.edition == edition,
@@ -267,7 +316,8 @@ struct PatchInstallation: Sendable {
         if !minimum.isEmpty && minimum.compare(current, options: .numeric) == .orderedDescending {
             throw PatchError.msg("This version of Final Cut Pro requires macOS \(minimum) or later.")
         }
-        if operation != .update {
+        try recovery?.requireEdition(edition)
+        if operation.needsHelper {
             let original = source.resolvingSymlinksInPath().standardizedFileURL.path + "/"
             let root = folder.resolvingSymlinksInPath().standardizedFileURL.path + "/"
             guard !original.hasPrefix(root), !root.hasPrefix(original),
@@ -275,7 +325,7 @@ struct PatchInstallation: Sendable {
                 throw PatchError.msg("Choose the original Final Cut Pro app outside ~/Applications/SpliceKit.")
             }
         }
-        return (copy, edition)
+        return (copy, edition, input, recovery)
     }
 
     func install(step: @MainActor (PatchStep) -> Void,
@@ -285,6 +335,7 @@ struct PatchInstallation: Sendable {
         await step(.checkPrereqs)
         try await checkRunning()
         let selection = try validate()
+        let input = selection.input
         try files.createDirectory(at: folder, withIntermediateDirectories: true)
         var transaction = try PatchTransaction(in: folder, volume: volume)
         defer {
@@ -294,8 +345,8 @@ struct PatchInstallation: Sendable {
             }
         }
         try Task.checkCancellation()
-        let helper = operation == .update ? nil :
-            try SetupHelper(resources: resources, run: run).prepare(in: transaction.directory)
+        let helper = operation.needsHelper ?
+            try SetupHelper(resources: resources, run: run).prepare(in: transaction.directory) : nil
         try Task.checkCancellation()
         await step(.copyApp)
         let app = transaction.directory.appendingPathComponent(destination.lastPathComponent)
@@ -324,8 +375,7 @@ struct PatchInstallation: Sendable {
             let result = run(helper.path, ["--inplace", "--all-yes", FinalCutBundle.dependency, binary.path])
             guard result.status == 0 else { throw PatchError.msg("Setup helper failed.\n\(result.output)") }
         }
-        guard FinalCutBundle.identifier(of: app) == selection.edition,
-              FinalCutBundle.linkage(of: app) == .installed,
+        guard let prepared = ManagedCopy(app), prepared.edition == selection.edition,
               FinalCutBundle.hasCompatibleFramework(in: app) else {
             throw PatchError.msg("SpliceKit is missing from one or more architectures of the Final Cut Pro copy.")
         }
@@ -344,9 +394,13 @@ struct PatchInstallation: Sendable {
         try Task.checkCancellation()
         await step(.publish)
         try Task.checkCancellation()
-        transaction.add(app, to: destination, replacing: operation != .install)
-        try transaction.publish(using: move) {
+        transaction.add(app, to: destination, replacing: operation.replacesCopy)
+        try transaction.publish(using: move, app: prepared, prior: selection.recovery) {
             _ = try checkDestination(matching: selection.copy)
+            guard try PatchRecovery.read(for: destination) == selection.recovery else {
+                throw PatchError.msg("Recovery information changed. Go back and check the installation.")
+            }
+            try selection.recovery?.requireEdition(FinalCutBundle.identifier(of: source))
         }
         await log("Installed SpliceKit \(version) (build \(build)) for Final Cut Pro \(readBundleVersion(destination.path)).")
         await step(.done)

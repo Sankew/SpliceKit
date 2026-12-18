@@ -7,19 +7,25 @@ struct PatcherSetupProbe {
     static func main() async {
         let args = CommandLine.arguments
         let root = URL(fileURLWithPath: args[2])
-        let sourceApp = root.appendingPathComponent("Original/FCP.app")
-        let destination = root.appendingPathComponent("Applications/SpliceKit/FCP.app")
+        let name = args.last?.hasPrefix("other-") == true ? "Other.app" : "FCP.app"
+        let sourceApp = root.appendingPathComponent("Original/" + name)
+        let parent = root.appendingPathComponent("Applications/SpliceKit")
+        let destination = parent.appendingPathComponent(name)
         do {
             switch args[1] {
             case "inspect":
                 print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
             case "pending":
                 print(PatchTransaction.needsRepair(in: root.appendingPathComponent("Applications/SpliceKit")))
-            case "status":
+            case "status", "recovery":
                 let result = PatchStatus.inspect(source: sourceApp, app: destination,
                                                  edition: FinalCutBundle.identifier(of: sourceApp),
                                                  version: "1.2.3", build: "7")
-                print(result.state, result.canLaunch, result.stockChanged, result.needsRepair)
+                if args[1] == "status" {
+                    print(result.state, result.canLaunch, result.stockChanged, result.needsRepair)
+                } else {
+                    print(result.canRestore, PatchRecovery.pending(in: parent)?.name ?? "none")
+                }
             case "selection", "changed-after-confirmation":
                 let edition = FinalCutBundle.identifier(of: sourceApp)
                 let copy = try ManagedCopy.selected(at: destination, source: sourceApp, edition: edition)
@@ -40,21 +46,31 @@ struct PatcherSetupProbe {
                 transaction.add(transaction.directory.appendingPathComponent("missing"),
                                 to: root.appendingPathComponent("second"), replacing: false)
                 try transaction.publish()
-            case "install", "rebuild", "update":
-                let operation: PatchOperation = args[1] == "install" ? .install :
-                    (args[1] == "update" ? .update : .rebuild)
+            case "install", "rebuild", "update", "restore":
+                let operation: PatchOperation
+                switch args[1] {
+                case "install": operation = .install
+                case "update": operation = .update
+                case "restore": operation = .restore
+                default: operation = .rebuild
+                }
                 let scenario = args[3]
                 let payload = root.appendingPathComponent("payload")
                 let library = root.appendingPathComponent("Library").path + "/"
+                let edition = FinalCutBundle.identifier(of: sourceApp)
+                let inspection = PatchStatus.inspect(source: sourceApp, app: destination, edition: edition,
+                                                     version: "1.2.3", build: "7")
                 let installation = PatchInstallation(
                     operation: operation, source: sourceApp,
                     home: root, resources: payload, version: "1.2.3", build: "7",
+                    selectedEdition: edition ?? inspection.copy?.edition ?? inspection.recovery?.edition,
+                    selectedCopy: inspection.copy, selectedRecovery: inspection.recovery,
                     run: { program, arguments in
                         if program == "/bin/bash" && scenario == "missing" { return ("no tools", 1) }
                         let staged = root.appendingPathComponent("Applications/SpliceKit").path + "/.SpliceKit-"
                         precondition(arguments.last!.hasPrefix(staged))
                         if program == payload.appendingPathComponent("tools/insert_dylib").path {
-                            precondition(operation != .update)
+                            precondition(operation.needsHelper)
                             // Model the helper's output with an already-linked test fixture.
                             if scenario != "unchanged" {
                                 do {
@@ -91,6 +107,14 @@ struct PatcherSetupProbe {
                             errno = ENOTSUP
                             return -1
                         }
+                        if (scenario == "fallback-failed-rollback" || scenario == "interrupt-fallback-rollback")
+                            && !inStaging && target.lastPathComponent == "FCP.app" {
+                            if scenario == "interrupt-fallback-rollback" && source.lastPathComponent == "FCP.app" {
+                                _exit(86) // Compensation is about to put the old copy back.
+                            }
+                            errno = EIO
+                            return -1
+                        }
                         if scenario == "fallback-failure" && !inStaging &&
                             target.lastPathComponent == "silence-detector" && source.lastPathComponent != "silence-detector" {
                             errno = EIO
@@ -102,6 +126,10 @@ struct PatcherSetupProbe {
                             return -1
                         }
                         let status = PatchTransaction.move(source, target, flags)
+                        if status == 0 && scenario == "interrupt-fallback-incoming" &&
+                            inStaging && target.lastPathComponent.hasPrefix("Replacement-") {
+                            _exit(86) // The original enhanced copy is still live.
+                        }
                         if status == 0 && scenario == "changed-before-app" && !inStaging &&
                             target.lastPathComponent == "silence-detector" {
                             let prior = root.appendingPathComponent("Prior.app")
