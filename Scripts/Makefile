@@ -104,6 +104,17 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
+.PHONY: test-native test-plugins
+test-native: test-plugins
+
+# Isolate the fixture plugins from the user's Application Support directory.
+# Set TEST_RUNNER="arch -x86_64" to run the Intel slice under Rosetta.
+test-plugins: | $(BUILD_DIR)
+	@set -eu; tmp=$$(mktemp -d "$(BUILD_DIR)/plugins.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
+		$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation -dynamiclib Tests/plugin_probe.m -o "$$tmp/probe.dylib"; \
+		$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation Tests/plugin_loader.m -o "$$tmp/loader"; \
+		$(TEST_RUNNER) "$$tmp/loader" "$$PWD/$$tmp"
+
 .PHONY: FORCE
 
 # Only change the timestamp when the effective version changes, including Xcode build overrides.
