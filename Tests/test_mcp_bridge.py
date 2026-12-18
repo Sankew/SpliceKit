@@ -89,10 +89,19 @@ class BridgeTests(unittest.TestCase):
                 patch.object(self.bridge, "call", return_value={}) as call:
             path = Path(directory) / "Library/Application Support/SpliceKit/lua/examples/audio_ducking.lua"
             path.parent.mkdir(parents=True)
-            path.write_text('local DUCK_AMOUNT = -9\nsk.rpc("inspector.set", {property="volume", value=pt.volume})')
-            for candidate in ("examples/audio_ducking.lua", str(path)):
-                self.assertIn("audio_ducking_4_1.lua", self.server.lua_execute_file(candidate))
-            call.assert_not_called()
+            helper = path.parents[1] / "lib/skutil.lua"
+            helper.parent.mkdir()
+            for setting, library in ((-15.0, "return {}"), (-9.0, "-- personal helper\nreturn {}")):
+                helper.write_text(library)
+                legacy = (f"local DUCK_AMOUNT = {setting}\nlocal NORMAL_VOLUME = 0.0\n"
+                          'sk.seek(pt.time)\nsk.timeline("addKeyframe")\n'
+                          'sk.rpc("inspector.set", {property = "volume", value = pt.volume})\n')
+                path.write_text(legacy)
+                for candidate in ("examples/audio_ducking.lua", str(path)):
+                    self.assertIn("audio_ducking_4_1.lua", self.server.lua_execute_file(candidate))
+                self.assertEqual(path.read_text(), legacy)
+                self.assertEqual(helper.read_text(), library)
+                call.assert_not_called()
             path.write_text('require("skducking_4_1")')
             self.assertEqual(self.server.lua_execute_file(str(path)), "ok")
             call.assert_called_once_with("lua.executeFile", path=str(path))

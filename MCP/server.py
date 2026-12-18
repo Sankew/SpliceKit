@@ -6876,7 +6876,7 @@ def lua_execute_file(path: str) -> str:
       lua_execute_file("/tmp/my_script.lua")
     """
     script = Path(path).expanduser()
-    if script.name == "audio_ducking.lua":
+    if script.name.casefold() == "audio_ducking.lua":
         if not script.is_absolute():
             script = Path.home() / "Library/Application Support/SpliceKit/lua" / script
         try:
