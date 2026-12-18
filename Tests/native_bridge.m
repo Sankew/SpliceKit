@@ -85,8 +85,40 @@ static void checkImports(void) {
     puts("PASS inline OTIO input uses isolated temporary files");
 }
 
+@interface TestMenuApp : NSObject
+@property BOOL valid, handled;
+@property NSUInteger sends;
+@end
+@implementation TestMenuApp
+- (id)targetForAction:(SEL)selector to:(id)target from:(id)sender { return target; }
+- (BOOL)validateMenuItem:(NSMenuItem *)item { return self.valid; }
+- (BOOL)sendAction:(SEL)selector to:(id)target from:(id)sender {
+    self.sends++;
+    return self.handled;
+}
+@end
+
+static void checkMenuDispatch(void) {
+    TestMenuApp *app = [TestMenuApp new];
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:@"Exporter …" action:@selector(export:) keyEquivalent:@""];
+    CHECK(SpliceKit_handleMenuExecute(@{@"menuPath": NSNull.null})[@"error"]);
+    CHECK(![SpliceKit_performMenuItem((id)app, item, YES)[@"would_fire"] boolValue]);
+    item.target = app;
+    CHECK(SpliceKit_performMenuItem((id)app, item, NO)[@"error"] && !app.sends);
+    app.valid = YES;
+    NSDictionary *preview = SpliceKit_performMenuItem((id)app, item, YES);
+    CHECK([preview[@"would_fire"] boolValue] && [preview[@"likely_modal"] boolValue] && !app.sends);
+    CHECK(SpliceKit_performMenuItem((id)app, item, NO)[@"error"] && app.sends == 1);
+    app.handled = YES;
+    CHECK([SpliceKit_performMenuItem((id)app, item, NO)[@"status"] isEqual:@"ok"] && app.sends == 2);
+    item.enabled = NO;
+    CHECK(SpliceKit_performMenuItem((id)app, item, NO)[@"error"] && app.sends == 2);
+    puts("PASS menu validation, dry run and actual dispatch result");
+}
+
 int main(void) {
     @autoreleasepool {
         checkImports();
+        checkMenuDispatch();
     }
 }

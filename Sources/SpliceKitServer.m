@@ -14156,9 +14156,41 @@ static NSDictionary *SpliceKit_handleBrowserConnectClip(NSDictionary *params) {
 // This is the escape hatch for actions that don't have a known ObjC selector.
 //
 
+static NSDictionary *SpliceKit_performMenuItem(NSApplication *app, NSMenuItem *item, BOOL dryRun) {
+    SEL action = item.action;
+    id target = action ? [app targetForAction:action to:item.target from:item] : nil;
+    BOOL validates = target && item.enabled;
+    if (validates && [target respondsToSelector:@selector(validateMenuItem:)]) {
+        validates = [target validateMenuItem:item];
+    } else if (validates && [target respondsToSelector:@selector(validateUserInterfaceItem:)]) {
+        validates = [target validateUserInterfaceItem:item];
+    }
+    NSString *title = item.title ?: @"";
+    if (dryRun) {
+        return @{
+            @"dry_run": @YES,
+            @"menuItem": title,
+            @"enabled": @(item.enabled),
+            @"validates": @(validates),
+            @"action": action ? NSStringFromSelector(action) : NSNull.null,
+            @"target_class": target ? NSStringFromClass([target class]) : @"responder chain",
+            @"likely_modal": @(SKMenuTitle(title).length < title.length),
+            @"would_fire": @(validates),
+            @"note": @"No action was performed. Remove dry_run=true to execute.",
+        };
+    }
+    if (!item.enabled) return @{@"error": [NSString stringWithFormat:@"Menu item '%@' is disabled", title]};
+    if (!action) return @{@"error": @"Menu item has no action"};
+    if (target && !validates)
+        return @{@"error": [NSString stringWithFormat:@"Menu item '%@' failed validation", title]};
+    if (!target || ![app sendAction:action to:target from:item])
+        return @{@"error": [NSString stringWithFormat:@"No responder handled '%@'", title]};
+    return @{@"status": @"ok", @"menuItem": title, @"action": NSStringFromSelector(action)};
+}
+
 NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
     NSArray *menuPath = params[@"menuPath"];
-    if (!menuPath || menuPath.count < 2) {
+    if (![menuPath isKindOfClass:NSArray.class] || menuPath.count < 2) {
         return @{@"error": @"menuPath array required (e.g. [\"File\", \"New\", \"Project...\"])"};
     }
 
@@ -14207,72 +14239,7 @@ NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params) {
                 return;
             }
 
-            SEL action = [targetItem action];
-            id target = [targetItem target];
-            NSString *itemTitle = [targetItem title];
-            BOOL enabled = [targetItem isEnabled];
-
-            // dry_run=true: describe what would fire without firing it. Use
-            // validateMenuItem: to probe the intended target; modal detection
-            // is a heuristic based on trailing ellipsis in the menu title.
-            if (dryRun) {
-                BOOL validates = enabled;
-                id validateTarget = target;
-                if (action) {
-                    if (target && [target respondsToSelector:@selector(validateMenuItem:)]) {
-                        @try {
-                            validates = ((BOOL (*)(id, SEL, id))objc_msgSend)(
-                                target, @selector(validateMenuItem:), targetItem);
-                        } @catch (NSException *e) { validates = enabled; }
-                    } else if (!target) {
-                        // Responder-chain action — walk the chain to see who'd handle it.
-                        id responder = [[app keyWindow] firstResponder];
-                        while (responder) {
-                            if ([responder respondsToSelector:action]) {
-                                validateTarget = responder;
-                                break;
-                            }
-                            responder = [responder nextResponder];
-                        }
-                    }
-                }
-                BOOL likelyModal = SKMenuTitle(itemTitle).length < itemTitle.length;
-                result = @{
-                    @"dry_run": @YES,
-                    @"menuItem": itemTitle ?: @"",
-                    @"enabled": @(enabled),
-                    @"validates": @(validates),
-                    @"action": action ? NSStringFromSelector(action) : [NSNull null],
-                    @"target_class": validateTarget
-                                     ? NSStringFromClass([validateTarget class])
-                                     : @"responder chain",
-                    @"likely_modal": @(likelyModal),
-                    @"would_fire": @(enabled && action != NULL),
-                    @"note": @"No action was performed. Remove dry_run=true to execute.",
-                };
-                return;
-            }
-
-            if (!enabled) {
-                result = @{@"error": [NSString stringWithFormat:@"Menu item '%@' is disabled",
-                            itemTitle]};
-                return;
-            }
-
-            // Execute the menu item's action
-            if (action) {
-                if (target) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(target, action, targetItem);
-                } else {
-                    // Send through responder chain
-                    ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
-                        app, @selector(sendAction:to:from:), action, nil, targetItem);
-                }
-                result = @{@"status": @"ok", @"menuItem": itemTitle ?: @"",
-                          @"action": NSStringFromSelector(action)};
-            } else {
-                result = @{@"error": @"Menu item has no action"};
-            }
+            result = SpliceKit_performMenuItem(app, targetItem, dryRun);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
