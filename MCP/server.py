@@ -11,11 +11,14 @@ The tools are intentionally verbose in their docstrings because that's what the
 AI model sees when deciding which tool to use and how to call it.
 """
 
+from __future__ import annotations
+
 import socket
 import json
 import sys
 import time
 import functools
+import threading
 from pathlib import Path
 import shlex
 
@@ -654,18 +657,26 @@ class BridgeConnection:
     """
 
     def __init__(self):
+        self._lock = threading.RLock()
         self.sock = None
         self._buf = b""  # leftover bytes from previous recv (newline-delimited protocol)
         self._id = 0     # monotonically increasing JSON-RPC request ID
 
     def ensure_connected(self):
         if self.sock is None:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.sock.settimeout(30)
-            self.sock.connect((SPLICEKIT_HOST, SPLICEKIT_PORT))
+            # Publish only connected sockets. A failed startup probe must not
+            # leave the first real tool call writing to an unconnected socket.
+            self.sock = socket.create_connection((SPLICEKIT_HOST, SPLICEKIT_PORT), timeout=30)
             self._buf = b""
 
-    def call(self, method: str, params_dict=None, **params) -> dict:
+    def close(self):
+        with self._lock:
+            sock, self.sock = self.sock, None
+            self._buf = b""
+            if sock is not None:
+                sock.close()
+
+    def call(self, method: str, params_dict=None, /, **params) -> dict:
         """Send a JSON-RPC request and wait for the response.
 
         Accepts params as keyword args OR as a single dict positional arg:
@@ -675,11 +686,14 @@ class BridgeConnection:
         Returns the result dict on success, or {"error": "..."} on failure.
         Handles connection errors gracefully — the next call will auto-reconnect.
         """
-        # Merge positional dict and kwargs so callers can use either style
-        if params_dict is not None:
-            if isinstance(params_dict, dict):
-                params = {**params_dict, **params}
-            # else ignore non-dict positional (shouldn't happen)
+        if params_dict is not None and not isinstance(params_dict, dict):
+            return {"error": "Expected a JSON object for bridge parameters"}
+        # The persistent connection owns one receive buffer. Serialize the
+        # entire exchange so two callers cannot discard one another's replies.
+        with self._lock:
+            return self._exchange(method, {**(params_dict or {}), **params})
+
+    def _exchange(self, method, params):
         try:
             self.ensure_connected()
         except (ConnectionRefusedError, OSError) as e:
@@ -700,7 +714,7 @@ class BridgeConnection:
                 while b"\n" not in self._buf:
                     chunk = self.sock.recv(16777216)  # 16MB — FCPXML responses can be large
                     if not chunk:
-                        self.sock = None  # server closed the connection, force reconnect next call
+                        self.close()
                         return {"error": "Connection closed by SpliceKit"}
                     self._buf += chunk
                 line, self._buf = self._buf.split(b"\n", 1)
@@ -708,11 +722,11 @@ class BridgeConnection:
                     continue
                 try:
                     resp = json.loads(line)
-                except json.JSONDecodeError:
+                except (UnicodeDecodeError, json.JSONDecodeError):
                     # Corrupt frame — skip it and keep reading
                     continue
                 # Skip notifications (no id, or has a method field)
-                if "method" in resp or "id" not in resp:
+                if not isinstance(resp, dict) or "method" in resp or "id" not in resp:
                     continue
                 # Skip responses whose id doesn't match (stale from a prior
                 # call that timed out or got interrupted)
@@ -720,9 +734,15 @@ class BridgeConnection:
                     continue
                 if "error" in resp:
                     return {"error": resp["error"]}
-                return resp.get("result", {})
+                if "result" not in resp:
+                    return {"error": "Missing bridge result"}
+                result = resp["result"]
+                if isinstance(result, dict) and result.get("status") == "failed" and "error" not in result:
+                    return {**result, "error": result.get("message") or "Bridge request failed"}
+                return result
         except Exception as e:
-            self.sock = None  # toss the broken socket so the next call reconnects
+            # Never retry here. An edit may already have taken effect.
+            self.close()
             return {"error": f"Bridge communication error: {e}"}
 
 
@@ -741,7 +761,7 @@ def _fmt(r):
     return json.dumps(r, indent=2, default=str)
 
 
-def _call_or_error(method: str, **params) -> str:
+def _call_or_error(method: str, /, **params) -> str:
     """Call the bridge and return formatted JSON, or an error string.
 
     This is the common pattern used by most tools — call the bridge,
@@ -759,7 +779,7 @@ class BridgeError(Exception):
     pass
 
 
-def _call(method: str, **params) -> dict:
+def _call(method: str, /, **params) -> dict:
     """Call the bridge and return the result dict. Raises BridgeError on failure."""
     r = bridge.call(method, **params)
     if _err(r):
@@ -2630,7 +2650,9 @@ def raw_call(method: str, params: str = "{}") -> str:
         p = json.loads(params)
     except json.JSONDecodeError as e:
         return f"Invalid JSON params: {e}"
-    r = bridge.call(method, **p)
+    if not isinstance(p, dict):
+        return "Error: params must be a JSON object"
+    r = bridge.call(method, p)
     return _fmt(r)
 
 
@@ -4492,8 +4514,7 @@ def deploy_and_restart(skip_build: bool = False) -> str:
 
     # Step 4: Wait for bridge
     # Drop the existing connection so we don't use a stale socket
-    bridge.sock = None
-    bridge._buf = b""
+    bridge.close()
 
     max_wait = 30
     start = _time.time()
@@ -4507,8 +4528,7 @@ def deploy_and_restart(skip_build: bool = False) -> str:
                 break
         except Exception:
             pass
-        bridge.sock = None  # reset on failure
-        bridge._buf = b""
+        bridge.close()
 
     if connected:
         results.append(f"Bridge connected ({_time.time() - start:.1f}s)")
@@ -6808,7 +6828,7 @@ def plugin_list_methods() -> str:
 def _register_plugin_tools():
     """Query SpliceKit for registered plugin methods and create MCP tools dynamically.
 
-    Called at module load time. If FCP isn't running yet, this silently skips —
+    Called at server startup. If FCP isn't running yet, this silently skips —
     plugin methods can still be called through the raw_call tool. Use
     reload_plugin_tools() to refresh after FCP launches or plugins change.
     """
@@ -6836,7 +6856,9 @@ def _register_plugin_tools():
                         p = json.loads(params)
                     except json.JSONDecodeError as e:
                         return f"Invalid JSON params: {e}"
-                    r = bridge.call(mn, **p)
+                    if not isinstance(p, dict):
+                        return "Error: params must be a JSON object"
+                    r = bridge.call(mn, p)
                     if _err(r):
                         return f"Error: {r.get('error', r)}"
                     return _fmt(r)
@@ -6852,10 +6874,6 @@ def _register_plugin_tools():
         return count
     except Exception:
         return 0  # FCP not running yet — no plugin tools to register
-
-
-# Register plugin tools at startup (best-effort)
-_plugin_tool_count = _register_plugin_tools()
 
 
 @mcp.tool(annotations=_tool_annotations("reload_plugin_tools"))
@@ -7663,4 +7681,6 @@ def visionpro_set_max_clients(max: int) -> str:
 
 # MCP servers communicate over stdio -- the AI tool framework handles the transport
 if __name__ == "__main__":
+    # Importing the module for tests or inspecting its catalog must be offline.
+    _register_plugin_tools()
     mcp.run(transport="stdio")

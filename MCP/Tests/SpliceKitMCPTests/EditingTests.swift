@@ -100,6 +100,18 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.count == 1)
 }
 
+@Test func failedFileImportIsAnErrorEvenWithoutAnErrorField() async throws {
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "failed", "message": "Failed to open file"])]) { bridge in
+        do {
+            _ = try await bridge.call(BridgeRequest("fcpxml.import"))
+            Issue.record("A failed import was reported as successful")
+        } catch let failure as ToolFailure {
+            #expect(failure.message == "Failed to open file")
+        }
+    }
+    #expect(requests.count == 1)
+}
+
 @Test func fcpxmlPackageImportsAllProjectsWithoutAnAdapter() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fcpxmld")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
