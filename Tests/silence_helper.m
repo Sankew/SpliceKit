@@ -7,19 +7,23 @@
 static int emitFixture(NSString *mode) {
     // A regression that waits before draining must fail instead of hanging CI.
     alarm(15);
+    if ([mode isEqual:@"legacy"]) { puts("{\"silentRanges\":[]}"); return 0; }
+    printf("{\"filePath\":\"media\",\"totalDuration\":40000,\"analysisRange\":{\"start\":0,\"end\":%d},"
+           "\"audioTrackCount\":%d,\"silentRanges\":",
+           [mode isEqual:@"short"] ? 10 : 40000, [mode isEqual:@"multi"] ? 2 : 1);
     if ([mode isEqual:@"large"]) {
         char bytes[8192] = {0};
         for (int i = 0; i < 128; i++) fwrite(bytes, 1, sizeof(bytes), stderr);
-        printf("{\"silentRanges\":[");
+        printf("[");
         for (int i = 0; i < 20000; i++)
             printf("%s{\"start\":%d,\"end\":%d}", i ? "," : "", 2*i, 2*i+1);
         puts("]}");
     } else if ([mode isEqual:@"malformed"]) {
-        puts("{\"silentRanges\":[{\"start\":false,\"end\":1}]}");
+        puts("[{\"start\":false,\"end\":1}]}");
     } else if ([mode isEqual:@"overlap"]) {
-        puts("{\"silentRanges\":[{\"start\":0,\"end\":2},{\"start\":1,\"end\":3}]}");
+        puts("[{\"start\":0,\"end\":2},{\"start\":1,\"end\":3}]}");
     } else {
-        puts("{\"silentRanges\":[]}");
+        puts("[]}");
     }
     return [mode isEqual:@"failed"] ? 3 : 0;
 }
@@ -28,7 +32,7 @@ static NSArray<NSDictionary *> *detect(NSString *mode) {
     NSTask *task = [NSTask new];
     task.executableURL = NSBundle.mainBundle.executableURL;
     task.arguments = @[mode];
-    return SpliceKit_detectSilentRanges(task);
+    return SpliceKit_detectSilentRanges(task, @"media", 0, 40000, 40000);
 }
 
 int main(int argc, const char **argv) {
@@ -40,14 +44,7 @@ int main(int argc, const char **argv) {
         CHECK([detect(@"empty") isEqual:@[]]);
         CHECK(!detect(@"failed") && !detect(@"malformed") && !detect(@"overlap"));
         puts("PASS empty, failed and malformed analysis results are distinct");
-        NSDictionary *item = @{@"selected":@YES, @"lane":@0, @"startTime":@{@"seconds":@3601},
-                               @"endTime":@{@"seconds":@3603}};
-        NSDictionary *state = @{@"selectedCount":@1, @"items":@[item]};
-        CHECK(SpliceKit_silenceSelectionMatches(state, 3601, 3603, 24));
-        CHECK(!SpliceKit_silenceSelectionMatches(state, 3601, 3602, 24));
-        CHECK(!SpliceKit_silenceSelectionMatches(state, 3601 + 1.0 / 24, 3603, 24));
-        CHECK(!SpliceKit_silenceSelectionMatches(@{@"selectedCount":@2, @"items":@[item]}, 3601, 3603, 24));
-        CHECK(!SpliceKit_silenceSelectionMatches(@{}, 3601, 3603, 24));
-        puts("PASS ripple deletion requires one selected segment with the expected timeline boundaries");
+        CHECK(!detect(@"short") && !detect(@"multi") && !detect(@"legacy"));
+        puts("PASS incomplete, multitrack and unverified analyses are rejected");
     }
 }

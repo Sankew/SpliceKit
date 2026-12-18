@@ -8,7 +8,7 @@
 //    - Adaptive (default): classifies speech vs silence using sliding-window
 //      energy variance, so it works across different recording levels.
 //
-//  SpliceKit uses this to power "delete all silences" in the transcript panel.
+//  Used by the Command Palette's silence analysis.
 //
 //  Usage: silence-detector <file> [--threshold auto] [--min-duration 0.5] [--padding 0.08]
 //  Output: JSON with silent time ranges to stdout
@@ -28,6 +28,7 @@ struct SilentRange: Codable {
 
 struct AnalysisResult: Codable {
     let filePath: String
+    let audioTrackCount: Int
     let totalDuration: Double
     let silentRanges: [SilentRange]
     let analysisRange: AnalysisRange?
@@ -95,8 +96,9 @@ func readRMSValues(
     let url = URL(fileURLWithPath: filePath)
     let asset = AVURLAsset(url: url)
 
-    guard let track = try? await asset.loadTracks(withMediaType: .audio).first else {
-        fputs("Error: No audio track found in \(filePath)\n", stderr)
+    guard let tracks = try? await asset.loadTracks(withMediaType: .audio),
+          tracks.count == 1, let track = tracks.first else {
+        fputs("Error: Analysis requires one audio track in \(filePath)\n", stderr)
         return nil
     }
 
@@ -127,18 +129,18 @@ func readRMSValues(
         )
     }
 
-    // Decode to mono 32-bit float PCM at 44.1kHz for consistent analysis
+    // Preserve channels. Opposite-polarity stereo dialogue can cancel in a mono mix.
     let outputSettings: [String: Any] = [
         AVFormatIDKey: kAudioFormatLinearPCM,
         AVLinearPCMBitDepthKey: 32,
         AVLinearPCMIsFloatKey: true,
         AVLinearPCMIsNonInterleaved: false,
-        AVSampleRateKey: 44100,
-        AVNumberOfChannelsKey: 1
+        AVSampleRateKey: 44100
     ]
 
     let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
     output.alwaysCopiesSampleData = false
+    guard reader.canAdd(output) else { return nil }
     reader.add(output)
 
     guard reader.startReading() else {
@@ -149,17 +151,41 @@ func readRMSValues(
     let sampleRate: Double = 44100.0
     var rmsValues: [(time: Double, rms: Float)] = []
     var totalSamplesProcessed = 0
-    let analysisStartTime = startTime ?? 0.0
-
-    // AVAssetReader may return buffers smaller than our chunk size,
-    // so we accumulate samples and process in full chunks.
     var accumulator = [Float]()
+    var channels = 0
+
+    func consume(_ frames: Int) {
+        let rms = accumulator.withUnsafeBufferPointer { samples -> Float in
+            var loudest: Float = 0
+            for channel in 0..<channels {
+                var rms: Float = 0
+                vDSP_rmsqv(samples.baseAddress!.advanced(by: channel), vDSP_Stride(channels), &rms, vDSP_Length(frames))
+                loudest = max(loudest, rms)
+            }
+            return loudest
+        }
+        rmsValues.append((start + Double(totalSamplesProcessed) / sampleRate, rms))
+        accumulator.removeFirst(frames * channels)
+        totalSamplesProcessed += frames
+    }
 
     while let sampleBuffer = output.copyNextSampleBuffer() {
-        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+        guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer),
+              let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let pcm = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+              pcm.mChannelsPerFrame > 0, pcm.mSampleRate == sampleRate else { return nil }
+        if channels == 0 { channels = Int(pcm.mChannelsPerFrame) }
         let length = CMBlockBufferGetDataLength(blockBuffer)
         let floatCount = length / MemoryLayout<Float>.size
-        guard floatCount > 0 else { continue }
+        let expected = start + Double(totalSamplesProcessed + accumulator.count / channels) / sampleRate
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
+        guard Int(pcm.mChannelsPerFrame) == channels, floatCount > 0,
+              length == CMSampleBufferGetNumSamples(sampleBuffer) * channels * MemoryLayout<Float>.size,
+              abs(pts - expected) <= 1.5 / sampleRate else {
+            fputs("Error: Discontinuous or unsupported audio timing\n", stderr)
+            return nil
+        }
+
 
         var samples = [Float](repeating: 0, count: floatCount)
         let status = samples.withUnsafeMutableBytes { bytes in
@@ -169,32 +195,22 @@ func readRMSValues(
             fputs("Error: Could not copy audio samples\n", stderr)
             return nil
         }
+        guard samples.allSatisfy({ $0.isFinite }) else { return nil }
         accumulator.append(contentsOf: samples)
-
-        // Process complete chunks from accumulator
-        while accumulator.count >= chunkSize {
-            accumulator.withUnsafeBufferPointer { buf in
-                var rms: Float = 0
-                vDSP_rmsqv(buf.baseAddress!, 1, &rms, vDSP_Length(chunkSize))
-                let timeSeconds = analysisStartTime + Double(totalSamplesProcessed) / sampleRate
-                rmsValues.append((time: timeSeconds, rms: rms))
-            }
-            accumulator.removeFirst(chunkSize)
-            totalSamplesProcessed += chunkSize
-        }
+        while accumulator.count / channels >= chunkSize { consume(chunkSize) }
     }
 
     guard reader.status == .completed else {
         fputs("Error reading audio: \(reader.error?.localizedDescription ?? "incomplete audio")\n", stderr)
         return nil
     }
-    if !accumulator.isEmpty {
-        var rms: Float = 0
-        vDSP_rmsqv(accumulator, 1, &rms, vDSP_Length(accumulator.count))
-        rmsValues.append((start + Double(totalSamplesProcessed) / sampleRate, rms))
-        totalSamplesProcessed += accumulator.count
+    if !accumulator.isEmpty { consume(accumulator.count / channels) }
+    let audioEnd = start + Double(totalSamplesProcessed) / sampleRate
+    guard abs(audioEnd - end) <= 1.5 / sampleRate else {
+        fputs("Error: Audio does not span the requested interval\n", stderr)
+        return nil
     }
-    return (rmsValues, totalDuration, min(end, start + Double(totalSamplesProcessed) / sampleRate))
+    return (rmsValues, totalDuration, min(end, audioEnd))
 }
 
 // MARK: - Adaptive threshold using energy variance
@@ -410,6 +426,7 @@ func analyzeAudio(
 
     return AnalysisResult(
         filePath: filePath,
+        audioTrackCount: 1,
         totalDuration: totalDuration,
         silentRanges: silentRanges,
         analysisRange: analysisRange,

@@ -16,6 +16,7 @@
 #import "SpliceKit.h"
 #import "SpliceKitURLImport.h"
 #import "SpliceKitSilenceDetector.h"
+#import "SpliceKitTimelineEdits.h"
 #import "SpliceKitTaskOutput.h"
 #import <AppKit/AppKit.h>
 #import <AVFoundation/AVFoundation.h>
@@ -28,7 +29,6 @@
 // going through the TCP socket when executing commands from within the process.
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handlePlayback(NSDictionary *params);
-extern NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleRequest(NSDictionary *request);
 
@@ -3134,6 +3134,12 @@ static NSString *FCPStripStopWords(NSString *query) {
     } else if ([type isEqualToString:@"batch_export"]) {
         extern NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params);
         result = SpliceKit_handleBatchExport(@{@"scope": @"all"});
+        if (![result[@"status"] isEqual:@"cancelled"]) {
+            NSString *detail = result[@"error"] ?: result[@"lastError"] ?:
+                @"Check Background Tasks for acceptance and completion.";
+            [self showSimpleAlertWithTitle:@"Batch Export" message:[NSString stringWithFormat:
+                @"Submitted %@ of %@ clips. %@", result[@"exported"] ?: @0, result[@"total"] ?: @"?", detail]];
+        }
     } else if ([type isEqualToString:@"bridge_options"]) {
         [self showBridgeOptionsPanel];
         result = @{@"action": action, @"status": @"ok"};
@@ -3243,7 +3249,7 @@ static NSString *FCPStripStopWords(NSString *query) {
     }
 
     SpliceKit_log(@"Command palette executed: %@ (%@) -> %@", action, type,
-                  result[@"error"] ?: @"ok");
+                  result[@"error"] ?: result[@"lastError"] ?: result[@"status"] ?: @"ok");
     return result;
 }
 
@@ -3730,6 +3736,8 @@ static NSString *FCPStripStopWords(NSString *query) {
 }
 
 - (void)performRemoveSilencesWithThreshold:(NSString *)threshold minDuration:(double)minDuration padding:(double)padding {
+    SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+    NSArray *revision = edit.sourceRevision;
     NSPanel *hud = [self showProcessingHUD:@"Analyzing audio for silences..."];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
@@ -3746,147 +3754,66 @@ static NSString *FCPStripStopWords(NSString *query) {
                 return;
             }
 
-            __block NSArray *items = nil;
-            __block double fps = 0;
-            SpliceKit_executeOnMainThread(^{
-                NSDictionary *s = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @500});
-                if (s[@"error"]) return;
-                items = s[@"items"];
-                if (s[@"frameRate"]) fps = [s[@"frameRate"] doubleValue];
-            });
-
-            if (!items.count) {
-                [self dismissProcessingHUD:hud];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    NSAlert *a = [[NSAlert alloc] init];
-                    a.messageText = @"No Clips in Timeline";
-                    [a runModal];
-                });
-                return;
-            }
-
             NSString *minDurStr = [NSString stringWithFormat:@"%.2f", minDuration];
             NSString *padStr = [NSString stringWithFormat:@"%.2f", padding];
-
-            NSMutableArray *silRanges = [NSMutableArray array];
-            NSInteger analyzed = 0;
-            NSInteger failed = 0;
-
-            for (NSDictionary *item in items) {
-                NSString *cls = item[@"class"] ?: @"";
-                double dur = [item[@"duration"][@"seconds"] doubleValue];
-                long long lane = [item[@"lane"] longLongValue];
-                if (lane != 0 || [cls containsString:@"Transition"]) continue;
-                NSNumber *position = item[@"startTime"][@"seconds"];
-                if (!position || !isfinite(fps) || fps <= 0 || dur <= 0) {
-                    failed++;
-                    continue;
-                }
-                double tlOff = position.doubleValue;
-                __block NSString *mp = nil;
-                NSString *handle = item[@"handle"];
-                double trim = [item[@"trimmedOffset"][@"seconds"] doubleValue];
-                SpliceKit_executeOnMainThread(^{
-                    id obj = SpliceKit_resolveHandle(handle);
-                    if (obj) {
-                        @try {
-                            id mediaObj = obj;
-                            if ([cls containsString:@"Collection"]) {
-                                id contained = [obj valueForKey:@"containedItems"];
-                                if ([contained isKindOfClass:[NSArray class]] && [(NSArray *)contained count] > 0)
-                                    mediaObj = [(NSArray *)contained objectAtIndex:0];
-                            }
-                            id media = [mediaObj valueForKey:@"media"];
-                            if (media) {
-                                id rep = [media valueForKey:@"originalMediaRep"];
-                                if (rep) {
-                                    id url = [rep valueForKey:@"fileURL"];
-                                    if (url && [url respondsToSelector:@selector(path)])
-                                        mp = ((id (*)(id, SEL))objc_msgSend)(url, @selector(path));
-                                }
-                            }
-                        } @catch (NSException *e) {}
+            NSMutableArray *proposals = [NSMutableArray array];
+            NSUInteger analyzed = 0, skipped = 0;
+            for (NSDictionary *row in edit.rows) {
+                @autoreleasepool {
+                    NSDictionary *source = row[@"source"];
+                    NSString *path = source[@"path"];
+                    double trim = [source[@"trim"] doubleValue];
+                    double duration = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
+                    if (!path || ![NSFileManager.defaultManager isReadableFileAtPath:path] ||
+                        ![edit hasSingleAudioSource:row]) {
+                        ++skipped;
+                        continue;
                     }
-                });
-                if (!mp || ![[NSFileManager defaultManager] fileExistsAtPath:mp]) continue;
-
-                NSTask *t = [[NSTask alloc] init];
-                t.executableURL = [NSURL fileURLWithPath:detector];
-                t.arguments = @[mp, @"--threshold", threshold, @"--min-duration", minDurStr,
-                                @"--padding", padStr,
-                                @"--start", [NSString stringWithFormat:@"%.4f", trim],
-                                @"--end", [NSString stringWithFormat:@"%.4f", trim + dur]];
-                NSArray *ranges = SpliceKit_detectSilentRanges(t);
-                if (ranges) {
+                    NSTask *task = [NSTask new];
+                    task.executableURL = [NSURL fileURLWithPath:detector];
+                    task.arguments = @[path, @"--threshold", threshold, @"--min-duration", minDurStr,
+                                       @"--padding", padStr, @"--start", [NSString stringWithFormat:@"%.12f", trim],
+                                       @"--end", [NSString stringWithFormat:@"%.12f", trim + duration]];
+                    NSArray *ranges = SpliceKit_detectSilentRanges(task, path, trim, duration,
+                                                                   [source[@"mediaDuration"] doubleValue]);
+                    if (!ranges) { ++skipped; continue; }
+                    NSMutableArray *mapped = [NSMutableArray array];
                     for (NSDictionary *rng in ranges) {
-                        double ss = [rng[@"start"] doubleValue], se = [rng[@"end"] doubleValue];
-                        double ts = MAX(tlOff + (ss - trim), tlOff);
-                        double te = MIN(tlOff + (se - trim), tlOff + dur);
-                        if (te > ts) [silRanges addObject:@{@"start": @(ts), @"end": @(te)}];
+                        double a = MAX(trim, [rng[@"start"] doubleValue]);
+                        double b = MIN(trim + duration, [rng[@"end"] doubleValue]);
+                        double start = [edit timelineTimeForFileTime:a inRow:row];
+                        double end = [edit timelineTimeForFileTime:b inRow:row];
+                        if (!isfinite(start) || !isfinite(end) || end <= start) break;
+                        [mapped addObject:@{@"start":@(start), @"end":@(end)}];
                     }
-                    analyzed++;
-                } else {
-                    failed++;
+                    if (mapped.count != ranges.count) { ++skipped; continue; }
+                    [proposals addObjectsFromArray:mapped];
+                    ++analyzed;
                 }
             }
-
-            if (!silRanges.count) {
-                [self dismissProcessingHUD:hud];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    NSAlert *a = [[NSAlert alloc] init];
-                    a.messageText = failed ? @"Silence Analysis Incomplete" : @"No Silences Found";
-                    a.informativeText = failed ? [NSString stringWithFormat:
-                        @"Analysis failed for %ld clip%@. No cuts were made.", (long)failed,
-                        failed == 1 ? @"" : @"s"] : [NSString stringWithFormat:
-                        @"Analyzed %ld clip%@. No silent segments detected.\nThreshold: %@, Min: %@s",
-                        (long)analyzed, analyzed==1?@"":@"s", threshold, minDurStr];
-                    [a runModal];
-                });
-                return;
-            }
-
-            [silRanges sortUsingComparator:^(NSDictionary *a, NSDictionary *b) {
-                return [b[@"start"] compare:a[@"start"]];
-            }];
-
-            __block NSInteger done = 0;
-            __block double totSil = 0;
-            NSInteger total = silRanges.count;
+            __block NSDictionary *outcome = nil;
             SpliceKit_executeOnMainThread(^{
-                // Analysis runs in the background. An editor can switch
-                // projects or trim a clip while the detector is running.
-                NSDictionary *current = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @500});
-                if (![items isEqual:current[@"items"]]) return;
-                for (NSDictionary *rng in silRanges) {
-                    double silEnd = round([rng[@"end"] doubleValue] * fps) / fps;
-                    double silStart = round([rng[@"start"] doubleValue] * fps) / fps;
-                    if (silEnd <= silStart) continue;
-                    if (![SpliceKit_handlePlaybackSeek(@{@"seconds": @(silEnd)})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handleTimelineAction(@{@"action": @"blade"})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handlePlaybackSeek(@{@"seconds": @(silStart)})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handleTimelineAction(@{@"action": @"blade"})[@"status"] isEqual:@"ok"] ||
-                        ![SpliceKit_handleTimelineAction(@{@"action": @"selectClipAtPlayhead"})[@"status"] isEqual:@"ok"])
-                        break;
-                    NSDictionary *selected = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @502});
-                    if (!SpliceKit_silenceSelectionMatches(selected, silStart, silEnd, fps)) break;
-                    if (![SpliceKit_handleTimelineAction(@{@"action": @"delete"})[@"status"] isEqual:@"ok"]) break;
-                    done++;
-                    totSil += silEnd - silStart;
+                if (![edit matches] || ![revision isEqual:edit.sourceRevision]) {
+                    outcome = @{@"error":@"Cannot verify the original project, media and complete timeline. No cuts made."};
+                } else {
+                    outcome = [edit removePauses:proposals];
                 }
             });
-
             [self dismissProcessingHUD:hud];
             dispatch_async(dispatch_get_main_queue(), ^{
-                NSAlert *a = [[NSAlert alloc] init];
-                a.messageText = done < total ? @"Silence Removal Incomplete" :
-                    (failed ? @"Silences Removed From Analyzed Clips" : @"Silences Removed");
-                a.informativeText = [NSString stringWithFormat:
-                    @"Removed %ld of %ld silent segment%@ (%.1fs total).\nThreshold: %@, Min: %@s, Pad: %@s%@\n\nUse Cmd+Z to undo.",
-                    (long)done, (long)total, total==1?@"":@"s", totSil, threshold, minDurStr, padStr,
-                    failed ? [NSString stringWithFormat:@"\nAnalysis failed for %ld clip%@.",
-                              (long)failed, failed == 1 ? @"" : @"s"] : @""];
-                a.alertStyle = NSAlertStyleInformational;
-                [a runModal];
+                NSAlert *alert = [NSAlert new];
+                NSString *error = outcome ? (outcome[@"error"] ?: outcome[@"lastError"]) :
+                    @"Operation unconfirmed. Inspect the timeline before trying again.";
+                NSUInteger done = [outcome[@"deletedCount"] unsignedIntegerValue];
+                alert.messageText = error || skipped ? @"Silence Removal Incomplete" :
+                    (done ? @"Silences Removed" : @"No Silences Found");
+                alert.informativeText = [NSString stringWithFormat:
+                    @"Analyzed %lu of %lu items. Skipped %lu offline, unsupported or unreadable items.\n"
+                     "Confirmed %lu removals (%.2fs). Threshold %@, minimum %@s, padding %@s.%@",
+                    (unsigned long)analyzed, (unsigned long)edit.rows.count, (unsigned long)skipped,
+                    (unsigned long)done, [outcome[@"timeRemoved"] doubleValue], threshold, minDurStr, padStr,
+                    error ? [@"\n" stringByAppendingString:error] : @""];
+                [alert runModal];
             });
         }
     });
@@ -3994,19 +3921,21 @@ static NSString *FCPStripStopWords(NSString *query) {
     NSPanel *hud = [self showProcessingHUD:@"Detecting scene changes..."];
 
     // Run on background
-    extern NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params);
+    extern NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession *edit);
+    SpliceKitEditSession *edit = [SpliceKitEditSession capture];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *r = SpliceKit_handleDetectSceneChanges(@{
+        NSDictionary *r = SpliceKit_detectScenes(@{
             @"action": action,
             @"threshold": @(threshold),
             @"sampleInterval": @(interval),
-        });
+        }, edit);
         [self dismissProcessingHUD:hud];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSAlert *a = [[NSAlert alloc] init];
-            if (r[@"error"]) {
-                a.messageText = @"Scene Detection Error";
-                a.informativeText = r[@"error"];
+            if (r[@"error"] || r[@"lastError"]) {
+                a.messageText = @"Scene Detection Incomplete";
+                a.informativeText = r[@"error"] ?: [NSString stringWithFormat:@"Confirmed %@ of %@ edits. %@",
+                    r[@"applied"], r[@"count"], r[@"lastError"]];
                 a.alertStyle = NSAlertStyleWarning;
             } else {
                 NSUInteger count = [r[@"count"] unsignedIntegerValue];
@@ -4619,12 +4548,27 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
 - (void)executeAIResults:(NSArray<NSDictionary *> *)actions {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self executeActionList:actions];
+        if (![self executeActionList:actions]) {
+            [self showSimpleAlertWithTitle:@"Action List Stopped"
+                                  message:@"An action was not confirmed. Inspect the timeline before continuing."];
+        }
     });
 }
 
-- (void)executeActionList:(NSArray<NSDictionary *> *)actions {
-    for (NSDictionary *action in actions) {
+- (BOOL)executeActionList:(NSArray<NSDictionary *> *)actions {
+    // Keep a seek and its dependent edit together on the main thread.
+    NSArray *batchTypes = @[@"seek", @"timeline", @"playback", @"wait"];
+    for (NSUInteger index = 0; index < actions.count; ++index) {
+        NSDictionary *action = actions[index];
+        if ([batchTypes containsObject:action[@"type"] ?: @"timeline"]) {
+            NSUInteger first = index;
+            while (index + 1 < actions.count && [batchTypes containsObject:actions[index + 1][@"type"] ?: @"timeline"])
+                ++index;
+            NSArray *batch = [actions subarrayWithRange:NSMakeRange(first, index + 1 - first)];
+            NSDictionary *result = SpliceKit_handleBatchActions(@{@"actions":batch});
+            if (![result[@"status"] isEqual:@"ok"]) return NO;
+            continue;
+        }
         NSString *type = action[@"type"] ?: @"timeline";
         NSString *name = action[@"action"];
         NSNumber *repeatCount = action[@"repeat"];
@@ -4637,18 +4581,8 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                 SpliceKit_log(@"Executing repeat_pattern x%d (%lu inner actions)",
                               patternCount, (unsigned long)innerActions.count);
                 for (int p = 0; p < patternCount; p++) {
-                    [self executeActionList:innerActions];
+                    if (![self executeActionList:innerActions]) return NO;
                 }
-            }
-            continue;
-        }
-
-        // Handle seek: {"type":"seek","seconds":3.0}
-        if ([type isEqualToString:@"seek"]) {
-            NSNumber *secs = action[@"seconds"];
-            if (secs) {
-                extern NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params);
-                SpliceKit_handlePlaybackSeek(@{@"seconds": secs});
             }
             continue;
         }
@@ -4657,11 +4591,14 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         if ([type isEqualToString:@"effect"]) {
             NSString *effectName = action[@"name"];
             if (effectName) {
-                // Select clip first
-                [self executeCommand:@"selectClipAtPlayhead" type:@"timeline"];
-                [NSThread sleepForTimeInterval:0.1];
-                // Apply the effect
-                [self executeCommand:effectName type:@"effect_apply_by_name"];
+                __block BOOL applied = NO;
+                SpliceKit_executeOnMainThread(^{
+                    NSDictionary *selected = SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":@"selectClipAtPlayhead"}]});
+                    if (![selected[@"status"] isEqual:@"ok"]) return;
+                    NSDictionary *step = [self executeCommand:effectName type:@"effect_apply_by_name"];
+                    applied = step && !step[@"error"];
+                });
+                if (!applied) return NO;
             }
             continue;
         }
@@ -4671,7 +4608,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             NSString *transitionName = action[@"name"];
             if (transitionName) {
                 extern NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params);
-                SpliceKit_handleTransitionsApply(@{@"name": transitionName});
+                if (SpliceKit_handleTransitionsApply(@{@"name": transitionName})[@"error"]) return NO;
                 SpliceKit_log(@"AI applied transition: %@", transitionName);
             }
             continue;
@@ -4683,6 +4620,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             if ([menuPath isKindOfClass:[NSArray class]] && menuPath.count > 0) {
                 extern NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params);
                 NSDictionary *result = SpliceKit_handleMenuExecute(@{@"menuPath": menuPath});
+                if (!result || result[@"error"]) return NO;
                 SpliceKit_log(@"AI executed menu: %@ -> %@", [menuPath componentsJoinedByString:@" > "], result);
             }
             continue;
@@ -4690,12 +4628,14 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
         int repeats = repeatCount ? repeatCount.intValue : 1;
         for (int i = 0; i < repeats; i++) {
-            [self executeCommand:name type:type];
+            NSDictionary *step = [self executeCommand:name type:type];
+            if (!step || step[@"error"] || step[@"lastError"]) return NO;
             if (repeats > 1 && i < repeats - 1) {
                 [NSThread sleepForTimeInterval:0.03];
             }
         }
     }
+    return YES;
 }
 
 #pragma mark - Apple Intelligence (FoundationModels)
@@ -7027,13 +6967,13 @@ static NSString * const kGemmaSystemPrompt =
         "        if dur <= 0, let d = try? JSONSerialization.jsonObject(with: Data(state.utf8)) as? [String:Any],\n"
         "           let ds = d[\"duration\"] as? [String:Any], let s = ds[\"seconds\"] as? Double { dur = s }\n"
         "        if dur <= 0 { return \"error: could not determine timeline duration\" }\n"
-        "        var t = arguments.interval; var count = 0\n"
-        "        while t < dur {\n"
-        "            _ = bridge(\"playback.seekToTime\", [\"seconds\": t])\n"
-        "            _ = bridge(\"timeline.action\", [\"action\": arguments.action.rawValue])\n"
-        "            count += 1; t += arguments.interval\n"
-        "        }\n"
-        "        return \"Applied \\(arguments.action.rawValue) \\(count) times at \\(arguments.interval)s intervals\"\n"
+        "        guard arguments.interval.isFinite, arguments.interval > 0, dur.isFinite else { return \"error: invalid interval\" }\n"
+        "        let times = Array(stride(from: arguments.interval, to: dur, by: arguments.interval))\n"
+        "        guard !times.isEmpty else { return \"No actions in this interval\" }\n"
+        "        if arguments.action == .blade { return bridge(\"timeline.bladeAtTimes\", [\"times\":times]) }\n"
+        "        let kind = arguments.action == .addChapterMarker ? \"chapter\" : arguments.action == .addTodoMarker ? \"todo\" : \"standard\"\n"
+        "        let markers: [[String:Any]] = times.map { [\"time\":$0, \"kind\":kind] }\n"
+        "        return bridge(\"timeline.addMarkers\", [\"markers\":markers])\n"
         "    }\n"
         "}\n"
         "struct Fx: Tool {\n"
@@ -7089,45 +7029,16 @@ static NSString * const kGemmaSystemPrompt =
     else if ([lq containsString:@"todo"]) action = @"addTodoMarker";
 
     SpliceKit_log(@"[AI] Intercepted repeat pattern: %@ every %.1fs", action, interval);
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [self updateGemmaStatus:[NSString stringWithFormat:@"Executing %@ every %.0fs...", action, interval]];
-
-        extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
-        __block double duration = 0;
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                NSDictionary *state = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @(200)});
-                duration = [state[@"duration"][@"seconds"] doubleValue];
-                if (duration <= 0) {
-                    for (NSDictionary *item in state[@"items"]) {
-                        double end = [item[@"endTime"][@"seconds"] doubleValue];
-                        if (end > duration) duration = end;
-                    }
-                }
-            } @catch (NSException *e) {}
-        });
-        if (duration <= 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(nil, @"Could not determine timeline duration");
-            });
+    __block SpliceKitEditSession *edit;
+    SpliceKit_executeOnMainThread(^{ edit = [SpliceKitEditSession capture]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *result = SpliceKit_repeatOnTimeline(edit, action, interval);
+        if (![result[@"status"] isEqual:@"ok"]) {
+            completion(nil, result[@"error"] ?: result[@"lastError"] ?: @"Interval edits unconfirmed");
             return;
         }
-
-        NSInteger count = 0;
-        for (double t = interval; t < duration; t += interval) {
-            NSDictionary *seekReq = @{@"method": @"playback.seekToTime", @"params": @{@"seconds": @(t)}};
-            SpliceKit_handleRequest(seekReq);
-            NSDictionary *actionReq = @{@"method": @"timeline.action", @"params": @{@"action": action}};
-            SpliceKit_handleRequest(actionReq);
-            count++;
-        }
-
-        NSString *summary = [NSString stringWithFormat:@"Applied %@ %ld times at %.0fs intervals (%.1fs timeline)",
-                             action, (long)count, interval, duration];
-        SpliceKit_log(@"[AI] Repeat done: %@", summary);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            completion(summary, nil);
-        });
+        completion([NSString stringWithFormat:@"Applied %@ %@ times at %.2fs intervals",
+                    action, result[@"applied"], interval], nil);
     });
     return YES;
 }

@@ -14,6 +14,7 @@
 
 #import "SpliceKit.h"
 #import "SpliceKitMenuResolver.h"
+#import "SpliceKitTimelineEdits.h"
 #import "SpliceKitLogPanel.h"
 #import "SpliceKitTranscriptPanel.h"
 #import "SpliceKitCaptionPanel.h"
@@ -35,6 +36,7 @@
 #import <Accelerate/Accelerate.h>
 #import <Security/Security.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
@@ -4486,21 +4488,17 @@ NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
                 return;
             }
 
-            double secs = seconds.doubleValue;
-            SpliceKit_CMTime targetTime = SpliceKit_buildCMTime(secs, timeline);
-            // Call setPlayheadTime: on the timeline module
-            SEL setSel = @selector(setPlayheadTime:);
-            if ([timeline respondsToSelector:setSel]) {
-                ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                    timeline, setSel, targetTime);
-                result = @{
-                    @"status": @"ok",
-                    @"seconds": @(secs),
-                    @"time": SpliceKit_serializeCMTime(targetTime),
-                };
-            } else {
-                result = @{@"error": @"Timeline module does not respond to setPlayheadTime:"};
+            id sequence = SKEditObject(timeline, @"sequence");
+            CMTime frame = SKEditTime(sequence, @"frameDuration");
+            CMTime live;
+            if (frame.value <= 0 || !SKEditSeek(timeline, sequence,
+                    CMTimeMake(llround(seconds.doubleValue * frame.timescale), frame.timescale), &live)) {
+                result = @{@"error": @"Cannot confirm requested playhead time on the original sequence"};
+                return;
             }
+            SpliceKit_CMTime readback = {live.value, live.timescale, live.flags, live.epoch};
+            result = @{@"status": @"ok", @"verified": @YES, @"actualTime": @(CMTimeGetSeconds(live)),
+                       @"seconds": seconds, @"time": SpliceKit_serializeCMTime(readback)};
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
@@ -4858,28 +4856,84 @@ static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline) {
     return t;
 }
 
-// Helper: seek playhead and mark in/out via direct responder chain (no key simulation)
-static BOOL SpliceKit_seekAndMark(id timeline, SpliceKit_CMTime time, NSString *actionSelector) {
-    // Seek playhead
-    SEL setSel = @selector(setPlayheadTime:);
-    if (![timeline respondsToSelector:setSel]) return NO;
-    ((void (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(timeline, setSel, time);
-
-    // Let FCP update playhead position
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-
-    // Send action via responder chain (works for setRangeStart:, setRangeEnd:, clearRange:, etc.)
-    id app = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("NSApplication"), @selector(sharedApplication));
-    SEL actionSel = NSSelectorFromString(actionSelector);
-    BOOL sent = ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
-        app, @selector(sendAction:to:from:), actionSel, nil, nil);
-
-    [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
-    return sent;
+static NSArray *SpliceKit_markerList(id sequence, SpliceKit_CMTimeRange range) {
+    SEL list = NSSelectorFromString(@"markersInTimeRange:");
+    if (![sequence respondsToSelector:list]) return nil;
+    id values = ((id (*)(id, SEL, SpliceKit_CMTimeRange))objc_msgSend)(sequence, list, range);
+    if ([values isKindOfClass:NSSet.class]) return [values allObjects];
+    return [values isKindOfClass:NSArray.class] ? [values copy] : nil;
 }
 
-// Batch add markers at specific times using direct ObjC calls (no playhead movement needed)
+static id SpliceKit_uniqueNewMarker(NSArray *before, NSArray *after, id clip) {
+    if (!before || after.count != before.count + 1) return nil;
+    for (id old in before) if ([after indexOfObjectIdenticalTo:old] == NSNotFound) return nil;
+    id added = nil;
+    for (id marker in after) {
+        if ([before indexOfObjectIdenticalTo:marker] != NSNotFound) continue;
+        if (added) return nil;
+        added = marker;
+    }
+    id owner = SKEditObject(added, @"anchoredObject") ?: SKEditObject(added, @"parentObject");
+    if (owner) return owner == clip ? added : nil;
+    NSArray *markers = SKEditObject(clip, @"markers");
+    if ([markers isKindOfClass:NSSet.class]) markers = [(NSSet *)markers allObjects];
+    return [markers isKindOfClass:NSArray.class] && [markers indexOfObjectIdenticalTo:added] != NSNotFound ? added : nil;
+}
+
+static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *markers) {
+    SEL add = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
+    SEL rename = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
+    NSUInteger applied = 0;
+    NSMutableArray *results = [NSMutableArray array];
+    for (NSDictionary *m in markers) {
+        NSString *name = m[@"name"], *kind = m[@"kind"];
+        NSMutableDictionary *entry = [@{@"index":@(results.count), @"time":m[@"time"], @"success":@NO} mutableCopy];
+        [results addObject:entry];
+        @try {
+            if (!edit) { entry[@"error"] = @"Cannot verify marker timeline"; break; }
+            double ticks = round(([m[@"time"] doubleValue] + edit.origin) * edit.frame.timescale);
+            NSDictionary *row = [edit rowAt:ticks / edit.frame.timescale];
+            id target = row[@"item"];
+            if (!edit || !target || !isfinite(ticks) || ticks < -0x1p63 || ticks >= 0x1p63 ||
+                ![edit.sequence respondsToSelector:add] || ![edit matches]) {
+                entry[@"error"] = @"Cannot confirm clip at marker time on the original timeline";
+                break;
+            }
+            SpliceKit_CMTimeRange range = {{(int64_t)ticks, edit.frame.timescale, 1, 0},
+                {edit.frame.value, edit.frame.timescale, 1, 0}};
+            NSArray *before = name.length ? SpliceKit_markerList(edit.sequence, range) : nil;
+            NSError *err = nil;
+            typedef BOOL (*AddMarker)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
+            if (![edit matches] || !((AddMarker)objc_msgSend)(edit.sequence, add, target, [kind isEqual:@"todo"],
+                    [kind isEqual:@"chapter"], range, &err) || err) {
+                entry[@"error"] = err.localizedDescription ?: @"Marker addition failed or the timeline changed";
+                break;
+            }
+            ++applied;
+            entry[@"success"] = @YES;
+            if (![edit matches]) {
+                entry[@"warning"] = @"Timeline changed after marker addition";
+                break;
+            }
+            if (!name.length) continue;
+            id added = SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target);
+            if (added && [edit.timeline respondsToSelector:rename] && [edit matches] &&
+                added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) {
+                ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(edit.timeline, rename, name, added, &err);
+                if (!err && [edit matches] && [SKEditObject(added, @"displayName") isEqual:name] &&
+                    added == SpliceKit_uniqueNewMarker(before, SpliceKit_markerList(edit.sequence, range), target)) continue;
+            }
+            entry[@"warning"] = err.localizedDescription ?: @"Marker added, name could not be confirmed";
+        } @catch (NSException *e) {
+            entry[[entry[@"success"] boolValue] ? @"warning" : @"error"] = e.reason ?: @"Unconfirmed marker operation";
+        }
+        break;
+    }
+    NSMutableDictionary *result = [SKBatchSummary(results, markers.count, @"ok") mutableCopy];
+    [result addEntriesFromDictionary:@{@"count":@(markers.count), @"applied":@(applied), @"markers":results}];
+    return result;
+}
+
 static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
     NSArray *markers = params[@"markers"];
     if (!markers || ![markers isKindOfClass:[NSArray class]] || markers.count == 0) {
@@ -4896,140 +4950,35 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
-
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            if (!sequence) { result = @{@"error": @"No sequence in timeline"}; return; }
-
-            // Get frame duration for marker length
-            SpliceKit_CMTime frameDur = {100, 2400, 1, 0}; // default 24fps
-            SEL fdSel = NSSelectorFromString(@"frameDuration");
-            if ([sequence respondsToSelector:fdSel]) {
-                SpliceKit_CMTime fd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                if (fd.timescale > 0 && fd.value > 0) frameDur = fd;
-            }
-
-            id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-            if (!primaryObj) { result = @{@"error": @"Cannot access primary storyline"}; return; }
-
-            // Use the effective ranges, including gaps and non-zero project timecode.
-            // Summing media durations loses the overlap contributed by transitions.
-            NSArray *items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-            NSMutableArray *clipInfos = [NSMutableArray array];
-            int32_t ts = frameDur.timescale;
-            double timelineStartOffset = 0;
-            double nextStart = 0;
-            Class transition = objc_getClass("FFAnchoredTransition");
-            for (id item in items) {
-                SpliceKit_CMTimeRange range;
-                double start = nextStart, duration;
-                if (SpliceKit_tryReadTimelineRange(primaryObj, item, &range)) {
-                    start = SpliceKit_secondsFromTime(range.start);
-                    duration = SpliceKit_secondsFromTime(range.duration);
-                } else if ([item respondsToSelector:@selector(duration)]) {
-                    duration = SpliceKit_secondsFromTime(
-                        ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration)));
-                } else continue;
-                if (duration <= 0 || (transition && [item isKindOfClass:transition])) continue;
-                if (!clipInfos.count) timelineStartOffset = start;
-                nextStart = start + duration;
-                [clipInfos addObject:@{@"clip": item, @"start": @(round(start * ts)),
-                                       @"end": @(round(nextStart * ts))}];
-            }
-            if (clipInfos.count == 0) { result = @{@"error": @"No clips found in timeline"}; return; }
-
-            SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
-            if (![sequence respondsToSelector:addSel]) {
-                result = @{@"error": @"Sequence does not support actionAddMarkerToAnchoredObject:"};
-                return;
-            }
-
-            // For renaming markers after creation
-            SEL renameSel = NSSelectorFromString(@"actionChangeMarkerDisplayName:marker:error:");
-            BOOL canRename = [timeline respondsToSelector:renameSel];
-
-            typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-            AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
-
-            NSUInteger applied = 0;
-            NSMutableArray *results = [NSMutableArray array];
-
-            for (NSDictionary *m in markers) {
-                double t = [m[@"time"] doubleValue];
-                NSString *name = m[@"name"];
-                NSString *kind = m[@"kind"] ?: @"standard";
-                BOOL isToDo = [kind isEqualToString:@"todo"];
-                BOOL isChapter = [kind isEqualToString:@"chapter"];
-
-                // Compare the same integer ticks we send to FCP. An edit point
-                // belongs to the incoming clip. The end of the last clip is exclusive.
-                double ticks = round((t + timelineStartOffset) * ts);
-                id targetClip = nil;
-                for (NSDictionary *info in clipInfos) {
-                    if (ticks >= [info[@"start"] doubleValue] && ticks < [info[@"end"] doubleValue]) {
-                        targetClip = info[@"clip"];
-                        break;
-                    }
-                }
-                if (!targetClip || ticks < -0x1p63 || ticks >= 0x1p63) {
-                    [results addObject:@{@"time": @(t), @"success": @NO, @"error": @"No clip at marker time"}];
-                    continue;
-                }
-                SpliceKit_CMTime markerTime = {(int64_t)ticks, ts, 1, 0};
-                SpliceKit_CMTimeRange range = {markerTime, frameDur};
-                SEL markersSel = NSSelectorFromString(@"markersInTimeRange:");
-                BOOL wantsName = name.length && canRename && [sequence respondsToSelector:markersSel];
-                typedef id (*FindMarkers)(id, SEL, SpliceKit_CMTimeRange);
-                FindMarkers find = (FindMarkers)objc_msgSend;
-                NSArray *before = wantsName ? [find(sequence, markersSel, range) copy] : nil;
-                NSError *err = nil;
-                BOOL ok = addMarker(sequence, addSel, targetClip, isToDo, isChapter, range, &err);
-                if (ok) {
-                    applied++;
-
-                    // FCP may return a pre-existing marker last. Only rename
-                    // a uniquely identifiable addition, never a neighbour.
-                    BOOL renamed = NO;
-                    if (wantsName) {
-                        id added = nil;
-                        for (id marker in find(sequence, markersSel, range)) {
-                            if ([before containsObject:marker]) continue;
-                            if (added) { added = nil; break; }
-                            added = marker;
-                        }
-                        if (added) {
-                            NSError *renameErr = nil;
-                            ((void (*)(id, SEL, id, id, NSError **))objc_msgSend)(
-                                timeline, renameSel, name, added, &renameErr);
-                            renamed = !renameErr;
-                        }
-                    }
-                    NSMutableDictionary *entry = [@{@"time": @(t), @"success": @YES} mutableCopy];
-                    if (name.length && !renamed) entry[@"warning"] = @"Marker added, name could not be applied";
-                    [results addObject:entry];
-                } else {
-                    [results addObject:@{@"time": @(t), @"success": @NO,
-                        @"error": err ? [err localizedDescription] : @"unknown"}];
-                }
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"count": @(markers.count),
-                @"applied": @(applied),
-                @"markers": results,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
+        result = SpliceKit_addMarkers([SpliceKitEditSession capture], markers);
     });
     return result ?: @{@"error": @"Failed to add markers"};
 }
 
-// Batch blade at specific times using seek + blade (no manual playhead stepping needed)
+static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *times) {
+    NSMutableArray *order = [NSMutableArray array], *results = [NSMutableArray array];
+    for (NSUInteger i = 0; i < times.count; ++i) [order addObject:@(i)];
+    [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        return [times[a.unsignedIntegerValue] compare:times[b.unsignedIntegerValue]];
+    }];
+    NSUInteger applied = 0;
+    for (NSNumber *index in order) {
+        NSNumber *time = times[index.unsignedIntegerValue];
+        NSString *failure = nil;
+        @try {
+            failure = edit ? [edit bladeAt:[edit align:time.doubleValue direction:0]] : @"Cannot verify timeline layout";
+        } @catch (NSException *e) { failure = e.reason ?: @"Split not confirmed"; }
+        NSMutableDictionary *entry = [@{@"index":index, @"time":time, @"success":@(!failure)} mutableCopy];
+        [results addObject:entry];
+        if (failure) { entry[@"error"] = failure; break; }
+        ++applied;
+        if (edit.selectionWarning) { entry[@"warning"] = edit.selectionWarning; break; }
+    }
+    NSMutableDictionary *result = [SKBatchSummary(results, times.count, @"ok") mutableCopy];
+    [result addEntriesFromDictionary:@{@"count":@(times.count), @"applied":@(applied), @"cuts":results}];
+    return result;
+}
+
 static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     NSArray *times = params[@"times"];
     if (!times || ![times isKindOfClass:[NSArray class]] || times.count == 0) {
@@ -5040,47 +4989,9 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     for (id time in times) {
         if (!SpliceKit_validSeconds(time)) return @{@"error": @"Cut times must be nonnegative numbers"};
     }
-    NSArray *sortedTimes = [times sortedArrayUsingSelector:@selector(compare:)];
-
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
-
-            NSUInteger applied = 0;
-            NSMutableArray *results = [NSMutableArray array];
-
-            for (NSNumber *timeNum in sortedTimes) {
-                double t = [timeNum doubleValue];
-                NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
-                if (!seek || seek[@"error"]) {
-                    [results addObject:@{@"time": @(t), @"success": @NO,
-                                         @"error": seek[@"error"] ?: @"seek failed"}];
-                    continue;
-                }
-                [NSThread sleepForTimeInterval:0.03];
-                NSDictionary *bladeResult = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-
-                BOOL ok = bladeResult && !bladeResult[@"error"];
-                if (ok) {
-                    applied++;
-                    [results addObject:@{@"time": @(t), @"success": @YES}];
-                } else {
-                    [results addObject:@{@"time": @(t), @"success": @NO,
-                        @"error": bladeResult[@"error"] ?: @"blade failed"}];
-                }
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"count": @(sortedTimes.count),
-                @"applied": @(applied),
-                @"cuts": results,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
+        result = SpliceKit_bladeTimes([SpliceKitEditSession capture], times);
     });
     return result ?: @{@"error": @"Failed to blade at times"};
 }
@@ -5914,7 +5825,7 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 }
 
 // Batch timeline/playback actions executed server-side (no per-action round-trip)
-static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
+NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     NSArray *actions = params[@"actions"];
     if (!actions || ![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
         return @{@"error": @"actions array required"};
@@ -5942,8 +5853,14 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
         @try {
             NSMutableArray *results = [NSMutableArray array];
             NSUInteger executed = 0;
-
+            id original = SpliceKit_getActiveTimelineModule();
+            id sequence = SKEditObject(original, @"sequence");
+            NSNumber *position = nil;
             for (NSDictionary *act in actions) {
+                if (sequence && !SKEditActive(original, sequence)) {
+                    result = @{@"error":@"Project changed during batch", @"executed":@(executed), @"results":results};
+                    return;
+                }
                 NSString *type = act[@"type"] ?: @"timeline";
                 NSString *actionName = act[@"action"] ?: @"";
                 NSInteger repeat = [act[@"repeat"] integerValue];
@@ -5956,9 +5873,29 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                     [results addObject:[NSString stringWithFormat:@"wait %.2fs", secs]];
                 } else if ([type isEqualToString:@"playback"] || [type isEqualToString:@"timeline"]) {
                     for (NSInteger i = 0; i < repeat; i++) {
-                        NSDictionary *step = [type isEqualToString:@"playback"]
-                            ? SpliceKit_handlePlayback(@{@"action": actionName})
-                            : SpliceKit_handleTimelineAction(@{@"action": actionName});
+                        if ((sequence && !SKEditActive(original, sequence)) ||
+                            (position && !(fabs(CMTimeGetSeconds(SKEditTime(original, @"playheadTime")) -
+                                                 position.doubleValue) <= 1e-7))) {
+                            result = @{@"error":@"Playhead changed during batch", @"executed":@(executed), @"results":results};
+                            return;
+                        }
+                        NSDictionary *step;
+                        if ([type isEqual:@"timeline"] &&
+                            ([actionName isEqual:@"blade"] || [actionName isEqual:@"selectClipAtPlayhead"])) {
+                            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+                            double t = CMTimeGetSeconds(SKEditTime(original, @"playheadTime"));
+                            NSString *failure = @"Cannot verify timeline";
+                            if (edit && edit.sequence == sequence && isfinite(t)) {
+                                failure = [actionName isEqual:@"blade"] ? [edit bladeAt:[edit align:t direction:0]] :
+                                                                         [edit selectAt:t];
+                                if (!failure) failure = edit.selectionWarning;
+                            }
+                            step = failure ? @{@"error":failure} : @{@"status":@"ok"};
+                        } else {
+                            step = [type isEqualToString:@"playback"] ? SpliceKit_handlePlayback(@{@"action": actionName})
+                                : SpliceKit_handleTimelineAction(@{@"action": actionName});
+                        }
+                        position = nil;
                         if (!step || step[@"error"]) {
                             result = @{@"error": step[@"error"] ?: @"Batch action failed",
                                        @"executed": @(executed), @"results": results};
@@ -5975,6 +5912,7 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
                                    @"executed": @(executed), @"results": results};
                         return;
                     }
+                    position = seek[@"actualTime"];
                     [results addObject:[NSString stringWithFormat:@"seek %.2fs", secs]];
                 }
                 executed++;
@@ -5992,573 +5930,480 @@ static NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     return result ?: @{@"error": @"Failed to execute batch actions"};
 }
 
-static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
-    NSNumber *startSec = params[@"startSeconds"];
-    NSNumber *endSec = params[@"endSeconds"];
-    if (!SpliceKit_validSeconds(startSec) || !SpliceKit_validSeconds(endSec) ||
-        endSec.doubleValue <= startSec.doubleValue) {
-        return @{@"error": @"Range requires 0 <= startSeconds < endSeconds"};
+NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *action, double interval) {
+    if (![edit matches] || !isfinite(interval) || interval < CMTimeGetSeconds(edit.frame))
+        return @{@"error":@"Need an unchanged timeline and an interval of at least one frame"};
+    double duration = [edit.rows.lastObject[@"end"] doubleValue] - edit.origin;
+    BOOL blade = [action isEqual:@"blade"];
+    NSString *kind = [action isEqual:@"addChapterMarker"] ? @"chapter" :
+        [action isEqual:@"addTodoMarker"] ? @"todo" : @"standard";
+    NSMutableArray *entries = [NSMutableArray array];
+    for (NSUInteger i = 1; interval * i < duration; i++) {
+        double t = interval * i;
+        [entries addObject:blade ? (id)@(edit.origin + t) : @{@"time":@(t), @"kind":kind}];
     }
+    return blade ? SpliceKit_bladeTimes(edit, entries) : SpliceKit_addMarkers(edit, entries);
+}
+
+// A range is a half-open CMTimeRange. Use the timeline's direct range
+// selection API where available. Never pump events or mark a global responder.
+static NSArray *SpliceKit_rangeItems(id timeline) {
+    id value = SKEditObject(timeline, @"selectedRangesOrItems");
+    if ([value isKindOfClass:NSSet.class]) return [value allObjects];
+    return [value isKindOfClass:NSArray.class] ? [value copy] : nil;
+}
+
+static NSDictionary *SpliceKit_selectionState(SpliceKitEditSession *edit) {
+    if (![edit matches]) return nil;
+    NSArray *items = SKEditSelection(edit.timeline);
+    NSArray *all = SpliceKit_rangeItems(edit.timeline);
+    if (!items || !all) return nil;
+    NSMutableDictionary *state = [@{@"items":items} mutableCopy];
+    if (SKEditSameItems(items, all)) return state;
+    if (all.count != 1) return nil;
+    id selected = all.firstObject;
+    CMTimeRange r = SKEditRange(selected, @"timeRange");
+    if (!CMTIMERANGE_IS_VALID(r)) r = SKEditRange(selected, @"range");
+    if (!CMTIMERANGE_IS_VALID(r)) r = SKEditRange(selected, @"CMTimeRangeValue");
+    if (!CMTIME_IS_NUMERIC(r.start) || !CMTIME_IS_NUMERIC(r.duration) || r.start.epoch ||
+        r.duration.epoch || r.duration.value <= 0) return nil;
+    state[@"range"] = [NSValue valueWithCMTimeRange:r];
+    state[@"anchor"] = SKEditObject(selected, @"anchoredObject") ?: SKEditObject(selected, @"item") ?: edit.primary;
+    return state;
+}
+
+static BOOL SpliceKit_sameSelection(SpliceKitEditSession *edit, NSDictionary *state) {
+    NSDictionary *live = SpliceKit_selectionState(edit);
+    return live && SKEditSameItems(live[@"items"], state[@"items"]) && live[@"anchor"] == state[@"anchor"] &&
+        (live[@"range"] == state[@"range"] || [live[@"range"] isEqual:state[@"range"]]);
+}
+
+static BOOL SpliceKit_selectRange(SpliceKitEditSession *edit, CMTimeRange range, id item) {
+    SEL set = NSSelectorFromString(@"_selectRange:extendRange:selectedItem:");
+    id timeline = edit.timeline;
+    CMTime end = CMTimeRangeGetEnd(range);
+    if (![edit matches] || !CMTIME_IS_NUMERIC(end) || range.duration.value <= 0) return NO;
+    if ([timeline respondsToSelector:set]) {
+        NSMethodSignature *sig = [timeline methodSignatureForSelector:set];
+        if (sig.numberOfArguments != 5 || [sig getArgumentTypeAtIndex:2][0] != '{') return NO;
+        ((void (*)(id, SEL, CMTimeRange, BOOL, id))objc_msgSend)(timeline, set, range, NO, item);
+    } else {
+        SEL markIn = @selector(setRangeStart:), markOut = @selector(setRangeEnd:);
+        // The mark-out command includes its current frame.
+        CMTime last = CMTimeSubtract(end, edit.frame);
+        if (![timeline respondsToSelector:markIn] || ![timeline respondsToSelector:markOut] ||
+            CMTimeCompare(last, range.start) < 0 || !SKEditSeek(timeline, edit.sequence, range.start, NULL)) return NO;
+        ((void (*)(id, SEL, id))objc_msgSend)(timeline, markIn, nil);
+        NSDictionary *inState = SpliceKit_selectionState(edit);
+        if (!inState[@"range"] || CMTimeCompare([inState[@"range"] CMTimeRangeValue].start, range.start) ||
+            !SKEditSeek(timeline, edit.sequence, last, NULL)) return NO;
+        ((void (*)(id, SEL, id))objc_msgSend)(timeline, markOut, nil);
+    }
+    NSValue *live = SpliceKit_selectionState(edit)[@"range"];
+    return live && CMTimeRangeEqual(live.CMTimeRangeValue, range);
+}
+
+static BOOL SpliceKit_restoreSelection(SpliceKitEditSession *edit, NSDictionary *state, CMTime playhead) {
+    if (![edit matches]) return NO;
+    if (!SpliceKit_sameSelection(edit, state)) {
+        if (state[@"range"]) {
+            if (!SpliceKit_selectRange(edit, [state[@"range"] CMTimeRangeValue], state[@"anchor"])) return NO;
+        } else {
+            if (![edit matches] || ![edit.timeline respondsToSelector:@selector(setSelectedItems:)]) return NO;
+            ((void (*)(id, SEL, id))objc_msgSend)(edit.timeline, @selector(setSelectedItems:), state[@"items"]);
+        }
+    }
+    if (![edit matches]) return NO;
+    if (CMTimeCompare(SKEditTime(edit.timeline, @"playheadTime"), playhead) &&
+        !SKEditSeek(edit.timeline, edit.sequence, playhead, NULL)) return NO;
+    return SpliceKit_sameSelection(edit, state);
+}
+
+static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
+    NSNumber *startSec = params[@"startSeconds"], *endSec = params[@"endSeconds"];
+    if (!SpliceKit_validSeconds(startSec) || !SpliceKit_validSeconds(endSec) ||
+        endSec.doubleValue <= startSec.doubleValue)
+        return @{@"error":@"Range requires 0 <= startSeconds < endSeconds"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
+        SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+        NSDictionary *state = nil;
+        CMTime previous = kCMTimeInvalid;
+        BOOL attempted = NO;
         @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) {
-                result = @{@"error": @"No active timeline module"};
+            state = SpliceKit_selectionState(edit);
+            previous = SKEditTime(edit.timeline, @"playheadTime");
+            double a = [edit align:startSec.doubleValue direction:0], b = [edit align:endSec.doubleValue direction:0];
+            if (!state || !CMTIME_IS_NUMERIC(previous) || ![edit.timeline respondsToSelector:@selector(setSelectedItems:)] ||
+                a < edit.origin || b > [edit.rows.lastObject[@"end"] doubleValue] || a >= b ||
+                !isfinite(a) || !isfinite(b) || b * edit.frame.timescale >= 0x1p63) {
+                result = @{@"error":@"Cannot verify selection or range within this timeline"};
                 return;
             }
-
-            double startVal = [startSec doubleValue];
-            double endVal = [endSec doubleValue];
-
-            // Build CMTimes
-            SpliceKit_CMTime startTime = SpliceKit_buildCMTime(startVal, timeline);
-            SpliceKit_CMTime endTime = SpliceKit_buildCMTime(endVal, timeline);
-            if (startTime.value >= endTime.value) {
-                result = @{@"error": @"Range collapses to a single time at this sequence timescale"};
-                return;
-            }
-
-            // Seek to start, mark in
-            BOOL inOk = SpliceKit_seekAndMark(timeline, startTime, @"setRangeStart:");
-            // Seek to end, mark out
-            BOOL outOk = inOk && SpliceKit_seekAndMark(timeline, endTime, @"setRangeEnd:");
-            if (!outOk) {
-                result = @{@"error": inOk ? @"Could not set range end" : @"Could not set range start",
-                           @"rangeStartSet": @(inOk), @"rangeEndSet": @NO};
-                return;
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"startSeconds": @(startVal),
-                @"endSeconds": @(endVal),
-                @"rangeStartSet": @(inOk),
-                @"rangeEndSet": @(outOk),
-            };
+            CMTimeRange desired = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(a, edit.frame.timescale),
+                                                             CMTimeMakeWithSeconds(b, edit.frame.timescale));
+            attempted = YES;
+            if (!SpliceKit_selectRange(edit, desired, edit.primary)) return;
+            NSValue *readback = SpliceKit_selectionState(edit)[@"range"];
+            if (!readback || !CMTimeRangeEqual(readback.CMTimeRangeValue, desired)) return;
+            result = @{@"status":@"ok", @"verified":@YES, @"rangeStartSet":@YES, @"rangeEndSet":@YES,
+                       @"startSeconds":@(CMTimeGetSeconds(readback.CMTimeRangeValue.start)),
+                       @"endSeconds":@(CMTimeGetSeconds(CMTimeRangeGetEnd(readback.CMTimeRangeValue)))};
         } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+            result = @{@"error":e.reason ?: @"Range failed"};
+        } @finally {
+            if (attempted && !result[@"verified"]) {
+                BOOL restored = NO;
+                @try { restored = SpliceKit_restoreSelection(edit, state, previous); } @catch (NSException *e) {}
+                result = @{@"error":restored ? @"Range not confirmed. Prior selection restored" :
+                    @"Range and restoration unconfirmed. Inspect the original project"};
+            }
         }
     });
-    return result ?: @{@"error": @"Failed to set range"};
+    return result ?: @{@"error":@"Range not confirmed"};
 }
 
-// Helper: collect exportable clips with their time ranges (no ARC-managed ObjC objects in the mix)
-static NSArray *SpliceKit_collectExportableClips(id primaryObj, NSSet *selectedSet) {
-    SEL erSel = NSSelectorFromString(@"effectiveRangeOfObject:");
-    if (![primaryObj respondsToSelector:erSel]) return nil;
-
-    NSArray *allItems = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-    if (![allItems isKindOfClass:[NSArray class]]) return nil;
-
-    Class transitionClass = objc_getClass("FFAnchoredTransition");
-    NSMutableArray *clips = [NSMutableArray array];
-
-    for (id item in allItems) {
-        if (transitionClass && [item isKindOfClass:transitionClass]) continue;
-        NSString *className = NSStringFromClass([item class]);
-        if ([className containsString:@"Gap"]) continue;
-        if (selectedSet && ![selectedSet containsObject:item]) continue;
-
-        @try {
-            SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
-                primaryObj, erSel, item);
-            NSString *name = @"Untitled";
-            if ([item respondsToSelector:@selector(displayName)]) {
-                id n = ((id (*)(id, SEL))objc_msgSend)(item, @selector(displayName));
-                if (n) name = n;
-            }
-            SpliceKit_CMTime endTime = range.start;
-            if (range.duration.timescale == range.start.timescale) {
-                endTime.value = range.start.value + range.duration.value;
-            } else if (range.duration.timescale > 0) {
-                endTime.value = range.start.value +
-                    (range.duration.value * range.start.timescale / range.duration.timescale);
-            }
-            [clips addObject:@{
-                @"name": name,
-                @"startTime": SpliceKit_serializeCMTime(range.start),
-                @"endTime": SpliceKit_serializeCMTime(endTime),
-                @"startCMTime": [NSValue valueWithBytes:&range.start objCType:@encode(SpliceKit_CMTime)],
-                @"endCMTime": [NSValue valueWithBytes:&endTime objCType:@encode(SpliceKit_CMTime)],
-            }];
-        } @catch (NSException *e) { /* skip */ }
-    }
-    return clips;
+static NSDictionary *SpliceKit_exportTimes(CMTimeRange range) {
+    CMTime end = CMTimeRangeGetEnd(range);
+    if (!CMTIME_IS_NUMERIC(end) || (end.flags & kCMTimeFlags_HasBeenRounded) ||
+        CMTimeCompare(end, range.start) <= 0) return nil;
+    SpliceKit_CMTime a = {range.start.value, range.start.timescale, range.start.flags, range.start.epoch};
+    SpliceKit_CMTime b = {end.value, end.timescale, end.flags, end.epoch};
+    return @{@"startTime":SpliceKit_serializeCMTime(a), @"endTime":SpliceKit_serializeCMTime(b)};
 }
 
-// --- Batch Export: swizzle approach ---
-// We swizzle FFSequenceExporter's showSharePanelWithSources:... to skip the modal dialog
-// and directly queue the export. The original method creates a share panel, runs it modally,
-// then queues batches. Our replacement creates the panel silently, extracts batches, and queues.
+// Batch share does not mark, clear, select, or seek on the live timeline.
+// Use a detached exporter source only if its project identity and both time
+// objects can be proved. The synchronous hook is scoped to this destination.
+static IMP sOrigShowSharePanel;
+static NSMutableDictionary *sBatchShare;
 
-static NSURL *sBatchExportFolderURL = nil;
-static NSString *sBatchExportFileName = nil;
-static BOOL sBatchExportActive = NO;
-static IMP sOrigShowSharePanel = NULL;
-static BOOL sBatchExportQueued = NO;
-static SpliceKit_CMTime sBatchExportClipStart;
-static SpliceKit_CMTime sBatchExportClipEnd;
+static BOOL SpliceKit_sourceBelongsTo(id source, id sequence) {
+    id owner = SKEditObject(source, @"sequence") ?: SKEditObject(source, @"sourceSequence");
+    if (owner) return owner == sequence;
+    id identifier = SKEditObject(sequence, @"mediaIdentifier");
+    id sourceID = SKEditObject(source, @"mediaIdentifier") ?: SKEditObject(source, @"sequenceIdentifier");
+    return identifier && [identifier isEqual:sourceID] &&
+           (![identifier isKindOfClass:NSString.class] || [identifier length] > 0);
+}
 
-// Replacement for -[FFSequenceExporter showSharePanelWithSources:destination:destinationURL:parentWindow:]
-// Called after shareToDestination:parentWindow: has already converted sources to CK format
-static void SpliceKit_swizzled_showSharePanel(id self, SEL _cmd, id sources, id dest, id destURL, id parentWindow) {
-    if (!sBatchExportActive) {
-        // Not in batch mode - call original
-        if (sOrigShowSharePanel) {
-            ((void (*)(id, SEL, id, id, id, id))sOrigShowSharePanel)(self, _cmd, sources, dest, destURL, parentWindow);
+static BOOL SpliceKit_sourceRangeMatches(id source, CMTimeRange range) {
+    id inPoint = SKEditObject(source, @"inPoint"), outPoint = SKEditObject(source, @"outPoint");
+    CMTime start = SKEditTime(inPoint, @"CMTimeValue"), end = SKEditTime(outPoint, @"CMTimeValue");
+    if (!CMTIME_IS_NUMERIC(start)) start = SKEditTime(inPoint, @"cmTime");
+    if (!CMTIME_IS_NUMERIC(end)) end = SKEditTime(outPoint, @"cmTime");
+    return CMTIME_IS_NUMERIC(start) && CMTIME_IS_NUMERIC(end) &&
+           !CMTimeCompare(start, range.start) && !CMTimeCompare(end, CMTimeRangeGetEnd(range));
+}
+
+static id SpliceKit_detachedShareSource(id source, id sequence, CMTimeRange range) {
+    SEL set = NSSelectorFromString(@"setInPoint:outPoint:");
+    SEL wrap = NSSelectorFromString(@"timeObjectWithCMTime:");
+    Class time = objc_getClass("PCTimeObject");
+    if (!SpliceKit_sourceBelongsTo(source, sequence) || ![source respondsToSelector:@selector(mutableCopyWithZone:)] ||
+        ![time respondsToSelector:wrap]) return nil;
+    id copy = [source mutableCopy];
+    if (copy == source || ![copy respondsToSelector:set] || !SpliceKit_sourceBelongsTo(copy, sequence)) return nil;
+    NSMethodSignature *sig = [copy methodSignatureForSelector:set];
+    if (sig.numberOfArguments != 4 || [sig getArgumentTypeAtIndex:2][0] != '@' ||
+        [sig getArgumentTypeAtIndex:3][0] != '@') return nil;
+    id start = ((id (*)(id, SEL, CMTime))objc_msgSend)(time, wrap, range.start);
+    id end = ((id (*)(id, SEL, CMTime))objc_msgSend)(time, wrap, CMTimeRangeGetEnd(range));
+    if (!start || !end) return nil;
+    ((void (*)(id, SEL, id, id))objc_msgSend)(copy, set, start, end);
+    return SpliceKit_sourceRangeMatches(copy, range) ? copy : nil;
+}
+
+static NSArray *SpliceKit_shareTargets(NSArray *batches) {
+    if (![batches isKindOfClass:NSArray.class] || !batches.count) return nil;
+    NSMutableArray *result = [NSMutableArray array];
+    for (id batch in batches) {
+        NSArray *jobs = SKEditObject(batch, @"jobs");
+        if (![jobs isKindOfClass:NSArray.class] || !jobs.count) return nil;
+        for (id job in jobs) {
+            NSArray *targets = SKEditObject(job, @"targets");
+            if (![targets isKindOfClass:NSArray.class] || !targets.count) return nil;
+            for (id target in targets) {
+                if (![target respondsToSelector:@selector(setDestinationURL:)] ||
+                    ![target respondsToSelector:@selector(destinationURL)] ||
+                    [result indexOfObjectIdenticalTo:target] != NSNotFound) return nil;
+                [result addObject:target];
+            }
         }
+    }
+    return result;
+}
+
+static BOOL SpliceKit_unusedOutput(NSURL *url) {
+    struct stat st;
+    return url.isFileURL && lstat(url.fileSystemRepresentation, &st) == -1 && errno == ENOENT;
+}
+
+static NSURL *SpliceKit_targetOutput(id target) {
+    if ([target respondsToSelector:@selector(outputURLs)]) {
+        NSArray *outputs = SKEditObject(target, @"outputURLs");
+        if (![outputs isKindOfClass:NSArray.class] || outputs.count != 1) return nil;
+        return [outputs.firstObject isKindOfClass:NSURL.class] ? outputs.firstObject : nil;
+    }
+    NSURL *url = SKEditObject(target, @"destinationURL");
+    return [url isKindOfClass:NSURL.class] ? url : nil;
+}
+
+static BOOL SpliceKit_targetsMatch(NSArray *targets, NSArray<NSURL *> *files) {
+    if (!targets.count || targets.count != files.count) return NO;
+    for (NSUInteger i = 0; i < targets.count; i++) {
+        NSURL *dest = SKEditObject(targets[i], @"destinationURL");
+        NSURL *output = SpliceKit_targetOutput(targets[i]);
+        if (![dest isKindOfClass:NSURL.class] || !dest.isFileURL || !output.isFileURL ||
+            ![dest.path isEqual:files[i].path] || ![output.path isEqual:files[i].path] ||
+            !SpliceKit_unusedOutput(files[i])) return NO;
+    }
+    return YES;
+}
+
+static NSArray *SpliceKit_prepareTargets(NSArray *targets, NSURL *folder, NSString *name, NSMutableSet *reserved) {
+    NSString *base = [[name stringByReplacingOccurrencesOfString:@"/" withString:@"-"]
+                      stringByReplacingOccurrencesOfString:@":" withString:@"-"];
+    if (!base.length || [base isEqual:@"."] || [base isEqual:@".."]) base = @"Untitled";
+    NSMutableArray *files = [NSMutableArray array];
+    for (id target in targets) {
+        NSString *ext = SpliceKit_targetOutput(target).pathExtension;
+        if (!ext.length) ext = SKEditObject(target, @"fileExtension");
+        if (![ext isKindOfClass:NSString.class] || !ext.length ||
+            [ext rangeOfCharacterFromSet:NSCharacterSet.alphanumericCharacterSet.invertedSet].location != NSNotFound)
+            return nil;
+        NSURL *url = nil;
+        for (NSUInteger n = 1; n <= 10000; n++) {
+            NSString *stem = n == 1 ? base : [NSString stringWithFormat:@"%@ %lu", base, (unsigned long)n];
+            NSString *filename = [stem stringByAppendingPathExtension:ext];
+            if (!filename || ![filename.lastPathComponent isEqual:filename]) return nil;
+            NSString *key = filename.precomposedStringWithCanonicalMapping.lowercaseString;
+            if ([reserved containsObject:key]) continue;
+            NSURL *candidate = [folder URLByAppendingPathComponent:filename isDirectory:NO];
+            if (!SpliceKit_unusedOutput(candidate)) {
+                if (![NSFileManager.defaultManager fileExistsAtPath:candidate.path]) return nil;
+                continue;
+            }
+            [reserved addObject:key];
+            url = candidate;
+            break;
+        }
+        if (!url) return nil;
+        ((void (*)(id, SEL, id))objc_msgSend)(target, @selector(setDestinationURL:), url);
+        [files addObject:url];
+    }
+    return SpliceKit_targetsMatch(targets, files) ? files : nil;
+}
+
+static BOOL SpliceKit_shareContextValid(NSDictionary *ctx) {
+    SpliceKitEditSession *edit = ctx[@"edit"];
+    return [edit matches] && [ctx[@"revision"] isEqual:edit.sourceRevision] &&
+        SKEditObject(edit.timeline, @"shareHelper") == ctx[@"helper"] &&
+        SKEditSameItems(SKEditSelection(edit.timeline), ctx[@"selected"]) &&
+        (!ctx[@"ranges"] || SKEditSameItems(SpliceKit_rangeItems(edit.timeline), ctx[@"ranges"])) &&
+        SKEditActive(edit.timeline, edit.sequence);
+}
+
+static NSString *SpliceKit_submitShare(id exporter, NSArray *sources, id dest, NSMutableDictionary *ctx) {
+    if (![sources isKindOfClass:NSArray.class] || sources.count != 1 || !SpliceKit_shareContextValid(ctx))
+        return @"Original share source or project is unavailable";
+    SpliceKitEditSession *edit = ctx[@"edit"];
+    CMTimeRange range = [ctx[@"row"][@"range"] CMTimeRangeValue];
+    id source = SpliceKit_detachedShareSource(sources.firstObject, edit.sequence, range);
+    if (!source) return @"Destination cannot verify source project and in/out points";
+    BOOL consumer = ((BOOL (*)(id, SEL))objc_msgSend)(objc_getClass("Flexo"), NSSelectorFromString(@"isConsumerUI"));
+    Class panelClass = objc_getClass(consumer ? "FFConsumerSharePanel" : "FFSharePanel") ?: objc_getClass("FFBaseSharePanel");
+    SEL create = NSSelectorFromString(consumer ? @"sharePanelWithSource:destination:error:" :
+                                                 @"sharePanelWithSources:destination:error:");
+    if (![panelClass respondsToSelector:create]) return @"Unsupported share panel";
+    NSError *error = nil;
+    id panel = ((id (*)(id, SEL, id, id, NSError **))objc_msgSend)(panelClass, create,
+        consumer ? source : @[source], dest, &error);
+    if (!panel || error || ![panel respondsToSelector:@selector(setDestinationURL:)])
+        return error.localizedDescription ?: @"Share panel has no writable destination";
+    NSURL *folder = ctx[@"folder"];
+    ((void (*)(id, SEL, id))objc_msgSend)(panel, @selector(setDestinationURL:), folder);
+    if ([panel respondsToSelector:@selector(setDelegate:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(panel, @selector(setDelegate:), exporter);
+    NSURL *liveFolder = SKEditObject(panel, @"destinationURL");
+    if (![liveFolder isKindOfClass:NSURL.class] || !liveFolder.isFileURL || ![liveFolder.path isEqual:folder.path])
+        return @"Share panel did not accept the requested folder";
+    NSArray *batches = [SKEditObject(panel, @"batches") copy];
+    NSArray *targets = SpliceKit_shareTargets(batches);
+    NSArray *files = SpliceKit_prepareTargets(targets, folder, ctx[@"name"], ctx[@"reserved"]);
+    if (!files) return @"Cannot establish every target URL and output extension";
+    SEL queue = NSSelectorFromString(@"queueShareOperationsForBatches:addToTheater:");
+    if (![exporter respondsToSelector:queue]) return @"Share queue unavailable";
+    NSMethodSignature *signature = [exporter methodSignatureForSelector:queue];
+    if (!signature || signature.numberOfArguments != 4 || !strchr("vBc", signature.methodReturnType[0]))
+        return @"Unknown queue result type";
+    if (!SpliceKit_sourceBelongsTo(source, edit.sequence) || !SpliceKit_sourceRangeMatches(source, range) ||
+        !SKEditSameItems(batches, SKEditObject(panel, @"batches")) ||
+        !SKEditSameItems(targets, SpliceKit_shareTargets(batches)) || !SpliceKit_targetsMatch(targets, files) ||
+        !SpliceKit_shareContextValid(ctx)) return @"Source, range, target or project changed before submission";
+    ctx[@"files"] = [files valueForKey:@"path"];
+    if (signature.methodReturnType[0] == 'v') {
+        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queue, batches, NO);
+        ctx[@"queueConfirmed"] = @NO;
+    } else {
+        if (!((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queue, batches, NO))
+            return @"Host declined the share submission";
+        ctx[@"queueConfirmed"] = @YES;
+    }
+    ctx[@"submitted"] = @YES;
+    return nil;
+}
+
+static void SpliceKit_swizzled_showSharePanel(id self, SEL cmd, id sources, id dest, id url, id window) {
+    NSMutableDictionary *ctx = NSThread.isMainThread ? sBatchShare : nil;
+    if (ctx && dest != ctx[@"destination"]) {
+        ctx[@"failure"] = @"Unexpected destination during share. No submission made";
         return;
     }
-
-    SpliceKit_log(@"[BatchExport] Swizzled showSharePanel called with %@ sources, dest=%@",
-        sources ? @([(NSArray *)sources count]) : @"nil", NSStringFromClass([dest class]));
-
+    if (!ctx) {
+        if (sOrigShowSharePanel)
+            ((void (*)(id, SEL, id, id, id, id))sOrigShowSharePanel)(self, cmd, sources, dest, url, window);
+        return;
+    }
+    if (ctx[@"intercepted"]) { ctx[@"failure"] = @"Unexpected additional share panel"; return; }
+    ctx[@"intercepted"] = @YES;
     @try {
-        // Determine panel class (consumer vs pro)
-        BOOL isConsumer = ((BOOL (*)(id, SEL))objc_msgSend)(
-            objc_getClass("Flexo"), NSSelectorFromString(@"isConsumerUI"));
-
-        Class panelClass = isConsumer
-            ? objc_getClass("FFConsumerSharePanel")
-            : objc_getClass("FFSharePanel");
-        if (!panelClass) panelClass = objc_getClass("FFBaseSharePanel");
-
-        // Modify source to set clip-specific in/out range
-        id firstSource = [(NSArray *)sources firstObject];
-        id sourceToUse = firstSource;
-
-        SEL mutableCopySel = @selector(mutableCopy);
-        SEL setInOutSel = NSSelectorFromString(@"setInPoint:outPoint:");
-        if (firstSource && [firstSource respondsToSelector:mutableCopySel] &&
-            sBatchExportClipStart.flags == 1 && sBatchExportClipEnd.flags == 1) {
-            // Create a mutable copy and set the clip's range as in/out points
-            sourceToUse = ((id (*)(id, SEL))objc_msgSend)(firstSource, mutableCopySel);
-            if (sourceToUse && [sourceToUse respondsToSelector:setInOutSel]) {
-                // Convert our CMTime to NSValue objects that the source expects
-                // The source's setInPoint:outPoint: takes CMTime-wrapping objects
-                // Let's try creating PCTimeObject or similar
-                SEL inPtSel = NSSelectorFromString(@"inPoint");
-                id origIn = [firstSource respondsToSelector:inPtSel]
-                    ? ((id (*)(id, SEL))objc_msgSend)(firstSource, inPtSel) : nil;
-                SpliceKit_log(@"[BatchExport] Original inPoint: %@ (class: %@)",
-                    origIn, origIn ? NSStringFromClass([origIn class]) : @"nil");
-
-                // Try creating time objects from our CMTime values
-                // PCTimeObject or similar wraps CMTime
-                Class timeObjClass = objc_getClass("PCTimeObject");
-                if (timeObjClass) {
-                    SEL initWithTimeSel = NSSelectorFromString(@"timeObjectWithCMTime:");
-                    if ([(id)timeObjClass respondsToSelector:initWithTimeSel]) {
-                        id startObj = ((id (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                            (id)timeObjClass, initWithTimeSel, sBatchExportClipStart);
-                        id endObj = ((id (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(
-                            (id)timeObjClass, initWithTimeSel, sBatchExportClipEnd);
-                        if (startObj && endObj) {
-                            ((void (*)(id, SEL, id, id))objc_msgSend)(sourceToUse, setInOutSel, startObj, endObj);
-                            SpliceKit_log(@"[BatchExport] Set in/out: %@ - %@", startObj, endObj);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Create the panel silently (no runModal)
-        id panel = nil;
-        void *rawError = NULL;
-
-        if (isConsumer) {
-            SEL createSel = NSSelectorFromString(@"sharePanelWithSource:destination:error:");
-            panel = ((id (*)(id, SEL, id, id, void **))objc_msgSend)(
-                (id)panelClass, createSel, sourceToUse, dest, &rawError);
-        } else {
-            NSArray *modSources = @[sourceToUse];
-            SEL createSel = NSSelectorFromString(@"sharePanelWithSources:destination:error:");
-            panel = ((id (*)(id, SEL, id, id, void **))objc_msgSend)(
-                (id)panelClass, createSel, modSources, dest, &rawError);
-        }
-
-        if (!panel) {
-            id panelError = rawError ? (__bridge id)rawError : nil;
-            SpliceKit_log(@"[BatchExport] Panel creation failed: %@",
-                panelError ? ((id (*)(id, SEL))objc_msgSend)(panelError, @selector(localizedDescription)) : @"nil");
-            return;
-        }
-
-        // Set destination URL to our batch export folder
-        NSURL *outputFolderURL = sBatchExportFolderURL ?: (NSURL *)destURL;
-        SEL setURLSel = NSSelectorFromString(@"setDestinationURL:");
-        if ([panel respondsToSelector:setURLSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(panel, setURLSel, outputFolderURL);
-        }
-
-        // Set delegate (the exporter itself, needed for queuing)
-        SEL setDelegateSel = NSSelectorFromString(@"setDelegate:");
-        if ([panel respondsToSelector:setDelegateSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(panel, setDelegateSel, self);
-        }
-
-        // Get batches (created during panel init)
-        NSArray *batches = ((id (*)(id, SEL))objc_msgSend)(panel, NSSelectorFromString(@"batches"));
-        SpliceKit_log(@"[BatchExport] Panel created %lu batches", (unsigned long)(batches ? batches.count : 0));
-
-        if (!batches || batches.count == 0) {
-            SpliceKit_log(@"[BatchExport] No batches from panel");
-            return;
-        }
-
-        // Set per-clip filename on targets if provided
-        if (sBatchExportFileName && sBatchExportFolderURL) {
-            NSURL *fileURL = [sBatchExportFolderURL URLByAppendingPathComponent:sBatchExportFileName];
-            for (id batch in batches) {
-                id jobs = ((id (*)(id, SEL))objc_msgSend)(batch, NSSelectorFromString(@"jobs"));
-                if (!jobs || ![jobs isKindOfClass:[NSArray class]]) continue;
-                for (id job in jobs) {
-                    id targets = ((id (*)(id, SEL))objc_msgSend)(job, NSSelectorFromString(@"targets"));
-                    if (!targets || ![targets isKindOfClass:[NSArray class]]) continue;
-                    for (id target in targets) {
-                        if ([target respondsToSelector:NSSelectorFromString(@"setDestinationURL:")]) {
-                            ((void (*)(id, SEL, id))objc_msgSend)(target,
-                                NSSelectorFromString(@"setDestinationURL:"), fileURL);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Queue the export operations directly (no dialog!)
-        SEL queueSel = NSSelectorFromString(@"queueShareOperationsForBatches:addToTheater:");
-        if ([self respondsToSelector:queueSel]) {
-            SpliceKit_log(@"[BatchExport] Queuing batches on %@", NSStringFromClass([self class]));
-            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(self, queueSel, batches, NO);
-            sBatchExportQueued = YES;
-            SpliceKit_log(@"[BatchExport] Queued successfully!");
-        } else {
-            SpliceKit_log(@"[BatchExport] Exporter doesn't respond to queueShareOperationsForBatches:");
-        }
+        NSString *failure = SpliceKit_submitShare(self, sources, dest, ctx);
+        if (failure) ctx[@"failure"] = failure;
     } @catch (NSException *e) {
-        SpliceKit_log(@"[BatchExport] Exception in swizzled showSharePanel: %@", e.reason);
+        ctx[@"failure"] = e.reason ?: @"Share submission unconfirmed. Inspect the queue";
     }
 }
 
-// Unused - kept for reference
-static NSString *SpliceKit_queueClipExport(id timeline, SpliceKit_CMTime startTime, SpliceKit_CMTime endTime,
-                                            NSURL *fileURL, id dest) {
-    // Set range for this clip
-    SpliceKit_seekAndMark(timeline, startTime, @"setRangeStart:");
-    SpliceKit_seekAndMark(timeline, endTime, @"setRangeEnd:");
-
-    // Get sources for this range via shareSelection:
-    SEL selSel = NSSelectorFromString(@"shareSelection:");
-    if (![timeline respondsToSelector:selSel]) return @"no shareSelection: method";
-
-    void *rawSources = ((void * (*)(id, SEL, id))objc_msgSend)(timeline, selSel, nil);
-    if (!rawSources) return @"no sources for range";
-
-    id sources = (__bridge id)rawSources;
-    SpliceKit_log(@"[BatchExport] shareSelection: returned %@ (class: %@)", sources, NSStringFromClass([sources class]));
-
-    if (![sources isKindOfClass:[NSArray class]]) {
-        return [NSString stringWithFormat:@"sources not array, got %@", NSStringFromClass([sources class])];
-    }
-    NSUInteger sourceCount = [(NSArray *)sources count];
-    if (sourceCount == 0) return @"empty sources";
-    SpliceKit_log(@"[BatchExport] Got %lu sources", (unsigned long)sourceCount);
-
-    // Create share panel silently to build CK batch objects
-    Class panelClass = objc_getClass("FFConsumerSharePanel")
-        ?: objc_getClass("FFSharePanel")
-        ?: objc_getClass("FFBaseSharePanel");
-    if (!panelClass) return @"no share panel class";
-    SpliceKit_log(@"[BatchExport] Using panel class: %@", NSStringFromClass(panelClass));
-
-    SEL createSel = NSSelectorFromString(@"sharePanelWithSource:destination:error:");
-    if (![(id)panelClass respondsToSelector:createSel]) return @"panel class has no create method";
-
-    id firstSource = [(NSArray *)sources firstObject];
-    SpliceKit_log(@"[BatchExport] First source: %@ (class: %@)", firstSource, NSStringFromClass([firstSource class]));
-
-    __unsafe_unretained id panelError = nil;
-    void *rawPanel = ((void * (*)(id, SEL, id, id, __unsafe_unretained id *))objc_msgSend)(
-        (id)panelClass, createSel, firstSource, dest, &panelError);
-    if (!rawPanel) {
-        NSString *errStr = panelError
-            ? [NSString stringWithFormat:@"panel: %@",
-               ((id (*)(id, SEL))objc_msgSend)(panelError, @selector(localizedDescription))]
-            : @"panel creation returned nil";
-        SpliceKit_log(@"[BatchExport] %@", errStr);
-        return errStr;
-    }
-    id panel = (__bridge id)rawPanel;
-    SpliceKit_log(@"[BatchExport] Panel created: %@", NSStringFromClass([panel class]));
-
-    // Set destination URL
-    SEL setURLSel = NSSelectorFromString(@"setDestinationURL:");
-    if ([panel respondsToSelector:setURLSel]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(panel, setURLSel, [fileURL URLByDeletingLastPathComponent]);
-    }
-
-    // Extract batches
-    SEL batchesSel = NSSelectorFromString(@"batches");
-    if (![panel respondsToSelector:batchesSel]) return @"panel has no batches method";
-    NSArray *batches = ((id (*)(id, SEL))objc_msgSend)(panel, batchesSel);
-    if (!batches || ![batches isKindOfClass:[NSArray class]]) {
-        SpliceKit_log(@"[BatchExport] batches returned: %@ (class: %@)", batches, batches ? NSStringFromClass([batches class]) : @"nil");
-        return @"no batches";
-    }
-    SpliceKit_log(@"[BatchExport] Got %lu batches", (unsigned long)batches.count);
-    if (batches.count == 0) return @"zero batches";
-
-    // Log batch structure
-    for (NSUInteger bi = 0; bi < batches.count; bi++) {
-        id batch = batches[bi];
-        SpliceKit_log(@"[BatchExport] Batch %lu: %@ (class: %@)", (unsigned long)bi, batch, NSStringFromClass([batch class]));
-        SEL jobsSel = NSSelectorFromString(@"jobs");
-        if ([batch respondsToSelector:jobsSel]) {
-            NSArray *jobs = ((id (*)(id, SEL))objc_msgSend)(batch, jobsSel);
-            SpliceKit_log(@"[BatchExport]   Jobs: %lu", (unsigned long)(jobs ? [(NSArray *)jobs count] : 0));
-            if (jobs && [jobs isKindOfClass:[NSArray class]]) {
-                for (id job in jobs) {
-                    SEL targetsSel = NSSelectorFromString(@"targets");
-                    if ([job respondsToSelector:targetsSel]) {
-                        NSArray *targets = ((id (*)(id, SEL))objc_msgSend)(job, targetsSel);
-                        SpliceKit_log(@"[BatchExport]     Targets: %lu", (unsigned long)(targets ? [(NSArray *)targets count] : 0));
-                        if (targets && [targets isKindOfClass:[NSArray class]]) {
-                            for (id target in targets) {
-                                // Set destination URL on target
-                                SEL setDestSel = NSSelectorFromString(@"setDestinationURL:");
-                                if ([target respondsToSelector:setDestSel]) {
-                                    ((void (*)(id, SEL, id))objc_msgSend)(target, setDestSel, fileURL);
-                                    SpliceKit_log(@"[BatchExport]     Set target URL: %@", fileURL);
-                                }
-                                // Log output URLs
-                                SEL outSel = NSSelectorFromString(@"outputURLs");
-                                if ([target respondsToSelector:outSel]) {
-                                    id urls = ((id (*)(id, SEL))objc_msgSend)(target, outSel);
-                                    SpliceKit_log(@"[BatchExport]     Output URLs: %@", urls);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Create exporter and queue
-    Class exporterClass = objc_getClass("FFSequenceExporter");
-    SEL expSel = NSSelectorFromString(@"sequenceExporterWithSelection:useTimelinePlayback:");
-    if (!exporterClass || ![(id)exporterClass respondsToSelector:expSel]) return @"no exporter class";
-
-    void *rawExporter = ((void * (*)(id, SEL, id, id))objc_msgSend)(
-        (id)exporterClass, expSel, sources, nil);
-    if (!rawExporter) return @"exporter creation failed";
-    id exporter = (__bridge id)rawExporter;
-    SpliceKit_log(@"[BatchExport] Exporter: %@", NSStringFromClass([exporter class]));
-
-    SEL queueSel = NSSelectorFromString(@"queueShareOperationsForBatches:addToTheater:");
-    if (![exporter respondsToSelector:queueSel]) return @"exporter has no queue method";
-
-    SpliceKit_log(@"[BatchExport] Queuing %lu batches...", (unsigned long)batches.count);
-    ((void (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queueSel, batches, NO);
-    SpliceKit_log(@"[BatchExport] Queued successfully");
-    return @"queued";
-}
-
-// Limit interception and the temporary "Save only" action to a single
-// synchronous share. Never intercept unrelated NSWorkspace opens or reveals.
-static BOOL SpliceKit_queueBatchShare(id helper, id destination, NSURL *folder, NSString *filename,
-                                      SpliceKit_CMTime start, SpliceKit_CMTime end) {
+static NSString *SpliceKit_queueBatchShare(NSMutableDictionary *ctx) {
+    id destination = ctx[@"destination"], helper = ctx[@"helper"];
     Class exporter = objc_getClass("FFSequenceExporter");
     SEL panel = NSSelectorFromString(@"showSharePanelWithSources:destination:destinationURL:parentWindow:");
-    SEL getAction = NSSelectorFromString(@"action");
-    SEL setAction = NSSelectorFromString(@"setAction:");
     SEL share = NSSelectorFromString(@"_shareToDestination:isDefault:");
-    if (sBatchExportActive || ![helper respondsToSelector:share]) return NO;
-    BOOL canRestore = [destination respondsToSelector:getAction] && [destination respondsToSelector:setAction];
-    id action = canRestore ? ((id (*)(id, SEL))objc_msgSend)(destination, getAction) : nil;
+    if (sBatchShare || ![helper respondsToSelector:share] || ![destination respondsToSelector:@selector(action)] ||
+        ![destination respondsToSelector:@selector(setAction:)] ||
+        [destination methodSignatureForSelector:@selector(action)].methodReturnType[0] != '@')
+        return @"Cannot preserve share destination action";
+    id action = SKEditObject(destination, @"action");
     sOrigShowSharePanel = SpliceKit_swizzleMethod(exporter, panel, (IMP)SpliceKit_swizzled_showSharePanel);
-    if (!sOrigShowSharePanel) return NO;
-    sBatchExportActive = YES;
-    sBatchExportQueued = NO;
-    sBatchExportFileName = filename;
-    sBatchExportFolderURL = folder;
-    sBatchExportClipStart = start;
-    sBatchExportClipEnd = end;
+    if (!sOrigShowSharePanel) return @"Cannot intercept share panel";
+    sBatchShare = ctx;
     @try {
-        if (action) ((void (*)(id, SEL, id))objc_msgSend)(destination, setAction, nil);
-        ((void (*)(id, SEL, id, BOOL))objc_msgSend)(helper, share, nil, YES);
-        return sBatchExportQueued;
+        if (action) ((void (*)(id, SEL, id))objc_msgSend)(destination, @selector(setAction:), nil);
+        if (!SKEditObject(destination, @"action") && SpliceKit_shareContextValid(ctx))
+            ((void (*)(id, SEL, id, BOOL))objc_msgSend)(helper, share, destination, YES);
     } @finally {
-        sBatchExportActive = NO;
-        sBatchExportFileName = nil;
-        sBatchExportFolderURL = nil;
+        sBatchShare = nil;
         if (SpliceKit_unswizzleMethod(exporter, panel)) sOrigShowSharePanel = NULL;
-        if (action) ((void (*)(id, SEL, id))objc_msgSend)(destination, setAction, action);
+        else ctx[@"failure"] = @"Share panel restoration unconfirmed";
+        if (action) {
+            ((void (*)(id, SEL, id))objc_msgSend)(destination, @selector(setAction:), action);
+            if (![action isEqual:SKEditObject(destination, @"action")])
+                ctx[@"failure"] = @"Share destination action restoration unconfirmed";
+        }
     }
+    return ctx[@"failure"] ?: (ctx[@"submitted"] ? nil : @"Share submission not confirmed. Inspect the queue");
+}
+
+static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *scope, NSString *folderPath) {
+    id helper = SKEditObject(edit.timeline, @"shareHelper");
+    id destination = SKEditObject(objc_getClass("FFShareDestination"), @"defaultUserDestination");
+    NSArray *selected = SKEditSelection(edit.timeline);
+    if (!edit || !selected || !destination || !helper) return @{@"error":@"Cannot verify timeline, selection or default share destination"};
+    NSMutableDictionary *context = [@{@"edit":edit, @"selected":selected, @"helper":helper, @"destination":destination,
+        @"revision":edit.sourceRevision, @"reserved":[NSMutableSet set]} mutableCopy];
+    if ([edit.timeline respondsToSelector:@selector(selectedRangesOrItems)]) {
+        NSArray *ranges = SpliceKit_rangeItems(edit.timeline);
+        if (!ranges) return @{@"error":@"Cannot read current ranges"};
+        context[@"ranges"] = ranges;
+    }
+    BOOL selectionOnly = [scope isEqual:@"selected"];
+    NSMutableArray *clips = [NSMutableArray array];
+    for (NSDictionary *row in edit.rows) {
+        NSString *type = row[@"source"][@"class"];
+        if ([type containsString:@"Transition"] || [type containsString:@"Gap"]) continue;
+        if (selectionOnly && [selected indexOfObjectIdenticalTo:row[@"item"]] == NSNotFound) continue;
+        if (!SpliceKit_exportTimes([row[@"range"] CMTimeRangeValue])) return @{@"error":@"Invalid clip range"};
+        [clips addObject:row];
+    }
+    if (!clips.count || (selectionOnly && clips.count != selected.count))
+        return @{@"error":@"Select exportable primary clips only"};
+    NSURL *folder = nil;
+    if (folderPath) folder = [NSURL fileURLWithPath:folderPath isDirectory:YES];
+    else {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = NO;
+        panel.canChooseDirectories = YES;
+        panel.canCreateDirectories = YES;
+        panel.prompt = @"Export Here";
+        panel.message = @"Choose destination folder for batch export";
+        if ([panel runModal] != NSModalResponseOK) return @{@"status":@"cancelled"};
+        folder = panel.URL;
+    }
+    if (!folder.isFileURL || !SpliceKit_shareContextValid(context))
+        return @{@"error":@"Project, source, selection or destination folder changed"};
+    NSError *folderError = nil;
+    if (![NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES
+                                               attributes:nil error:&folderError])
+        return @{@"error":folderError.localizedDescription ?: @"Cannot create export folder"};
+    context[@"folder"] = folder;
+    NSMutableArray *entries = [NSMutableArray array];
+    NSUInteger submitted = 0;
+    BOOL confirmed = YES;
+    for (NSDictionary *row in clips) {
+        NSMutableDictionary *entry = [SpliceKit_exportTimes([row[@"range"] CMTimeRangeValue]) mutableCopy];
+        entry[@"index"] = @(entries.count);
+        entry[@"name"] = @"Untitled";
+        [entries addObject:entry];
+        NSMutableDictionary *ctx = [context mutableCopy];
+        ctx[@"row"] = row;
+        NSString *failure = nil;
+        @try {
+            if (!SpliceKit_shareContextValid(ctx)) failure = @"Timeline or selection changed";
+            else {
+                id name = SKEditObject(row[@"item"], @"displayName");
+                if ([name isKindOfClass:NSString.class] && [name length]) entry[@"name"] = [name copy];
+                ctx[@"name"] = entry[@"name"];
+                failure = SpliceKit_queueBatchShare(ctx);
+                if (!failure && !SpliceKit_shareContextValid(ctx)) failure = @"Project changed after submission";
+            }
+        } @catch (NSException *e) { failure = e.reason ?: @"Share status uncertain. Inspect the queue"; }
+        BOOL sent = [ctx[@"submitted"] boolValue];
+        if (sent) ++submitted;
+        entry[@"success"] = @(sent);
+        entry[@"status"] = sent ? @"queued" : @"error";
+        entry[@"queueConfirmed"] = ctx[@"queueConfirmed"] ?: @NO;
+        if (![entry[@"queueConfirmed"] boolValue]) confirmed = NO;
+        if (ctx[@"files"]) entry[@"files"] = ctx[@"files"];
+        if (failure || !sent) {
+            entry[sent ? @"warning" : @"error"] = failure ?: @"Submission unconfirmed";
+            break;
+        }
+    }
+    NSMutableDictionary *result = [SKBatchSummary(entries, clips.count, @"queued") mutableCopy];
+    [result addEntriesFromDictionary:@{@"folder":folder.path, @"exported":@(submitted), @"total":@(clips.count),
+        @"clips":entries, @"queueConfirmed":@(confirmed && submitted == clips.count)}];
+    return result;
 }
 
 NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
     NSString *scope = params[@"scope"] ?: @"all";
-    NSString *folderPath = params[@"folder"];
-    if (![@[@"selected", @"all"] containsObject:scope]) return @{@"error": @"Invalid batch export scope"};
-    if (folderPath && (![folderPath isKindOfClass:NSString.class] || !folderPath.length))
-        return @{@"error": @"Invalid batch export folder"};
-
+    NSString *folder = params[@"folder"];
+    if (![@[@"selected", @"all"] containsObject:scope]) return @{@"error":@"Invalid batch export scope"};
+    if (folder && (![folder isKindOfClass:NSString.class] || !folder.length))
+        return @{@"error":@"Invalid batch export folder"};
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         static BOOL exporting = NO;
-        if (exporting) { result = @{@"error": @"Batch export already in progress"}; return; }
+        if (exporting) { result = @{@"error":@"Batch export already in progress"}; return; }
         exporting = YES;
         @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
-
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-            if (!sequence) { result = @{@"error": @"No sequence in timeline"}; return; }
-
-            id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
-                ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) : nil;
-            if (!primaryObj) { result = @{@"error": @"Cannot access primary storyline"}; return; }
-
-            // Show folder picker
-            NSURL *folderURL = nil;
-            if (folderPath) {
-                folderURL = [NSURL fileURLWithPath:folderPath];
-            } else {
-                NSOpenPanel *openPanel = [NSOpenPanel openPanel];
-                openPanel.canChooseFiles = NO;
-                openPanel.canChooseDirectories = YES;
-                openPanel.canCreateDirectories = YES;
-                openPanel.prompt = @"Export Here";
-                openPanel.message = @"Choose destination folder for batch export";
-                NSModalResponse resp = [openPanel runModal];
-                if (resp != NSModalResponseOK) { result = @{@"status": @"cancelled"}; return; }
-                folderURL = openPanel.URL;
-            }
-            if (!folderURL) { result = @{@"error": @"No folder selected"}; return; }
-            NSError *folderError = nil;
-            if (![NSFileManager.defaultManager createDirectoryAtURL:folderURL
-                      withIntermediateDirectories:YES attributes:nil error:&folderError]) {
-                result = @{@"error": folderError.localizedDescription ?: @"Cannot create export folder"};
-                return;
-            }
-
-            // Get selected set if needed
-            NSSet *selectedSet = nil;
-            if ([scope isEqualToString:@"selected"]) {
-                SEL selSel = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
-                if ([timeline respondsToSelector:selSel]) {
-                    id sel = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, selSel, NO, NO);
-                    if ([sel isKindOfClass:[NSArray class]]) selectedSet = [NSSet setWithArray:sel];
-                }
-                if (!selectedSet || selectedSet.count == 0) {
-                    result = @{@"error": @"No clips selected"}; return;
-                }
-            }
-
-            // Get default share destination
-            Class destClass = objc_getClass("FFShareDestination");
-            id dest = destClass ? ((id (*)(id, SEL))objc_msgSend)((id)destClass,
-                NSSelectorFromString(@"defaultUserDestination")) : nil;
-            if (!dest) { result = @{@"error": @"No default share destination. Configure in File > Share > Add Destination."}; return; }
-
-            // Collect clips
-            NSArray *clips = SpliceKit_collectExportableClips(primaryObj, selectedSet);
-            if (!clips || clips.count == 0) { result = @{@"error": @"No exportable clips"}; return; }
-
-            // Install swizzle on FFSequenceExporter to bypass share dialog
-            Class exporterClass = objc_getClass("FFSequenceExporter");
-            SEL showPanelSel = NSSelectorFromString(@"showSharePanelWithSources:destination:destinationURL:parentWindow:");
-            Method origMethod = exporterClass ? class_getInstanceMethod(exporterClass, showPanelSel) : NULL;
-
-            if (!origMethod) {
-                result = @{@"error": @"Cannot find showSharePanelWithSources: method on FFSequenceExporter"};
-                return;
-            }
-
-            // Get share helper
-            id shareHelper = ((id (*)(id, SEL))objc_msgSend)(timeline, NSSelectorFromString(@"shareHelper"));
-            SEL shareSel = NSSelectorFromString(@"_shareToDestination:isDefault:");
-            if (![shareHelper respondsToSelector:shareSel]) {
-                result = @{@"error": @"No share helper"};
-                return;
-            }
-
-            NSMutableArray *exportResults = [NSMutableArray array];
-            NSMutableSet *reserved = [NSMutableSet set];
-            NSInteger exported = 0;
-
-            for (NSUInteger i = 0; i < clips.count; i++) {
-                NSDictionary *clipInfo = clips[i];
-                SpliceKit_CMTime startCMTime, endCMTime;
-                [clipInfo[@"startCMTime"] getValue:&startCMTime];
-                [clipInfo[@"endCMTime"] getValue:&endCMTime];
-
-                NSString *clipName = clipInfo[@"name"];
-                NSString *safeName = [[clipName stringByReplacingOccurrencesOfString:@"/" withString:@"-"]
-                                      stringByReplacingOccurrencesOfString:@":" withString:@"-"];
-                // Use clip name directly; append index only if duplicate
-                NSString *baseName = !safeName.length || [safeName isEqual:@"."] || [safeName isEqual:@".."]
-                    ? @"Untitled" : safeName;
-                NSString *candidate = baseName;
-                NSUInteger dupIdx = 2;
-                while ([reserved containsObject:candidate.lowercaseString] ||
-                       [[NSFileManager defaultManager] fileExistsAtPath:
-                        [[folderURL URLByAppendingPathComponent:
-                          [candidate stringByAppendingPathExtension:@"mov"]] path]]) {
-                    candidate = [NSString stringWithFormat:@"%@ %lu", baseName, (unsigned long)dupIdx++];
-                }
-                [reserved addObject:candidate.lowercaseString];
-
-                NSString *status = @"unknown";
-                @try {
-                    if (!SpliceKit_seekAndMark(timeline, startCMTime, @"setRangeStart:") ||
-                        !SpliceKit_seekAndMark(timeline, endCMTime, @"setRangeEnd:")) {
-                        status = @"could not set range";
-                    } else if (SpliceKit_queueBatchShare(shareHelper, dest, folderURL, candidate, startCMTime, endCMTime)) {
-                        status = @"queued";
-                        exported++;
-                    } else {
-                        status = @"share was not queued";
-                    }
-                } @catch (NSException *e) {
-                    status = [NSString stringWithFormat:@"error: %@", e.reason];
-                }
-
-                // Let FCP process events between clips
-                [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-
-                [exportResults addObject:@{
-                    @"name": clipName,
-                    @"startTime": clipInfo[@"startTime"],
-                    @"endTime": clipInfo[@"endTime"],
-                    @"status": status,
-                }];
-            }
-
-            // Clear range
-            id app = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("NSApplication"), @selector(sharedApplication));
-            ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
-                app, @selector(sendAction:to:from:),
-                NSSelectorFromString(@"clearRange:"), nil, nil);
-
-            result = @{
-                @"status": @"ok",
-                @"folder": [folderURL path] ?: @"",
-                @"exported": @(exported),
-                @"total": @(clips.count),
-                @"clips": exportResults,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        } @finally {
-            exporting = NO;
-        }
+            result = SpliceKit_batchShare([SpliceKitEditSession capture], scope, folder);
+        } @catch (NSException *e) { result = @{@"error":e.reason ?: @"Batch export failed"}; }
+        @finally { exporting = NO; }
     });
-    return result ?: @{@"error": @"Failed to batch export"};
+    return result ?: @{@"error":@"Share submission unconfirmed. Inspect the queue before retrying"};
 }
 
 static NSDictionary *SpliceKit_handleTimelineGetState(NSDictionary *params) {
@@ -6725,7 +6570,13 @@ static NSDictionary *SpliceKit_handleTranscriptGetState(NSDictionary *params) {
     return [panel getState] ?: @{@"status": @"idle"};
 }
 
+static BOOL SpliceKit_validTranscriptIndex(NSNumber *value) {
+    return SpliceKit_validSeconds(value) && value.doubleValue == value.unsignedIntegerValue;
+}
+
 static NSDictionary *SpliceKit_handleTranscriptDeleteWords(NSDictionary *params) {
+    if (!SpliceKit_validTranscriptIndex(params[@"startIndex"]) || !SpliceKit_validTranscriptIndex(params[@"count"]))
+        return @{@"error":@"Word index and count must be nonnegative integers"};
     NSUInteger startIndex = [params[@"startIndex"] unsignedIntegerValue];
     NSUInteger count = [params[@"count"] unsignedIntegerValue];
     if (count == 0) return @{@"error": @"count must be > 0"};
@@ -6738,6 +6589,9 @@ static NSDictionary *SpliceKit_handleTranscriptDeleteWords(NSDictionary *params)
 }
 
 static NSDictionary *SpliceKit_handleTranscriptMoveWords(NSDictionary *params) {
+    if (!SpliceKit_validTranscriptIndex(params[@"startIndex"]) || !SpliceKit_validTranscriptIndex(params[@"count"]) ||
+        !SpliceKit_validTranscriptIndex(params[@"destIndex"]))
+        return @{@"error":@"Word indices and count must be nonnegative integers"};
     NSUInteger startIndex = [params[@"startIndex"] unsignedIntegerValue];
     NSUInteger count = [params[@"count"] unsignedIntegerValue];
     NSUInteger destIndex = [params[@"destIndex"] unsignedIntegerValue];
@@ -6758,10 +6612,13 @@ static NSDictionary *SpliceKit_handleTranscriptSearch(NSDictionary *params) {
 }
 
 static NSDictionary *SpliceKit_handleTranscriptDeleteSilences(NSDictionary *params) {
+    if (params[@"minDuration"] && !SpliceKit_validSeconds(params[@"minDuration"]))
+        return @{@"error":@"minDuration must be a nonnegative number"};
     double minDuration = [params[@"minDuration"] doubleValue]; // 0 = delete all
-
     __block NSDictionary *result = nil;
-    result = [[SpliceKitTranscriptPanel sharedPanel] deleteSilencesLongerThan:minDuration];
+    SpliceKit_executeOnMainThread(^{
+        result = [[SpliceKitTranscriptPanel sharedPanel] deleteSilencesLongerThan:minDuration];
+    });
     return result ?: @{@"error": @"Operation failed"};
 }
 
@@ -7346,77 +7203,64 @@ static NSDictionary *SpliceKit_handleNativeCaptionsVerify(NSDictionary *params) 
 // between consecutive frames. Optionally places markers or blades at cuts.
 //
 
-NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
-    // Get parameters
+// Resolve once, before decoding. An explicit file must identify exactly one
+// clip for application. Detection alone can still analyze an arbitrary file.
+static NSDictionary *SpliceKit_sceneTarget(SpliceKitEditSession *edit, NSString *path) {
+    NSDictionary *best = nil;
+    double longest = 0;
+    for (NSDictionary *row in edit.rows) {
+        NSString *media = row[@"source"][@"path"];
+        if (!media || (path && ![path.stringByStandardizingPath isEqual:media.stringByStandardizingPath])) continue;
+        if (path && best) return nil;
+        double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
+        if (length > longest) { best = row; longest = length; }
+    }
+    return best;
+}
+
+static NSDictionary *SpliceKit_applyScenes(SpliceKitEditSession *edit, NSArray *revision,
+                                            NSDictionary *row, NSArray *changes, NSString *action) {
+    if (![edit matches] || ![revision isEqual:edit.sourceRevision] ||
+        [edit.rows indexOfObjectIdenticalTo:row] == NSNotFound || ![row[@"source"][@"linear"] boolValue])
+        return @{@"error":@"Project, clip, media or timing changed. No scenes applied"};
+    NSMutableArray *visible = [NSMutableArray array], *arguments = [NSMutableArray array];
+    BOOL blade = [action isEqual:@"blade"];
+    for (NSDictionary *scene in changes) {
+        double mapped = [edit timelineTimeForFileTime:[scene[@"time"] doubleValue] inRow:row];
+        if (!isfinite(mapped)) continue;
+        double frame = [edit align:mapped direction:0];
+        if (frame <= [row[@"start"] doubleValue] || frame >= [row[@"end"] doubleValue]) continue;
+        if ([edit rowAt:frame] != row) return @{@"error":@"Ambiguous clip at scene boundary"};
+        if ([visible.lastObject[@"timelineTime"] isEqual:@(frame)]) continue;
+        [visible addObject:@{@"time":scene[@"time"], @"score":scene[@"score"], @"timelineTime":@(frame)}];
+        [arguments addObject:blade ? (id)@(frame) : @{@"time":@(frame - edit.origin)}];
+    }
+    NSMutableDictionary *result = [(blade ? SpliceKit_bladeTimes(edit, arguments) :
+                                             SpliceKit_addMarkers(edit, arguments)) mutableCopy];
+    result[@"sceneChanges"] = visible;
+    result[@"detectedCount"] = @(changes.count);
+    result[@"excludedCount"] = @(changes.count - visible.count);
+    return result;
+}
+
+NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession *edit) {
+    NSString *action = params[@"action"] ?: @"detect";
+    NSString *path = params[@"fileURL"];
+    if (![@[@"detect", @"blade", @"markers"] containsObject:action] ||
+        (path && (![path isKindOfClass:NSString.class] || !path.length)) ||
+        (params[@"threshold"] && !SpliceKit_validSeconds(params[@"threshold"])) ||
+        (params[@"sampleInterval"] && !SpliceKit_validSeconds(params[@"sampleInterval"])))
+        return @{@"error":@"Invalid scene detection parameters"};
     double threshold = [params[@"threshold"] doubleValue] ?: 0.35;
-    double sampleInterval = [params[@"sampleInterval"] doubleValue] ?: 0.1; // check every 0.1s
-    NSString *action = params[@"action"] ?: @"detect"; // "detect", "markers", "blade"
-
-    // Get media URL from timeline's first clip, or use provided URL
-    __block NSURL *mediaURL = nil;
-    NSString *urlStr = params[@"fileURL"];
-    if (urlStr) {
-        mediaURL = [NSURL fileURLWithPath:urlStr];
-    } else {
-        // Get from timeline
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                id timeline = SpliceKit_getActiveTimelineModule();
-                if (!timeline) return;
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-                if (!sequence) return;
-
-                // Get primary object -> containedItems -> first clip -> media URL
-                SEL poSel = NSSelectorFromString(@"primaryObject");
-                if (![sequence respondsToSelector:poSel]) return;
-                id primaryObj = ((id (*)(id, SEL))objc_msgSend)(sequence, poSel);
-                if (!primaryObj) return;
-
-                SEL ciSel = @selector(containedItems);
-                if (![primaryObj respondsToSelector:ciSel]) return;
-                id items = ((id (*)(id, SEL))objc_msgSend)(primaryObj, ciSel);
-                if (!items) return;
-
-                // Find the longest clip (skip tiny remnants)
-                id bestItem = nil;
-                double bestDur = 0;
-                for (id item in (NSArray *)items) {
-                    if ([item respondsToSelector:@selector(duration)]) {
-                        SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                        double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-                        if (dur > bestDur) { bestDur = dur; bestItem = item; }
-                    }
-                }
-                if (bestItem) {
-                    @try {
-                        id mediaObj = bestItem;
-                        if ([bestItem respondsToSelector:ciSel]) {
-                            id innerItems = ((id (*)(id, SEL))objc_msgSend)(bestItem, ciSel);
-                            if ([innerItems isKindOfClass:[NSArray class]] && [(NSArray *)innerItems count] > 0) {
-                                mediaObj = [(NSArray *)innerItems objectAtIndex:0];
-                            }
-                        }
-                        id media = [mediaObj valueForKey:@"media"];
-                        if (media) {
-                            id rep = [media valueForKey:@"originalMediaRep"];
-                            if (rep) {
-                                id url = [rep valueForKey:@"fileURL"];
-                                if (url && [url isKindOfClass:[NSURL class]]) {
-                                    mediaURL = url;
-                                }
-                            }
-                        }
-                    } @catch (NSException *e) {}
-                }
-            } @catch (NSException *e) {
-                SpliceKit_log(@"Exception getting media URL: %@", e.reason);
-            }
-        });
-    }
-
-    if (!mediaURL) {
-        return @{@"error": @"No media file found. Open a project with media on the timeline."};
-    }
+    double sampleInterval = [params[@"sampleInterval"] doubleValue] ?: 0.1;
+    BOOL shouldEdit = ![action isEqual:@"detect"];
+    NSDictionary *target = shouldEdit || !path ? SpliceKit_sceneTarget(edit, path) : nil;
+    if (shouldEdit && ![target[@"source"][@"linear"] boolValue])
+        return @{@"error":@"Scene edits require one matching, normal-speed primary media clip with a known trim"};
+    NSString *file = target[@"source"][@"path"] ?: path;
+    if (!file) return @{@"error":@"No media found. Supply a file for detection only"};
+    NSURL *mediaURL = [NSURL fileURLWithPath:file];
+    NSArray *revision = shouldEdit ? edit.sourceRevision : nil;
 
     SpliceKit_log(@"Scene detection starting on: %@ (threshold=%.2f, interval=%.2fs)",
                   mediaURL.path, threshold, sampleInterval);
@@ -7441,6 +7285,7 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput
         assetReaderTrackOutputWithTrack:videoTrack outputSettings:outputSettings];
     output.alwaysCopiesSampleData = NO;
+    if (![reader canAddOutput:output]) return @{@"error":@"Unsupported scene reader output"};
     [reader addOutput:output];
 
     if (![reader startReading]) {
@@ -7450,6 +7295,12 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     // Histogram comparison for scene detection
     double duration = CMTimeGetSeconds(asset.duration);
     double frameRate = videoTrack.nominalFrameRate;
+    if (!isfinite(duration) || duration <= 0 || !isfinite(frameRate) || frameRate < 0 ||
+        frameRate * sampleInterval >= INT_MAX || (shouldEdit && (videoTracks.count != 1 ||
+        fabs(duration - [target[@"source"][@"mediaDuration"] doubleValue]) >= 0.001))) {
+        [reader cancelReading];
+        return @{@"error":@"Cannot verify video track or source time mapping"};
+    }
     int framesPerSample = (int)(frameRate * sampleInterval);
     if (framesPerSample < 1) framesPerSample = 1;
 
@@ -7476,12 +7327,12 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
             double timeSec = CMTimeGetSeconds(pts);
 
             CVImageBufferRef imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-            if (!imageBuffer) {
+            if (!isfinite(timeSec) || !imageBuffer ||
+                CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
                 CFRelease(sampleBuffer);
-                continue;
+                [reader cancelReading];
+                return @{@"error":@"Incomplete scene frame. No edits applied"};
             }
-
-            CVPixelBufferLockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
 
             size_t width = CVPixelBufferGetWidth(imageBuffer);
             size_t height = CVPixelBufferGetHeight(imageBuffer);
@@ -7497,7 +7348,13 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
             histPtrs[1] = histG;
             histPtrs[2] = histR;
             histPtrs[3] = histA;
-            vImageHistogramCalculation_ARGB8888(&buf, histPtrs, kvImageNoFlags);
+            if (!width || !height || !baseAddr ||
+                vImageHistogramCalculation_ARGB8888(&buf, histPtrs, kvImageNoFlags) != kvImageNoError) {
+                CVPixelBufferUnlockBaseAddress(imageBuffer, kCVPixelBufferLock_ReadOnly);
+                CFRelease(sampleBuffer);
+                [reader cancelReading];
+                return @{@"error":@"Scene histogram failed. No edits applied"};
+            }
 
             if (hasPrevHist) {
                 // Compare histograms: normalized absolute difference
@@ -7530,82 +7387,8 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
         }
     }
 
-    [reader cancelReading];
-
-    SpliceKit_log(@"Scene detection complete: %lu changes found in %.1fs (%d frames sampled)",
-                  (unsigned long)sceneChanges.count, duration, sampledFrames);
-
-    BOOL shouldEdit = [action isEqualToString:@"markers"] || [action isEqualToString:@"blade"];
-    __block NSInteger applied = 0;
-    if (shouldEdit && sceneChanges.count > 0) {
-        SpliceKit_executeOnMainThread(^{
-            @try {
-                id timeline = SpliceKit_getActiveTimelineModule();
-                if (!timeline) return;
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-                if (!sequence) return;
-
-                // Get frame duration for marker length
-                SpliceKit_CMTime frameDur = {1, 30, 1, 0};
-                SEL fdSel = NSSelectorFromString(@"frameDuration");
-                if ([sequence respondsToSelector:fdSel]) {
-                    frameDur = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, fdSel);
-                }
-
-                // Get the primary object and find the target clip (longest one)
-                id primaryObj = ((id (*)(id, SEL))objc_msgSend)(sequence, NSSelectorFromString(@"primaryObject"));
-                if (!primaryObj) return;
-                id containedItems = ((id (*)(id, SEL))objc_msgSend)(primaryObj, @selector(containedItems));
-                if (![containedItems isKindOfClass:[NSArray class]]) return;
-
-                id targetClip = nil;
-                double bestDur = 0;
-                for (id item in (NSArray *)containedItems) {
-                    if ([item respondsToSelector:@selector(duration)]) {
-                        SpliceKit_CMTime d = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
-                        double dur = (d.timescale > 0) ? (double)d.value / d.timescale : 0;
-                        if (dur > bestDur) { bestDur = dur; targetClip = item; }
-                    }
-                }
-                if (!targetClip) return;
-
-                if ([action isEqualToString:@"markers"]) {
-                    // Add markers programmatically via actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:
-                    SEL addSel = NSSelectorFromString(@"actionAddMarkerToAnchoredObject:isToDo:isChapter:withRange:error:");
-                    if (![sequence respondsToSelector:addSel]) {
-                        SpliceKit_log(@"Scene detection: sequence does not respond to actionAddMarkerToAnchoredObject:");
-                        return;
-                    }
-
-                    typedef BOOL (*AddMarkerFn)(id, SEL, id, BOOL, BOOL, SpliceKit_CMTimeRange, NSError **);
-                    AddMarkerFn addMarker = (AddMarkerFn)objc_msgSend;
-
-                    for (NSDictionary *sc in sceneChanges) {
-                        double t = [sc[@"time"] doubleValue];
-                        int32_t ts = 600;
-                        SpliceKit_CMTime markerTime = {(int64_t)round(t * ts), ts, 1, 0};
-                        SpliceKit_CMTimeRange range = {markerTime, frameDur};
-                        NSError *err = nil;
-                        BOOL ok = addMarker(sequence, addSel, targetClip, NO, NO, range, &err);
-                        if (ok) applied++;
-                        else SpliceKit_log(@"Scene marker failed at %.2fs: %@", t, err);
-                    }
-                } else {
-                    // Blade: seek + blade (still needs playhead for blade action)
-                    for (NSDictionary *sc in sceneChanges) {
-                        double t = [sc[@"time"] doubleValue];
-                        NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(t)});
-                        if (!seek || seek[@"error"]) continue;
-                        [NSThread sleepForTimeInterval:0.03];
-                        NSDictionary *blade = SpliceKit_handleTimelineAction(@{@"action": @"blade"});
-                        if (blade && !blade[@"error"]) applied++;
-                    }
-                }
-            } @catch (NSException *e) {
-                SpliceKit_log(@"Scene action error: %@", e.reason);
-            }
-        });
-    }
+    if (reader.status != AVAssetReaderStatusCompleted || !sampledFrames)
+        return @{@"error":reader.error.localizedDescription ?: @"Scene analysis incomplete. No edits applied"};
 
     NSMutableDictionary *summary = [@{
         @"sceneChanges": sceneChanges,
@@ -7615,8 +7398,22 @@ NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
         @"action": action,
         @"mediaFile": mediaURL.lastPathComponent ?: @"",
     } mutableCopy];
-    if (shouldEdit) summary[@"applied"] = @(applied);
+    if (shouldEdit) {
+        __block NSDictionary *application = nil;
+        SpliceKit_executeOnMainThread(^{
+            application = SpliceKit_applyScenes(edit, revision, target, sceneChanges, action);
+        });
+        if (!application) return @{@"error":@"Scene edits unconfirmed. Inspect the timeline before retrying"};
+        [summary addEntriesFromDictionary:application];
+    }
     return summary;
+}
+
+NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
+    __block SpliceKitEditSession *edit = nil;
+    if (!params[@"fileURL"] || (params[@"action"] && ![params[@"action"] isEqual:@"detect"]))
+        SpliceKit_executeOnMainThread(^{ edit = [SpliceKitEditSession capture]; });
+    return SpliceKit_detectScenes(params, edit);
 }
 
 #pragma mark - Effects Browse & Apply Handlers
