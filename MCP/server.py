@@ -3295,7 +3295,8 @@ def get_inspector_properties(property: str = "all") -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("set_inspector_property"))
-def set_inspector_property(property: str, value: float | str | bool) -> str:
+def set_inspector_property(property: str, value: float | str | bool,
+                           at_playhead: bool = False, clip_handle: str = "") -> str:
     """Set a property on the selected clip's effect parameters.
 
     Args:
@@ -3312,13 +3313,42 @@ def set_inspector_property(property: str, value: float | str | bool) -> str:
                   "volume" - audio volume (linear gain, 1.0 = 0dB)
                   "handle:<handle_id>" - set any channel directly by handle
         value: New numeric value to set
+        at_playhead: For volume only, write one keyframe at the playhead using
+            non-negative linear gain. Requires capabilities.volumeAtPlayhead.
+            The default is a constant write.
+        clip_handle: Optional selected clip handle to verify for a timed write.
 
     Changes are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.
     Requires a clip to be selected first.
     """
-    r = bridge.call("inspector.set", property=property, value=value)
+    import math
+    params = {"property": property, "value": value}
+    if clip_handle and not at_playhead:
+        return "Error: clip_handle requires at_playhead=True"
+    if at_playhead:
+        if property != "volume" or type(value) not in (float, int) or not math.isfinite(value) or value < 0:
+            return "Error: timed volume writes require non-negative linear gain"
+        version = bridge.call("system.version")
+        if _err(version):
+            return f"Error: {version['error']}"
+        capabilities = version.get("capabilities")
+        if not isinstance(capabilities, dict) or capabilities.get("volumeAtPlayhead") is not True:
+            return "Error: this bridge does not support timed volume writes"
+        params["atPlayhead"] = True
+        if clip_handle:
+            params["clipHandle"] = clip_handle
+    r = bridge.call("inspector.set", **params)
     if _err(r):
         return f"Error: {r.get('error', r)}"
+    if at_playhead:
+        values = [r.get("value")]
+        for key in ("playheadTime", "localTime"):
+            values.append(r[key].get("seconds") if isinstance(r.get(key), dict) else None)
+        if (r.get("status") != "ok" or r.get("atPlayhead") is not True
+                or (clip_handle and r.get("clipHandle") != clip_handle)
+                or not all(type(v) in (int, float) and math.isfinite(v) for v in values)
+                or not math.isclose(values[0], value, abs_tol=1e-6)):
+            return "Error: timed gain write unconfirmed. Verify the edit before retrying."
     return _fmt(r)
 
 

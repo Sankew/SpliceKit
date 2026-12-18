@@ -59,6 +59,42 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(throws: ToolFailure.self) { try editingRequest("timeline_navigation_action", edit) }
 }
 
+@Test func timedVolumeRequiresSupportAndAConfirmedWriteWithoutFallback() async throws {
+    let name = "set_inspector_property"
+    let args = try arguments(name, ["property": "volume", "value": 0.5, "at_playhead": true, "clip_handle": "obj_1"])
+    let ready = reply(1, ["capabilities": ["volumeAtPlayhead": true]])
+    let confirmed: Value = ["status": "ok", "atPlayhead": true, "value": 0.5, "clipHandle": "obj_1",
+                            "playheadTime": ["seconds": 5], "localTime": ["seconds": 2]]
+    let requests = try await recordedRequests(replies: [ready, reply(2, confirmed)]) { bridge in
+        let text = try await EditingWorkflows(bridge: bridge).call(name, args)
+        #expect(try Value.string(text).decodedJSON() == confirmed)
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "inspector.set"])
+    #expect(requests.last?["params"] == ["property": "volume", "value": 0.5, "atPlayhead": true, "clipHandle": "obj_1"])
+    for replies in [[reply(1, [:])], [reply(1, ["capabilities": ["volumeAtPlayhead": 1]])],
+                    [ready, reply(2, ["status": "ok"])], [ready, reply(2, ["error": "lost reply"])]] {
+        let failed = try await recordedRequests(replies: replies) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+        }
+        #expect(failed.count == replies.count)
+        #expect(failed.first?["method"] == "system.version")
+    }
+}
+
+@Test func untimedVolumeKeepsExistingRequestAndInvalidTimedWritesStopLocally() async throws {
+    let name = "set_inspector_property"
+    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"])]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        for value: Value in [-6, true, "0.5"] {
+            let args = try arguments(name, ["property": "volume", "value": value, "at_playhead": true])
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, args) }
+        }
+        _ = try await flow.call(name, arguments(name, ["property": "volume", "value": 0.5]))
+    }
+    #expect(requests.count == 1)
+    #expect(requests.first?["params"] == ["property": "volume", "value": 0.5])
+}
+
 @Test func generatedXMLPreservesProjectNamesAndClipRelativeMarkerTimes() throws {
     let items: Value = [["type": "gap", "duration": 3], ["type": "title", "duration": 5, "text": "A < B"],
                         ["type": "marker", "time": 5, "kind": "chapter", "name": "Act & Two"]]

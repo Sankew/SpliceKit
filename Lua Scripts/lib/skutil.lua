@@ -27,6 +27,13 @@
 
 local M = {}
 
+--- Convert a signed decibel level to the inspector's linear audio gain.
+--  The clip mixer uses -144 dB for silence and a maximum gain of 3.98.
+function M.db_to_gain(db)
+    if db <= -144 then return 0 end
+    return math.min(3.98, 10 ^ (db / 20))
+end
+
 --- Extract seconds from a value that might be a number, a CMTime table, or nil.
 --  CMTime tables come from FCP's Core Media layer and look like:
 --    {value = 48000, timescale = 24000}  -- equals 2.0 seconds

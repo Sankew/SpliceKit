@@ -154,9 +154,17 @@ get_inspector_properties()                    # read all properties of selected 
 get_inspector_properties("transform")         # just transform (position, rotation, scale)
 get_inspector_properties("compositing")       # opacity, blend mode
 set_inspector_property("opacity", 0.5)        # set opacity to 50%
-set_inspector_property("volume", -6.0)        # set audio volume
+set_inspector_property("volume", 0.501187)    # -6 dB as linear gain (1.0 = 0 dB)
+set_inspector_property("volume", 1.0, at_playhead=True)  # one unity keyframe on the selected clip
 set_inspector_property("positionX", 100.0)    # move clip position
 ```
+
+Inspector volume is linear in both directions. Convert dB to gain with
+`10 ** (dB / 20)`. Use `20 * log10(gain)` for positive gain. Zero is silence.
+Timed writes require a bridge advertising `capabilities.volumeAtPlayhead`.
+Seek inside the selected clip and optionally pass `clip_handle` from
+`select_clip_in_lane()` to verify the target. Never retry an unconfirmed
+timed write as a constant volume change.
 
 ## New: Panel/View Toggles
 ```

@@ -270,6 +270,7 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
     case "get_inspector_properties":
         return BridgeRequest("inspector.get", ["property": arguments["property"]])
     case "set_inspector_property":
+        if arguments["at_playhead"].truthy || arguments["clip_handle"].truthy { return nil }
         return BridgeRequest("inspector.set", ["property": arguments["property"], "value": arguments["value"]])
     case "get_title_text":
         return BridgeRequest("inspector.getTitle")

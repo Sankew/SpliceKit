@@ -52,6 +52,31 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(self.bridge.sock)
         self.assertEqual(self.bridge._buf, b"")
 
+    def test_timed_gain_requires_explicit_support_and_confirmation(self):
+        gain = 10 ** (-6 / 20)
+        ready = {"capabilities": {"volumeAtPlayhead": True}}
+        result = {"status": "ok", "value": gain, "atPlayhead": True, "clipHandle": "obj_1",
+                  "playheadTime": {"seconds": 5}, "localTime": {"seconds": 2}}
+        with patch.object(self.bridge, "call", side_effect=[ready, result]) as call:
+            self.assertEqual(json.loads(self.server.set_inspector_property("volume", gain, True, "obj_1")), result)
+            call.assert_called_with("inspector.set", property="volume", value=gain, atPlayhead=True, clipHandle="obj_1")
+        for replies in ([{}], [{"capabilities": {"volumeAtPlayhead": 1}}], [ready, {"error": "lost"}],
+                        [ready, dict(result, localTime=None)], [ready, dict(result, clipHandle="obj_2")],
+                        [ready, dict(result, atPlayhead=False)], [ready, dict(result, value=1)]):
+            with self.subTest(replies=replies), patch.object(self.bridge, "call", side_effect=replies) as call:
+                self.assertTrue(self.server.set_inspector_property("volume", gain, True, "obj_1").startswith("Error:"))
+                self.assertEqual(call.call_count, len(replies))
+                self.assertEqual(call.call_args_list[0].args, ("system.version",))
+
+    def test_untimed_gain_keeps_existing_request_and_invalid_timed_writes_stop_locally(self):
+        with patch.object(self.bridge, "call", return_value={"status": "ok"}) as call:
+            for value in (-6, True, "0.5", float("inf")):
+                self.assertIn("Error:", self.server.set_inspector_property("volume", value, True))
+            self.assertIn("Error:", self.server.set_inspector_property("opacity", 0.5, True))
+            self.assertIn("Error:", self.server.set_inspector_property("volume", 0.5, clip_handle="obj_1"))
+            self.server.set_inspector_property("volume", 0.5)
+            call.assert_called_once_with("inspector.set", property="volume", value=0.5)
+
     def test_raw_params_must_be_an_object(self):
         self.bridge.sock = self.sock
         self.assertIn("object", self.server.raw_call("test", "[]"))
