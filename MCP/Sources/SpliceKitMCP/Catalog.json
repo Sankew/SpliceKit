@@ -599,7 +599,7 @@
     },
     {
       "name": "detect_scene_changes",
-      "description": "Use this read-only tool to inspect scene changes before deciding whether to mark or blade them.\n\nArgs:\n    threshold: Sensitivity (0.0-1.0). Lower = more sensitive. Default 0.35.\n    action: Deprecated compatibility argument. Only \"detect\" is accepted here.\n    sample_interval: Seconds between sampled frames. Default 0.1.\n\nReturns list of scene change timestamps with confidence scores.\nUses GPU-style histogram comparison (same approach as FCP internally).\n",
+      "description": "Use this read-only tool to inspect scene changes before deciding whether to mark or blade them.\n\nArgs:\n    threshold: Sensitivity (0.0-1.0). Lower = more sensitive. Default 0.35.\n    action: Deprecated compatibility argument. Only \"detect\" is accepted here.\n    sample_interval: Seconds between sampled frames. Default 0.1.\n\nReturns source-file seconds and confidence scores. Use the scene edit tools to account for trims and project start time.\nUses GPU-style histogram comparison (same approach as FCP internally).\n",
       "inputSchema": {
         "properties": {
           "threshold": {
@@ -644,7 +644,7 @@
     },
     {
       "name": "mark_scene_changes",
-      "description": "Use this tool to add markers at detected scene changes without cutting the timeline.",
+      "description": "Add markers at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions.",
       "inputSchema": {
         "properties": {
           "threshold": {
@@ -684,7 +684,7 @@
     },
     {
       "name": "blade_scene_changes",
-      "description": "Use this tool to blade the timeline at detected scene changes.",
+      "description": "Blade at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions.",
       "inputSchema": {
         "properties": {
           "threshold": {
@@ -825,7 +825,7 @@
     },
     {
       "name": "set_timeline_range",
-      "description": "Set the timeline in/out range (mark in/out) to specific times in seconds.\nThis positions the playhead and marks the range start and end points.\nUseful for defining export ranges or reviewing specific sections.\n",
+      "description": "Set the timeline in/out range (mark in/out) to specific times in seconds.\nRequires a verified range with live startSeconds and endSeconds in project time.\nUseful for defining export ranges or reviewing specific sections.\n",
       "inputSchema": {
         "properties": {
           "start_seconds": {
@@ -867,7 +867,7 @@
     },
     {
       "name": "batch_export",
-      "description": "Batch export every clip from the active timeline as individual files.\nA folder picker appears once. A queued share still needs to finish in\nFinal Cut Pro. Inspect any partial results before trying again.\n\nArgs:\n    scope: \"all\" exports every clip, \"selected\" exports only selected clips\n    folder: Optional output folder path. If empty, a folder picker dialog appears.\n",
+      "description": "Batch export every clip from the active timeline as individual files.\nA folder picker appears once. exported counts submissions only. Verify output in\nFinal Cut Pro. Missing or false queueConfirmed means submission was unconfirmed. Do not retry automatically.\n\nArgs:\n    scope: \"all\" exports every clip, \"selected\" exports only selected clips\n    folder: Optional output folder path. If empty, a folder picker dialog appears.\n",
       "inputSchema": {
         "properties": {
           "scope": {

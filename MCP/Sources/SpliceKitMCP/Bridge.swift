@@ -101,6 +101,12 @@ actor Bridge {
                         throw RPCFailure(message: error.objectValue?["message"]?.stringValue ?? error.description)
                     }
                     guard let result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
+                    if request.method == "timeline.batchExport", let submitted = result["exported"].intValue, submitted > 0,
+                       result["queueConfirmed"] != true || result["clips"].list.contains(where: {
+                           $0["status"] == "queued" && $0["queueConfirmed"] != true
+                       }) {
+                        throw RPCFailure(message: "\(submitted) submitted and unconfirmed. Check Final Cut Pro before retrying. \(try result.json())")
+                    }
                     if let error = result.objectValue?["error"], !error.isNull {
                         let detail = result.fields.count == 1 ? error.stringValue : nil
                         throw RPCFailure(message: try detail ?? result.json())
@@ -156,7 +162,14 @@ private extension BridgeRequest {
         case "effects.apply":
             return result["status"] == "ok"
         case "timeline.setRange":
-            return result["rangeStartSet"] == true && result["rangeEndSet"] == true
+            return result["verified"] == true && result["rangeStartSet"] == true && result["rangeEndSet"] == true &&
+                result["startSeconds"].isFiniteNumber && result["endSeconds"].isFiniteNumber &&
+                result["endSeconds"].number > result["startSeconds"].number
+        case "scene.detect" where parameters["action"] == "blade" || parameters["action"] == "markers":
+            guard result["status"] == "ok", let changes = result["sceneChanges"].arrayValue,
+                  (result["detectedCount"].intValue ?? -1) >= 0, (result["excludedCount"].intValue ?? -1) >= 0,
+                  result["count"].intValue == changes.count, result["applied"].intValue == changes.count else { return false }
+            return changes.allSatisfy { $0["time"].isFiniteNumber && $0["timelineTime"].isFiniteNumber }
         case "timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport":
             let share = method == "timeline.batchExport"
             let marker = method == "timeline.addMarkers"
@@ -170,7 +183,7 @@ private extension BridgeRequest {
                   result["completedIndices"].list.compactMap(\.intValue).sorted() == Array(0..<count) else { return false }
             return items.allSatisfy { item in
                 !item["error"].truthy && !item["warning"].truthy &&
-                    (share ? item["status"] == "queued" : item["success"] == true)
+                    item["success"] == true && (!share || item["status"] == "queued")
             }
         case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
             return result["ok"] == true

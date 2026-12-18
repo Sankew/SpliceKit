@@ -1188,7 +1188,7 @@ def detect_scene_changes(threshold: float = 0.35, action: str = "detect", sample
         action: Deprecated compatibility argument. Only "detect" is accepted here.
         sample_interval: Seconds between sampled frames. Default 0.1.
 
-    Returns list of scene change timestamps with confidence scores.
+    Returns source-file seconds and confidence scores. Use the scene edit tools to account for trims and project start time.
     Uses GPU-style histogram comparison (same approach as FCP internally).
     """
     if action != "detect":
@@ -1200,24 +1200,39 @@ def detect_scene_changes(threshold: float = 0.35, action: str = "detect", sample
 
     changes = r.get("sceneChanges", [])
     lines = [f"Scene changes: {r.get('count', 0)} (threshold={r.get('threshold', 0)}, file={r.get('mediaFile', '?')})"]
-    if r.get("action") != "detect":
-        lines.append(f"Action: {r.get('action')} applied at each scene change")
+    lines.append("Times are in source-file seconds.")
     lines.append("")
     for sc in changes:
         lines.append(f"  {sc['time']:.2f}s  (score: {sc.get('score', 0):.3f})")
     return "\n".join(lines)
 
 
+def _edit_scenes(action, threshold, sample_interval):
+    r = bridge.call("scene.detect", threshold=threshold, action=action, sampleInterval=sample_interval)
+    if not isinstance(r, dict):
+        raise BridgeError("Missing scene edit response")
+    changes = r.get("sceneChanges")
+    if (_err(r) or r.get("status") != "ok" or not isinstance(changes, list)
+            or any(type(r.get(key)) is not int or r[key] < 0 for key in ("detectedCount", "excludedCount", "count", "applied"))
+            or r["applied"] != r["count"] or len(changes) != r["count"]
+            or any(not isinstance(c, dict) or not _finite(c.get("time")) or not _finite(c.get("timelineTime"))
+                   for c in changes)):
+        raise BridgeError(f"Incomplete scene edits: {_fmt(r)}")
+    return r
+
+
 @mcp.tool(annotations=_tool_annotations("mark_scene_changes"))
+@bridge_tool
 def mark_scene_changes(threshold: float = 0.35, sample_interval: float = 0.1) -> str:
-    """Use this tool to add markers at detected scene changes without cutting the timeline."""
-    return _call_or_error("scene.detect", threshold=threshold, action="markers", sampleInterval=sample_interval)
+    """Add markers at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions."""
+    return _fmt(_edit_scenes("markers", threshold, sample_interval))
 
 
 @mcp.tool(annotations=_tool_annotations("blade_scene_changes"))
+@bridge_tool
 def blade_scene_changes(threshold: float = 0.35, sample_interval: float = 0.1) -> str:
-    """Use this tool to blade the timeline at detected scene changes."""
-    return _call_or_error("scene.detect", threshold=threshold, action="blade", sampleInterval=sample_interval)
+    """Blade at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions."""
+    return _fmt(_edit_scenes("blade", threshold, sample_interval))
 
 
 @mcp.tool(annotations=_tool_annotations("seek_to_time"))
@@ -1317,24 +1332,23 @@ def get_selected_clips() -> str:
 @mcp.tool(annotations=_tool_annotations("set_timeline_range"))
 def set_timeline_range(start_seconds: float, end_seconds: float) -> str:
     """Set the timeline in/out range (mark in/out) to specific times in seconds.
-    This positions the playhead and marks the range start and end points.
+    Requires a verified range with live startSeconds and endSeconds in project time.
     Useful for defining export ranges or reviewing specific sections.
     """
     r = bridge.call("timeline.setRange", startSeconds=start_seconds, endSeconds=end_seconds)
-    if not isinstance(r, dict) or _err(r) or r.get("rangeStartSet") is not True or r.get("rangeEndSet") is not True:
+    if (not isinstance(r, dict) or _err(r) or r.get("verified") is not True
+            or r.get("rangeStartSet") is not True or r.get("rangeEndSet") is not True
+            or not _finite(r.get("startSeconds")) or not _finite(r.get("endSeconds"))
+            or r["endSeconds"] <= r["startSeconds"]):
         return FailedResult(_fmt(r))
-    return (
-        f"Range set: {r.get('startSeconds', 0):.3f}s - {r.get('endSeconds', 0):.3f}s\n"
-        f"Mark in: {'OK' if r.get('rangeStartSet') else 'FAILED'}\n"
-        f"Mark out: {'OK' if r.get('rangeEndSet') else 'FAILED'}"
-    )
+    return _fmt(r)
 
 
 @mcp.tool(annotations=_tool_annotations("batch_export"))
 def batch_export(scope: str = "all", folder: str = "") -> str:
     """Batch export every clip from the active timeline as individual files.
-    A folder picker appears once. A queued share still needs to finish in
-    Final Cut Pro. Inspect any partial results before trying again.
+    A folder picker appears once. exported counts submissions only. Verify output in
+    Final Cut Pro. Missing or false queueConfirmed means submission was unconfirmed. Do not retry automatically.
 
     Args:
         scope: "all" exports every clip, "selected" exports only selected clips
@@ -1837,6 +1851,11 @@ def _batch_result(r, key, expected=None):
     applied = r.get("exported" if share else "applied")
     items = r.get(key)
     completed = r.get("completedIndices")
+    if share and type(applied) is int and applied > 0 and (
+            r.get("queueConfirmed") is not True or not isinstance(items, list)
+            or any(isinstance(item, dict) and item.get("status") == "queued" and item.get("queueConfirmed") is not True
+                   for item in items)):
+        return FailedResult(_fmt({**r, "submission": f"{applied} submitted and unconfirmed. Check Final Cut Pro before retrying."}))
     if (r.get("status") != ("queued" if share else "ok") or r.get("error") or r.get("warning")
             or r.get("failedIndex") is not None or r.get("skippedIndices") != []
             or type(total) is not int or total <= 0 or type(applied) is not int or applied != total
@@ -1844,7 +1863,7 @@ def _batch_result(r, key, expected=None):
             or not isinstance(completed, list) or len(completed) != total
             or not all(type(i) is int for i in completed) or sorted(completed) != list(range(total))
             or any(not isinstance(item, dict) or item.get("warning") or item.get("error")
-                   or (item.get("status") != "queued" if share else item.get("success") is not True)
+                   or item.get("success") is not True or (share and item.get("status") != "queued")
                    for item in items)):
         return FailedResult(_fmt(r))
     return _fmt(r)
@@ -3293,9 +3312,7 @@ def ai_command(query: str) -> str:
             return f"scene_detect -> {er.get('count', 0)} changes"
 
         if act_type == "scene_markers":
-            er = bridge.call("scene.detect", threshold=0.35, action="markers", sampleInterval=0.1)
-            if _err(er):
-                raise BridgeError(f"Error on scene_markers: {er.get('error', er)}")
+            er = _edit_scenes("markers", 0.35, 0.1)
             return f"scene_markers -> {er.get('count', 0)} markers"
 
         # timeline, playback, or any other type with an action field

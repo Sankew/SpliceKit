@@ -167,14 +167,46 @@ class BridgeTests(unittest.TestCase):
             with self.subTest(method=method.__name__), patch.object(self.bridge, "call", return_value=reply) as call:
                 report = method(arg)
                 self.assertIsInstance(report, self.server.FailedResult)
-                self.assertEqual(json.loads(report), reply)
+                details = json.loads(report)
+                if method == self.server.batch_export:
+                    self.assertIn("submitted and unconfirmed", details.pop("submission"))
+                self.assertEqual(details, reply)
                 call.assert_called_once()
         queued = {"status": "queued", "total": 1, "exported": 1, "completedIndices": [0], "skippedIndices": [],
-                  "clips": [{"status": "queued"}]}
+                  "queueConfirmed": True, "clips": [{"status": "queued", "success": True, "queueConfirmed": True}]}
         with patch.object(self.bridge, "call", return_value=queued):
             report = self.server.batch_export()
             self.assertNotIsInstance(report, self.server.FailedResult)
             self.assertEqual(json.loads(report)["status"], "queued")
+
+    def test_old_and_void_share_submissions_are_unconfirmed_without_retry(self):
+        for flag in (False, None):
+            reply = {"status": "queued", "total": 1, "exported": 1, "clips": [{"status": "queued", "success": True}],
+                     "completedIndices": [0], "skippedIndices": []}
+            if flag is not None:
+                reply["queueConfirmed"] = flag
+            with patch.object(self.bridge, "call", return_value=reply) as call:
+                report = self.server.batch_export()
+                self.assertIsInstance(report, self.server.FailedResult)
+                self.assertIn("submitted and unconfirmed", report)
+                call.assert_called_once()
+
+    def test_trimmed_scene_times_and_verified_mixed_scale_range(self):
+        # Source starts at 10s. The clip starts at 1h + one 24fps frame.
+        start, duration = 3600 + 1 / 24, 1001 / 30000
+        scene = {"time": 10.5, "timelineTime": start + 0.5}
+        reply = {"status": "ok", "sceneChanges": [scene], "count": 1, "applied": 1,
+                 "detectedCount": 3, "excludedCount": 2}
+        with patch.object(self.bridge, "call", return_value=reply) as call:
+            self.assertEqual(json.loads(self.server.blade_scene_changes()), reply)
+            call.assert_called_once_with("scene.detect", threshold=0.35, action="blade", sampleInterval=0.1)
+        with patch.object(self.bridge, "call", return_value=dict(reply, sceneChanges=[{"time": 10.5}])):
+            self.assertIn("Error:", self.server.mark_scene_changes())
+        verified = {"rangeStartSet": True, "rangeEndSet": True, "startSeconds": start,
+                    "endSeconds": start + duration, "verified": True}
+        with patch.object(self.bridge, "call", side_effect=[verified, dict(verified, verified=1)]):
+            self.assertEqual(json.loads(self.server.set_timeline_range(start, start + duration)), verified)
+            self.assertIsInstance(self.server.set_timeline_range(start, start + duration), self.server.FailedResult)
 
     def test_batch_effects_stop_when_selection_fails(self):
         replies = [{"seconds": 1}, {"status": "ok"}, {"status": "ok", "effect": "Blur"},

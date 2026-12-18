@@ -157,12 +157,51 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
         }
         #expect(requests.count == 1)
     }
-    let queued: Value = ["status": "queued", "total": 1, "exported": 1, "clips": [["status": "queued"]],
+    let queued: Value = ["status": "queued", "total": 1, "exported": 1, "queueConfirmed": true,
+                         "clips": [["status": "queued", "success": true, "queueConfirmed": true]],
                          "completedIndices": [0], "skippedIndices": []]
     _ = try await recordedRequests(replies: [reply(1, queued)]) { bridge in
         let result = try await EditingWorkflows(bridge: bridge).call("batch_export", arguments("batch_export"))
         #expect(try Value.string(result).decodedJSON() == queued)
     }
+}
+
+@Test func submittedSharesRequireASeparateAcknowledgement() async throws {
+    for flag: Value in [.null, false] {
+        let result: Value = ["status": "queued", "exported": 1, "total": 1, "queueConfirmed": flag,
+                             "completedIndices": [0], "skippedIndices": [],
+                             "clips": [["status": "queued", "success": true, "queueConfirmed": flag]]]
+        let requests = try await recordedRequests(replies: [reply(1, result)]) { bridge in
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call("batch_export", arguments("batch_export"))
+                Issue.record("Unexpected confirmation")
+            } catch let error as ToolFailure {
+                #expect(error.message.contains("submitted and unconfirmed"))
+            }
+        }
+        #expect(requests.count == 1)
+    }
+}
+
+@Test func sceneEditsKeepFileAndProjectTimesAndRangeRequiresReadback() async throws {
+    let start = 3600 + 1.0 / 24
+    let end = start + 1001.0 / 30000
+    let scene: Value = ["status": "ok", "count": 1, "applied": 1, "detectedCount": 3, "excludedCount": 2,
+                        "sceneChanges": [["time": 10.5, "timelineTime": .double(start + 0.5)]]]
+    let live: Value = ["rangeStartSet": true, "rangeEndSet": true, "verified": true,
+                       "startSeconds": .double(start), "endSeconds": .double(end)]
+    var missing = live.fields
+    missing.removeValue(forKey: "verified")
+    let requests = try await recordedRequests(replies: [reply(1, scene), reply(2, live), reply(3, .object(missing))]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let output = try await flow.call("blade_scene_changes", arguments("blade_scene_changes"))
+        #expect(try Value.string(output).decodedJSON() == scene)
+        let args = try arguments("set_timeline_range", ["start_seconds": .double(start), "end_seconds": .double(end)])
+        let range = try await flow.call("set_timeline_range", args)
+        #expect(try Value.string(range).decodedJSON() == live)
+        await #expect(throws: ToolFailure.self) { try await flow.call("set_timeline_range", args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["scene.detect", "timeline.setRange", "timeline.setRange"])
 }
 
 @Test func generatedXMLPreservesProjectNamesAndClipRelativeMarkerTimes() throws {

@@ -265,13 +265,10 @@ batch_export()                    # export all clips using default share destina
 batch_export(scope="selected")    # export only selected clips
 ```
 
-Each clip is exported individually with all effects/color grading baked in.
-For each clip, SpliceKit:
-1. Computes the clip's exact position in the timeline
-2. Sets the in/out range (mark in/out) to the clip boundaries
-3. Triggers FCP's share dialog — click "Share" to confirm
-
-Set your default share destination in FCP first (File > Share > Add Destination).
+Choose a file-based share destination in Final Cut Pro first. `exported` counts
+submissions. A missing or false `queueConfirmed` means Final Cut Pro has not
+confirmed queueing. Check Background Tasks and the destination folder before
+retrying. Even a confirmed queue does not prove a finished file.
 
 ### Set in/out range programmatically
 ```
@@ -478,10 +475,13 @@ dismiss_dialog(action="cancel")      # cancel/escape
 ```
 detect_scene_changes()                              # list scene change timestamps
 detect_scene_changes(threshold=0.2)                 # more sensitive
-detect_scene_changes(action="markers")              # add markers at cuts
-detect_scene_changes(action="blade")                # blade at every scene change
+mark_scene_changes()              # add markers at cuts
+blade_scene_changes()                # blade at every scene change
 detect_scene_changes(threshold=0.5, sample_interval=0.25) # less sensitive, faster
 ```
+
+Detection times are file-relative. Scene edits use the trimmed clip and project start. Read
+`timelineTime` for absolute project seconds and `time` for source-file seconds.
 
 ## Beat Detection
 ```
