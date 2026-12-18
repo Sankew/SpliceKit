@@ -113,12 +113,25 @@ struct TimelineExchange {
     private func write(_ destination: URL, replace: Bool, audio: [String: Value]? = nil) async throws -> Value {
         try checkDestination(destination, replace: replace)
         let files = FileManager.default
-        if audio == nil {
-            let request = BridgeRequest("fcpxml.export", ["path": .string(destination.path), "replaceExisting": .bool(replace)])
-            if let receipt = try await bridge.exportIfSupported(request) {
-                try verifyOutput(receipt, url: destination, format: nil)
-                return receipt
+        let publisher: BridgeRequest
+        if var params = audio {
+            guard destination.pathExtension.isEmpty || destination.pathExtension.lowercased() == params["format"]?.text else {
+                throw ToolFailure("Output filename extension must match the audio format.")
             }
+            // The protected renderer checks the real destination against its source media.
+            params["outputPath"] = .string(destination.path)
+            params["replaceExisting"] = .bool(replace)
+            publisher = BridgeRequest("flexmusic.renderToFile", params)
+        } else {
+            publisher = BridgeRequest("fcpxml.export", ["path": .string(destination.path), "replaceExisting": .bool(replace)])
+        }
+        let capability = audio == nil ? "otioTimelineConversionV2" : "flexMusicSafePublication"
+        if let receipt = try await bridge.exportIfSupported(publisher, requiring: capability) {
+            try verifyOutput(receipt, url: destination, format: audio?["format"])
+            return receipt
+        }
+        if audio != nil, try outputType(destination) != nil {
+            throw ToolFailure("Update the SpliceKit bridge for safe audio replacement or choose a new filename.")
         }
         // Legacy XML and FlexMusic may delete or truncate their destination before rendering.
         let folder = destination.deletingLastPathComponent().appendingPathComponent(".splicekit-" + UUID().uuidString)
@@ -128,7 +141,7 @@ struct TimelineExchange {
         let request: BridgeRequest
         if var params = audio {
             params["outputPath"] = .string(staged.path)
-            params["replaceExisting"] = .bool(replace)
+            params["replaceExisting"] = false
             request = BridgeRequest("flexmusic.renderToFile", params)
         } else {
             request = BridgeRequest("fcpxml.export", ["path": .string(staged.path), "replaceExisting": false])
@@ -140,8 +153,10 @@ struct TimelineExchange {
 
     func publish(_ reply: Value, staged: URL, to destination: URL, replace: Bool, format: Value?) throws -> Value {
         try verifyOutput(reply, url: staged, format: format)
-        try checkDestination(destination, replace: replace)
-        if replace {
+        // Only the native music publisher can authorize replacing an existing audio file.
+        let allowReplacement = format == nil && replace
+        try checkDestination(destination, replace: allowReplacement)
+        if allowReplacement {
             guard Darwin.rename(staged.path, destination.path) == 0 else {
                 throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))")
             }

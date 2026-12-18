@@ -310,25 +310,68 @@ class OTIOCompatTests(unittest.TestCase):
                 for path, replace in ((target, False), (target, 1), (link, True), (folder, True)):
                     self.assertIn("Error:", render("song", 2, str(path), "wav", replace))
                 call.assert_not_called()
-            for outcome in ("lost", "empty", "bad format", "ok"):
-                def write(method, **params):
-                    self.assertEqual(method, "flexmusic.renderToFile")
-                    self.assertIs(params["replaceExisting"], True)
-                    output = Path(params["outputPath"])
-                    self.assertNotEqual(output, target)
-                    output.write_bytes(b"" if outcome == "empty" else b"new audio")
-                    if outcome == "lost":
-                        return {"error": "lost reply"}
-                    return {"status": "ok", "path": str(output), "format": "m4a" if outcome == "bad format" else "wav",
-                            "durationSeconds": 2, "fileSizeBytes": output.stat().st_size}
+            for flag in (None, False, "true", 1):
+                caps = {"otioTimelineConversionV2": True}
+                if flag is not None:
+                    caps["flexMusicSafePublication"] = flag
+                with self.subTest(flag=flag), patch.object(self.module.bridge, "call", return_value={"capabilities": caps}) as call:
+                    self.assertIn("Update", render("song", 2, str(target), "wav", True))
+                    call.assert_called_once_with("system.version")
+                    self.assertEqual(target.read_bytes(), b"good audio")
+
+            def write(method, **params):
+                if method == "system.version":
+                    return {"capabilities": {"flexMusicSafePublication": True}}
+                self.assertEqual(method, "flexmusic.renderToFile")
+                self.assertIs(params["replaceExisting"], True)
+                self.assertEqual(params["outputPath"], str(target))
+                if outcome == "rejected":
+                    return {"error": "Cannot render over source media"}
+                if outcome == "lost":
+                    return {"error": "lost reply"}
+                target.write_bytes(b"new audio")
+                return {"status": "ok", "path": str(target), "format": "wav",
+                        "durationSeconds": 2, "fileSizeBytes": target.stat().st_size}
+            for outcome in ("rejected", "lost", "ok"):
                 with patch.object(self.module.bridge, "call", side_effect=write) as call:
                     result = render("song", 2, str(target), "wav", True)
-                    call.assert_called_once()
+                    self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "flexmusic.renderToFile"])
                     self.assertEqual(target.read_bytes(), b"new audio" if outcome == "ok" else b"good audio")
                     if outcome == "ok":
                         self.assertEqual(json.loads(result)["path"], str(target))
                     else:
                         self.assertIn("Error:", result)
+
+    def test_legacy_flexmusic_stages_new_files_exclusively(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "New 版本.wav"
+            for outcome in ("lost", "empty", "bad format", "raced", "ok"):
+                def write(method, **params):
+                    if method == "system.version":
+                        return {"capabilities": {"otioTimelineConversionV2": True}}
+                    self.assertEqual(method, "flexmusic.renderToFile")
+                    self.assertIs(params["replaceExisting"], False)
+                    output = Path(params["outputPath"])
+                    self.assertNotEqual(output, target)
+                    output.write_bytes(b"" if outcome == "empty" else b"new audio")
+                    if outcome == "lost":
+                        return {"error": "lost reply"}
+                    if outcome == "raced":
+                        target.write_bytes(b"other writer")
+                    return {"status": "ok", "path": str(output), "format": "m4a" if outcome == "bad format" else "wav",
+                            "durationSeconds": 2, "fileSizeBytes": output.stat().st_size}
+                with self.subTest(outcome=outcome), patch.object(self.module.bridge, "call", side_effect=write) as call:
+                    result = self.module.flexmusic_render_to_file("song", 2, str(target), "wav", True)
+                    self.assertEqual(call.call_count, 2)
+                    if outcome == "ok":
+                        self.assertEqual(target.read_bytes(), b"new audio")
+                        self.assertEqual(json.loads(result)["path"], str(target))
+                    else:
+                        self.assertIn("Error:", result)
+                        if outcome == "raced":
+                            self.assertEqual(target.read_bytes(), b"other writer")
+                            target.unlink()
+                        self.assertFalse(target.exists())
 
     def test_adapter_operation_falls_back_to_legacy_name(self):
         with self.fake_otio(available_adapters=["fcpxml", "fcpx_xml"]):

@@ -414,7 +414,10 @@ export_xml(path="/tmp/my_project.fcpxml")           # export to custom path
 ```
 Programmatic export returns the FCPXML file path. A named regular file may be
 replaced. Pass `replace_existing=False` to `export_xml` to refuse replacement.
-For `flexmusic_render_to_file` the default is to refuse replacement.
+For `flexmusic_render_to_file` the default is to refuse replacement. To update a
+regular audio file, set `replace_existing=True` on a bridge with
+`capabilities.flexMusicSafePublication`. This lets the renderer check for
+conflicts with its source media. On older bridges choose a new filename.
 
 ## OpenTimelineIO Import & Export
 ```

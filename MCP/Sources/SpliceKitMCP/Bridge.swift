@@ -63,9 +63,9 @@ actor Bridge {
         return try call(request)
     }
 
-    func exportIfSupported(_ request: BridgeRequest) throws -> Value? {
+    func exportIfSupported(_ request: BridgeRequest, requiring capability: String) throws -> Value? {
         let version = try call(BridgeRequest("system.version"))
-        guard version["capabilities"]["otioTimelineConversionV2"] == true else { return nil }
+        guard version["capabilities"][capability] == true else { return nil }
         return try call(request)
     }
 

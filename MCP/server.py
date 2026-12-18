@@ -4314,18 +4314,29 @@ def _validate_output(reply, actual, params):
 
 
 def _native_output(destination, replace, **params):
-    """Only V2 XML exporters own safe publication. Isolate legacy and audio writers."""
+    """Use the protected native publisher on the connection that advertised it."""
     audio = "format" in params
     _check_destination(destination, replace)
-    if not audio:
-        with bridge._lock:
-            version = bridge.call("system.version")
-            caps = version.get("capabilities") if isinstance(version, dict) and not _err(version) else None
-            if isinstance(caps, dict) and caps.get("otioTimelineConversionV2") is True:
+    if audio and destination.suffix and destination.suffix.lower() != "." + params["format"]:
+        raise ValueError("Output filename extension must match the audio format")
+    capability = "flexMusicSafePublication" if audio else "otioTimelineConversionV2"
+    with bridge._lock:
+        version = bridge.call("system.version")
+        caps = version.get("capabilities") if isinstance(version, dict) and not _err(version) else None
+        if isinstance(caps, dict) and caps.get(capability) is True:
+            # Keep the real destination visible to the renderer's source-media check.
+            if audio:
+                reply = bridge.call("flexmusic.renderToFile", outputPath=str(destination),
+                                    replaceExisting=replace, **params)
+            else:
                 reply = bridge.call("fcpxml.export", path=str(destination), replaceExisting=replace)
-                _validate_output(reply, destination, params)
-                return reply
+            _validate_output(reply, destination, params)
+            return reply
 
+    if audio:
+        if destination.exists() or destination.is_symlink():
+            raise BridgeError("Update the SpliceKit bridge for safe audio replacement or choose a new filename")
+        replace = False  # An older renderer cannot check aliases of the source assets.
     with tempfile.TemporaryDirectory(prefix=".splicekit-", dir=destination.parent) as folder:
         staged = Path(folder) / destination.name
         if audio:
@@ -5447,6 +5458,7 @@ def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path
         output_path: Where to save the rendered audio file.
         format: Audio format - "m4a" (AAC, default) or "wav".
         replace_existing: Set true to replace an existing regular file after successful rendering.
+            Requires capabilities.flexMusicSafePublication. On older bridges choose a new filename.
     """
     if not output_path or format not in ("m4a", "wav") or not _finite(duration_seconds) or duration_seconds <= 0:
         return "Error: provide an output file, m4a or wav format and a positive duration"

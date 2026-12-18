@@ -5423,7 +5423,7 @@
     },
     {
       "name": "flexmusic_render_to_file",
-      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file. Set replace_existing to true to replace an existing regular file after successful rendering.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
+      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file. Set replace_existing to true to replace an existing regular file after successful rendering. Replacement requires capabilities.flexMusicSafePublication. On older bridges choose a new filename.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
       "inputSchema": {
         "properties": {
           "replace_existing": {

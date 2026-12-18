@@ -517,30 +517,73 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
         try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "m4a")
     }
     #expect(try Data(contentsOf: audio) == prior)
-    _ = try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "wav")
-    #expect(try Data(contentsOf: audio) == bytes)
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "wav")
+    }
+    #expect(try Data(contentsOf: audio) == prior)
+    let newFile = folder.appendingPathComponent("新規.wav")
+    _ = try exchange.publish(reply, staged: stage, to: newFile, replace: false, format: "wav")
+    #expect(try Data(contentsOf: newFile) == bytes)
 }
 
-@Test func flexMusicRefusesExistingFileByDefaultAndUsesAPrivatePathOnFailure() async throws {
+@Test func flexMusicRequiresItsOwnPublisherBeforeReplacingAudio() async throws {
     let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
     let audio = Data("original".utf8)
     try audio.write(to: output)
     defer { try? FileManager.default.removeItem(at: output) }
     let name = "flexmusic_render_to_file"
-    let requests = try await recordedRequests(replies: [reply(1, ["error": "failed"])]) { bridge in
-        let flow = EditingWorkflows(bridge: bridge)
-        var options: [String: Value] = ["song_uid": "song", "duration_seconds": 2,
-                                       "output_path": .string(output.path), "format": "wav"]
-        let defaults = try arguments(name, options)
-        await #expect(throws: ToolFailure.self) { try await flow.call(name, defaults) }
-        options["replace_existing"] = true
-        let explicit = try arguments(name, options)
-        await #expect(throws: ToolFailure.self) { try await flow.call(name, explicit) }
+    var options: [String: Value] = ["song_uid": "song", "duration_seconds": 2,
+                                    "output_path": .string(output.path), "format": "wav"]
+    let defaults = try arguments(name, options)
+    options["replace_existing"] = true
+    let explicit = try arguments(name, options)
+    for flag: Value in [.null, false, 1, "true"] {
+        var capabilities: [String: Value] = ["otioTimelineConversionV2": true]
+        if !flag.isNull { capabilities["flexMusicSafePublication"] = flag }
+        let requests = try await recordedRequests(replies: [reply(1, ["capabilities": .object(capabilities)])]) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, defaults) }
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, explicit) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version"])
     }
-    #expect(requests.count == 1)
-    #expect(requests.first?["params"]["replaceExisting"] == true)
-    #expect(requests.first?["params"]["outputPath"].text != output.path)
-    #expect(try Data(contentsOf: output) == audio)
+    let protected: Value = ["capabilities": ["flexMusicSafePublication": true]]
+    let rejected: Value = ["error": "Cannot render over source media"]
+    let outcomes: [[Value]] = [[reply(2, rejected)], []]
+    for tail in outcomes {
+        let requests = try await recordedRequests(replies: [reply(1, protected)] + tail) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, explicit) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "flexmusic.renderToFile"])
+        #expect(requests.last?["params"]["replaceExisting"] == true)
+        #expect(requests.last?["params"]["outputPath"].text == output.path)
+        #expect(try Data(contentsOf: output) == audio)
+    }
+    let receipt: Value = ["status": "ok", "path": .string(output.path), "format": "wav", "durationSeconds": 2,
+                          "fileSizeBytes": .int(audio.count)]
+    let requests = try await recordedRequests(replies: [reply(1, protected), reply(2, receipt)]) { bridge in
+        let result = try await EditingWorkflows(bridge: bridge).call(name, explicit)
+        #expect(try Value.string(result).decodedJSON() == receipt)
+    }
+    #expect(requests.last?["params"]["outputPath"].text == output.path)
+}
+
+@Test func legacyMusicRendererSeesOnlyANewPrivateFile() async throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+    defer { try? FileManager.default.removeItem(at: output) }
+    let name = "flexmusic_render_to_file"
+    let args = try arguments(name, ["song_uid": "song", "duration_seconds": 2, "format": "wav",
+                                    "output_path": .string(output.path), "replace_existing": true])
+    let legacy: Value = ["capabilities": ["otioTimelineConversionV2": true]]
+    let requests = try await recordedRequests(replies: [reply(1, legacy), reply(2, ["error": "failed"])]) { bridge in
+        await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "flexmusic.renderToFile"])
+    #expect(requests.last?["params"]["replaceExisting"] == false)
+    let staged = try #require(requests.last?["params"]["outputPath"].stringValue)
+    #expect(staged != output.path)
+    #expect(!FileManager.default.fileExists(atPath: output.path))
+    #expect(!FileManager.default.fileExists(atPath: URL(fileURLWithPath: staged).deletingLastPathComponent().path))
 }
 
 @Test func repeatedFrameActionsSeekOnceAtProjectFrameRate() async throws {
