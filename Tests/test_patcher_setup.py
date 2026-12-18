@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 
 
@@ -47,10 +48,22 @@ class PatcherSetupTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def invoke(self, action, *args, success=True):
+    def invoke(self, action, *args, success=True, timeout=20):
         result = subprocess.run([self.probe, action, self.root, *args],
-                                capture_output=True, text=True, timeout=20)
+                                env={**os.environ, "HOME": str(self.root)}, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
+        return result.stdout.strip()
+
+    def deployment_command(self, action, *args):
+        self.assertTrue((ROOT / "Scripts/deploy.py").is_file(), "Run with the integrated developer deployment helper")
+        return [sys.executable, "-B", ROOT / "Tests/PatcherDeploymentProbe.py", action, self.destination.parent, *args]
+
+    def deployment(self, action="check", *args, refused=False):
+        result = subprocess.run(self.deployment_command(action, *args), env={**os.environ, "HOME": str(self.root)},
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1 if refused else 0, result.stdout + result.stderr)
+        if refused:
+            self.assertTrue(result.stdout.startswith("refused "), result.stdout + result.stderr)
         return result.stdout.strip()
 
     @contextmanager
@@ -89,7 +102,7 @@ class PatcherSetupTests(unittest.TestCase):
 
     def interrupt(self, operation, target):
         result = subprocess.run([self.probe, operation, self.root, "interrupt-" + target],
-                                capture_output=True, text=True, timeout=20)
+                                env={**os.environ, "HOME": str(self.root)}, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
         self.assertEqual(self.invoke("pending"), "true")
 
@@ -471,6 +484,97 @@ class PatcherSetupTests(unittest.TestCase):
         self.assertEqual(self.invoke("pending"), "false")
         self.invoke("update", "ok")
         self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+
+    def test_deployment_lock_excludes_swift_across_editions_until_release(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        lock = self.destination.parent / ".splicekit-install.lock"
+        with self.paused(self.deployment_command("hold")):
+            identity = lock.stat()
+            before = self.snapshot()
+            message = self.invoke("install", "ok", success=False, timeout=5)
+            self.assertIn("Can’t lock the SpliceKit installation", message)
+            self.assertEqual(self.snapshot(), before)
+        self.invoke("install", "ok")
+        other = self.original.with_name("Other.app")
+        shutil.copytree(self.original, other)
+        self.change_plist(other, CFBundleIdentifier="com.apple.FinalCutApp")
+        script = self.root / "Library/Application Support/SpliceKit/lua/example.lua"
+        script.write_text("custom")
+        with self.paused(self.deployment_command("hold")):
+            before = self.snapshot()
+            for action in ("install", "update", "rebuild", "restore", "access"):
+                with self.subTest(action=action):
+                    scenario = "other-ok" if action == "install" else "ok"
+                    message = self.invoke(action, scenario, success=False, timeout=5)
+                    self.assertIn("Can’t lock the SpliceKit installation", message)
+                    self.assertEqual(self.snapshot(), before)
+        self.invoke("update", "ok")
+        self.invoke("install", "other-ok")
+        self.invoke("access")
+        self.assertEqual(script.read_text(), "custom")
+        self.assertTrue(os.path.samestat(identity, lock.stat()))
+        self.deployment()
+
+    def test_swift_lock_excludes_deployment_before_and_after_shared_marker(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        lock = self.destination.parent / ".splicekit-install.lock"
+        identity = lock.stat()
+        self.assertEqual(identity.st_nlink, 1)
+        self.assertEqual(identity.st_mode & 0o777, 0o600)
+        for phase in ("hold-staging", "hold-cleanup", "hold-access"):
+            action = "access" if phase == "hold-access" else "update"
+            with self.subTest(phase=phase):
+                with self.paused([self.probe, action, self.root, phase]):
+                    self.assertFalse((self.destination.parent / ".SpliceKit-install-pending").exists())
+                    before = self.snapshot()
+                    self.assertIn("refused lock", self.deployment(refused=True))
+                    self.assertEqual(self.snapshot(), before)
+                self.deployment()
+                self.assertTrue(os.path.samestat(identity, lock.stat()))
+
+    def test_deployment_and_swift_agree_on_unicode_recovery_name(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        basename = "Éditeur CAFÉ.app"
+        expected = ".SpliceKit-recovery-" + hashlib.sha256(basename.lower().encode("utf-8")).hexdigest()
+        for form in ("NFC", "NFD"):
+            with self.subTest(form=form):
+                spelling = unicodedata.normalize(form, basename)
+                self.assertEqual(self.invoke("record", spelling), expected)
+                self.assertEqual(self.deployment("record", spelling), expected)
+
+    def test_deployment_preserves_swift_recovery_and_retries_only_after_repair(self):
+        self.two_offline_copies()
+        self.interrupt("update", "fallback-FCP.app")
+        saved, = self.destination.parent.glob(".SpliceKit-*/Replacement-*.app")
+        saved_identity = saved.stat()
+        before = self.snapshot()
+        self.deployment(refused=True)
+        self.assertEqual(self.snapshot(), before)
+        self.invoke("update", "other-ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        before = self.snapshot()
+        self.deployment(refused=True)
+        self.assertEqual(self.snapshot(), before)
+        self.invoke("restore", "ok")
+        self.deployment()
+        self.assertTrue(os.path.samestat(saved_identity, saved.stat()))
+        self.assertEqual(self.script.read_text(), "custom")
+        for name in (".SpliceKit-install-pending", self.invoke("record", "FCP.app")):
+            marker = self.destination.parent / name
+            for dangling in (False, True):
+                with self.subTest(name=name, dangling=dangling):
+                    if dangling:
+                        marker.symlink_to(self.root / "missing")
+                    else:
+                        marker.write_text("personal")
+                    before = self.snapshot()
+                    self.deployment(refused=True)
+                    self.assertEqual(self.snapshot(), before)
+                    marker.unlink()
+        self.deployment()
 
     def two_offline_copies(self):
         self.fixture()
