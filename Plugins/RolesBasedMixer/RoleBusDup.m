@@ -28,7 +28,7 @@ static id rbdup_seqOf(id o) {
 }
 static NSString *rbdup_storeFile(id seq) {
     NSString *sid = str(msg0(seq, "mediaIdentifier")); NSString *lib = libPathOfSeq(seq);
-    if (!sid || !lib) return nil;
+    if (!sid.length || !lib.length) return nil;
     NSString *safe = [[sid stringByReplacingOccurrencesOfString:@"/" withString:@"_"] stringByReplacingOccurrencesOfString:@":" withString:@"_"];
     return [[[lib stringByAppendingPathComponent:@"__RoleBus"] stringByAppendingPathComponent:safe] stringByAppendingPathExtension:@"plist"];
 }
@@ -65,6 +65,7 @@ static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq) {
     NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:src] mutableCopy];
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
     d[@"id"] = dst;
+    [d removeObjectForKey:kOffRecovery]; // the source project's off/on transaction stays there
     NSString *nm = str(msg0(newSeq, "displayName")); if (nm.length) d[@"project"] = nm;
     d[@"copiedFrom"] = src;
     [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];

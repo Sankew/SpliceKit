@@ -84,11 +84,12 @@ static void rbfm_onHide(id root) {
 // selection: exactly what it was before, also after a delete reset it (the visible selection must not flash or change)
 static NSUInteger gSelKeepGen;
 static NSString *rbsel_keep(NSString *(^op)(void)) {
+    id seq = activeSequence();
     id tl = activeTimeline(); NSArray *saved = [[msg0(tl, "selectedItems") copy] isKindOfClass:[NSArray class]] ? [msg0(tl, "selectedItems") copy] : @[];
     NSUInteger myGen = ++gSelKeepGen;
     NSString *r = op();
     void (^restore)(void) = ^{
-        if (myGen != gSelKeepGen) return;
+        if (myGen != gSelKeepGen || activeSequence() != seq || activeTimeline() != tl) return;
         @try {
             NSMutableArray *keep = [NSMutableArray array];
             for (id x in saved) if (msg0(x, "sequence") && !(isBusClip(x) && !msg0(x, "container"))) [keep addObject:x];
@@ -180,6 +181,9 @@ static BOOL rbod_subsTooLow(id root) { @try { for (NSDictionary *d in findBusCli
 static void rbod_txIf(BOOL wrap, NSString *why, void (^body)(void)) { if (wrap) rbod_tx(why, body); else body(); }
 static NSString *rbod_pOn(id s, SEL c, BOOL on) { gODOn = on ? 1 : 0; return on ? @"one redraw on" : @"one redraw off"; }
 static NSString *doShowUser(void) {
+    if (!gEnabled || rb_idleHere()) return @"no editable project";
+    id original = rbm_root();
+    if (!original || ![msg0(original, "containedItems") count]) return @"no clips to mix";
     gSelFreeze++;
     @try {
         if (!gRBFNoFocus) rbfm_beforeShow();      /* Option-Show reads it before it expands the lanes */
@@ -187,12 +191,17 @@ static NSString *doShowUser(void) {
             __block NSString *r = nil; __block BOOL swPre = NO;
             rbod_tx(@"show", ^{
                 if (!gRBFNoFocus) { rbln_remember(); rbui_prepareShow(NO); rbui_collapseSubroles(@"Show Role Mixes"); }
-                swPre = !gRBFNoFocus && rbsw_on() && rbsw_preMinimize(); rbm_ensureAudioLanes(); r = doShow();
+                swPre = !gRBFNoFocus && rbsw_on() && rbsw_preMinimize(); rbm_ensureAudioLanes();
+                if (rbm_root() != original) return;
+                r = doShow();
+                if (rbm_root() != original) return;
                 if (swPre && ![r hasPrefix:@"shown"]) rbsw_preMinimizeUndo(); else gSWPreSaved = nil;
                 if (!gRBFNoFocus) rbui_collapseSubroles(@"after the Show edit");      /* the new Master Mix lane can come back expanded */
                 gRBGen++;      /* 2026-11-29: drop the 0.5 s "are the mixes on" caches (primed with NO by the collapse right before), else Hide Clips left the storyline audio strip */
                 /* v522: v521 focus inside the edit made FCP redraw mid-Show (jump back); focus right after the edit (v520) */
-                id root = rbm_root(); if ([r hasPrefix:@"shown"]) { @try { rbfm_onShow(root); } @catch (id e) {} }
+                id root = rbm_root();
+                if (findBusClips(root).count) { @try { rbfm_onShow(root); } @catch (id e) {} }
+                else { gRBFBefore = nil; rbln_restore(); }
                 if (gODTx && gODUseFull && swPre && [r hasPrefix:@"shown"]) gODFull = YES;
             });
             if (swPre && [r hasPrefix:@"shown"] && (!rbod_on() || gODFull)) { gODFull = NO; double t0 = CACurrentMediaTime(); BOOL did = rbui_applyFilter(@"single: show"); rb_log(@"single: timeline reloaded at the end of Show (%d) %.0f ms", did, (CACurrentMediaTime() - t0) * 1000); }      /* 2026-12-07: clips inside connected storylines only take the minimized look on a FULL reload; the filter's first look did it 0.6 s later (Music full, then collapsed) */
@@ -203,15 +212,22 @@ static NSString *doShowUser(void) {
 }
 // v509: the v503-v507 "focus first" Show was reverted (Brian's eye test 2026-11-21: clips not minimized, sub mixes shown while collapsed, role mix under its sub mixes when expanded)
 static NSString *doHideUser(void) {
+    if (!gEnabled || rb_idleHere()) return @"no editable project";
+    id original = rbm_root();
     rbx_beforeHide(); gSelFreeze++;
     @try {
         return rbsel_keep(^NSString *{
             if (rbod_on() && !gEnforcing) rbui_resetOnHide();      /* clips hidden by Hide Clips come back in a redraw of their own, before the transaction */
             __block NSString *hr = nil;
             rbod_tx(@"hide", ^{
+                if (rbm_root() != original) return;
                 hr = doHide();
                 id root = rbm_root();
-                if (!findBusClips(root).count) { @try { rbfm_onHide(root); } @catch (id e) {} rbln_restore(); }
+                NSArray *after = scanBusClips(root);
+                if (root == original && after && !after.count && [hr hasPrefix:@"hidden"]) {
+                    rb_clearRecovery(seqKeyOf(root)); // explicit Hide takes precedence over automatic restore
+                    @try { rbfm_onHide(root); } @catch (id e) {} rbln_restore();
+                }
             });
             return hr ?: @"hide failed (see ~/Library/Logs/RolesBasedMixer/rb.log)"; });
     } @finally { gSelFreeze--; }

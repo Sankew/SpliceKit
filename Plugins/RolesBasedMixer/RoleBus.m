@@ -585,7 +585,7 @@ static NSArray *gLiveMix; static NSString *gLiveMixKey; static id gLiveRoot;
 static void rbRefreshLiveMix(void) {
     id root = msg0(activeSequence(), "primaryObject");
     NSArray *live = nil; NSString *k = nil; id lr = nil;
-    if (root) {
+    if (gEnabled && root) {
         NSArray *c = findBusClips(root);
         if (c.count) { live = c; k = seqKeyOf(root); lr = root; }
     }
@@ -609,9 +609,7 @@ static NSArray *rbEngineClips(id root) {
         if (shouldLog) rb_log(@"engine: copy %p of the live project -> using %lu live mix clips", root, (unsigned long)live.count);
         return live;
     }
-    NSArray *c = findBusClips(root); if (c.count) return c;
-    if (live.count && k && [seqKeyOf(root) isEqual:k]) return live;
-    return c;
+    return findBusClips(root); // an empty live root must not resurrect removed clips
 }
 static BOOL gRBNoOwnerFix;    // test switch rb_setNoOwnerFix:
 // v627 (2026-11-28): a saved (hidden) bus stack reloaded from the store file has no owner (FFEffectStack.anchoredObject = nil).
@@ -1439,7 +1437,7 @@ static void fitClipToSequence(id clip, id seq) {
     } @catch (id e) { rb_log(@"fit exception %@", e); }
 }
 
-static void rbm_syncStack(id dst, id src);     // RoleBusModel.m
+static BOOL rbm_syncStack(id dst, id src);     // RoleBusModel.m
 static void rbm_markDirty(id stack);
 static long gMixLaneMode = 11;      // v303 ("Roles Redux" layout): every mix is anchored at lane -1 so FCP puts it ABOVE its role's clips (parent above children)
 // (older note:)     // 11 = anchor at lane -1: FCP pushes the role's own clips down, so each Role Mix sits on top of its role
@@ -1468,15 +1466,34 @@ static int gPreRoleHits, gPreRoleMiss;
 static NSString *doShowCore(void); static NSString *rbsm_addInShow(id root); static NSUInteger rbl_repair(id root); static BOOL gRBLInGroup;      /* set while rbl_repair runs inside Show's own action group */ static void rbfm_onShow(id root); static BOOL gShowFocusIn, gShowFocusDone, gShowFocusSync = NO;
 static NSString *doShow(void) { if (rbIsNative(seqKeyOf(msg0(activeSequence(), "primaryObject")))) { rb_log(@"show refused: Native Mix project"); return @"This is a Native Mix project: its mix lives in its compound clips, so it gets no role mixes."; } BOOL was = gOwnEdit; gOwnEdit = YES; @try { return doShowCore(); } @finally { gOwnEdit = was; } }
 static NSString *rbrg_heal(void);
+static BOOL rb_removeClips(id seq, id root, NSArray *items);
+static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NSDictionary *entry) {
+    BOOL ok = rbHasRole(clip, role);
+    @try {
+        if (ok) gPreRoleHits++;
+        else {
+            if (!gPreRoleOff) gPreRoleMiss++;
+            NSError *err = nil;
+            ok = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), role, @[clip], &err);
+        }
+        if (ok && clipOn(clip) != entryOn(entry)) rbsm_setClipOn(seq, clip, entryOn(entry));
+        if (ok && [busKeyOfClip(clip) isEqual:uid] && clipOn(clip) == entryOn(entry)) return YES;
+    } @catch (id e) { rb_log(@"anchor setup exception %@", e); }
+    // Only roll back the object created by this attempt. Leaving it on the
+    // default role can mask another bus and duplicate it on every retry.
+    rb_removeClips(seq, root, @[clip]);
+    return NO;
+}
 static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRoleGuard.m
 static NSString *doShowCore(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
     if (!root) return @"no open project";
     (void)rbrg_heal();       // v266: a deleted Master Mix role is recreated and given back to the Master Mix clip
-    NSMutableSet *shownNow = [NSMutableSet set];
-    for (NSDictionary *c in findBusClips(root)) { NSString *u = busKeyOfClip(c[@"clip"]); if (u) [shownNow addObject:u]; }
+    NSDictionary *shownNow = rb_liveByKey(scanBusClips(root));
+    if (!shownNow) return @"mix clips unavailable";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
-    NSDictionary *saved = savedBusses(seqID, seqName) ?: @{};
+    NSDictionary *saved = savedBusses(seqID, seqName);
+    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
     // one bus per main audio role used in the project, plus any saved bus whose role is no longer used
     NSMutableDictionary *subRoleFor = [NSMutableDictionary dictionary];
     for (id r in [msg0(root, "roles") copy]) {
@@ -1490,7 +1507,7 @@ static NSString *doShowCore(void) {
     if (mrole) [uuids addObject:kMasterUID];
     NSArray *sorted = [subRoleFor.allKeys sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
         return [mainNameOfRole(subRoleFor[a]) compare:mainNameOfRole(subRoleFor[b])]; }];
-    [uuids addObjectsFromArray:sorted]; [uuids addObjectsFromArray:saved.allKeys];
+    [uuids addObjectsFromArray:sorted]; // unused roles stay saved
     // lowest lane in use
     long lane = 0;
     NSMutableArray *parents = [NSMutableArray arrayWithObject:root];
@@ -1504,8 +1521,11 @@ static NSString *doShowCore(void) {
     id container = root;
     NSString *actName = gRBFNoFocus ? @"Show Subrole Mixes" : @"Show Role Mixes"; BOOL grouped = NO;
     @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), actName); grouped = YES; } @catch (id e) { rb_log(@"group begin exception %@", e); }
+    if (!grouped) return @"could not start mix edit";
+    @try {
     for (NSString *u in uuids) {
-        if ([shownNow containsObject:u]) continue;
+        if (activeSequence() != seq) break;
+        if (shownNow[u]) continue;
         if (subRoleMap(root)[u]) continue;      // saved SUBROLE busses: shown by the subrole-mix layer (RoleBusSubMix.m), not here
         id clip = nil; BOOL wasSaved = NO;
         if (saved[u][@"clipData"]) { clip = unarchive(saved[u][@"clipData"]); wasSaved = clip != nil; }
@@ -1525,7 +1545,10 @@ static NSString *doShowCore(void) {
         }
         if (!clip) { failed++; continue; }
         // The archived clip holds the stack as of Hide time; the saved stack is the current one (edited while hidden).
-        if (saved[u][@"stack"]) { rbm_syncStack(msg0(clip, "localAudioEffects"), saved[u][@"stack"]); rbm_markDirty(msg0(clip, "localAudioEffects")); }
+        if (saved[u][@"stack"]) {
+            if (!rbm_syncStack(msg0(clip, "localAudioEffects"), saved[u][@"stack"])) { failed++; continue; }
+            rbm_markDirty(msg0(clip, "localAudioEffects"));
+        }
         if (!subRoleFor[u]) { rb_log(@"show: role of saved bus %@ is not used in this project; kept saved, not shown", saved[u][@"name"]); continue; }
         ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), mixClipNameFor(u, subRoleFor[u]));
         fitClipToSequence(clip, seq); rbPreRole(clip, subRoleFor[u]);
@@ -1534,22 +1557,15 @@ static NSString *doShowCore(void) {
             ok = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)
                 (seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, container, rb_nextLane(&lane, u), &err);
         } @catch (id e) { rb_log(@"anchor exception %@", e); }
-        if (ok && subRoleFor[u]) {     // a restored clip comes back without its role, so always assign it
-            NSError *rerr = nil; BOOL rok = NO;
-            if (rbHasRole(clip, subRoleFor[u])) { rok = YES; gPreRoleHits++; }
-            else { if (!gPreRoleOff) gPreRoleMiss++; @try { rok = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), subRoleFor[u], @[clip], &rerr); }
-            @catch (id e) { rb_log(@"role exception %@", e); } }
-            rb_log(@"  role %@ -> ok=%d err=%@ now=%@", subRoleFor[u], rok, rerr, [msg0(clip, "roles") allObjects]);
-            if (rok && ![u isEqual:kMasterUID]) rbsm_replant(seq, container, clip, u, subRoleFor[u], YES);
-            if (rok && !entryOn(saved[u])) rbsm_setClipOn(seq, clip, NO);      // v379: a bus saved as bypassed comes back disabled      // v314: a role mix that landed below its role's clips is lifted above them (Move Up, own edit)
-        }
+        if (ok) ok = rb_finishAnchor(seq, root, clip, subRoleFor[u], u, saved[u]);
+        if (ok && ![u isEqual:kMasterUID]) rbsm_replant(seq, container, clip, u, subRoleFor[u], YES);
         rb_log(@"show: %@ lane %ld saved=%d ok=%d err=%@", msg0(clip, "displayName"), lane, wasSaved, ok, err);
         if (ok) noteMedia(clip);
         if (!ok) failed++; else if (wasSaved) restored++; else made++;
     }
-    if (grouped && (made || restored)) { @try { NSString *sr = rbsm_addInShow(root); if (sr.length) rb_log(@"show (same edit): %@", sr); } @catch (id e) { rb_log(@"show: sub mixes exception %@", e); } }      // v512
-    if (grouped && (made || restored)) { @try { gRBLInGroup = YES; NSUInteger nfix = 0; @try { nfix = rbl_repair(root); } @finally { gRBLInGroup = NO; } if (nfix) rb_log(@"show (same edit): lane order repaired for %lu mix clip(s)", (unsigned long)nfix); } @catch (id e) { rb_log(@"show: order repair exception %@", e); } }      // 2026-11-22: re-anchoring the role mixes pushes subrole mixes down a lane (expanded roles); fixed in the same edit instead of 2 s later by the poll (Brian saw Interview A above its subrole mix, then a jump)
-    if (grouped) {
+    if (activeSequence() == seq && (made || restored || shownNow.count)) { @try { NSString *sr = rbsm_addInShow(root); if (sr.length) rb_log(@"show (same edit): %@", sr); } @catch (id e) { rb_log(@"show: sub mixes exception %@", e); } }      // v512
+    if (activeSequence() == seq && (made || restored)) { @try { gRBLInGroup = YES; NSUInteger nfix = 0; @try { nfix = rbl_repair(root); } @finally { gRBLInGroup = NO; } if (nfix) rb_log(@"show (same edit): lane order repaired for %lu mix clip(s)", (unsigned long)nfix); } @catch (id e) { rb_log(@"show: order repair exception %@", e); } }      // 2026-11-22: re-anchoring the role mixes pushes subrole mixes down a lane (expanded roles); fixed in the same edit instead of 2 s later by the poll (Brian saw Interview A above its subrole mix, then a jump)
+    } @finally {
         NSError *gerr = nil;
         @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), actName, YES, &gerr); } @catch (id e) { rb_log(@"group end exception %@", e); }
         if (gerr) rb_log(@"group end err=%@", gerr);
@@ -2016,7 +2032,7 @@ static void rb_sweepWhileOff(void); static void rb_restoreOnOpen(void);
 static void rb_startWantPoll(void) {
     static NSTimer *t; if (t) return;
     t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm) {
-        if (gRBNBusy) return;      // 2026-12-05: Convert to Native Mix is rebuilding the copy; no plugin upkeep in the middle of it
+        if (gRBNBusy || gSwitchBusy || gOwnEdit) return; // no re-entry from a nested host run loop
         @try {
             BOOL want = gEnabled && ([[RBMixerCtl shared] mixerOn] || (rbRowFaderOn() && [[RBRoleCtl shared] all].count > 0) || [RBLane shownRoles].count > 0);
             if (want != gWantMeters) { gWantMeters = want; rb_log(@"wantMeters=%d", want); if (rbm_root()) rbm_rebuild(); }

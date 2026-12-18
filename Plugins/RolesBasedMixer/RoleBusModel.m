@@ -195,8 +195,9 @@ static void rbm_syncPan(id dst, id src) {
         ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeSurroundPannerEffect"));
     }
 }
-static void rbm_syncStack(id dst, id src) {
-    if (!dst || !src || dst == src) return;
+static BOOL rbm_syncStack(id dst, id src) {
+    if (!rbm_levelCh(dst) || !rbm_levelCh(src)) return NO;
+    if (dst == src) return YES;
     @try {
         // v587: same effects in the same order -> put the parameters back on the EXISTING effect objects (open editor windows and
         // FCP's own undo entries keep pointing at live effects); only a changed effect list replaces objects
@@ -210,13 +211,14 @@ static void rbm_syncStack(id dst, id src) {
             }
             rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
             rb_sanitizeStack(dst, @"synced stack (in place)");
-            return;
+            return YES;
         }
         ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
         for (id fx in [msg0(src, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
         rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
         rb_sanitizeStack(dst, @"synced stack");      // v470
-    } @catch (id e) { rb_log(@"rbm: sync exception %@", e); }
+        return [msg0(dst, "effects") count] == se.count;
+    } @catch (id e) { rb_log(@"rbm: sync exception %@", e); return NO; }
 }
 // Put a snapshot back: plugin-owned stack -> replace or remove the stack entry; shown clip -> sync in place.
 static void rbm_restore(id root, NSString *uuid, id snapObj) {

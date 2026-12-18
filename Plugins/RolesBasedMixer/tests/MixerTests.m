@@ -1,0 +1,218 @@
+#include "Host.h"
+
+static int total, failures;
+static void test(const char *name, BOOL (^body)(void)) {
+    @autoreleasepool {
+        total++;
+        prefs = [NSMutableDictionary dictionary];
+        gEnabled = YES; gOwnEdit = NO; gRBNBusy = NO; gEnforcing = NO;
+        gStore = [NSMutableDictionary dictionary]; gStartRec = [NSMutableDictionary dictionary];
+        gSilenceIDs = [NSMutableSet setWithObject:@"silence"];
+        gMasterPending = [NSMutableDictionary dictionary]; gSubPending = [NSMutableDictionary dictionary];
+        gSMExpandedAt = 0; gSWOn = 0;
+        host = nil;
+        BOOL ok = NO;
+        @try { ok = body(); }
+        @catch (NSException *e) { fprintf(stderr, "%s: %s\n", name, e.reason.UTF8String); }
+        if (!ok) failures++;
+        printf("%s %d - %s\n", ok ? "ok" : "not ok", total, name);
+    }
+}
+
+static void switchTests(void) {
+    test("toolbar/menu off persists every bus before removal and restores without undo", ^BOOL{
+        project(YES);
+        toggle();
+        if (gEnabled || !host.sawSnapshot || countMixes() || !rb_flagged(storeFile())) return NO;
+        toggle();
+        return gEnabled && intact(0.5) && !rb_flagged(storeFile()) && !file()[@"offRecovery"] &&
+               !host.editsWithUndo && host.undoManager.undoRegistrationEnabled && !host.openEdits;
+    });
+    test("repeated toggles preserve gain, mute and the user's other clips", ^BOOL{
+        project(YES);
+        NSArray *spine = host.primaryObject.containedItems;
+        for (int i = 0; i < 4; i++) {
+            toggle(); rb_sweepWhileOff();
+            if (countMixes()) return NO;
+            toggle(); rb_restoreOnOpen();
+            if (!intact(0.5)) return NO;
+        }
+        return host.primaryObject.containedItems == spine && !host.editsWithUndo && !host.selectionDeletes;
+    });
+    test("opening while off retries after a premature empty scan", ^BOOL{
+        project(NO); gEnabled = NO; rb_sweepWhileOff();
+        showFixture(0.5); rb_sweepWhileOff();
+        return !countMixes() && rb_flagged(storeFile()) && !gEnabled;
+    });
+    test("an undo that returns clips to the same disabled project is swept again", ^BOOL{
+        project(YES); gEnabled = NO; rb_sweepWhileOff();
+        showFixture(0.7); rb_sweepWhileOff();
+        gEnabled = YES; rb_restoreOnOpen();
+        return host.removeCalls == 2 && intact(0.7);
+    });
+    test("failed save does not remove clips, flag completion or change focus", ^BOOL{
+        project(YES);
+        host.URL = [host.URL URLByAppendingPathComponent:@"missing"];
+        host.focus = 2; toggle();
+        return countMixes() == 3 && !rb_flagged(storeFile()) && !host.removeCalls && host.focus == 2;
+    });
+    test("a library becoming writable is retried without switching projects", ^BOOL{
+        project(YES);
+        host.URL = [host.URL URLByAppendingPathComponent:@"library"];
+        toggle();
+        [NSFileManager.defaultManager createDirectoryAtURL:host.URL withIntermediateDirectories:YES attributes:nil error:nil];
+        rb_sweepWhileOff();
+        return countMixes() == 0 && host.sawSnapshot && rb_flagged(storeFile());
+    });
+    test("archive failure leaves every clip untouched", ^BOOL{
+        project(YES); host.primaryObject.anchoredItems.lastObject.badCopy = YES;
+        toggle();
+        return countMixes() == 3 && !host.removeCalls && !rb_flagged(storeFile());
+    });
+    test("unreadable store survives Hide and view-state writes", ^BOOL{
+        project(YES);
+        [NSFileManager.defaultManager createDirectoryAtPath:storeFile().stringByDeletingLastPathComponent
+                               withIntermediateDirectories:YES attributes:nil error:nil];
+        NSData *bytes = [@"broken plist" dataUsingEncoding:NSUTF8StringEncoding];
+        [bytes writeToFile:storeFile() atomically:YES]; toggle(); rbui_save(storeFile());
+        return countMixes() == 3 && !host.removeCalls && [[NSData dataWithContentsOfFile:storeFile()] isEqual:bytes];
+    });
+    test("missing role or duplicate identity cannot discard a bus", ^BOOL{
+        project(YES);
+        FFAnchoredClip *bad = makeClip(@"Mix", nil, 0.1);
+        [host.primaryObject.anchoredItems addObject:bad]; toggle();
+        if (countMixes() != 4) return NO;
+        bad.roles = [NSSet setWithObject:host.roleMap[@"mix"]]; gRBGen++; rb_sweepWhileOff();
+        return countMixes() == 4 && !host.removeCalls;
+    });
+    test("partial hide keeps retry data, never invokes selection Delete", ^BOOL{
+        project(YES); host.removalLimit = 1; host.selectedItems = host.primaryObject.containedItems;
+        toggle();
+        return countMixes() == 2 && [file()[@"busses"] count] == 3 && [file()[@"offRecovery"] count] == 3 &&
+               !rb_flagged(storeFile()) && !host.selectionDeletes && host.selectedItems == host.primaryObject.containedItems;
+    });
+    test("on after partial hide restores only missing clips and keeps live edits", ^BOOL{
+        project(YES); host.removalLimit = 1; toggle();
+        host.primaryObject.anchoredItems.firstObject.localAudioEffects.gain = 0.7;
+        toggle();
+        return intact(0.7) && !host.editsWithUndo && !file()[@"offRecovery"];
+    });
+    test("partial hide recovers after restart with no defaults or memory cache", ^BOOL{
+        project(YES); host.removalLimit = 1; toggle();
+        [gStore removeAllObjects]; [gStartRec removeAllObjects]; [prefs removeAllObjects];
+        gEnabled = YES; rb_restoreOnOpen();
+        return intact(0.5) && !file()[@"offRecovery"];
+    });
+    test("failed removal retries with edit and undo guards balanced", ^BOOL{
+        project(YES); host.throwOnRemove = YES; toggle();
+        if (gEnabled || gOwnEdit || !host.undoManager.undoRegistrationEnabled || rb_flagged(storeFile())) return NO;
+        host.throwOnRemove = NO; rb_sweepWhileOff();
+        return countMixes() == 0 && rb_flagged(storeFile()) && !host.editsWithUndo;
+    });
+    test("restore retries failed main anchors without duplicating existing clips", ^BOOL{
+        project(YES); toggle(); host.rejectAnchor = kRoleMixName; toggle();
+        if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
+        host.rejectAnchor = nil; rb_restoreOnOpen(); rb_restoreOnOpen();
+        return intact(0.5) && !rb_flagged(storeFile()) && !host.editsWithUndo;
+    });
+    test("restore retries a missing subrole even when all mains succeeded", ^BOOL{
+        project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
+        if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
+        host.rejectAnchor = nil; rb_restoreOnOpen();
+        return intact(0.5) && !rb_flagged(storeFile());
+    });
+    test("failed role assignment rolls back only its own new clip", ^BOOL{
+        project(YES); toggle(); host.rejectRole = @"mix"; toggle();
+        if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
+        host.rejectRole = nil; rb_restoreOnOpen();
+        return intact(0.5) && !rb_flagged(storeFile());
+    });
+    test("missing undo manager keeps recovery pending for another attempt", ^BOOL{
+        project(YES); toggle(); host.undoManager = nil; toggle();
+        if (countMixes() || !rb_flagged(storeFile())) return NO;
+        host.undoManager = [NSUndoManager new]; rb_restoreOnOpen();
+        return intact(0.5) && !host.editsWithUndo;
+    });
+    test("explicit Hide during interrupted restore overrides the retry", ^BOOL{
+        project(YES); toggle(); host.rejectAnchor = kRoleMixName; toggle();
+        doHideUser(); host.rejectAnchor = nil; rb_restoreOnOpen();
+        return !countMixes() && !rb_flagged(storeFile()) && !file()[@"offRecovery"];
+    });
+    test("already hidden projects and empty timelines stay hidden", ^BOOL{
+        project(YES); doHideUser(); toggle(); toggle();
+        if (countMixes() || rb_flagged(storeFile())) return NO;
+        project(NO); host.primaryObject.containedItems = @[]; toggle(); toggle();
+        return !countMixes() && !host.removeCalls && !file();
+    });
+    test("project switches keep same-name and same-ID libraries independent", ^BOOL{
+        FixtureProject *a = project(YES); toggle();
+        FixtureProject *b = project(NO); showFixture(0.75); rb_sweepWhileOff();
+        if (countMixes()) return NO;
+        toggle();
+        if (!intact(0.75)) return NO;
+        host = a; rb_restoreOnOpen(); if (!intact(0.5)) return NO;
+        host = b; rb_restoreOnOpen(); return intact(0.75);
+    });
+    test("no host or undo manager defers cleanup", ^BOOL{
+        toggle(); rb_sweepWhileOff(); project(YES); host.undoManager = nil; rb_sweepWhileOff();
+        if (!intact(0.5) || host.removeCalls) return NO;
+        host.undoManager = [NSUndoManager new]; rb_sweepWhileOff();
+        return !countMixes() && !host.editsWithUndo;
+    });
+    test("a nested undo suppression survives off and on", ^BOOL{
+        project(YES); [host.undoManager disableUndoRegistration]; toggle(); toggle();
+        BOOL ok = !host.undoManager.undoRegistrationEnabled && !host.editsWithUndo && intact(0.5);
+        [host.undoManager enableUndoRegistration]; return ok;
+    });
+    test("a compound, Native Mix or busy conversion is never swept", ^BOOL{
+        project(YES); host.isProject = NO; gEnabled = NO; rb_sweepWhileOff();
+        if (!intact(0.5)) return NO;
+        host.isProject = YES; gRBNBusy = YES; rb_sweepWhileOff(); gRBNBusy = NO;
+        if (!intact(0.5)) return NO;
+        project(YES);
+        [NSFileManager.defaultManager createDirectoryAtPath:storeFile().stringByDeletingLastPathComponent
+                               withIntermediateDirectories:YES attributes:nil error:nil];
+        [@{@"native": @YES, @"busses": @{}} writeToFile:storeFile() atomically:YES];
+        rb_sweepWhileOff();
+        return intact(0.5) && !rb_flagged(storeFile()) && !host.removeCalls;
+    });
+    test("off restores pre-Show lanes and extended focus, on remembers them again", ^BOOL{
+        project(NO); host.focus = 2; host.expanded = YES;
+        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        host.focus = 0; host.expanded = NO; host.allAudioLanes = YES;
+        toggle();
+        if (host.allAudioLanes || !host.expanded || host.focus != 2) return NO;
+        toggle();
+        if (!host.allAudioLanes || host.expanded || !intact(0.5)) return NO;
+        toggle();
+        return !host.allAudioLanes && host.expanded && host.focus == 2;
+    });
+    test("same filename and Mix title cannot classify user media as silence", ^BOOL{
+        project(NO);
+        FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
+        clip.mediaIdentifier = @"user-file";
+        clip.fileURL = [host.URL URLByAppendingPathComponent:@"BusSilence.m4a"];
+        [host.primaryObject.anchoredItems addObject:clip];
+        toggle();
+        return host.primaryObject.anchoredItems.count == 1 && !host.removeCalls;
+    });
+    test("edit guard protects only mixer clips in a mixed selection", ^BOOL{
+        project(YES);
+        id real = host.primaryObject.containedItems.firstObject;
+        NSArray *both = @[real, host.primaryObject.anchoredItems.firstObject];
+        BOOL removed = NO;
+        id filtered = rbg_filterItems(both, &removed);
+        if (!removed || ![filtered isEqual:@[real]]) return NO;
+        gOwnEdit = YES; BOOL ok = rbg_filterItems(both, &removed) == both; gOwnEdit = NO;
+        return ok;
+    });
+}
+
+int main(void) {
+    @autoreleasepool {
+        if (!getenv("RB_TEST_HOME") || !getenv("ROLEBUS_LOADED_FROM")) return 2;
+        switchTests();
+        printf("%d tests, %d failures\n", total, failures);
+        return failures ? 1 : 0;
+    }
+}

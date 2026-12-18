@@ -9,13 +9,15 @@ static NSSet *rbsm_expandedMains(void) {
     // v483 (from the lane-manager trace, WORK-NOTES "LANE TRACE"): a role's subrole lanes are SHOWN <=> its OWN main lane has arrangedState == YES AND showsComponents == YES
     // (FCP also reports hidden == YES for the parent then). Every Roles-panel control that splits/unsplits a role (row expand button, row disclosure, bottom Expand/Collapse Subroles,
     // Show/Hide Audio Lanes) ends up in setShowsComponents:/setArrangedState: on exactly that lane. organizedMode and the OTHER roles' lanes (Music arrange tile ...) are irrelevant.
-    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (gSMExpanded && now - gSMExpandedAt < 0.5) return gSMExpanded;
+    static __weak id lastRoot;
+    id root = rbm_root();
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); if (gSMExpanded && lastRoot == root && now - gSMExpandedAt < 0.5) return gSMExpanded;
     NSMutableSet *s = [NSMutableSet set];
     @try { id mgr = rbl2_laneMgr(), f = rbo_audioFolder();
         if (mgr && f) for (id L in rbo_childLanes(f)) { BOOL arr = ((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("arrangedStateForOrganizedLane:"), L), sh = ((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("showsComponentsForOrganizedLane:"), L);
             if (arr && sh) { NSString *lid = rbo_laneID(L); if (lid) [s addObject:lid]; } }
     } @catch (id e) {}
-    gSMExpanded = s; gSMExpandedAt = now; return s;
+    lastRoot = root; gSMExpanded = s; gSMExpandedAt = now; return s;
 }
 static BOOL rbsm_expanded(NSString *mainUID) { return mainUID && [rbsm_expandedMains() containsObject:mainUID]; }
 // a freshly created mix subrole lane starts collapsed unless its siblings are expanded
@@ -77,26 +79,37 @@ static void rbsm_raise(id clip, NSString *key, BOOL main) { (void)clip; (void)ke
 static void rbsm_setLane(id s, SEL c, int l) { gSMLane = l; }
 static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {role, name, main}}
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !want.count) return @"";
-    NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root); NSDictionary *saved = savedBusses(seqID, seqName) ?: @{};
+    NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
+    NSDictionary *saved = savedBusses(seqID, seqName);
+    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];
     for (id p in parents) for (id a in [msg0(p, "anchoredItems") copy]) { SEL ls = SEL_("anchoredLane"); if ([a respondsToSelector:ls]) { long l = ((long(*)(id,SEL))objc_msgSend)(a, ls); if (l < lane) lane = l; } }
     int made = 0, restored = 0, failed = 0; NSString *actName = gSMActName ?: @"Show Subrole Mixes"; BOOL grouped = NO;
     if (!gSMInGroup) @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), actName); grouped = YES; } @catch (id e) {}      // v512: inside Show's own group no group of its own
+    if (!grouped && !gSMInGroup) return @"could not start submix edit";
+    @try {
     for (NSString *u in want) {
+        if (activeSequence() != seq) break;
         id role = want[u][@"role"]; NSString *cname = kSubMixName; id clip = nil; BOOL wasSaved = NO;
         if (saved[u][@"clipData"]) { clip = unarchive(saved[u][@"clipData"]); wasSaved = clip != nil; }
         if (clip && isOffline(clip)) { clip = nil; wasSaved = NO; }
         if (!clip) { clip = newBusClip(seq, role, cname); id ss = unarchive(saved[u][@"stackData"]);
             if (clip && ss) @try { id dst = msg0(clip, "localAudioEffects"); for (id fx in [msg0(ss, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]); } @catch (id e) {} }
         if (!clip) { failed++; continue; }
-        if (saved[u][@"stack"]) { rbm_syncStack(msg0(clip, "localAudioEffects"), saved[u][@"stack"]); rbm_markDirty(msg0(clip, "localAudioEffects")); }
+        if (saved[u][@"stack"]) {
+            if (!rbm_syncStack(msg0(clip, "localAudioEffects"), saved[u][@"stack"])) { failed++; continue; }
+            rbm_markDirty(msg0(clip, "localAudioEffects"));
+        }
         ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), cname); fitClipToSequence(clip, seq);
         rbPreRole(clip, role); NSError *err = nil; BOOL ok = NO; lane = rbsm_subLaneFor(root, role);      // v303/v385: anchored below the role mix (or at -1 without one) = above its subrole's clips
         @try { ok = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)(seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, root, lane, &err); } @catch (id e) { rb_log(@"submix anchor exception %@", e); }
-        if (ok) { if (rbHasRole(clip, role)) gPreRoleHits++; else { if (!gPreRoleOff) gPreRoleMiss++; NSError *rerr = nil; @try { ok = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), role, @[clip], &rerr); } @catch (id e) { ok = NO; } } noteMedia(clip); }
-        if (ok) rbsm_replant(seq, root, clip, u, role, NO); if (ok && !entryOn(saved[u])) rbsm_setClipOn(seq, clip, NO); rb_log(@"submix show: %@ lane %ld (rank now %ld) saved=%d ok=%d", cname, lane, ok ? rbg_lane(clip) : 0L, wasSaved, ok); if (!ok) failed++; else if (wasSaved) restored++; else made++;
+        if (ok) ok = rb_finishAnchor(seq, root, clip, role, u, saved[u]);
+        if (ok) { noteMedia(clip); rbsm_replant(seq, root, clip, u, role, NO); }
+        if (!ok) failed++; else if (wasSaved) restored++; else made++;
     }
-    if (grouped) { NSError *ge = nil; @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), actName, YES, &ge); } @catch (id e) {} }
+    } @finally {
+        if (grouped) { NSError *ge = nil; @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), actName, YES, &ge); } @catch (id e) {} }
+    }
     return [NSString stringWithFormat:@"submix shown: %d restored, %d new, %d failed", restored, made, failed];
 }
 static NSString *gSMSig; static int gSMTries;

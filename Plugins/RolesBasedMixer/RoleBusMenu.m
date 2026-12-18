@@ -41,9 +41,16 @@ static BOOL menuValidate(id self, SEL _cmd, NSMenuItem *item) {
 // ---- Role Bus Enabled (v268): OFF = mixes leave the timeline (like Hide, undo registration off), playback and export dry at once; ON = they come back ----
 static NSString *const kShownWhenOff = @"RBShownWhenOff";        // NSUserDefaults array of project keys whose mixes were shown when the switch went off
 static void rb_quiet(void (^blk)(void)) {
-    id seq = activeSequence(); id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
-    BOOL dis = [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
-    BOOL was = gOwnEdit; gOwnEdit = YES; @try { blk(); } @catch (id e) { rb_log(@"quiet exception %@", e); } gOwnEdit = was; if (dis) [(NSUndoManager *)um enableUndoRegistration];
+    NSUndoManager *um = seqUndoManager();
+    // An opening project may not have an undo manager yet. Defer bookkeeping
+    // instead of inserting it into a user's next undo group.
+    if (!um || um.isUndoing || um.isRedoing) return;
+    BOOL was = gOwnEdit, disable = um.isUndoRegistrationEnabled;
+    if (disable) [um disableUndoRegistration];
+    gOwnEdit = YES;
+    @try { blk(); }
+    @catch (id e) { rb_log(@"quiet exception %@", e); }
+    @finally { gOwnEdit = was; if (disable) [um enableUndoRegistration]; }
 }
 static void rb_flagShown(NSString *key, BOOL on) {
     if (!key) return; NSMutableArray *a = [[[NSUserDefaults standardUserDefaults] arrayForKey:kShownWhenOff] mutableCopy] ?: [NSMutableArray array];
@@ -51,42 +58,130 @@ static void rb_flagShown(NSString *key, BOOL on) {
     [[NSUserDefaults standardUserDefaults] setObject:a forKey:kShownWhenOff];
 }
 static BOOL rb_flagged(NSString *key) { return key && [[[NSUserDefaults standardUserDefaults] arrayForKey:kShownWhenOff] containsObject:key]; }
-static void rb_hideIfShown(id root) {      // OFF: remember + hide the open project's mixes (gEnabled may already be NO)
-    if (!root || !findBusClips(root).count) return;
-    rb_flagShown(seqKeyOf(root), YES); BOOL e = gEnabled; gEnabled = YES; @try { if (rbsw_on()) rbfm_onHide(root); else if (rbfm_masterOnly()) rbfm_put(@{}); } @catch (id x) {}      // Single Window focuses Master Mix on Show
-    rb_quiet(^{ NSString *r = doHide(); rb_log(@"off: hide mixes -> %@", r); }); gEnabled = e;
+static void rbln_restore(void);
+static BOOL gSwitchBusy;
+static __weak id gRestoredRoot;
+static NSString *gRestoreKey;
+static NSString *rb_switchKey(id root) {
+    if (!root || ![NSThread isMainThread] || gRBNBusy || gEnforcing || gOwnEdit || gSwitchBusy) return nil;
+    id seq = activeSequence();
+    if (root != msg0(seq, "primaryObject") || msg0(root, "sequence") != seq || !bool0(seq, "isProject")) return nil;
+    NSString *key = rbdup_storeFile(seq); // no export-copy fallback or timecode edits
+    return key.length && !rbIsNative(key) ? key : nil;
 }
-static NSString *gSweepKey;
-static void rb_sweepWhileOff(void) {          // poll: a project opened while OFF gets its mixes taken out too
-    id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || [k isEqual:gSweepKey]) return; gSweepKey = k; rb_hideIfShown(root);
-}
-static void rb_restoreIfFlagged(id root) {    // ON: give the mixes back to a project that had them when the switch went off
-    NSString *k = root ? seqKeyOf(root) : nil; if (!k || !rb_flagged(k)) return;
-    if (findBusClips(root).count) { rb_flagShown(k, NO); return; }
-    if (rbsw_on()) rbfm_beforeShow();
-    __block NSString *res = nil;
-    rb_quiet(^{ res = doShow(); rb_log(@"on: show mixes -> %@", res); });
-    BOOL restored = [res hasPrefix:@"shown"] || findBusClips(root).count > 0;
-    if (restored) {
-        if (rbsw_on()) @try { rbfm_onShow(root); } @catch (id x) {}
-        rb_flagShown(k, NO);
+static BOOL rb_clearRecovery(NSString *key) {
+    if (!key.length) return NO;
+    NSMutableDictionary *file = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
+    if (!file) return NO;
+    if (file[kOffRecovery]) {
+        [file removeObjectForKey:kOffRecovery];
+        if (![file writeToFile:key atomically:YES]) return NO;
     }
+    if (rb_flagged(key)) rb_flagShown(key, NO);
+    return YES;
 }
+static void rb_hideIfShown(id root) {
+    NSString *key = rb_switchKey(root);
+    if (!key || gEnabled) return;
+    gRestoreKey = nil;
+    NSArray *clips = scanBusClips(root);
+    if (!clips) return;
+    if (!clips.count) {
+        // The previous removal may have finished asynchronously, or thrown
+        // after removing the last clip. Finish that transaction only.
+        if (rb_flagged(key) || ![NSDictionary dictionaryWithContentsOfFile:key][kOffRecovery]) return;
+    }
+    gSwitchBusy = YES;
+    @try {
+        rb_quiet(^{
+            if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
+            if (clips.count) {
+                NSString *result = rb_hideClips(clips, YES);
+                rb_log(@"off: %@", result);
+            }
+            NSArray *left = scanBusClips(root);
+            if (!left || left.count || rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
+            NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
+            if (!file[kOffRecovery]) return;
+            NSDictionary *focus = file[@"focus"];
+            if ((focus[@"lanesBefore"] || focus[@"focusBefore"] || focus[@"before"]) &&
+                (!rbl2_laneMgr() || !rbo_audioFolder())) return; // presentation still loading
+            rbui_resetOnHide();
+            rbfm_onHide(root);
+            rbln_restore();
+            id pref = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBRestoreLanes"];
+            if ((!pref || [pref boolValue]) && [focus[@"lanesBefore"] count] &&
+                [NSDictionary dictionaryWithContentsOfFile:key][@"focus"][@"lanesBefore"]) return;
+            rb_flagShown(key, YES);
+        });
+    } @finally { gSwitchBusy = NO; }
+}
+static void rb_sweepWhileOff(void) {
+    // Never latch the first scan. Media and anchored items may arrive after
+    // the project ID, and a later edit or undo may bring clips back.
+    if (!gEnabled) rb_hideIfShown(rbm_root());
+}
+static void rb_restoreIfFlagged(id root) {
+    NSString *key = rb_switchKey(root);
+    if (!gEnabled || !key || (root == gRestoredRoot && [gRestoreKey isEqual:key])) return;
+    NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
+    NSArray *pending = file[kOffRecovery];
+    if (!pending && !rb_flagged(key)) {
+        if (file || ![[NSFileManager defaultManager] fileExistsAtPath:key]) { gRestoreKey = key; gRestoredRoot = root; }
+        return;
+    }
+    if (!file || [file[@"native"] boolValue] || (pending && ![pending isKindOfClass:[NSArray class]])) return;
+    if (![msg0(root, "containedItems") count] || ![msg0(msg0(activeSequence(), "library"), "mainRoles") count]) return;
+    NSDictionary *saved = savedBusses(seqKeyOf(root), seqNameOf(root));
+    if (!saved.count) return;
+    for (NSString *uid in pending) if (!saved[uid][@"stack"]) return;
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (!live) return;
+    // User edits while off can change the role set. Keep dormant busses saved.
+    // Check every currently applicable role and subrole, even on a partial retry.
+    NSMutableSet *expected = [NSMutableSet setWithObject:kMasterUID];
+    for (NSDictionary *role in rbm_roleList(root)) [expected addObject:role[@"uuid"]];
+    [expected addObjectsFromArray:subRoleMap(root).allKeys];
+    if (![msg0(root, "roles") count]) return;
+    gSwitchBusy = YES;
+    @try {
+        rb_quiet(^{
+            if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
+            if (![expected isSubsetOfSet:[NSSet setWithArray:live.allKeys]]) {
+                NSString *result = live.count ? doShow() : doShowUser();
+                rb_log(@"on: %@", result);
+                gRBGen++;
+                rbRefreshLiveMix();
+            }
+            if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
+            NSDictionary *after = rb_liveByKey(scanBusClips(root));
+            if (!after || ![expected isSubsetOfSet:[NSSet setWithArray:after.allKeys]]) return;
+            if (rb_clearRecovery(key)) { gRestoreKey = key; gRestoredRoot = root; }
+        });
+    } @finally { gSwitchBusy = NO; }
+}
+static void rb_restoreOnOpen(void) { rb_restoreIfFlagged(rbm_root()); }
 static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s while playing; stopped: nudge the playhead so the next play builds a fresh root stream
     @try { if (rbm_root() && !rbm_rebuild()) rb_log(@"rebuild: stopped, next play builds a fresh stream"); } @catch (id e) {}
 }
 static void rbui_onEnabledChanged(BOOL on); static void rbmn_syncButton(void);
 static void menuEnable(id self, SEL _cmd, id sender) {
-    if (gRBNBusy) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
+    if (gRBNBusy || gSwitchBusy || gOwnEdit) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
     BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
     rb_log(@"menu: Role Bus Enabled=%d", v);
-    if (!v) { rbx_linkClose(@"Role Bus off"); rb_hideIfShown(rbm_root()); gEnabled = NO; gSweepKey = rbm_root() ? seqKeyOf(rbm_root()) : nil; }
-    else gEnabled = YES;
+    if (!v) @try { rbx_beforeHide(); rbx_linkClose(@"Role Bus off"); }
+        @catch (id e) { rb_log(@"off: editor cleanup exception %@", e); }
+    gEnabled = v;
+    gRBGen++;
+    gRestoreKey = nil;
     gBuildCount = 0; rbl2_enabledChanged(v); rbx_enabledChanged(v);
-    if (v) { rb_restoreIfFlagged(rbm_root()); }
+    @try {
+        if (v) rb_restoreOnOpen(); else rb_sweepWhileOff();
+        rbRefreshLiveMix();
+    } @catch (id e) { rb_log(@"switch: project not ready, will retry: %@", e); }
     rbui_onEnabledChanged(v);
     @try { rbmn_syncButton(); } @catch (id e) {}
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rb_forceRebuild(); });
+    rb_forceRebuild();
 }
 static void menuMixer(id self, SEL _cmd, id sender) {
     if (!gEnabled) return;
@@ -196,12 +291,4 @@ static void installMenu(void) {
         if (!host && tries > 90) host = [[[NSApp mainMenu] itemWithTitle:@"View"] submenu];     // SpliceKit menu never appeared: fall back to View
         if (host) { [tm invalidate]; rb_buildMenu(host); rbtb_start(); } else if (tries % 30 == 0) rb_log(@"menu: waiting for the Splices menu (%d s)", tries);
     }];
-}
-
-static NSString *gRestoreKey;
-static void rb_restoreOnOpen(void) {
-    id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil;
-    if (!k || [k isEqual:gRestoreKey]) return;
-    rb_restoreIfFlagged(root);
-    if (!rb_flagged(k)) gRestoreKey = k;
 }
