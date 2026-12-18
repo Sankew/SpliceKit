@@ -220,7 +220,7 @@ final class MixerModel: ObservableObject {
     // The view supplies events synchronously. A single drain awaits Begin,
     // coalesces intermediate values and sends End after the last write.
     private final class Drag {
-        let id = UUID()
+        let id: UUID
         let strip: FaderState
         let params: [String: Any]
         var began = false
@@ -229,9 +229,11 @@ final class MixerModel: ObservableObject {
         var pendingDB: Double?
 
         init(strip: FaderState, target: MixerTarget, stack: String, channel: String) {
+            let identifier = UUID()
+            id = identifier
             self.strip = strip
             var fields = target.parameters
-            fields["gestureID"] = id.uuidString
+            fields["gestureID"] = identifier.uuidString
             fields["effectStackHandle"] = stack
             fields["handle"] = channel
             params = fields
@@ -314,7 +316,8 @@ final class MixerModel: ObservableObject {
                 let expected = db <= -144 ? 0 : min(3.98, pow(10, min(db, 12) / 20))
                 guard reply["handle"] as? String == target.channel,
                       let actual = Self.number(reply["volumeDB"]),
-                      let gain = Self.number(reply["volumeLinear"]), gain >= 0, abs(gain - expected) <= 0.000001 else {
+                      let gain = Self.number(reply["volumeLinear"]), gain >= 0,
+                      abs(gain - expected) <= min(1, expected) * 0.000001 else {
                     throw SpliceKitBridge.BridgeError.invalidResponse
                 }
                 faders[target.index].volumeDB = actual

@@ -198,6 +198,14 @@ private struct MixerBridgeTests {
         }
         print("PASS malformed current and legacy banks, nested error, invalid bounds and duplicate strips disable controls")
 
+        var noGain = strip()
+        noGain["volumeAvailable"] = false
+        noGain.removeValue(forKey: "volumeChannelHandle")
+        noGain.removeValue(forKey: "volumeDB")
+        noGain.removeValue(forKey: "volumeLinear")
+        await poll(model, socket, state(strips: [noGain]))
+        precondition(model.faders[0].isActive && !model.faders[0].canSetVolume)
+        precondition(model.beginVolumeChange(model.faders[0]) == nil)
         await poll(model, socket, state())
         let original = model.faders[0]
         let id = model.beginVolumeChange(original)!
