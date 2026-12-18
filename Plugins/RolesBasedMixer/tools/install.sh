@@ -1,0 +1,31 @@
+#!/bin/bash
+# Build the RoleBus release dylib and install it as a SpliceKit plugin.
+#   tools/install.sh          build + install (refuses to REPLACE an installed dylib while Final Cut Pro is running; a first install is fine)
+#   tools/install.sh build    build only (safe any time) -> build/release/RoleBus.dylib
+set -e
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
+DEST="$HOME/Library/Application Support/SpliceKit/plugins/com.innerparakeet.rolebus"
+R=rel
+mkdir -p build/release
+clang -arch arm64 -mmacosx-version-min=14.0 -dynamiclib -fobjc-arc -framework Foundation -framework CoreMedia -framework AudioToolbox -framework AppKit -framework QuartzCore \
+  -DRBBus=RBBus_$R -DRBBusModel=RBBusModel_$R -DRBLane=RBLane_$R -DRBLaneView=RBLaneView_$R -DRBLaneTip=RBLaneTip_$R -DRBMixerView=RBMixerView_$R -DRBMixerListView=RBMixerListView_$R \
+  -DRBMixerStrip=RBMixerStrip_$R -DRBMixerFxVC=RBMixerFxVC_$R -DRBMixerCtl=RBMixerCtl_$R -DRBMixerDoc=RBMixerDoc_$R -DRBFxWatch=RBFxWatch_$R -DRBRoleAcc=RBRoleAcc_$R -DRBRoleCtl=RBRoleCtl_$R -DRBRoleTip=RBRoleTip_$R -DRBPassView=RBPassView_$R \
+  -Wl,-undefined,dynamic_lookup -install_name @rpath/RoleBus.dylib -o build/release/RoleBus.dylib RoleBus.m
+codesign -s - -f build/release/RoleBus.dylib
+nm -gU build/release/RoleBus.dylib | grep -q SpliceKitPlugin_init || { echo "ERROR: SpliceKitPlugin_init not exported"; exit 1; }
+echo "built build/release/RoleBus.dylib"
+[ "$1" = "build" ] && exit 0
+if pgrep -x "Final Cut Pro" >/dev/null && [ -e "$DEST/RoleBus.dylib" ]; then
+  echo "REFUSED: Final Cut Pro is running and RoleBus.dylib is already installed (it may be mapped). Quit FCP, then run tools/install.sh again (replacing a loaded dylib crashes FCP)."; exit 2
+fi
+mkdir -p "$DEST"
+rm -f "$DEST/RoleBus.dylib"   # new inode: copying over the old file keeps the kernel's cached code signature -> "Code Signature Invalid" crash
+cp build/release/RoleBus.dylib "$DEST/RoleBus.dylib"
+cp plugin-release.json "$DEST/plugin.json"
+cp README.md "$DEST/README.md"
+rm -rf "$DEST/manual"; [ -d manual ] && cp -R manual "$DEST/manual"
+echo "installed in $DEST"
+echo
+echo "Switch off:   Splices > Role Bus > untick 'Role Bus Enabled' (persists)"
+echo "              or quit FCP and move the folder to ~/Library/Application Support/SpliceKit/plugins-disabled/"
+echo "Uninstall:    quit Final Cut Pro, then: rm -rf \"$DEST\""

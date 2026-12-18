@@ -1,0 +1,835 @@
+// RBBusModel (phase 0): the single model behind every bus view (mixer pane, roles-index rows, timeline lane).
+// #included into RoleBus.m (uses its statics: msg0, savedBusses, gStore, writeStore, archive, ...). Call rbm_install(meta) from rb_init.
+//
+// A bus = one per AUDIO MAIN ROLE of the open project. State = an FFEffectStack (effects + audioLevelChannel).
+//   shown bus clip  -> its live localAudioEffects (legacy, wins)
+//   otherwise       -> the plugin-owned stack in gStore[<library>/__RoleBus/<id>.plist]; created empty on first WRITE.
+// Every mutation: snapshot(archive of the stack) -> mutate (main thread) -> undo action -> save -> rebuild playback -> notify.
+// Levels are LINEAR gain internally (time = project seconds, CMTimeMakeWithSeconds(t, 24000)); the public API is dB.
+//
+// Bridge-callable (class methods on FFAnchoredSequenceAudioSource, all take strings/numbers, return strings):
+//   rb_m_list rb_m_dump rb_m_setLevel:role: rb_m_setLevel:atSeconds:role: rb_m_moveKeyFrom:to:role: rb_m_moveKeyFrom:to:toDB:role:
+//   rb_m_removeKeyAt:role: rb_m_clearKeys: rb_m_addEffect:role: rb_m_removeEffectAt:role: rb_m_setEffectAt:enabled:role:
+//   rb_m_begin: rb_m_end rb_m_undo rb_m_redo rb_m_notifyCount rb_m_resetNotifyCount rb_m_forget: rb_m_probe:
+#define RB_STR2(x) #x
+#define RB_STR(x) RB_STR2(x)
+static NSString *const kRBNote = @"RBBusModelDidChangeNotification";
+static long gRBNoteCount; static NSMutableArray *gRBNoteLog;
+
+// ---------- small helpers ----------
+static double rbm_lin(double dB) { return pow(10.0, dB / 20.0); }
+static double rbm_dB(double lin) { if (!isfinite(lin)) return 0.0; return lin <= 1e-6 ? -120.0 : 20.0 * log10(lin); }   // v470: never NaN in the UI
+static CMTime rbm_t(double s) { return CMTimeMakeWithSeconds(s, 24000); }
+static id rbm_root(void) { return msg0(activeSequence(), "primaryObject"); }
+static id rbm_levelCh(id stack) { return msg0(stack, "audioLevelChannel"); }
+static double rbm_levelAt(id stack, double t) {
+    id ch = rbm_levelCh(stack); SEL s = SEL_("curveDoubleValueAtTime:");
+    if (!ch || ![ch respondsToSelector:s]) return 1;
+    double v = ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, s, rbm_t(t));
+    return isfinite(v) ? v : 1;      // v470: a NaN curve reads as 0 dB (rb_sanitizeStack repairs it)
+}
+static long rbm_keyCount(id stack) {
+    id ch = rbm_levelCh(stack);
+    return (ch && [ch respondsToSelector:SEL_("keyframeCount")]) ? ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount")) : 0;
+}
+// -> @[ @{seconds, dB} ]
+static NSArray *rbm_keys(id stack) {
+    id ch = rbm_levelCh(stack); NSMutableArray *out = [NSMutableArray array]; if (!ch) return out;
+    CMTime t = kCMTimeZero; double v = 0;
+    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v);
+    int n = 0;
+    while (ok && n++ < 500) {
+        [out addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"dB": @(rbm_dB(v)), @"linear": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }];
+        CMTime a = t;
+        ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), a, &t, &v);
+    }
+    return out;
+}
+static NSString *rbm_keysStr(id stack) {
+    NSMutableString *s = [NSMutableString string];
+    for (NSDictionary *k in rbm_keys(stack)) [s appendFormat:@"%.3f=%.3f ", [k[@"seconds"] doubleValue], [k[@"linear"] doubleValue]];
+    return [NSString stringWithFormat:@"n=%lu [ %@]", (unsigned long)rbm_keys(stack).count, s];
+}
+// exact CMTime of the keyframe nearest to t seconds (within 0.02 s), so removals/moves hit the real keyframe time
+static BOOL rbm_keyTime(id stack, double t, CMTime *out) {
+    double best = 0.02; BOOL found = NO;
+    for (NSDictionary *k in rbm_keys(stack)) {
+        double d = fabs([k[@"seconds"] doubleValue] - t);
+        if (d <= best) { best = d; found = YES; [k[@"t"] getValue:out size:sizeof(CMTime)]; }
+    }
+    return found;
+}
+// -> @[ @{index, name, effectID, enabled} ]
+static NSArray *rbm_effects(id stack) {
+    NSMutableArray *out = [NSMutableArray array]; NSUInteger i = 0;
+    for (id fx in [msg0(stack, "effects") copy]) {
+        BOOL en = [fx respondsToSelector:SEL_("enabled")] ? bool0(fx, "enabled") : bool0(fx, "isEnabled");
+        [out addObject:@{ @"index": @(i++), @"name": str(msg0(fx, "displayName")) ?: @"?", @"effectID": str(msg0(fx, "effectID")) ?: @"?", @"enabled": @(en) }];
+    }
+    return out;
+}
+
+static void rbf_closeEditorsFor(NSString *uuid);        // RoleBusFxEdit.m
+static void rbf_rebaseline(NSString *uuid);            // RoleBusFxEdit.m (v632)
+static void rbf_closeEffectWindow(id fx);
+// ---------- roles, stacks ----------
+// -> ordered @[ @{uuid, name, role} ] of audio main roles used by the project
+static NSArray *rbm_roleList(id root) {
+    NSMutableDictionary *m = [NSMutableDictionary dictionary];
+    for (id r in [msg0(root, "roles") copy]) {
+        NSString *u = mainUUIDOfRole(r);
+        if (u && isAudioRole(r) && !m[u]) m[u] = @{ @"uuid": u, @"name": mainNameOfRole(r), @"role": r };
+    }
+    return [m.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"name"] compare:b[@"name"]]; }];
+}
+// -> ordered @[ @{uuid, name, role, main} ] of the audio SUBROLES of one main role used by the project
+static NSArray *rbm_subList(id root, NSString *mainUUID) {
+    NSMutableArray *a = [NSMutableArray array];
+    [subRoleMap(root) enumerateKeysAndObjectsUsingBlock:^(NSString *u, NSDictionary *d, BOOL *stop) {
+        if (!mainUUID || [d[@"main"] isEqual:mainUUID]) [a addObject:@{ @"uuid": u, @"name": d[@"name"], @"role": d[@"role"], @"main": d[@"main"] }];
+    }];
+    return [a sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *x, NSDictionary *y) { return [x[@"name"] compare:y[@"name"]]; }];
+}
+static NSString *rbm_resolve(id root, NSString *arg) {       // role name (case-insensitive) or main uuid; "Master" = the master pseudo-bus; subrole names/uids too
+    if ([arg isEqual:kMasterUID] || [arg caseInsensitiveCompare:@"Master"] == NSOrderedSame) return kMasterUID;
+    for (NSDictionary *r in rbm_roleList(root)) if ([r[@"uuid"] isEqual:arg] || [r[@"name"] caseInsensitiveCompare:arg] == NSOrderedSame) return r[@"uuid"];
+    for (NSDictionary *r in rbm_subList(root, nil)) if ([r[@"uuid"] isEqual:arg] || [r[@"name"] caseInsensitiveCompare:arg] == NSOrderedSame) return r[@"uuid"];
+    return nil;
+}
+static NSString *rbm_nameOf(id root, NSString *uuid) {
+    if ([uuid isEqual:kMasterUID]) return @"Master";
+    for (NSDictionary *r in rbm_roleList(root)) if ([r[@"uuid"] isEqual:uuid]) return r[@"name"];
+    for (NSDictionary *r in rbm_subList(root, nil)) if ([r[@"uuid"] isEqual:uuid]) return r[@"name"];
+    return nil;
+}
+static NSString *rbm_parentOf(id root, NSString *uuid) { return subRoleMap(root)[uuid][@"main"]; }   // nil for main roles / master
+// v623 (2026-11-28): the mixer asks this for every strip on every meter tick (60 Hz since 11-24); walking the whole project
+// each time took ~60% of FCP's main thread in a long test project and starved playback start (Space "played" but the playhead never moved).
+// Cached per root + edit generation (gRBGen: edit / undo / redo / project switch) for at most 0.25 s.
+static id rbm_clipFor(id root, NSString *uuid) {
+    if (!root || !uuid) return nil;
+    static NSDictionary *cMap; static __weak id cRoot; static long cGen = -1; static CFAbsoluteTime cAt; static NSObject *lock; static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent(); NSDictionary *m = nil;
+    @synchronized (lock) { if (cMap && cRoot == root && cGen == gRBGen && now - cAt < 0.25) m = cMap; }
+    if (!m) {
+        NSMutableDictionary *mm = [NSMutableDictionary dictionary];
+        for (NSDictionary *c in findBusClips(root)) { NSString *k = busKeyOfClip(c[@"clip"]); if (k && !mm[k]) mm[k] = c[@"clip"]; }
+        m = [mm copy];
+        @synchronized (lock) { cMap = m; cRoot = root; cGen = gRBGen; cAt = now; }
+    }
+    return m[uuid];
+}
+static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key] (loads the file on first use)
+    NSString *key = seqKeyOf(root); if (!key) return nil;
+    savedBusses(key, seqNameOf(root));
+    @synchronized (gStore) {
+        id e = gStore[key];
+        if (![e isKindOfClass:[NSMutableDictionary class]]) { if (!create) return nil; e = [NSMutableDictionary dictionary]; gStore[key] = e; }
+        return e;
+    }
+}
+static BOOL rbm_stackOK(id st) {
+    if (!st || !rbm_levelCh(st)) return NO;
+    NSData *d = archive(st); id back = unarchive(d);
+    return d.length > 0 && back && rbm_levelCh(back);
+}
+// A valid empty stack. Preferred: a fresh unattached FFEffectStack. Fallback: copy of another bus/clip stack, emptied.
+static id rbm_newEmptyStack(id root, NSString **how) {
+    // NOTE: a bare [[FFEffectStack alloc] init] throws 'Invalid initializer' (checked 2026-11-16), so copy a stack and empty it.
+    id src = nil;
+    for (NSDictionary *c in findBusClips(root)) { src = msg0(c[@"clip"], "localAudioEffects"); if (src) break; }
+    if (!src) for (id it in [msg0(root, "containedItems") copy]) { src = msg0(it, "localAudioEffects"); if (src) break; }
+    if (!src) { NSMutableDictionary *ents = rbm_entries(root, NO); for (NSString *k in ents) { id st = ents[k][@"stack"]; if (st) { src = st; break; } } }
+    id cp = [src copy];
+    if (cp) {
+        @try {
+            ((void(*)(id,SEL))objc_msgSend)(cp, SEL_("removeAllEffects"));
+            id ch = rbm_levelCh(cp);
+            if ([ch respondsToSelector:SEL_("reset")]) ((void(*)(id,SEL))objc_msgSend)(ch, SEL_("reset"));
+            if (rbm_stackOK(cp)) { if (how) *how = @"copy of an existing stack, emptied"; return cp; }
+        } @catch (id e) { rb_log(@"rbm: copy-empty exception %@", e); }
+    }
+    return nil;
+}
+// stack for a role. isClip: YES when it lives in a shown bus clip.
+static id rbm_stack(id root, NSString *uuid, BOOL create, BOOL *isClip) {
+    if (isClip) *isClip = NO;
+    id clip = rbm_clipFor(root, uuid);
+    if (clip) { if (isClip) *isClip = YES; return msg0(clip, "localAudioEffects"); }
+    NSMutableDictionary *ents = rbm_entries(root, create);
+    id st = ents[uuid][@"stack"];
+    if (st || !create) return st;
+    NSString *how = nil; st = rbm_newEmptyStack(root, &how);
+    if (!st) { rb_log(@"rbm: could not create an empty stack for %@", uuid); return nil; }
+    NSString *nm = rbm_nameOf(root, uuid) ?: @"?";
+    NSMutableDictionary *e = [@{ @"stack": st, @"name": [kBusPrefix stringByAppendingString:nm] } mutableCopy];
+    e[@"stackData"] = archive(st) ?: [NSData data];
+    ents[uuid] = e;
+    rb_log(@"rbm: created empty stack for %@ (%@)", nm, how);
+    return st;
+}
+// Make dst carry exactly src's effects + level curve (used when a restored bus clip must show the edited stack).
+// 2026-12-11: configureWithChannelState: does not remove keyframes the channel already has, so an in-place restore (undo of an
+// armed ride on a shown mix) left the ride's keys behind. Clear the destination's keys first, then configure.
+static void rbm_chSync(id dc, id sc) {
+    if (!dc || !sc || dc == sc) return; id st = msg0(sc, "channelState"); if (!st) return;
+    for (int g = 0; g < 2000; g++) { CMTime t = kCMTimeZero; double v = 0;
+        if (!((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(dc, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v)) break;
+        if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(dc, SEL_("removeKeyframeAtTime:"), t)) break; }
+    ((void(*)(id,SEL,id))objc_msgSend)(dc, SEL_("configureWithChannelState:"), st);
+}
+static void rbm_syncStack(id dst, id src) {
+    if (!dst || !src || dst == src) return;
+    @try {
+        // v587: same effects in the same order -> put the parameters back on the EXISTING effect objects (open editor windows and
+        // FCP's own undo entries keep pointing at live effects); only a changed effect list replaces objects
+        NSArray *de = [msg0(dst, "effects") copy], *se = [msg0(src, "effects") copy]; BOOL same = de.count == se.count;
+        for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
+        if (same) {
+            for (NSUInteger i = 0; i < de.count; i++) {
+                id sf = msg0(se[i], "channelFolder"), df = msg0(de[i], "channelFolder"); id cs = msg0(sf, "channelState");
+                if (cs && df) ((void(*)(id,SEL,id))objc_msgSend)(df, SEL_("configureWithChannelState:"), cs);
+                BOOL en = [se[i] respondsToSelector:SEL_("enabled")] ? bool0(se[i], "enabled") : bool0(se[i], "isEnabled"); BOOL den = [de[i] respondsToSelector:SEL_("enabled")] ? bool0(de[i], "enabled") : bool0(de[i], "isEnabled"); if (den != en) ((void(*)(id,SEL,BOOL))objc_msgSend)(de[i], SEL_("setEnabled:"), en);
+            }
+            rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_chSync(rbn_panCh(dst), rbn_panCh(src));
+            rb_sanitizeStack(dst, @"synced stack (in place)");
+            return;
+        }
+        ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
+        for (id fx in [msg0(src, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
+        rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_chSync(rbn_panCh(dst), rbn_panCh(src));
+        rb_sanitizeStack(dst, @"synced stack");      // v470
+    } @catch (id e) { rb_log(@"rbm: sync exception %@", e); }
+}
+// Put a snapshot back: plugin-owned stack -> replace the stack object; shown clip -> sync in place.
+static void rbm_restore(id root, NSString *uuid, NSData *snap) {
+    id tmp = unarchive(snap); if (!tmp) { rb_log(@"rbm: restore failed to unarchive"); return; }
+    BOOL isClip = NO; id cur = rbm_stack(root, uuid, NO, &isClip);
+    if (isClip) {           // v587: windows stay open when the effect list is unchanged (sync is in place then)
+        NSArray *de = [msg0(cur, "effects") copy], *se = [msg0(tmp, "effects") copy]; BOOL same = de.count == se.count;
+        for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
+        if (!same) rbf_closeEditorsFor(uuid);
+        rbm_syncStack(cur, tmp); if (same) rbf_rebaseline(uuid); return;
+    }
+    if (cur) {              // v631: hidden bus, same effect list -> restore in place too (open window stays, stack keeps its owner)
+        NSArray *de = [msg0(cur, "effects") copy], *se = [msg0(tmp, "effects") copy]; BOOL same = de.count == se.count;
+        for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
+        if (same) {
+            rbm_syncStack(cur, tmp);
+            NSMutableDictionary *e0 = rbm_entries(root, YES)[uuid];
+            if ([e0 isKindOfClass:[NSMutableDictionary class]]) { e0[@"stackData"] = archive(cur) ?: snap; rbf_rebaseline(uuid); return; }
+        }
+    }
+    rbf_closeEditorsFor(uuid);          // effect windows hold the old effect objects
+    NSMutableDictionary *ents = rbm_entries(root, YES);
+    NSMutableDictionary *e = ents[uuid];
+    if (!e) { e = [@{ @"name": [kBusPrefix stringByAppendingString:rbm_nameOf(root, uuid) ?: @"?"] } mutableCopy]; ents[uuid] = e; }
+    e[@"stack"] = tmp; e[@"stackData"] = snap;
+}
+
+// ---------- rebuild, save, notify ----------
+// Playback does not read a plugin-owned stack live. Seeking to the current time (+0.05 s) rebuilds the root stream in
+// ~0.06 s while playing (proven 2026-11-16). Stopped: the next play builds a fresh stream, nothing to do.
+static BOOL gRBSkipRebuild;          // v604: set while committing a parameter-only effect change (the running AU already has it)
+static BOOL rbm_rebuild(void) {
+    if (gRBSkipRebuild) return NO;
+    id tl = activeTimeline(); if (!tl) return NO;
+    if (!bool0(tl, "isPlaying")) return NO;
+    CMTime now = ((CMTime(*)(id,SEL))objc_msgSend)(tl, SEL_("playheadTime"));
+    CMTime to = CMTimeAdd(now, CMTimeMake(now.timescale > 0 ? now.timescale / 20 : 1200, now.timescale > 0 ? now.timescale : 24000));
+    ((void(*)(id,SEL,CMTime))objc_msgSend)(tl, SEL_("setPlayheadTime:"), to);
+    return YES;
+}
+static NSString *rbm_saveNow(void) {
+    id root = rbm_root(); NSString *key = seqKeyOf(root);
+    if (!root || !key) return @"no project";
+    NSMutableDictionary *ents = rbm_entries(root, NO);
+    if (!ents.count) return @"nothing to save";
+    for (NSString *u in ents) { NSMutableDictionary *e = ents[u]; NSData *d = archive(e[@"stack"]); if (d) e[@"stackData"] = d; }
+    return writeStore(key, seqNameOf(root), ents) ? @"saved" : @"NOT saved";
+}
+static void rbm_notify(NSString *what, NSArray *uuids) {
+    id root = rbm_root(); gBYTags = nil;
+    for (NSString *u in uuids) {
+        NSString *nm = rbm_nameOf(root, u) ?: u;
+        gRBNoteCount++;
+        if (!gRBNoteLog) gRBNoteLog = [NSMutableArray array];
+        [gRBNoteLog addObject:[NSString stringWithFormat:@"%@:%@", what, nm]]; if (gRBNoteLog.count > 200) [gRBNoteLog removeObjectAtIndex:0];
+        Class bc = objc_getClass(RB_STR(RBBus));
+        id bus = bc ? ((id(*)(id,SEL,id))objc_msgSend)(bc, SEL_("busForUID:"), u) : nil;
+        [[NSNotificationCenter defaultCenter] postNotificationName:kRBNote object:bus userInfo:@{ @"what": what, @"roleUID": u, @"roleName": nm }];
+    }
+}
+// 2026-11-30: a shown mix clip lives in FCP's model, and a channel written directly is only saved with the project if its model object
+// is marked dirty (FCP's own -[FFChannelAction didSetChannel:] does the same). Without this a level change on a shown mix was lost on quit.
+static void rbm_markDirty(id stack) {
+    if (!stack) return;
+    @try {
+        NSMutableArray *objs = [NSMutableArray array];
+        id lc = rbm_levelCh(stack), pc = rbn_panCh(stack);
+        for (id ch in @[lc ?: [NSNull null], pc ?: [NSNull null]]) if ([ch respondsToSelector:SEL_("associatedModelObject")]) { id o = msg0(ch, "associatedModelObject"); if (o && ![objs containsObject:o]) [objs addObject:o]; }
+        for (id fx in [msg0(stack, "effects") copy]) if (![objs containsObject:fx]) [objs addObject:fx];
+        if (![objs containsObject:stack]) [objs addObject:stack];
+        for (id o in objs) if ([o respondsToSelector:SEL_("markAsDirty:")]) ((void(*)(id,SEL,id))objc_msgSend)(o, SEL_("markAsDirty:"), nil);
+    } @catch (id e) { rb_log(@"markDirty exception %@", e); }
+}
+// 2026-12-17 (dialogue dropouts): marking a shown mix clip's effects dirty makes Final Cut rebuild the playing audio stream
+// (~50-150 ms later), an audible gap after every effect-window tweak during playback, although the running audio unit already
+// has the new value. A parameter-only change during playback now waits: the dirty mark (needed so it is saved with the
+// library) is applied once playback stops. Level / effect-list changes are unchanged (they need the rebuild anyway).
+static NSMutableSet *gRBDeferDirty;
+static BOOL gRBDeferOff;              // test switch: old behaviour
+static BOOL rbm_isPlayingNow(void) { id tl = activeTimeline(); return tl && bool0(tl, "isPlaying"); }
+static void rbm_flushDeferredDirty(void) {
+    if (!gRBDeferDirty.count) return;
+    if (rbm_isPlayingNow()) { dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbm_flushDeferredDirty(); }); return; }
+    id root = rbm_root(); NSArray *uu = [gRBDeferDirty allObjects]; [gRBDeferDirty removeAllObjects];
+    for (NSString *u in uu) { BOOL isClip = NO; id st = root ? rbm_stack(root, u, NO, &isClip) : nil; if (isClip) rbm_markDirty(st); }
+    rb_log(@"rbm: playback stopped, deferred save mark applied to %lu bus(ses)", (unsigned long)uu.count);
+}
+static void rbm_afterChange(NSArray *uuids, NSString *what) {
+    BOOL defer = gRBSkipRebuild && !gRBDeferOff && rbm_isPlayingNow();
+    { id root = rbm_root(); for (NSString *u in uuids) { BOOL isClip = NO; id st = rbm_stack(root, u, NO, &isClip); if (!isClip) continue;
+        if (defer) { if (!gRBDeferDirty) gRBDeferDirty = [NSMutableSet set]; [gRBDeferDirty addObject:u]; }
+        else rbm_markDirty(st); } }
+    if (defer && gRBDeferDirty.count) { rb_log(@"rbm: parameter-only change during playback, save mark deferred until stop (no stream rebuild)");
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbm_flushDeferredDirty(); }); }
+    rbRefreshLiveMix();
+    NSString *saved = rbm_saveNow();
+    BOOL rb = rbm_rebuild();
+    rbm_notify(what, uuids);
+    rb_log(@"rbm: %@ %@ -> %@, rebuild=%d", what, uuids, saved, rb);
+}
+
+// ---------- undo ----------
+static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *name) {
+    [um registerUndoWithTarget:[NSBlockOperation class] handler:^(id t) {
+        id root = rbm_root(); NSMutableDictionary *cur = [NSMutableDictionary dictionary];
+        for (NSString *u in states) { id st = rbm_stack(root, u, NO, NULL); NSData *d = archive(st); if (d) cur[u] = d; }
+        for (NSString *u in states) rbm_restore(root, u, states[u]);
+        rbm_registerUndo(um, cur, name);                    // the inverse (undo <-> redo)
+        rbm_afterChange(states.allKeys, @"undo");
+    }];
+    [um setActionName:name];
+}
+static void rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
+    NSUndoManager *um = seqUndoManager();
+    if (um) { [um beginUndoGrouping]; rbm_registerUndo(um, before, name); [um endUndoGrouping]; }
+    rbm_afterChange(before.allKeys, what);
+}
+
+// ---------- edit grouping ----------
+static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
+static NSString *rbm_begin(NSString *name) {
+    if (gEditDepth++ == 0) { gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
+    return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
+}
+static NSString *rbm_end(void) {
+    if (gEditDepth <= 0) return @"not in an edit";
+    if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
+    NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
+    if (b.count) rbm_commit(b, n, w);
+    return [NSString stringWithFormat:@"edit ended: %lu busses, one undo step '%@'", (unsigned long)b.count, n];
+}
+// run a mutation on a role's bus. blk returns nil on success or an error string.
+static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
+    id root = rbm_root(); if (!root) return @"ERR no open project";
+    NSString *u = rbm_resolve(root, roleArg); if (!u) return [NSString stringWithFormat:@"ERR no audio role '%@' in this project", roleArg];
+    id st = rbm_stack(root, u, YES, NULL); if (!st) return @"ERR could not get or create the bus stack";
+    NSData *before = (gEditDepth > 0 && gEditBefore[u]) ? nil : archive(st);   // during a drag only the first snapshot is needed
+    if (gEditDepth > 0) { if (!gEditBefore[u] && before) gEditBefore[u] = before; if (!gEditWhat) gEditWhat = what; }
+    NSString *err = blk(st);
+    if (!err && rb_stackBad(st)) {                  // v470 backstop: whatever the block did, never leave NaN/Inf in a level or pan
+        rb_log(@"rbm_mutate '%@' on %@ produced a non-finite level/pan; %@", action, rbm_nameOf(root, u), gEditDepth == 0 ? @"restoring the previous state" : @"resetting to 0 dB");
+        if (gEditDepth > 0) { rb_sanitizeStack(st, rbm_nameOf(root, u) ?: @"?"); }
+        err = @"non-finite level/pan refused";
+    }
+    if (err) {
+        if (gEditDepth == 0) rbm_restore(root, u, before);          // leave nothing half-done
+        return [@"ERR " stringByAppendingString:err];
+    }
+    if (gEditDepth == 0) rbm_commit(@{ u: before ?: [NSData data] }, action, what);
+    return [NSString stringWithFormat:@"%@ ok: fx=%lu lvl0=%.2fdB keys=%@", rbm_nameOf(root, u), (unsigned long)[msg0(st, "effects") count], rbm_dB(rbm_levelAt(st, 0)), rbm_keysStr(st)];
+}
+
+// ---------- mutations ----------
+static NSString *rbm_setConstant(id st, double dB) {
+    dB = rb_clampDB(dB); if (isnan(dB)) { rb_log(@"rbm_setConstant: NaN dB skipped"); return @"NaN level skipped"; }
+    if (rbm_keyCount(st) > 0) return @"bus has keyframes; give a time (setLevel:atSeconds:) or clear the keys first";
+    id ch = rbm_levelCh(st); double lin = rbm_lin(dB);
+    double rawBefore = ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), rbm_t(0));
+    ((void(*)(id,SEL,double))objc_msgSend)(ch, SEL_("setInitialCurveDoubleValue:"), lin);
+    { double rawAfter = ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), rbm_t(0));
+      if (!isfinite(rawAfter) || !isfinite(rawBefore)) rb_log(@"rbm_setConstant DIAG: ch=%@ set %.5f lin: raw before=%f after=%f init=%f keys=%ld", [ch class], lin, rawBefore, rawAfter, ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("initialCurveDoubleValue")), rbm_keyCount(st)); }
+    if (fabs(rbm_levelAt(st, 0) - lin) > 1e-4 || fabs(rbm_levelAt(st, 5) - lin) > 1e-4)      // fall back to a plain set
+        ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), lin, rbm_t(0), 0u);
+    if (fabs(rbm_levelAt(st, 0) - lin) > 1e-4) return @"constant level did not stick";
+    return nil;
+}
+static NSString *rbm_setKey(id st, double t, double dB) {
+    dB = rb_clampDB(dB); if (isnan(dB) || !isfinite(t)) { rb_log(@"rbm_setKey: NaN input skipped"); return @"NaN level/time skipped"; }
+    id ch = rbm_levelCh(st);
+    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), rbm_lin(dB), rbm_t(t), 1u);   // 1 = add keyframe (0 shifts the curve while playing)
+    return nil;
+}
+static NSString *rbm_moveKey(id st, double t0, double t1, double dB /* NAN = keep */) {
+    id ch = rbm_levelCh(st);
+    CMTime ex; if (!rbm_keyTime(st, t0, &ex)) return [NSString stringWithFormat:@"no keyframe at %.3f", t0];
+    double v = rbm_levelAt(st, CMTimeGetSeconds(ex));
+    if (!isnan(dB)) v = rbm_lin(rb_clampDB(dB));
+    if (!isfinite(t1)) return @"NaN time skipped";
+    ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
+    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), v, rbm_t(t1), 1u);
+    return nil;
+}
+static NSString *rbm_removeKey(id st, double t) {
+    id ch = rbm_levelCh(st);
+    CMTime ex; if (!rbm_keyTime(st, t, &ex)) return [NSString stringWithFormat:@"no keyframe at %.3f", t];
+    ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
+    return nil;
+}
+static NSString *rbm_clearKeys(id st) {
+    id ch = rbm_levelCh(st);
+    for (int guard = 0; guard < 500 && rbm_keyCount(st) > 0; guard++) {
+        NSArray *k = rbm_keys(st); if (!k.count) break;
+        CMTime ex; [k[0][@"t"] getValue:&ex size:sizeof(CMTime)];
+        ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
+    }
+    if (rbm_keyCount(st) > 0) return @"could not remove all keyframes";
+    return nil;
+}
+// v596: an Effects Preset (FCP "Save Audio Effects Preset") holds a whole stack; FFEffect newEffectWithID: on its ID
+// gives a single placeholder. Unpack the preset file and add each of its user effects (copies, in order).
+static NSArray *rbm_presetEffects(NSString *effectID) {
+    Class ek = objc_getClass("FFEffect");
+    @try {
+        if (![ek respondsToSelector:SEL_("isEffectPreset:")] || !((BOOL(*)(id,SEL,id))objc_msgSend)((id)ek, SEL_("isEffectPreset:"), effectID)) return nil;
+        NSURL *url = nil;
+        id fx = [ek respondsToSelector:SEL_("newEffectWithID:")] ? (__bridge_transfer id)((void *(*)(id,SEL,id))objc_msgSend)((id)ek, SEL_("newEffectWithID:"), effectID) : nil;
+        if ([fx respondsToSelector:SEL_("presetURL")]) url = msg0(fx, "presetURL");
+        if (![url isKindOfClass:[NSURL class]]) {      // fallback: find the file by display name
+            id nm = ((id(*)(id,SEL,id))objc_msgSend)((id)ek, SEL_("displayNameForEffectID:"), effectID);
+            Class pk = objc_getClass("FFEffectPreset"); id dir = [pk respondsToSelector:SEL_("directoryURL")] ? msg0(pk, "directoryURL") : nil;
+            if ([dir isKindOfClass:[NSURL class]] && [nm isKindOfClass:[NSString class]]) url = [dir URLByAppendingPathComponent:[nm stringByAppendingPathExtension:@"effectsPreset"]];
+        }
+        NSData *d = [url isKindOfClass:[NSURL class]] ? [NSData dataWithContentsOfURL:url] : nil;
+        if (!d) { rb_log(@"preset: no file for %@ (url %@)", effectID, url); return @[]; }
+        NSKeyedUnarchiver *u = [[NSKeyedUnarchiver alloc] initForReadingFromData:d error:NULL]; u.requiresSecureCoding = NO;
+        id bundle = [u decodeObjectForKey:@"audioEffectsObjectBundle"]; [u finishDecoding];
+        Class pk = objc_getClass("FFEffectPreset");
+        if (bundle && [pk respondsToSelector:SEL_("updateAudioEffectsObjectBundleToEDEL4Parameters:")]) ((void(*)(id,SEL,id))objc_msgSend)((id)pk, SEL_("updateAudioEffectsObjectBundleToEDEL4Parameters:"), bundle);
+        id ust = [bundle respondsToSelector:SEL_("userEffects")] ? msg0(bundle, "userEffects") : nil;
+        NSArray *fxs = ust ? msg0(ust, "effects") : nil;
+        rb_log(@"preset: %@ -> %lu effect(s) from %@", effectID, (unsigned long)fxs.count, url.lastPathComponent);
+        return [fxs isKindOfClass:[NSArray class]] ? fxs : @[];
+    } @catch (id e) { rb_log(@"preset: exception %@", e); return @[]; }
+}
+static NSString *rbm_addEffect(id st, NSString *effectID) {
+    NSUInteger n0 = [msg0(st, "effects") count];
+    Class ek = objc_getClass("FFEffect");
+    NSArray *pfx = rbm_presetEffects(effectID);
+    if (pfx) {
+        if (!pfx.count) return @"effects preset holds no audio effects (or could not be read)";
+        for (id f in pfx) { id c = [f copy]; if (c) ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), c); }
+        if ([msg0(st, "effects") count] <= n0) return @"addEffect: did not add the preset's effects";
+        return nil;
+    }
+    id fx = nil;
+    if ([ek respondsToSelector:SEL_("newEffectWithID:")]) fx = (__bridge_transfer id)((void *(*)(id,SEL,id))objc_msgSend)(ek, SEL_("newEffectWithID:"), effectID);
+    if (!fx) return [NSString stringWithFormat:@"unknown effect ID '%@'", effectID];
+    ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), fx);
+    if ([msg0(st, "effects") count] <= n0) return @"addEffect: did not add the effect";
+    return nil;
+}
+static NSString *rbm_removeEffect(id st, NSUInteger i) {
+    NSArray *fx = [msg0(st, "effects") copy];
+    if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
+    rbf_closeEffectWindow(fx[i]);
+    ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("removeEffect:"), fx[i]);
+    if ([msg0(st, "effects") count] >= fx.count) return @"removeEffect: did not remove it";
+    return nil;
+}
+static NSString *rbm_enableEffect(id st, NSUInteger i, BOOL on) {
+    NSArray *fx = [msg0(st, "effects") copy];
+    if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
+    ((void(*)(id,SEL,BOOL))objc_msgSend)(fx[i], SEL_("setEnabled:"), on);
+    return nil;
+}
+
+
+// ---------- per-bus meter (post-bus: render notify on each bus child stream's output unit; stereo) ----------
+// Ballistics live in ONE place (RBMeterParams): attack instant, release 20 dB per 300 ms, peak hold 1 s.
+#define RB_METER_RELEASE_DB_PER_SEC (20.0 / 0.3)
+#define RB_METER_HOLD_SEC 1.0
+typedef struct { double v, hold; CFAbsoluteTime holdT, t; } RBBall;
+static void rbBallUpdate(RBBall *b, double pk, CFAbsoluteTime now) {      // pk = linear peak read now
+    double dt = b->t > 0 ? MIN(0.5, now - b->t) : 0; b->t = now;
+    if (pk >= b->v) b->v = pk; else b->v *= pow(10.0, -RB_METER_RELEASE_DB_PER_SEC * dt / 20.0);
+    if (b->v < 0.0005) b->v = 0;
+    if (pk >= b->hold) { b->hold = pk; b->holdT = now; }
+    else if (now - b->holdT > RB_METER_HOLD_SEC) { b->hold *= pow(10.0, -RB_METER_RELEASE_DB_PER_SEC * dt / 20.0); if (b->hold < 0.0005) b->hold = 0; }
+}
+// v551 live trim: while a fader is dragged during playback, the new level is heard at once by scaling the bus output
+// in this same render notify (smoothed per sample, ~10 ms), with no playback rebuild. Only streams that existed when
+// the drag began get it (gen <= trimGen); the stream rebuilt after the commit already carries the new level.
+typedef struct { double rmsL, rmsR, pkL, pkR, stamp; long blocks; long gen; volatile double trim; volatile long trimGen; } RBMeterSlot;
+typedef struct { void *sl; long gen; float cur; } RBMeterRef;
+#define RB_SLOTS 40
+static RBMeterSlot gSlots[RB_SLOTS]; static NSMutableArray *gSlotRoles; static BOOL gBusMeter = YES;
+static inline void rbm_trimBuf(float *x, UInt32 m, UInt32 stride, float *cur, float tgt) {
+    float c = *cur; const float k = 0.002f;
+    for (UInt32 i = 0; i < m; i++) { if (i % stride == 0 && c != tgt) { c += (tgt - c) * k; if (fabsf(tgt - c) < 1e-5f) c = tgt; } x[i] *= c; }
+    *cur = c;
+}
+static OSStatus rbm_meterNotify(void *refp, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts, UInt32 bus, UInt32 n, AudioBufferList *io) {
+    if (!(*flags & kAudioUnitRenderAction_PostRender) || !io || !io->mNumberBuffers) return noErr;
+    RBMeterRef *ref = (RBMeterRef *)refp; RBMeterSlot *sl = (RBMeterSlot *)ref->sl;
+    float tgt = (ref->gen <= sl->trimGen) ? (float)sl->trim : 1.0f; if (!isfinite(tgt) || tgt < 0) tgt = 1.0f;
+    if (tgt != 1.0f || ref->cur != 1.0f) {
+        if (io->mNumberBuffers >= 2) {
+            float c0 = ref->cur, c = c0;
+            for (UInt32 b = 0; b < io->mNumberBuffers; b++) { float *x = (float *)io->mBuffers[b].mData; if (!x) continue; UInt32 m = io->mBuffers[b].mDataByteSize / sizeof(float); if (n && m > n) m = n; c = c0; rbm_trimBuf(x, m, 1, &c, tgt); }
+            ref->cur = c;
+        } else {
+            float *x = (float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (n && m > n * nc) m = n * nc;
+            if (x) rbm_trimBuf(x, m, nc, &ref->cur, tgt);
+        }
+    }
+    if (!gBusMeter) return noErr;
+    double sum[2] = {0, 0}; float pk[2] = {0, 0}; UInt32 cnt[2] = {0, 0};
+    if (io->mNumberBuffers >= 2) {                       // non-interleaved: buffer 0 = L, buffer 1 = R
+        for (UInt32 b = 0; b < 2; b++) {
+            const float *x = (const float *)io->mBuffers[b].mData; UInt32 m = io->mBuffers[b].mDataByteSize / sizeof(float); if (n && m > n) m = n; if (!x) continue;      // v377: only the frames of THIS render call (a larger buffer holds stale/zero frames and read ~3 dB low)
+            for (UInt32 i = 0; i < m; i++) { float a = fabsf(x[i]); if (a > pk[b]) pk[b] = a; sum[b] += (double)x[i] * x[i]; } cnt[b] = m;
+        }
+    } else {
+        const float *x = (const float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (n && nc && m > n * nc) m = n * nc; if (!x) return noErr;
+        for (UInt32 i = 0; i < m; i++) { UInt32 c = nc >= 2 ? (i % nc) : 0; if (c > 1) continue; float a = fabsf(x[i]); if (a > pk[c]) pk[c] = a; sum[c] += (double)x[i] * x[i]; cnt[c]++; }
+        if (nc < 2) { pk[1] = pk[0]; sum[1] = sum[0]; cnt[1] = cnt[0]; }
+    }
+    if (!cnt[0]) return noErr;
+    double rl = sqrt(sum[0] / cnt[0]), rr = cnt[1] ? sqrt(sum[1] / cnt[1]) : rl;
+    sl->rmsL = sl->rmsL * 0.5 + rl * 0.5; sl->rmsR = sl->rmsR * 0.5 + rr * 0.5;
+    sl->pkL = fmax((double)pk[0], sl->pkL * 0.97); sl->pkR = fmax((double)pk[1], sl->pkR * 0.97);
+    sl->stamp = CFAbsoluteTimeGetCurrent(); sl->blocks++;
+    return noErr;
+}
+static void rbm_attachMeterAU(AudioUnit au, NSString *uuid) {
+    if (!gSlotRoles) gSlotRoles = [NSMutableArray array];
+    NSUInteger i = [gSlotRoles indexOfObject:uuid];
+    if (i == NSNotFound) { if (gSlotRoles.count >= RB_SLOTS) return; [gSlotRoles addObject:uuid]; i = gSlotRoles.count - 1; }
+    RBMeterRef *ref = calloc(1, sizeof(RBMeterRef)); if (!ref) return;      // one small ref per stream (never freed: the AU may render until it is torn down)
+    ref->sl = &gSlots[i]; ref->gen = ++gSlots[i].gen; ref->cur = 1.0f;
+    OSStatus e = AudioUnitAddRenderNotify(au, rbm_meterNotify, ref);
+    if (e) { rb_log(@"rbm: bus meter AddRenderNotify err=%d", (int)e); free(ref); }
+}
+// live trim API (main thread). begin: streams alive now take the trim; set: linear ratio new/old; end: nothing to undo,
+// later-built streams ignore it, and the next begin resets it.
+static BOOL rbm_trimBegin(NSString *uuid) {
+    NSUInteger i = uuid ? [gSlotRoles indexOfObject:uuid] : NSNotFound; if (i == NSNotFound) return NO;
+    gSlots[i].trim = 1.0; gSlots[i].trimGen = gSlots[i].gen; return YES;
+}
+static void rbm_trimSet(NSString *uuid, double ratio) {
+    NSUInteger i = uuid ? [gSlotRoles indexOfObject:uuid] : NSNotFound; if (i == NSNotFound || !isfinite(ratio) || ratio < 0) return;
+    gSlots[i].trim = MIN(ratio, 16.0);
+}
+static void rbm_trimClear(NSString *uuid) {
+    NSUInteger i = uuid ? [gSlotRoles indexOfObject:uuid] : NSNotFound; if (i == NSNotFound) return;
+    gSlots[i].trim = 1.0; gSlots[i].trimGen = 0;
+}
+// called from buildMix for each bus child
+static void rbm_attachMeter(id child, NSString *uuid) {
+    @try {
+        AudioUnit au = G_GetAU(ptr0(child, "graph"), ptr0(child, "pullNode"));
+        if (!au) { rb_log(@"rbm: no AudioUnit for bus child meter"); return; }
+        rbm_attachMeterAU(au, uuid);
+    } @catch (id e) { rb_log(@"rbm: attachMeter exception %@", e); }
+}
+static BOOL rbm_meterReadLR(NSString *uuid, double *rmsL, double *rmsR, double *pkL, double *pkR) {   // linear; 0 when no audio was rendered in the last 0.3 s
+    NSUInteger i = [gSlotRoles indexOfObject:uuid]; *rmsL = *rmsR = *pkL = *pkR = 0;
+    if (i == NSNotFound) return NO;
+    RBMeterSlot *sl = &gSlots[i];
+    if (CFAbsoluteTimeGetCurrent() - sl->stamp > 0.3) return NO;
+    *rmsL = sl->rmsL; *rmsR = sl->rmsR; *pkL = sl->pkL; *pkR = sl->pkR; return YES;
+}
+
+// ---------- ObjC surface for views ----------
+@interface RBBus : NSObject
+@property (readonly) NSString *roleUID, *roleName;
+@property (readonly) NSString *parentUID;           // main role uid when this is a SUBROLE bus, else nil
+@property (readonly) BOOL isSubrole;
+@property (readonly) NSColor *color;                 // nil when not cheaply available
+@property (readonly) BOOL exists;                    // a stack exists (otherwise it is created on first write)
+@property (readonly) BOOL hasKeyframes;
+@property (readonly) NSArray *keyframes;             // @[ @{seconds, dB} ]
+@property (readonly) NSArray *effects;               // @[ @{index, name, effectID, enabled} ]
+@property (readonly) double meterPeak, meterRMS;     // linear 0..1, post-bus, mono (max / mean of L,R); 0 when nothing rendered in the last 0.3 s
+@property (readonly) double meterPeakL, meterPeakR, meterRMSL, meterRMSR;
++ (instancetype)busForUID:(NSString *)uid;
+- (double)levelDBAtSeconds:(double)t;
+@end
+@interface RBBusModel : NSObject
++ (NSArray<RBBus *> *)busses;
++ (RBBus *)busForRoleName:(NSString *)name;
++ (NSArray<RBBus *> *)subBussesForRole:(NSString *)mainRoleName;     // subrole busses of a main role (used subroles, sorted by name)
++ (RBBus *)master;                                      // the master pseudo-bus (uid "__master__", not in +busses)
++ (NSString *)setLevelDB:(double)dB forRole:(NSString *)role;                    // constant (bus without keys)
++ (NSString *)setLevelDB:(double)dB atSeconds:(double)t forRole:(NSString *)role;// keyframe
++ (NSString *)moveKeyFrom:(double)t0 to:(double)t1 toDB:(double)dB forRole:(NSString *)role; // dB NAN keeps value
++ (NSString *)removeKeyAt:(double)t forRole:(NSString *)role;
++ (NSString *)clearKeysForRole:(NSString *)role;
++ (NSString *)addEffectID:(NSString *)effectID forRole:(NSString *)role;
++ (NSString *)removeEffectAt:(NSUInteger)i forRole:(NSString *)role;
++ (NSString *)setEffectAt:(NSUInteger)i enabled:(BOOL)on forRole:(NSString *)role;
++ (NSString *)openEffectAt:(NSUInteger)i forRole:(NSString *)role;      // RoleBusFxEdit.m
++ (NSArray *)paramsOfEffectAt:(NSUInteger)i forRole:(NSString *)role;
++ (NSDictionary *)presetsOfEffectAt:(NSUInteger)i forRole:(NSString *)role;      // v159 @{names, active} or nil
++ (NSString *)setPreset:(NSInteger)idx effectAt:(NSUInteger)i forRole:(NSString *)role;
++ (NSString *)setParam:(NSString *)name toValue:(double)v effectAt:(NSUInteger)i forRole:(NSString *)role;
++ (NSString *)setPan:(double)pan forRole:(NSString *)role;     // -100..100 (RoleBusPan.m)
++ (double)panForRole:(NSString *)role;
++ (NSString *)setPan:(double)pan atSeconds:(double)t forRole:(NSString *)role;      // v158 pan keyframes
++ (NSString *)clearPanKeysForRole:(NSString *)role;
++ (double)panAtSeconds:(double)t forRole:(NSString *)role;
++ (BOOL)hasPanKeysForRole:(NSString *)role;
++ (NSString *)faderSetDB:(double)dB currentDB:(double)cur forRole:(NSString *)role;   // v214: arm-aware fader (RoleBusGuard.m)
++ (NSString *)panDragTo:(double)pan currentPan:(double)cur forRole:(NSString *)role;
++ (BOOL)isArmedForRole:(NSString *)role;
++ (void)setArmed:(BOOL)on forRole:(NSString *)role;
++ (void)beginEdit:(NSString *)undoName;
++ (void)endEdit;
++ (void)undo;
++ (void)redo;
+@end
+
+static NSMutableDictionary *gBusObjs;
+@implementation RBBus {
+    NSString *_uid, *_name;
+}
++ (instancetype)busForUID:(NSString *)uid {
+    if (!gBusObjs) gBusObjs = [NSMutableDictionary dictionary];
+    RBBus *b = gBusObjs[uid];
+    if (!b) { b = [RBBus new]; b->_uid = uid; gBusObjs[uid] = b; }
+    id root = rbm_root(); b->_name = rbm_nameOf(root, uid) ?: b->_name;
+    return b;
+}
+- (NSString *)roleUID { return _uid; }
+- (NSString *)roleName { return _name; }
+- (NSString *)parentUID { return rbm_parentOf(rbm_root(), _uid); }
+- (BOOL)isSubrole { return [self parentUID] != nil; }
+- (NSColor *)color {
+    id root = rbm_root();
+    if ([self parentUID]) {
+        for (NSDictionary *r in rbm_subList(root, [self parentUID])) if ([r[@"uuid"] isEqual:_uid]) {
+            id c = msg0(r[@"role"], "color") ?: msg0(msg0(r[@"role"], "mainRole"), "color");
+            return [c isKindOfClass:[NSColor class]] ? c : nil;
+        }
+        return nil;
+    }
+    for (NSDictionary *r in rbm_roleList(root)) if ([r[@"uuid"] isEqual:_uid]) {
+        id c = msg0(r[@"role"], "color") ?: msg0(msg0(r[@"role"], "mainRole"), "color");
+        return [c isKindOfClass:[NSColor class]] ? c : nil;
+    }
+    return nil;
+}
+- (id)stack { return rbm_stack(rbm_root(), _uid, NO, NULL); }
+- (BOOL)exists { return [self stack] != nil; }
+- (BOOL)hasKeyframes { return rbm_keyCount([self stack]) > 0; }
+- (NSArray *)keyframes { return rbm_keys([self stack]); }
+- (NSArray *)effects { return rbm_effects([self stack]); }
+- (double)levelDBAtSeconds:(double)t { id s = [self stack]; return s ? rbm_dB(rbm_levelAt(s, t)) : 0; }
+- (double)meterPeakL { double a, b, c, d; rbm_meterReadLR(_uid, &a, &b, &c, &d); return c; }
+- (double)meterPeakR { double a, b, c, d; rbm_meterReadLR(_uid, &a, &b, &c, &d); return d; }
+- (double)meterRMSL { double a, b, c, d; rbm_meterReadLR(_uid, &a, &b, &c, &d); return a; }
+- (double)meterRMSR { double a, b, c, d; rbm_meterReadLR(_uid, &a, &b, &c, &d); return b; }
+- (double)meterPeak { double a, b, c, d; rbm_meterReadLR(_uid, &a, &b, &c, &d); return MAX(c, d); }
+- (double)meterRMS { double a, b, c, d; rbm_meterReadLR(_uid, &a, &b, &c, &d); return (a + b) / 2; }
+@end
+
+#define RBM_ON_MAIN(expr) ({ __block NSString *rr = nil; void (^blk)(void) = ^{ rr = (expr); }; if ([NSThread isMainThread]) blk(); else dispatch_sync(dispatch_get_main_queue(), blk); rr; })
+@implementation RBBusModel
++ (NSArray<RBBus *> *)busses {
+    NSMutableArray *a = [NSMutableArray array];
+    for (NSDictionary *r in rbm_roleList(rbm_root())) [a addObject:[RBBus busForUID:r[@"uuid"]]];
+    return a;
+}
++ (NSArray<RBBus *> *)subBussesForRole:(NSString *)mainRoleName {
+    id root = rbm_root(); NSString *m = rbm_resolve(root, mainRoleName); NSMutableArray *a = [NSMutableArray array];
+    if (m && !rbm_parentOf(root, m)) for (NSDictionary *r in rbm_subList(root, m)) [a addObject:[RBBus busForUID:r[@"uuid"]]];
+    return a;
+}
++ (RBBus *)master { return [RBBus busForUID:kMasterUID]; }
++ (RBBus *)busForRoleName:(NSString *)name {
+    id root = rbm_root(); NSString *u = rbm_resolve(root, name);
+    return u ? [RBBus busForUID:u] : nil;
+}
++ (NSString *)setLevelDB:(double)dB forRole:(NSString *)role {
+    if (isnan(dB)) { rb_log(@"setLevelDB: NaN skipped (%@)", role); return @"ERR NaN level skipped"; }
+    return RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Level", @"level", ^NSString *(id st) { return rbm_setConstant(st, dB); }));
+}
++ (NSString *)setLevelDB:(double)dB atSeconds:(double)t forRole:(NSString *)role {
+    if (isnan(dB) || !isfinite(t)) { rb_log(@"setLevelDB:atSeconds: NaN skipped (%@)", role); return @"ERR NaN level/time skipped"; }
+    BOOL had = NO;
+    { id st = [[RBBusModel busForRoleName:role] stack]; CMTime ex; had = st && rbm_keyTime(st, t, &ex); }
+    return RBM_ON_MAIN(rbm_mutate(role, had ? @"Move Bus Keyframe" : @"Add Bus Keyframe", @"keyframe", ^NSString *(id st) {
+        if (had) { rbm_removeKey(st, t); }
+        return rbm_setKey(st, t, dB); }));
+}
++ (NSString *)moveKeyFrom:(double)t0 to:(double)t1 toDB:(double)dB forRole:(NSString *)role {
+    return RBM_ON_MAIN(rbm_mutate(role, @"Move Bus Keyframe", @"keyframe", ^NSString *(id st) { return rbm_moveKey(st, t0, t1, dB); }));
+}
++ (NSString *)removeKeyAt:(double)t forRole:(NSString *)role {
+    return RBM_ON_MAIN(rbm_mutate(role, @"Delete Bus Keyframe", @"keyframe", ^NSString *(id st) { return rbm_removeKey(st, t); }));
+}
++ (NSString *)clearKeysForRole:(NSString *)role {
+    return RBM_ON_MAIN(rbm_mutate(role, @"Clear Bus Keyframes", @"keyframe", ^NSString *(id st) { return rbm_clearKeys(st); }));
+}
++ (NSString *)addEffectID:(NSString *)effectID forRole:(NSString *)role {
+    return RBM_ON_MAIN(rbm_mutate(role, @"Add Bus Effect", @"effects", ^NSString *(id st) { return rbm_addEffect(st, effectID); }));
+}
++ (NSString *)removeEffectAt:(NSUInteger)i forRole:(NSString *)role {
+    return RBM_ON_MAIN(rbm_mutate(role, @"Remove Bus Effect", @"effects", ^NSString *(id st) { return rbm_removeEffect(st, i); }));
+}
++ (NSString *)setEffectAt:(NSUInteger)i enabled:(BOOL)on forRole:(NSString *)role {
+    return RBM_ON_MAIN(rbm_mutate(role, @"Toggle Bus Effect", @"effects", ^NSString *(id st) { return rbm_enableEffect(st, i, on); }));
+}
++ (void)beginEdit:(NSString *)n { RBM_ON_MAIN(rbm_begin(n)); }
++ (void)endEdit { RBM_ON_MAIN(rbm_end()); }
++ (void)undo { RBM_ON_MAIN(({ [seqUndoManager() undo]; @"ok"; })); }
++ (void)redo { RBM_ON_MAIN(({ [seqUndoManager() redo]; @"ok"; })); }
+@end
+
+// ---------- bridge methods (class methods on FFAnchoredSequenceAudioSource) ----------
+static NSString *rbm_busLine(RBBus *b) {
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%@ exists=%d lvl0=%.2fdB keys=[", b.roleName, b.exists, [b levelDBAtSeconds:0]];
+    for (NSDictionary *k in b.keyframes) [s appendFormat:@"%.3f:%.2fdB ", [k[@"seconds"] doubleValue], [k[@"dB"] doubleValue]];
+    [s appendString:@"] fx=["];
+    for (NSDictionary *e in b.effects) [s appendFormat:@"%@(%@,%@) ", e[@"name"], e[@"effectID"], [e[@"enabled"] boolValue] ? @"on" : @"off"];
+    [s appendString:@"]"];
+    return s;
+}
+static NSString *m_list(id s, SEL c) {
+    return RBM_ON_MAIN(({ NSMutableString *o = [NSMutableString string]; for (RBBus *b in [RBBusModel busses]) { [o appendFormat:@"%@\n", rbm_busLine(b)]; for (RBBus *sb in [RBBusModel subBussesForRole:b.roleName]) [o appendFormat:@"    sub %@\n", rbm_busLine(sb)]; } o.length ? o : @"(no audio roles)"; }));
+}
+static NSString *m_dump(id s, SEL c) {
+    return RBM_ON_MAIN(({
+        id root = rbm_root(); NSMutableDictionary *ents = rbm_entries(root, NO);
+        NSMutableString *o = [NSMutableString stringWithFormat:@"project '%@' key=%@\nshown clips=%lu saved entries=%lu editDepth=%d notes=%ld\n", seqNameOf(root), seqKeyOf(root),
+                              (unsigned long)findBusClips(root).count, (unsigned long)ents.count, gEditDepth, gRBNoteCount];
+        { RBBus *mb = [RBBusModel master]; if (mb.exists) [o appendFormat:@"%@ src=saved (master bus flag=%d)\n", rbm_busLine(mb), rbMasterOn()]; }
+        for (RBBus *b in [RBBusModel busses]) { BOOL clip = NO; rbm_stack(root, b.roleUID, NO, &clip); [o appendFormat:@"%@ src=%@\n", rbm_busLine(b), clip ? @"clip" : (b.exists ? @"saved" : @"none")]; }
+        for (RBBus *b in [RBBusModel busses]) for (RBBus *sb in [RBBusModel subBussesForRole:b.roleName]) [o appendFormat:@"  sub of %@: %@ src=%@\n", b.roleName, rbm_busLine(sb), sb.exists ? @"saved" : @"none"];
+        o; }));
+}
+static NSString *m_setLevel(id s, SEL c, double dB, NSString *role) { return [RBBusModel setLevelDB:dB forRole:role]; }
+static NSString *m_setLevelAt(id s, SEL c, double dB, double t, NSString *role) { return [RBBusModel setLevelDB:dB atSeconds:t forRole:role]; }
+static NSString *m_move(id s, SEL c, double t0, double t1, NSString *role) { return [RBBusModel moveKeyFrom:t0 to:t1 toDB:NAN forRole:role]; }
+static NSString *m_moveDB(id s, SEL c, double t0, double t1, double dB, NSString *role) { return [RBBusModel moveKeyFrom:t0 to:t1 toDB:dB forRole:role]; }
+static NSString *m_rmKey(id s, SEL c, double t, NSString *role) { return [RBBusModel removeKeyAt:t forRole:role]; }
+static NSString *m_clear(id s, SEL c, NSString *role) { return [RBBusModel clearKeysForRole:role]; }
+static NSString *m_addFx(id s, SEL c, NSString *fxid, NSString *role) { return [RBBusModel addEffectID:fxid forRole:role]; }
+static NSString *m_rmFx(id s, SEL c, int i, NSString *role) { return [RBBusModel removeEffectAt:(NSUInteger)i forRole:role]; }
+static NSString *m_setFx(id s, SEL c, int i, BOOL on, NSString *role) { return [RBBusModel setEffectAt:(NSUInteger)i enabled:on forRole:role]; }
+static NSString *m_begin(id s, SEL c, NSString *n) { return RBM_ON_MAIN(rbm_begin(n)); }
+static NSString *m_end(id s, SEL c) { return RBM_ON_MAIN(rbm_end()); }
+static NSString *m_undo(id s, SEL c) {
+    return RBM_ON_MAIN(({ NSUndoManager *um = seqUndoManager(); NSString *t = um.undoMenuItemTitle; [um undo]; [NSString stringWithFormat:@"undo '%@' done; next undo '%@' redo '%@'", t, um.undoMenuItemTitle, um.redoMenuItemTitle]; }));
+}
+static NSString *m_redo(id s, SEL c) {
+    return RBM_ON_MAIN(({ NSUndoManager *um = seqUndoManager(); NSString *t = um.redoMenuItemTitle; [um redo]; [NSString stringWithFormat:@"redo '%@' done; next undo '%@' redo '%@'", t, um.undoMenuItemTitle, um.redoMenuItemTitle]; }));
+}
+static NSString *m_noteCount(id s, SEL c) { return [NSString stringWithFormat:@"%ld %@", gRBNoteCount, gRBNoteLog ?: @[]]; }
+static NSString *m_noteReset(id s, SEL c) { gRBNoteCount = 0; [gRBNoteLog removeAllObjects]; return @"reset"; }
+static NSString *m_undoState(id s, SEL c) {
+    return RBM_ON_MAIN(({ NSUndoManager *um = seqUndoManager(); [NSString stringWithFormat:@"canUndo=%d '%@' canRedo=%d '%@' levels=%lu", um.canUndo, um.undoMenuItemTitle, um.canRedo, um.redoMenuItemTitle, (unsigned long)um.levelsOfUndo]; }));
+}
+// test helper: forget a role's saved stack (memory + file) so the lazy-create path can be exercised
+static NSString *m_forget(id s, SEL c, NSString *role) {
+    return RBM_ON_MAIN(({
+        id root = rbm_root(); NSString *u = rbm_resolve(root, role); NSMutableDictionary *ents = rbm_entries(root, NO);
+        NSString *r = @"nothing to forget";
+        if (u && ents[u]) { [ents removeObjectForKey:u]; rbm_saveNow(); r = @"forgot (saved entry removed)"; }
+        r; }));
+}
+static NSString *m_meter(id s, SEL c) {
+    NSMutableString *o = [NSMutableString string];
+    { RBBus *b = [RBBusModel master]; [o appendFormat:@"%@ rmsL=%.4f rmsR=%.4f pkL=%.4f pkR=%.4f; ", b.roleName, b.meterRMSL, b.meterRMSR, b.meterPeakL, b.meterPeakR]; }
+    for (RBBus *b in [RBBusModel busses]) { [o appendFormat:@"%@ rmsL=%.4f rmsR=%.4f pkL=%.4f pkR=%.4f; ", b.roleName, b.meterRMSL, b.meterRMSR, b.meterPeakL, b.meterPeakR];
+        for (RBBus *sb in [RBBusModel subBussesForRole:b.roleName]) [o appendFormat:@"%@ rmsL=%.4f rmsR=%.4f pkL=%.4f pkR=%.4f; ", sb.roleName, sb.meterRMSL, sb.meterRMSR, sb.meterPeakL, sb.meterPeakR]; }
+    return o;
+}
+static NSString *m_clearUndo(id s, SEL c) {      // drop only OUR undo actions (target NSBlockOperation class), keep FCP's
+    return RBM_ON_MAIN(({ NSUndoManager *um = seqUndoManager(); [um removeAllActionsWithTarget:[NSBlockOperation class]]; [NSString stringWithFormat:@"canUndo=%d '%@'", um.canUndo, um.undoMenuItemTitle]; }));
+}
+static NSString *m_save(id s, SEL c) { return RBM_ON_MAIN(rbm_saveNow()); }
+static NSString *m_probe(id s, SEL c, NSString *what) {
+    return RBM_ON_MAIN(({
+        id root = rbm_root(); NSString *o = @"?";
+        if ([what isEqual:@"newstack"]) {
+            NSString *how = nil; id st = rbm_newEmptyStack(root, &how);
+            o = [NSString stringWithFormat:@"%@ %@ fx=%lu ch=%@ lvl=%.3f keys=%@ archive=%lu", how, [st class], (unsigned long)[msg0(st, "effects") count], [rbm_levelCh(st) class], rbm_levelAt(st, 0), rbm_keysStr(st), (unsigned long)archive(st).length];
+        } else if ([what isEqual:@"selectors"]) {
+            id ch = rbm_levelCh(rbm_stack(root, [rbm_roleList(root)[0][@"uuid"] description], NO, NULL));
+            NSMutableString *m = [NSMutableString stringWithFormat:@"%@: ", [ch class]];
+            for (NSString *sn in @[@"moveKeyframeAtTime:toTime:", @"removeKeyframeAtTime:", @"hasKeyframeAtTime:", @"reset", @"resetToDefault", @"setInitialCurveDoubleValue:", @"initialCurveDoubleValue"])
+                [m appendFormat:@"%@=%d ", sn, [ch respondsToSelector:NSSelectorFromString(sn)]];
+            o = m;
+        }
+        o; }));
+}
+static NSString *m_chinfo(id s, SEL c, NSString *role) {      // v470 read-only: raw level channel facts of a bus / mix clip stack
+    return RBM_ON_MAIN(({ id root = rbm_root(); NSString *u = root ? rbm_resolve(root, role) : nil; BOOL isClip = NO; id st = u ? rbm_stack(root, u, NO, &isClip) : nil; id ch = st ? rbm_levelCh(st) : nil; NSString *o;
+        if (!ch) o = @"no channel"; else {
+            double mn = [ch respondsToSelector:SEL_("minCurveDoubleValue")] ? ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("minCurveDoubleValue")) : -1, mx = [ch respondsToSelector:SEL_("maxCurveDoubleValue")] ? ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("maxCurveDoubleValue")) : -1;
+            double iv = [ch respondsToSelector:SEL_("initialCurveDoubleValue")] ? ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("initialCurveDoubleValue")) : -1;
+            o = [NSString stringWithFormat:@"%@ isClip=%d ch=%@ min=%f max=%f init=%f raw0=%f raw5=%f keys=%ld bad=%d", role, isClip, [ch class], mn, mx, iv, ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), rbm_t(0)), ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), rbm_t(5)), rbm_keyCount(st), rb_stackBad(st)]; }
+        o; }));
+}
+static NSString *m_nanTest(id s, SEL c, NSString *role) {      // v470: NaN guards. Entry points get NaN/Inf (must skip or clamp), then a DETACHED copy of the stack gets NaN written and is sanitized
+    return RBM_ON_MAIN(({ id root = rbm_root(); NSString *u = root ? rbm_resolve(root, role) : nil; id st = u ? rbm_stack(root, u, NO, NULL) : nil; NSMutableString *o = [NSMutableString string];
+        if (!st) [o appendString:@"no stack"]; else {
+            double before = rbm_levelAt(st, 0);
+            [o appendFormat:@"entry NaN: %@ | ", [RBBusModel setLevelDB:NAN forRole:role]];
+            [o appendFormat:@"entry NaN at t: %@ | ", [RBBusModel setLevelDB:NAN atSeconds:1 forRole:role]];
+            [o appendFormat:@"fader NaN: %@ | ", [RBBusModel faderSetDB:NAN currentDB:0 forRole:role]];
+            [o appendFormat:@"pan NaN: %@ | ", [RBBusModel setPan:NAN forRole:role]];
+            [o appendFormat:@"level unchanged=%d | ", fabs(rbm_levelAt(st, 0) - before) < 1e-9];
+            id cp = [st copy]; id ch = cp ? rbm_levelCh(cp) : nil;
+            if (ch) { ((void(*)(id,SEL,double))objc_msgSend)(ch, SEL_("setInitialCurveDoubleValue:"), NAN);
+                [o appendFormat:@"detached copy: bad=%d raw=%f -> ", rb_stackBad(cp), ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), rbm_t(0))];
+                BOOL fx = rb_sanitizeStack(cp, @"detached test copy"); [o appendFormat:@"sanitized=%d bad=%d lvl=%.3fdB", fx, rb_stackBad(cp), rbm_dB(rbm_levelAt(cp, 0))]; }
+            else [o appendString:@"no copy"]; }
+        o; }));
+}
+static NSString *m_deferOff(id s, SEL c, BOOL off) { gRBDeferOff = off; return [NSString stringWithFormat:@"deferOff=%d pending=%lu", gRBDeferOff, (unsigned long)gRBDeferDirty.count]; }
+static void rbm_install(Class meta) {
+#define M(sel, fn, enc) class_replaceMethod(meta, SEL_(sel), (IMP)fn, enc)
+    M("rb_m_chinfo:", m_chinfo, "@@:@");
+    M("rb_m_nanTest:", m_nanTest, "@@:@");
+    M("rb_m_list", m_list, "@@:");
+    M("rb_m_dump", m_dump, "@@:");
+    M("rb_m_deferOff:", m_deferOff, "@@:B");
+    M("rb_m_setLevel:role:", m_setLevel, "@@:d@");
+    M("rb_m_setLevel:atSeconds:role:", m_setLevelAt, "@@:dd@");
+    M("rb_m_moveKeyFrom:to:role:", m_move, "@@:dd@");
+    M("rb_m_moveKeyFrom:to:toDB:role:", m_moveDB, "@@:ddd@");
+    M("rb_m_removeKeyAt:role:", m_rmKey, "@@:d@");
+    M("rb_m_clearKeys:", m_clear, "@@:@");
+    M("rb_m_addEffect:role:", m_addFx, "@@:@@");
+    M("rb_m_removeEffectAt:role:", m_rmFx, "@@:i@");
+    M("rb_m_setEffectAt:enabled:role:", m_setFx, "@@:iB@");
+    M("rb_m_begin:", m_begin, "@@:@");
+    M("rb_m_end", m_end, "@@:");
+    M("rb_m_undo", m_undo, "@@:");
+    M("rb_m_redo", m_redo, "@@:");
+    M("rb_m_notifyCount", m_noteCount, "@@:");
+    M("rb_m_resetNotifyCount", m_noteReset, "@@:");
+    M("rb_m_undoState", m_undoState, "@@:");
+    M("rb_m_forget:", m_forget, "@@:@");
+    M("rb_m_save", m_save, "@@:");
+    M("rb_m_clearUndo", m_clearUndo, "@@:");
+    M("rb_m_meter", m_meter, "@@:");
+    M("rb_m_probe:", m_probe, "@@:@");
+#undef M
+}
