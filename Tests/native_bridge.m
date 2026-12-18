@@ -392,6 +392,11 @@ static void checkGain(void) {
 #else
     CHECK([version[@"result"][@"capabilities"][@"otioTimelineConversionV2"] isEqual:@NO]);
 #endif
+#if defined(SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT) && SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT
+    CHECK([version[@"result"][@"capabilities"][@"fcpxmlImportAcknowledgement"] isEqual:@YES]);
+#else
+    CHECK([version[@"result"][@"capabilities"][@"fcpxmlImportAcknowledgement"] isEqual:@NO]);
+#endif
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};
     NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane":@0});
     CHECK([selection[@"handle"] isEqual:handle] && [selection[@"startTime"][@"seconds"] isEqual:@3603] &&

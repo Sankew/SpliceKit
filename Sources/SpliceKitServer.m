@@ -682,6 +682,11 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
 #else
             @"otioTimelineConversionV2": @NO,
 #endif
+#if defined(SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT) && SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT
+            @"fcpxmlImportAcknowledgement": @YES,
+#else
+            @"fcpxmlImportAcknowledgement": @NO,
+#endif
         },
         @"fcp_version": info[@"CFBundleShortVersionString"] ?: @"unknown",
         @"fcp_build": info[@"CFBundleVersion"] ?: @"unknown",
