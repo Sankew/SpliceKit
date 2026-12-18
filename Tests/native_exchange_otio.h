@@ -154,6 +154,11 @@ static void checkNativeOTIO(void) {
 
     NSUInteger before = imports, beforeClips = clipImports;
     NSString *unsupported = testTimelineJSON(@[picture, testTrack(@"Audio", @[transition])]);
+    timeoutMain = YES;
+    NSDictionary *preflight = SpliceKit_handleRequest(@{@"method": @"otio.toFCPXML",
+        @"params": @{@"otio_json": unsupported}});
+    timeoutMain = NO;
+    CHECK(preflight[@"error"] && !deferredMain);
     for (NSString *json in @[unsupported, @"{}", testTimelineJSON(@[testTrack(@"Video", @[testGap(1,0)])]),
             testTimelineJSON(@[testTrack(@"Audio", @[@{@"OTIO_SCHEMA": @"Clip.2",
                                                        @"source_range": testRange(0,24,24)}])])]) {

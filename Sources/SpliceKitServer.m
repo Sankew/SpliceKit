@@ -2019,7 +2019,10 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
     id receipt = type[0] == '@' ? ((id (*)(id, SEL, id))objc_msgSend)(task, action, options)
         : @(((BOOL (*)(id, SEL, id))objc_msgSend)(task, action, options));
     id failure = ((id (*)(id, SEL))objc_msgSend)(task, @selector(error));
-    if (failure || !receipt || receipt == NSNull.null || [receipt isKindOfClass:NSError.class] ||
+    BOOL emptyReceipt = (([receipt isKindOfClass:NSArray.class] || [receipt isKindOfClass:NSSet.class] ||
+                          [receipt isKindOfClass:NSDictionary.class]) && ![receipt count]) ||
+                        ([receipt isKindOfClass:NSString.class] && ![(NSString *)receipt length]);
+    if (failure || !receipt || receipt == NSNull.null || emptyReceipt || [receipt isKindOfClass:NSError.class] ||
         ([receipt isKindOfClass:NSNumber.class] && ![receipt boolValue])) {
         return @{@"error": [NSString stringWithFormat:@"FCPXML %@ import failed: %@. Check the library before retrying.",
                             kind, failure ?: receipt ?: @"no confirmation"],
@@ -27402,10 +27405,12 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
     if ([method isEqualToString:@"system.version"])
         return @{@"result": SpliceKit_handleSystemVersion(params)};
 
-    SpliceKit_installEffectDragSwizzlesNow();
-
-    // Auto-dismiss known blocking dialogs before processing any request
-    SpliceKit_autoDismissBlockingDialogs();
+    // Native conversion is a preflight. An adapter may still be needed and
+    // the conversion request must never alter the editor or dismiss a sheet.
+    if (![method isEqualToString:@"otio.toFCPXML"]) {
+        SpliceKit_installEffectDragSwizzlesNow();
+        SpliceKit_autoDismissBlockingDialogs();
+    }
 
     // async=true in params: run this request on a worker queue, return a
     // correlation_id immediately, broadcast `command.completed` when done.

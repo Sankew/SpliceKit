@@ -319,6 +319,9 @@ static void checkImports(void) {
     timeoutMain = NO;
     deferredMain = nil;
     CHECK(imports == 7 && clipImports == 2);
+    importReceipt = @[];
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 8 && clipImports == 2 && !lastImportURL);
+    importReceipt = nil;
     puts("PASS only the requested importer runs and project confirmation requires the expected sequence");
 
     checkNativeOTIO();

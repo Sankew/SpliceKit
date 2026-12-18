@@ -692,8 +692,8 @@ static NSDictionary *otio_mediaRef(NSDictionary *clip) {
 /// Check if a media reference is a usable external file.
 static BOOL otio_isExternal(NSDictionary *ref) {
     NSString *schema = ref[@"OTIO_SCHEMA"] ?: @"";
-    return [schema hasPrefix:@"ExternalReference."] && [ref[@"target_url"] isKindOfClass:NSString.class]
-        && [ref[@"target_url"] length] > 0;
+    NSString *target = ref[@"target_url"];
+    return [schema hasPrefix:@"ExternalReference."] && [target isKindOfClass:NSString.class] && target.length;
 }
 
 /// Normalize OTIO media references to valid FCPXML URLs.
