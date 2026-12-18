@@ -1,10 +1,15 @@
 """Test the patcher's production setup code using disposable bundles only."""
+from contextlib import contextmanager
+import hashlib
+import os
 from pathlib import Path
 import plistlib
+import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 
 
@@ -25,7 +30,7 @@ class PatcherSetupTests(unittest.TestCase):
                         "-module-cache-path", directory / "modules",
                         "-import-objc-header", MODELS / "Patcher-Bridging-Header.h",
                         MODELS / "PatcherSetup.swift", MODELS / "ShellHelpers.swift",
-                        MODELS / "PatchInstallation.swift",
+                        MODELS / "PatchInstallation.swift", MODELS / "PatchRecovery.swift",
                         ROOT / "Tests/PatcherSetupProbe.swift", "-o", cls.probe], check=True)
         source = directory / "fixture.c"
         source.write_text("int main(void) { return 0; }\n")
@@ -39,19 +44,68 @@ class PatcherSetupTests(unittest.TestCase):
         subprocess.run(clang + ["-Wl,-needed_library," + str(cls.library), "-o", cls.linked], check=True)
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="Editor's setup ")
+        # Move just the disposable home between filesystems. Keep the compiled
+        # probe, fixture binaries and module cache under the original TMPDIR.
+        temp = tempfile.TemporaryDirectory(prefix="Editor's setup ",
+                                           dir=os.environ.get("SPLICEKIT_TEST_SETUP_PARENT") or None)
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.root = Path(temp.name).absolute()
 
-    def invoke(self, action, *args, success=True):
+    def invoke(self, action, *args, success=True, timeout=20):
         result = subprocess.run([self.probe, action, self.root, *args],
-                                capture_output=True, text=True, timeout=20)
+                                env={**os.environ, "HOME": str(self.root)}, capture_output=True, text=True, timeout=timeout)
         self.assertEqual(result.returncode, 0 if success else 1, result.stdout + result.stderr)
         return result.stdout.strip()
 
+    def deployment_command(self, action, *args):
+        self.assertTrue((ROOT / "Scripts/deploy.py").is_file(), "Run with the integrated developer deployment helper")
+        return [sys.executable, "-B", ROOT / "Tests/PatcherDeploymentProbe.py", action, self.destination.parent, *args]
+
+    def deployment(self, action="check", *args, refused=False):
+        result = subprocess.run(self.deployment_command(action, *args), env={**os.environ, "HOME": str(self.root)},
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 1 if refused else 0, result.stdout + result.stderr)
+        if refused:
+            self.assertTrue(result.stdout.startswith("refused "), result.stdout + result.stderr)
+        return result.stdout.strip()
+
+    @contextmanager
+    def paused(self, command, error=None):
+        # Both probes signal only when the requested production boundary is reached.
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env={**os.environ, "HOME": str(self.root)}, text=True) as child:
+            try:
+                ready, _, _ = select.select([child.stdout], [], [], 20)
+                self.assertTrue(ready, f"No readiness signal from {command}")
+                self.assertEqual(child.stdout.readline(), "ready\n", command)
+                yield
+            finally:
+                try:
+                    out, err = child.communicate("resume\n", timeout=20)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate()
+                    raise
+            self.assertEqual(child.returncode, 1 if error else 0, out + err)
+            if error:
+                self.assertIn(error, out + err)
+
+    def snapshot(self):
+        """Include hidden files, directory entries, symlink targets and identities."""
+        result = {}
+        for item in self.root.rglob("*"):
+            info = item.lstat()
+            content = None
+            if item.is_symlink():
+                content = os.readlink(item)
+            elif item.is_file():
+                content = hashlib.sha256(item.read_bytes()).hexdigest()
+            result[item.relative_to(self.root)] = (info.st_dev, info.st_ino, info.st_mode, info.st_mtime_ns, content)
+        return result
+
     def interrupt(self, operation, target):
         result = subprocess.run([self.probe, operation, self.root, "interrupt-" + target],
-                                capture_output=True, text=True, timeout=20)
+                                env={**os.environ, "HOME": str(self.root)}, capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 86, result.stdout + result.stderr)
         self.assertEqual(self.invoke("pending"), "true")
 
@@ -152,6 +206,88 @@ class PatcherSetupTests(unittest.TestCase):
             self.invoke(operation, "ok", success=False)
             self.assertEqual((self.destination / "personal").read_text(), "keep")
 
+    def change_plist(self, app, **changes):
+        path = app / "Contents/Info.plist"
+        info = plistlib.loads(path.read_bytes())
+        info.update(changes)
+        path.write_bytes(plistlib.dumps(info))
+
+    def check_edition_collision(self, original_id, other_id):
+        self.fixture()
+        self.change_plist(self.original, CFBundleIdentifier=original_id)
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("selection"), original_id)
+        previous = self.destination.stat().st_ino
+        for version in ("13.0", "14.0"):
+            self.change_plist(self.original, CFBundleIdentifier=other_id, CFBundleShortVersionString=version)
+            self.assertEqual(self.invoke("status"), "notInstalled false false false")
+            for action in ("selection", "update", "rebuild"):
+                with self.subTest(version=version, action=action):
+                    self.assertIn("different Final Cut Pro edition", self.invoke(action, "ok", success=False))
+                    self.assertEqual(self.destination.stat().st_ino, previous)
+        self.original.rename(self.root / "Offline.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.invoke("update", "ok")
+        self.assertEqual(self.invoke("selection"), original_id)
+
+    def test_creator_original_cannot_replace_or_select_standard_copy(self):
+        self.check_edition_collision("com.apple.FinalCut", "com.apple.FinalCutApp")
+
+    def test_standard_original_cannot_replace_or_select_creator_copy(self):
+        self.check_edition_collision("com.apple.FinalCutApp", "com.apple.FinalCut")
+
+    def test_newer_original_leaves_existing_editor_update_available_without_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.change_plist(self.original, CFBundleVersion="2")
+        self.assertEqual(self.invoke("status"), "fcpUpdateAvailable true true false")
+        framework = self.destination / "Contents/Frameworks/SpliceKit.framework"
+        info = framework / "Versions/A/Resources/Info.plist"
+        values = plistlib.loads(info.read_bytes())
+        values["CFBundleVersion"] = "6"
+        info.write_bytes(plistlib.dumps(values))
+        self.assertEqual(self.invoke("status"), "updateAvailable false true false")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.invoke("update", "missing")
+        self.assertEqual(self.invoke("status"), "fcpUpdateAvailable true true false")
+        self.assertNotIn("CFBundleVersion", plistlib.loads((self.destination / "Contents/Info.plist").read_bytes()))
+
+    def test_missing_or_thin_framework_blocks_launch_even_with_new_stock(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.change_plist(self.original, CFBundleShortVersionString="14.0")
+        (self.payload / "tools/insert_dylib").unlink()
+        binary = self.destination / "Contents/Frameworks/SpliceKit.framework/Versions/A/SpliceKit"
+        binary.unlink()
+        self.assertEqual(self.invoke("status"), "updateAvailable false true true")
+        for arch in ("arm64", "x86_64"):
+            binary.unlink(missing_ok=True)
+            subprocess.run(["xcrun", "lipo", self.library, "-thin", arch, "-output", binary], check=True)
+            self.assertEqual(self.invoke("status"), "updateAvailable false true true")
+        self.invoke("update", "missing")
+        self.assertEqual(self.invoke("status"), "fcpUpdateAvailable true true false")
+        info = plistlib.loads((self.destination / "Contents/Info.plist").read_bytes())
+        self.assertEqual(info["CFBundleShortVersionString"], "13.0")
+
+    def test_same_edition_replaced_after_confirmation_is_preserved(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.assertIn("copy changed", self.invoke("changed-after-confirmation", success=False))
+        self.assertTrue(self.destination.is_dir())
+        self.assertTrue((self.root / "Prior.app").is_dir())
+
+    def test_destination_exchanged_during_publication_rolls_back_tools(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("old")
+        self.assertIn("copy changed", self.invoke("update", "changed-before-app", success=False))
+        self.assertEqual(tool.read_text(), "old")
+        self.assertTrue(self.destination.is_dir())
+        self.assertTrue((self.root / "Prior.app").is_dir())
+        self.assertEqual(self.invoke("pending"), "false")
+
     def test_too_new_source_stops_before_copy(self):
         self.fixture()
         plist = self.original / "Contents/Info.plist"
@@ -250,10 +386,372 @@ class PatcherSetupTests(unittest.TestCase):
     def test_unrecognized_pending_file_is_never_overwritten(self):
         self.fixture()
         self.invoke("install", "ok")
+        for name in (".SpliceKit-install-pending", self.invoke("record", "FCP.app"), ".SpliceKit-deploy-pending"):
+            marker = self.destination.parent / name
+            for dangling in (False, True):
+                with self.subTest(name=name, dangling=dangling):
+                    if dangling:
+                        marker.symlink_to(self.root / "missing")
+                    else:
+                        marker.write_text("personal")
+                    before = self.snapshot()
+                    self.invoke("access", success=False)
+                    self.invoke("update", "ok", success=False)
+                    self.assertEqual(self.snapshot(), before)
+                    marker.unlink()
+        self.invoke("access")
+
+    def test_lock_rejects_links_and_directories_without_replacing_or_truncating(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        lock = self.destination.parent / ".splicekit-install.lock"
+        personal = self.root / "personal"
+        personal.write_text("keep")
+        for kind in ("link", "hardlink", "directory"):
+            with self.subTest(kind=kind):
+                if kind == "link":
+                    lock.symlink_to(personal)
+                elif kind == "hardlink":
+                    os.link(personal, lock)
+                else:
+                    lock.mkdir()
+                before = self.snapshot()
+                self.invoke("install", "ok", success=False)
+                self.assertEqual(self.snapshot(), before)
+                if kind == "directory":
+                    lock.rmdir()
+                else:
+                    lock.unlink()
+        lock.write_text("keep")
+        identity = lock.stat()
+        self.invoke("install", "ok")
+        self.invoke("access")
+        self.assertTrue(os.path.samestat(identity, lock.stat()))
+        self.assertEqual(lock.read_text(), "keep")
+
+    def test_stale_selection_cannot_clear_new_or_replaced_shared_marker(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        original = self.destination.stat()
         marker = self.destination.parent / ".SpliceKit-install-pending"
-        marker.write_text("personal")
-        self.invoke("update", "ok", success=False)
-        self.assertEqual(marker.read_text(), "personal")
+        for phase in ("hold-selection", "hold-publish"):
+            with self.paused([self.probe, "update", self.root, phase], "pending installation changed"):
+                if marker.exists():
+                    marker.rename(self.root / "previous marker")
+                marker.write_bytes(b"SpliceKit installation pending v1\n")
+                saved = marker.stat()
+            self.assertTrue(os.path.samestat(original, self.destination.stat()))
+            self.assertTrue(os.path.samestat(saved, marker.stat()))
+            self.assertIn("Finish repairing", self.invoke("access", success=False))
+        self.invoke("update", "ok")
+        self.assertFalse(marker.exists())
+        self.invoke("access")
+
+    def test_unfinished_developer_deployment_blocks_changes_and_launch_until_resolved(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        original = self.destination.stat()
+        pending = self.destination.parent / ".SpliceKit-deploy-pending"
+        with self.paused([self.probe, "update", self.root, "hold-publish"], "developer deployment"):
+            pending.mkdir()
+            (pending / "backup").write_text("keep")
+        self.assertTrue(os.path.samestat(original, self.destination.stat()))
+        before = self.snapshot()
+        for action in ("install", "update", "rebuild", "restore", "access"):
+            with self.subTest(action=action):
+                self.assertIn("developer deployment", self.invoke(action, "ok", success=False))
+        self.assertEqual(self.invoke("status"), "notInstalled false false false")
+        self.assertEqual(self.snapshot(), before)
+        pending.rename(self.root / "resolved")
+        self.invoke("update", "ok")
+        self.invoke("access")
+        self.assertEqual((self.root / "resolved/backup").read_text(), "keep")
+
+    def test_recheck_running_consumers_and_lock_identity_before_publication(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        original = self.destination.stat()
+        tool = self.destination.parent / "tools/beat-detector"
+        tool.write_text("old tool")
+        running = self.root / "running"
+        lock = self.destination.parent / ".splicekit-install.lock"
+        with self.paused([self.probe, "update", self.root, "hold-publish"], "copy is running"):
+            running.touch()
+        running.unlink()
+        with self.paused([self.probe, "update", self.root, "hold-publish"], "Can’t verify"):
+            lock.rename(self.root / "prior lock")
+            lock.write_text("different inode")
+        self.assertEqual(lock.read_text(), "different inode")
+        self.assertTrue(os.path.samestat(original, self.destination.stat()))
+        self.assertEqual(tool.read_text(), "old tool")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.invoke("update", "ok")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+
+    def test_deployment_lock_excludes_swift_across_editions_until_release(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        lock = self.destination.parent / ".splicekit-install.lock"
+        with self.paused(self.deployment_command("hold")):
+            identity = lock.stat()
+            before = self.snapshot()
+            message = self.invoke("install", "ok", success=False, timeout=5)
+            self.assertIn("Can’t lock the SpliceKit installation", message)
+            self.assertEqual(self.snapshot(), before)
+        self.invoke("install", "ok")
+        other = self.original.with_name("Other.app")
+        shutil.copytree(self.original, other)
+        self.change_plist(other, CFBundleIdentifier="com.apple.FinalCutApp")
+        script = self.root / "Library/Application Support/SpliceKit/lua/example.lua"
+        script.write_text("custom")
+        with self.paused(self.deployment_command("hold")):
+            before = self.snapshot()
+            for action in ("install", "update", "rebuild", "restore", "access"):
+                with self.subTest(action=action):
+                    scenario = "other-ok" if action == "install" else "ok"
+                    message = self.invoke(action, scenario, success=False, timeout=5)
+                    self.assertIn("Can’t lock the SpliceKit installation", message)
+                    self.assertEqual(self.snapshot(), before)
+        self.invoke("update", "ok")
+        self.invoke("install", "other-ok")
+        self.invoke("access")
+        self.assertEqual(script.read_text(), "custom")
+        self.assertTrue(os.path.samestat(identity, lock.stat()))
+        self.deployment()
+
+    def test_swift_lock_excludes_deployment_before_and_after_shared_marker(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        lock = self.destination.parent / ".splicekit-install.lock"
+        identity = lock.stat()
+        self.assertEqual(identity.st_nlink, 1)
+        self.assertEqual(identity.st_mode & 0o777, 0o600)
+        for phase in ("hold-staging", "hold-cleanup", "hold-access"):
+            action = "access" if phase == "hold-access" else "update"
+            with self.subTest(phase=phase):
+                with self.paused([self.probe, action, self.root, phase]):
+                    self.assertFalse((self.destination.parent / ".SpliceKit-install-pending").exists())
+                    before = self.snapshot()
+                    self.assertIn("refused lock", self.deployment(refused=True))
+                    self.assertEqual(self.snapshot(), before)
+                self.deployment()
+                self.assertTrue(os.path.samestat(identity, lock.stat()))
+
+    def test_swift_lock_excludes_deployment_during_rollback(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous tool")
+        original = self.destination.stat()
+        with self.paused([self.probe, "update", self.root, "hold-rollback"], "previous files were preserved"):
+            self.assertTrue((self.destination.parent / ".SpliceKit-install-pending").is_file())
+            self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+            before = self.snapshot()
+            self.assertIn("refused lock", self.deployment(refused=True))
+            self.assertEqual(self.snapshot(), before)
+        self.assertEqual(tool.read_text(), "previous tool")
+        self.assertTrue(os.path.samestat(original, self.destination.stat()))
+        self.deployment()
+        self.invoke("update", "ok")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+
+    def test_deployment_and_swift_agree_on_unicode_recovery_name(self):
+        self.fixture()
+        self.destination.parent.mkdir(parents=True)
+        basename = "Éditeur CAFÉ.app"
+        expected = ".SpliceKit-recovery-" + hashlib.sha256(basename.lower().encode("utf-8")).hexdigest()
+        for form in ("NFC", "NFD"):
+            with self.subTest(form=form):
+                spelling = unicodedata.normalize(form, basename)
+                self.assertEqual(self.invoke("record", spelling), expected)
+                self.assertEqual(self.deployment("record", spelling), expected)
+
+    def test_deployment_preserves_swift_recovery_and_retries_only_after_repair(self):
+        self.two_offline_copies()
+        self.interrupt("update", "fallback-FCP.app")
+        saved, = self.destination.parent.glob(".SpliceKit-*/Replacement-*.app")
+        saved_identity = saved.stat()
+        before = self.snapshot()
+        self.deployment(refused=True)
+        self.assertEqual(self.snapshot(), before)
+        self.invoke("update", "other-ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        before = self.snapshot()
+        self.deployment(refused=True)
+        self.assertEqual(self.snapshot(), before)
+        self.invoke("restore", "ok")
+        self.deployment()
+        self.assertTrue(os.path.samestat(saved_identity, saved.stat()))
+        self.assertEqual(self.script.read_text(), "custom")
+        for name in (".SpliceKit-install-pending", self.invoke("record", "FCP.app")):
+            marker = self.destination.parent / name
+            for dangling in (False, True):
+                with self.subTest(name=name, dangling=dangling):
+                    if dangling:
+                        marker.symlink_to(self.root / "missing")
+                    else:
+                        marker.write_text("personal")
+                    before = self.snapshot()
+                    self.deployment(refused=True)
+                    self.assertEqual(self.snapshot(), before)
+                    marker.unlink()
+        self.deployment()
+
+    def two_offline_copies(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        creator = self.original.with_name("Other.app")
+        shutil.copytree(self.original, creator)
+        self.change_plist(creator, CFBundleIdentifier="com.apple.FinalCutApp")
+        (creator / "Contents/Resources/fixture.txt").write_text("other edition")
+        self.invoke("install", "other-ok")
+        self.original.parent.rename(self.root / "Offline")
+        (self.payload / "tools/insert_dylib").unlink()
+        self.script = self.root / "Library/Application Support/SpliceKit/lua/example.lua"
+        self.script.write_text("custom")
+        return self.destination.with_name("Other.app")
+
+    def test_other_edition_repair_does_not_hide_interruption_before_old_app_moves(self):
+        other = self.two_offline_copies()
+        original = self.destination.stat().st_ino
+        self.interrupt("update", "fallback-incoming")
+        self.assertEqual(self.destination.stat().st_ino, original)
+        self.assertIn("Finish repairing", self.invoke("access", "other-ok", success=False))
+        self.invoke("update", "other-ok")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.invoke("access", "other-ok")
+        self.assertIn("Finish repairing", self.invoke("access", success=False))
+        self.assertEqual(self.invoke("status"), "updateAvailable false false true")
+        self.assertEqual(self.invoke("recovery"), "false FCP.app")
+        self.invoke("update", "missing")
+        self.invoke("access")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.assertEqual((other / "Contents/Resources/fixture.txt").read_text(), "other edition")
+        self.assertEqual(self.script.read_text(), "custom")
+
+    def test_restore_missing_copy_offline_after_other_edition_repair_and_second_exit(self):
+        other = self.two_offline_copies()
+        self.interrupt("update", "fallback-FCP.app")
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.invoke("status"), "notInstalled false false true")
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        backup, = self.destination.parent.glob(".SpliceKit-*/FCP.app")
+        saved, = self.destination.parent.glob(".SpliceKit-*/Replacement-*.app")
+        self.invoke("update", "other-ok")
+        other_inode = other.stat().st_ino
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.assertIn("verify the saved app", self.invoke("restore", "invalid", success=False))
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.interrupt("restore", "structure-analyzer")
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.invoke("restore", "missing")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.assertEqual(self.invoke("recovery"), "false none")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(other.stat().st_ino, other_inode)
+        self.assertEqual(self.script.read_text(), "custom")
+        for app in (backup, saved, self.destination):
+            self.assertEqual((app / "Contents/Resources/fixture.txt").read_text(), "original")
+
+    def test_offline_restore_after_failed_or_interrupted_compensation(self):
+        self.two_offline_copies()
+        self.interrupt("update", "fallback-rollback")
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.invoke("restore", "missing")
+        self.assertIn("recovery folder", self.invoke("update", "fallback-failed-rollback", success=False))
+        self.assertFalse(self.destination.exists())
+        self.assertEqual(self.invoke("recovery"), "true FCP.app")
+        self.invoke("restore", "missing")
+        self.assertEqual(self.invoke("status"), "current true false false")
+        self.assertEqual(self.script.read_text(), "custom")
+
+    def test_recovery_rejects_substituted_app_links_and_unrecognized_records(self):
+        other = self.two_offline_copies()
+        self.interrupt("update", "fallback-FCP.app")
+        record, = self.destination.parent.glob(".SpliceKit-recovery-*")
+        data = record.read_bytes()
+        saved, = self.destination.parent.glob(".SpliceKit-*/Replacement-*.app")
+        prior = self.root / "Retained.app"
+        saved.rename(prior)
+        saved.symlink_to(other, target_is_directory=True)
+        self.assertIn("verify the saved app", self.invoke("restore", "ok", success=False))
+        saved.unlink()
+        shutil.copytree(prior, saved, symlinks=True)
+        self.assertIn("verify the saved app", self.invoke("restore", "ok", success=False))
+        self.assertEqual(record.read_bytes(), data)
+        self.assertFalse(self.destination.exists())
+        record.write_bytes(b"unrecognized")
+        self.assertEqual(self.invoke("recovery"), "false none")
+        self.invoke("restore", "ok", success=False)
+        self.assertEqual(record.read_bytes(), b"unrecognized")
+        self.assertTrue(prior.is_dir())
+        self.assertEqual((other / "Contents/Resources/fixture.txt").read_text(), "other edition")
+
+    def check_split_installation(self, prefix):
+        self.fixture()
+        self.invoke("install", prefix + "ok")
+        lua = self.root / "Library/Application Support/SpliceKit/lua"
+        (lua / "example.lua").write_text("my own script")
+        (self.payload / "Scripts/lua/example.lua").write_text("changed upstream")
+        (self.payload / "Scripts/lua/new.lua").write_text("new example")
+        package = self.payload / "tools/parakeet-transcriber"
+        package.unlink()
+        package.mkdir()
+        (package / "Package.swift").write_text("updated source")
+        cache = self.root / "Library/Caches/SpliceKit/tools/parakeet-transcriber"
+        cache.mkdir(parents=True)
+        (cache / "Package.swift").write_text("old source")
+        (cache / "local").write_text("keep")
+
+        # Force the exclusive-rename fallback, including the reverse move of
+        # the cache file. Only the last change (the app) should fail.
+        message = self.invoke("update", prefix + "fallback-stop-at-app", success=False)
+        self.assertIn("FCP.app", message)
+        self.assertIn("preserved", message)
+        self.assertEqual((lua / "example.lua").read_text(), "my own script")
+        self.assertFalse((lua / "new.lua").exists())
+        self.assertEqual((cache / "Package.swift").read_text(), "old source")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.invoke("update", prefix + "fallback-ok")
+        self.assertEqual((lua / "example.lua").read_text(), "my own script")
+        self.assertEqual((lua / "new.lua").read_text(), "new example")
+        self.assertEqual((cache / "Package.swift").read_text(), "updated source")
+        self.assertEqual((cache / "local").read_text(), "keep")
+        self.assertFalse(list((self.root / "Library").rglob(".SpliceKit-*")))
+        self.assertFalse(list(self.destination.parent.glob(".SpliceKit-*")))
+
+    def test_split_home_rejects_cross_device_moves_during_update_and_rollback(self):
+        self.check_split_installation("split-")
+
+    def test_new_lua_file_created_during_publication_survives_rollback_and_retry(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        examples = self.payload / "Scripts/lua/examples"
+        examples.mkdir()
+        (examples / "added.lua").write_text("bundled")
+        installed = self.root / "Library/Application Support/SpliceKit/lua/examples"
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous")
+        self.assertIn("added.lua", self.invoke("update", "late-lua-edit", success=False))
+        self.assertEqual((installed / "added.lua").read_text(), "my script")
+        self.assertEqual(tool.read_text(), "previous")
+        (examples / "another.lua").write_text("new example")
+        self.invoke("update", "ok")
+        self.assertEqual((installed / "added.lua").read_text(), "my script")
+        self.assertEqual((installed / "another.lua").read_text(), "new example")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+
+    @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
+    def test_split_home_on_two_volumes(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
+            home_device, app_device = self.root.stat().st_dev, Path(other).stat().st_dev
+            print(f"Fixture home {self.root} on device {home_device}, Applications {other} on device {app_device}",
+                  file=sys.stderr, flush=True)
+            self.assertNotEqual(home_device, app_device)
+            (self.root / "Applications").symlink_to(other, target_is_directory=True)
+            self.check_split_installation("")
 
     def test_both_editions_and_lookalike(self):
         self.bundle(self.stock)

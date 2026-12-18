@@ -176,3 +176,75 @@ esac
             if len(args) == 1:
                 self.assertIn("Horizontal and vertical", output)
         self.assertEqual(self.calls(), "")
+
+    def toolkit_destination(self):
+        self.developer()
+        self.env["PATH"] = str(self.root / "bin") + ":" + self.env["PATH"]
+        self.write("bin/codesign", """#!/bin/bash
+printf 'new binary' > "$4"
+""")
+        self.write("bin/cp", """#!/bin/bash
+case "$FAIL:$1" in
+    binary-copy:*/build/flip/Flip.dylib|manifest-copy:*/build/flip/plugin.json)
+        printf 'partial' > "$2"
+        exit 1 ;;
+esac
+exec /bin/cp "$@"
+""")
+        self.write("bin/mv", """#!/bin/bash
+case "$FAIL:$2" in
+    binary-move:*/Flip.dylib|manifest-move:*/plugin.json|rollback:*/plugin.json|rollback:*/previous)
+        exit 1 ;;
+esac
+exec /bin/mv "$@"
+""")
+        folder = self.root / "Library/Application Support/SpliceKit/plugins/flip"
+        (folder / "data").mkdir(parents=True)
+        (folder / "data/settings").write_text("keep me")
+        return folder
+
+    def test_toolkit_stages_both_files_and_restores_the_previous_pair(self):
+        folder = self.toolkit_destination()
+        binary = folder / "Flip.dylib"
+        manifest = folder / "plugin.json"
+        binary.write_text("old binary")
+        manifest.write_text("old manifest")
+        for failure in ("binary-copy", "manifest-copy", "binary-move", "manifest-move"):
+            with self.subTest(failure=failure):
+                self.env["FAIL"] = failure
+                status, output = self.run_script(TOOLKIT, "flip")
+                self.assertNotEqual(status, 0, output)
+                self.assertNotIn("installed ->", output)
+                self.assertNotIn("Done.", output)
+                self.assertEqual(binary.read_text(), "old binary")
+                self.assertEqual(manifest.read_text(), "old manifest")
+                self.assertEqual((folder / "data/settings").read_text(), "keep me")
+                self.assertFalse(list(folder.glob(".install.*")))
+        self.env["FAIL"] = ""
+        status, output = self.run_script(TOOLKIT, "flip")
+        self.assertEqual(status, 0, output)
+        self.assertIn("installed ->", output)
+        self.assertEqual(binary.read_text(), "new binary")
+        self.assertEqual(manifest.read_bytes(), (ROOT / TOOLKIT.parent / "plugins/flip/plugin.json").read_bytes())
+        self.assertEqual((folder / "data/settings").read_text(), "keep me")
+        self.assertFalse(list(folder.glob(".install.*")))
+        self.assertNotIn("--install", self.calls())
+
+    def test_toolkit_failed_first_install_and_failed_rollback(self):
+        folder = self.toolkit_destination()
+        self.env["FAIL"] = "manifest-move"
+        status, output = self.run_script(TOOLKIT, "flip")
+        self.assertNotEqual(status, 0, output)
+        self.assertFalse((folder / "Flip.dylib").exists())
+        self.assertFalse((folder / "plugin.json").exists())
+        (folder / "Flip.dylib").write_text("old binary")
+        (folder / "plugin.json").write_text("old manifest")
+        self.env["FAIL"] = "rollback"
+        status, output = self.run_script(TOOLKIT, "flip")
+        self.assertNotEqual(status, 0, output)
+        self.assertNotIn("installed ->", output)
+        recovery, = folder.glob(".install.*")
+        self.assertIn(str(recovery), output)
+        self.assertEqual((recovery / "previous").read_text(), "old binary")
+        self.assertEqual((folder / "plugin.json").read_text(), "old manifest")
+        self.assertEqual((folder / "data/settings").read_text(), "keep me")

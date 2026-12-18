@@ -5,25 +5,34 @@ struct WelcomePanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Welcome to SpliceKit")
+            Text(model.inspection.canRestore ? "Restore Your Final Cut Pro Copy" : "Welcome to SpliceKit")
                 .font(.title.bold())
 
-            Text(model.needsRepair
-                 ? "Setup was interrupted. Select the original Final Cut Pro app and click Continue to finish installation."
-                 : "To get started, please select the version of Final Cut Pro you would like to enhance.")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if model.inspection.canRestore, let saved = model.inspection.recovery {
+                Text("Setup stopped while replacing \(saved.name). Choose Restore SpliceKit to verify and restore the saved copy without the original app or Command Line Tools.")
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Show Recovery Folder", action: model.showRecoveryFolder)
+                Text("Keep the recovery folder. If the saved copy can’t be verified, select the matching original and choose Continue to install again.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(model.needsRepair
+                     ? "Setup was interrupted. Select the original Final Cut Pro app and click Continue to finish installation."
+                     : "To get started, please select the version of Final Cut Pro you would like to enhance.")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            Text("SpliceKit prepares a separate copy. If a setup helper is missing, SpliceKit downloads its source and builds it with Apple’s free Command Line Tools.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                Text("SpliceKit prepares a separate copy. If a setup helper is missing, SpliceKit downloads its source and builds it with Apple’s free Command Line Tools.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             Spacer()
                 .frame(height: 8)
 
             // FCP edition picker
-            if model.hasBothEditions {
+            if model.hasBothEditions && !model.inspection.canRestore {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Final Cut Pro Edition")
                         .font(.subheadline.bold())
@@ -49,7 +58,7 @@ struct WelcomePanel: View {
                         .foregroundStyle(.green)
                 }
                 .font(.subheadline)
-            } else if model.availableEditions.isEmpty {
+            } else if model.availableEditions.isEmpty && !model.inspection.canRestore {
                 Label {
                     Text("Final Cut Pro not found in /Applications")
                 } icon: {
@@ -66,7 +75,7 @@ struct WelcomePanel: View {
             }
 
             // Error display
-            if let err = model.errorMessage {
+            if let err = model.selectionIssue ?? model.errorMessage {
                 Label(err, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -80,15 +89,19 @@ struct WelcomePanel: View {
             // Action bar
             HStack {
                 Spacer()
-                Button {
-                    model.start(.install)
-                } label: {
-                    Text("Continue")
-                        .frame(minWidth: 80)
+                if model.inspection.canRestore {
+                    if model.fcpFound {
+                        Button("Continue") { model.start(.install) }
+                    }
+                    Button("Restore SpliceKit") { model.start(.restore) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                } else {
+                    Button("Continue") { model.start(.install) }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(!model.fcpFound || model.selectionIssue != nil)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(!model.fcpFound)
             }
         }
         .padding(24)

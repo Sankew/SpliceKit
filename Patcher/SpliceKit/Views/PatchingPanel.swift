@@ -5,7 +5,7 @@ struct PatchingPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text(model.isUpdateMode ? "Updating SpliceKit" : "Setting Up")
+            Text(model.operation == .restore ? "Restoring SpliceKit" : (model.isUpdateMode ? "Updating SpliceKit" : "Setting Up"))
                 .font(.title.bold())
 
             if let issue = model.toolsIssue {

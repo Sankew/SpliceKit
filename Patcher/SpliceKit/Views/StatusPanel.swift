@@ -3,6 +3,7 @@ import SwiftUI
 struct StatusPanel: View {
     @ObservedObject var model: PatcherModel
     @State private var confirmUninstall = false
+    @State private var copyForRemoval: ManagedCopy?
     @State private var confirmShare = false
 
     var body: some View {
@@ -27,13 +28,21 @@ struct StatusPanel: View {
             VStack(alignment: .leading, spacing: 10) {
                 if !model.fcpVersion.isEmpty {
                     Label {
-                        if model.status == .fcpUpdateAvailable {
-                            Text("Modded copy v\(model.fcpVersion) \u{2192} Stock v\(model.stockFcpVersion)")
+                        if model.inspection.stockChanged {
+                            Text("Enhanced copy v\(model.fcpVersion) • Original v\(model.stockFcpVersion)")
                         } else {
                             Text("\((model.sourceApp as NSString).lastPathComponent.replacingOccurrences(of: ".app", with: "")) v\(model.fcpVersion)")
                         }
                     } icon: {
                         Image(systemName: "film.stack")
+                    }
+                    .font(.subheadline)
+                }
+
+                if model.inspection.stockChanged && model.status == .updateAvailable {
+                    HStack {
+                        Text("To use the changed original instead, rebuild the copy.")
+                        Button("Rebuild") { model.start(.rebuild) }
                     }
                     .font(.subheadline)
                 }
@@ -54,6 +63,9 @@ struct StatusPanel: View {
                     Button("Set Up MCP for a Project…", action: model.setUpMCPProject)
                     Button("Choose Another Copy…", action: model.browseForFCP)
                         .disabled(model.isLaunchInProgress || model.isModdedFCPRunning)
+                    if model.inspection.recovery != nil {
+                        Button("Show Recovery Folder", action: model.showRecoveryFolder)
+                    }
                 }
                 if let message = model.mcpSetupMessage {
                     Text(message)
@@ -91,12 +103,16 @@ struct StatusPanel: View {
             // Action buttons
             HStack(spacing: 12) {
                 Button(role: .destructive) {
+                    copyForRemoval = model.installedCopy
                     confirmUninstall = true
                 } label: {
                     Label("Uninstall", systemImage: "trash")
                 }
+                .disabled(model.inspection.pending != nil || model.inspection.recovery != nil || model.isLaunchInProgress)
                 .alert("Move this copy to the Trash?", isPresented: $confirmUninstall) {
-                    Button("Move to Trash", role: .destructive, action: model.uninstall)
+                    Button("Move to Trash", role: .destructive) {
+                        if let copyForRemoval { model.uninstall(copyForRemoval) }
+                    }
                     Button("Cancel", role: .cancel) {}
                 } message: {
                     Text("Only \(model.moddedApp) will be removed. Your original Final Cut Pro, other copies, shared tools, scripts and libraries will stay in place.")
@@ -203,7 +219,7 @@ struct StatusPanel: View {
 
     private var headerTitle: String {
         switch model.status {
-        case .updateAvailable: return model.needsRepair ? "Setup Interrupted" : "SpliceKit Update Available"
+        case .updateAvailable: return model.needsRepair ? "SpliceKit Repair Needed" : "SpliceKit Update Available"
         case .fcpUpdateAvailable: return "Final Cut Pro Updated"
         default: return "SpliceKit Installed"
         }
@@ -213,11 +229,11 @@ struct StatusPanel: View {
         switch model.status {
         case .updateAvailable:
             if model.needsRepair {
-                return "Choose Repair SpliceKit to finish installing the shared tools before launching Final Cut Pro."
+                return "Choose Repair SpliceKit to restore the framework and shared tools in your existing copy before launching."
             }
             return "Install this patcher’s version of SpliceKit in your Final Cut Pro copy."
         case .fcpUpdateAvailable:
-            return "Final Cut Pro has been updated. Rebuild the modded copy to use the latest version."
+            return "The original has changed. Rebuild to use it or launch your current copy."
         default:
             return "Final Cut Pro is ready to launch with enhanced features."
         }

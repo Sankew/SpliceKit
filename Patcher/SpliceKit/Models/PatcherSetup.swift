@@ -81,10 +81,50 @@ enum FinalCutBundle {
     static let framework = "Contents/Frameworks/SpliceKit.framework"
     static let dependency = "@rpath/SpliceKit.framework/Versions/A/SpliceKit"
 
+    static func identifier(of app: URL) -> String? {
+        let id = readBundleIdentifier(app.path)
+        guard identifiers.contains(id),
+              readBundleValue("CFBundleExecutable", bundlePath: app.path) == "Final Cut Pro",
+              FileManager.default.isExecutableFile(atPath: app.appendingPathComponent(executable).path) else {
+            return nil
+        }
+        return id
+    }
+
     static func isFinalCut(_ app: URL) -> Bool {
-        identifiers.contains(readBundleIdentifier(app.path)) &&
-            readBundleValue("CFBundleExecutable", bundlePath: app.path) == "Final Cut Pro" &&
-            FileManager.default.isExecutableFile(atPath: app.appendingPathComponent(executable).path)
+        identifier(of: app) != nil
+    }
+
+    /// A load command can outlive the library it names. Check the actual
+    /// dependency for this Mac and for each architecture the editor ships.
+    static func hasCompatibleFramework(in app: URL) -> Bool {
+        let editor = app.appendingPathComponent(executable)
+        let library = app.appendingPathComponent(framework + "/Versions/A/SpliceKit")
+        guard fileType(library) == .typeRegular, macho_best_slice(editor.path, nil) == 0,
+              macho_best_slice(library.path, nil) == 0 else { return false }
+        func architectures(_ file: URL, type: UInt32) -> Set<Int32>? {
+            var cpus = Set<Int32>()
+            var invalid = false
+            let result = macho_for_each_slice(file.path) { header, _, size, stop in
+                let bytes = UnsafeRawBufferPointer(start: header, count: size)
+                guard bytes.count >= MemoryLayout<mach_header_64>.size else {
+                    invalid = true
+                    stop.pointee = true
+                    return
+                }
+                let info = bytes.loadUnaligned(as: mach_header_64.self)
+                guard info.magic == MH_MAGIC_64, info.filetype == type else {
+                    invalid = true
+                    stop.pointee = true
+                    return
+                }
+                cpus.insert(info.cputype)
+            }
+            return result == 0 && !invalid && !cpus.isEmpty ? cpus : nil
+        }
+        guard let required = architectures(editor, type: UInt32(MH_EXECUTE)),
+              let available = architectures(library, type: UInt32(MH_DYLIB)) else { return false }
+        return required.isSubset(of: available)
     }
 
     // Do not run the /usr/bin/otool launcher on startup, during an update, or
@@ -133,5 +173,66 @@ enum FinalCutBundle {
             offset = next
         }
         return offset == end ? result : .invalid
+    }
+}
+
+enum InstallState: Equatable {
+    case unknown, notInstalled, current, updateAvailable, fcpUpdateAvailable
+}
+
+/// Shared by discovery and the final launch check. Updating SpliceKit in the
+/// installed editor and rebuilding from a changed original are independent.
+struct PatchStatus {
+    var state: InstallState = .unknown
+    var copy: ManagedCopy?
+    var recovery: PatchRecovery?
+    var pending: InstallationFile?
+    var canRestore: Bool { recovery != nil && copy == nil && selectionIssue == nil }
+    var selectionIssue: String?
+    var needsRepair = false
+    var stockChanged = false
+    var fcpVersion = ""
+    var stockVersion = ""
+    var canLaunch: Bool { state == .current || state == .fcpUpdateAvailable }
+
+    static func inspect(source: URL, app: URL, edition: String?, version: String, build: String) -> Self {
+        var result = Self()
+        result.state = .notInstalled
+        result.stockVersion = readBundleVersion(source.path)
+        result.fcpVersion = result.stockVersion
+        do {
+            let parent = app.deletingLastPathComponent()
+            try InstallationLock.checkForDeployment(in: parent)
+            result.pending = try PatchTransaction.pending(in: parent)
+            result.needsRepair = result.pending != nil
+            result.recovery = try PatchRecovery.read(for: app)
+            if let recovery = result.recovery {
+                result.needsRepair = true
+                try recovery.requireEdition(edition)
+                try recovery.requireEdition(FinalCutBundle.identifier(of: source))
+            }
+            guard fileType(app) != nil else { return result }
+            result.copy = try ManagedCopy.selected(at: app, source: source, edition: edition)
+            try result.recovery?.requireEdition(result.copy?.edition)
+        } catch {
+            result.copy = nil
+            result.selectionIssue = error.localizedDescription
+            return result
+        }
+
+        result.fcpVersion = readBundleVersion(app.path)
+        result.stockChanged = !result.stockVersion.isEmpty && !result.fcpVersion.isEmpty &&
+            (result.stockVersion != result.fcpVersion ||
+             readBundleValue("CFBundleVersion", bundlePath: source.path) != readBundleValue("CFBundleVersion", bundlePath: app.path)) &&
+            FinalCutBundle.linkage(of: source) == .stock
+        let framework = app.appendingPathComponent(FinalCutBundle.framework).path
+        result.needsRepair = result.needsRepair || !FinalCutBundle.hasCompatibleFramework(in: app)
+        if result.needsRepair || version.isEmpty || build.isEmpty ||
+            readBundleVersion(framework) != version || readBundleValue("CFBundleVersion", bundlePath: framework) != build {
+            result.state = .updateAvailable
+        } else {
+            result.state = result.stockChanged ? .fcpUpdateAvailable : .current
+        }
+        return result
     }
 }

@@ -166,11 +166,25 @@ To update Roles Based Mixer, quit Final Cut Pro and run the plug-in installer ag
 
 ### Updating or removing SpliceKit
 
-Quit the enhanced Final Cut Pro copies. Choose **SpliceKit → View Releases on GitHub**, open the new app ZIP from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases), quit the patcher and replace `SpliceKit.app` in Applications. Open it and click **Update SpliceKit** if offered. After updating Final Cut Pro, choose **Rebuild** to make a fresh copy from the original. Allow room for a temporary copy during either operation. If setup stops, resolve the reported issue and click **Retry**.
+Quit the enhanced Final Cut Pro copies. Choose **SpliceKit → View Releases on GitHub**, open the new app ZIP from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases), quit the patcher and replace `SpliceKit.app` in Applications. Open it again. Allow space for a temporary app copy and for any new tools and scripts on their destination drives.
 
-If setup was interrupted, reopen SpliceKit before launching the enhanced copy. Choose **Repair SpliceKit** to finish updating the shared tools or **Continue** if the first installation didn’t finish. Keep any recovery folder shown in an error message.
+- Choose **Update SpliceKit** or **Repair SpliceKit** to keep your existing enhanced editor, even if the original app has changed or its drive is disconnected. These actions work without a compiler.
+- Choose **Rebuild** to make a fresh copy from the changed original. This may need [Command Line Tools](#apple-command-line-tools).
+- If two editions have the same filename, SpliceKit stops before replacing the other edition. Select the matching original or use distinct filenames. To find an existing enhanced copy while the original is offline, use **Browse for Final Cut Pro…** or **Choose Another Copy…** and select the app inside `~/Applications/SpliceKit/`.
 
 **Uninstall** moves only the selected enhanced Final Cut Pro copy to the Trash. Your original app, other editions, libraries, scripts and shared tools stay in place.
+
+#### If setup stops
+
+For a reported error, fix the issue and click **Retry**. After an unexpected quit, reopen SpliceKit before opening the enhanced editor, including from Finder. Keep any recovery folders shown in a message.
+
+| What you see | What to do |
+| --- | --- |
+| **Repair SpliceKit** | The enhanced copy is still in place. Repair the framework and shared tools before launching it. |
+| **Restore SpliceKit** | An update or rebuild stopped while moving the app. Choose **Show Recovery Folder** to locate the saved files. **Restore SpliceKit** verifies the prepared copy and finishes setup without the original app or a compiler. The saved files stay in the recovery folder. |
+| **Continue** | For an unfinished first install, choose the original and continue. If Restore can’t verify a saved app, go back, browse to the matching original and choose **Continue** to install again. |
+
+If you can’t locate the original or verify a saved copy, keep the hidden `.SpliceKit-…` folders and records in `~/Applications/SpliceKit/` and any other recovery paths shown. In Finder, press Shift-Command-G, enter that path and press Shift-Command-Period to see hidden items. Leave the files in place and contact support before opening or moving anything inside those folders. Older interruptions may have no record that identifies the right app.
 
 ### Updating Lua examples
 
