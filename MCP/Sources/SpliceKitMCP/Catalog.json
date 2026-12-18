@@ -4340,11 +4340,16 @@
     },
     {
       "name": "export_xml",
-      "description": "Export the current project/sequence as FCPXML to a file — no save dialog.\n\nProgrammatically serializes the active timeline's sequence to FCPXML format\nand writes it to the specified path. Unlike timeline_action(\"exportXML\")\nwhich opens FCP's save dialog, this writes directly.\n\nArgs:\n    path: Output file path for the FCPXML.\n          Default: /tmp/splicekit_export.fcpxml\n\nThe exported FCPXML contains the full project structure including clips,\neffects, titles, markers, and timing. Useful for:\n- Inspecting the project structure (e.g. finding Custom Speed keyframes)\n- Backing up before destructive edits\n- Transferring projects between systems\n",
+      "description": "Export the current project/sequence as FCPXML to a file — no save dialog.\n\nProgrammatically serializes the active timeline's sequence to FCPXML format\nand writes it to the specified path. Unlike timeline_action(\"exportXML\")\nwhich opens FCP's save dialog, this writes directly.\n\nArgs:\n    path: Output file path for the FCPXML.\n          Omit for a unique temporary file. Set replace_existing to false to refuse replacement.\n\nThe exported FCPXML contains the full project structure including clips,\neffects, titles, markers, and timing. Useful for:\n- Inspecting the project structure (e.g. finding Custom Speed keyframes)\n- Backing up before destructive edits\n- Transferring projects between systems\n",
       "inputSchema": {
         "properties": {
+          "replace_existing": {
+            "default": true,
+            "title": "Replace Existing",
+            "type": "boolean"
+          },
           "path": {
-            "default": "/tmp/splicekit_export.fcpxml",
+            "default": "",
             "title": "Path",
             "type": "string"
           }
@@ -4368,18 +4373,18 @@
       "annotations": {
         "title": "Export FCPXML",
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false
       }
     },
     {
       "name": "export_otio",
-      "description": "Export the current timeline to the format selected by its file extension. FCPXML uses Final Cut Pro’s native exporter. Other formats require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported output formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)\n  .otioz  — OpenTimelineIO bundled with media references (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (uses Final Cut Pro’s native exporter)\n  .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path: Output file path. Extension determines format.\n          Default: /tmp/splicekit_export.otio\n    rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).\n          A value of 0 uses the timeline’s frame rate.\n\nReturns:\n    JSON with status, output path, timeline name, track/clip counts, and duration.\n",
+      "description": "Export the current timeline to the format selected by its file extension. FCPXML uses Final Cut Pro’s native exporter. Other formats require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported output formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)\n  .otioz  — OpenTimelineIO bundled with media references (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (uses Final Cut Pro’s native exporter)\n  .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path: Output file path. Extension determines format.\n          Omit for a unique temporary .otio file. Named files may be replaced.\n    rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).\n          A value of 0 uses the timeline’s frame rate.\n\nReturns:\n    JSON with status, output path, timeline name, track/clip counts, and duration.\n",
       "inputSchema": {
         "properties": {
           "path": {
-            "default": "/tmp/splicekit_export.otio",
+            "default": "",
             "title": "Path",
             "type": "string"
           },
@@ -4408,7 +4413,7 @@
       "annotations": {
         "title": "Export OpenTimelineIO",
         "readOnlyHint": false,
-        "destructiveHint": false,
+        "destructiveHint": true,
         "idempotentHint": false,
         "openWorldHint": false
       }
@@ -5418,9 +5423,14 @@
     },
     {
       "name": "flexmusic_render_to_file",
-      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
+      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file. Set replace_existing to true to replace an existing regular file after successful rendering.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
       "inputSchema": {
         "properties": {
+          "replace_existing": {
+            "default": false,
+            "title": "Replace Existing",
+            "type": "boolean"
+          },
           "song_uid": {
             "title": "Song Uid",
             "type": "string"

@@ -19,7 +19,10 @@ import sys
 import time
 import functools
 import math
+import os
+import tempfile
 import threading
+import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import shlex
@@ -40,6 +43,11 @@ except ModuleNotFoundError as exc:
         )
         sys.exit(1)
     raise
+
+try:
+    from pydantic import StrictBool
+except ImportError:  # Offline callers without the MCP SDK
+    StrictBool = bool
 
 SPLICEKIT_HOST = "127.0.0.1"
 SPLICEKIT_PORT = 9876
@@ -317,6 +325,8 @@ DESTRUCTIVE_TOOLS = {
     "set_object_property",
     "import_fcpxml",
     "import_otio",
+    "export_xml",
+    "export_otio",
     "batch_timeline_actions",
     "delete_transcript_words",
     "move_transcript_words",
@@ -4232,8 +4242,88 @@ def capture_inspector(path: str = "/tmp/splicekit_inspector.png", class_name: st
 # ============================================================
 # Export the current project to FCPXML without the save dialog.
 
+def _output_path(path, suffix):
+    if not path:
+        return Path(tempfile.gettempdir()) / f"splicekit-{uuid.uuid4()}{suffix}"
+    return Path(path).expanduser().absolute()
+
+
+def _check_destination(path, replace):
+    if type(replace) is not bool:
+        raise ValueError("replace_existing must be a Boolean")
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise ValueError(f"Expected a regular output file: {path}")
+    if path.exists() and not replace:
+        raise FileExistsError(f"Output already exists: {path}")
+
+
+def _validate_output(reply, actual, params):
+    if isinstance(reply, dict) and _err(reply):
+        raise BridgeError(reply["error"])
+    audio = "format" in params
+    size = reply.get("fileSizeBytes" if audio else "bytes") if isinstance(reply, dict) else None
+    if (type(size) is not int or size <= 0 or reply.get("status") != "ok" or reply.get("path") != str(actual)
+            or actual.is_symlink() or not actual.is_file() or actual.stat().st_size != size):
+        raise BridgeError(f"Unconfirmed export to {actual}: {_fmt(reply)}")
+    if audio:
+        if (reply.get("format") != params["format"] or not _finite(reply.get("durationSeconds"))
+                or reply["durationSeconds"] <= 0):
+            raise BridgeError(f"Unconfirmed audio format or duration: {_fmt(reply)}")
+    elif _xml_kind(actual.read_bytes()) != "project":
+        raise BridgeError("Exported FCPXML does not contain a project")
+
+
+def _native_output(destination, replace, **params):
+    """Only V2 XML exporters own safe publication. Isolate legacy and audio writers."""
+    audio = "format" in params
+    _check_destination(destination, replace)
+    if not audio:
+        with bridge._lock:
+            version = bridge.call("system.version")
+            caps = version.get("capabilities") if isinstance(version, dict) and not _err(version) else None
+            if isinstance(caps, dict) and caps.get("otioTimelineConversionV2") is True:
+                reply = bridge.call("fcpxml.export", path=str(destination), replaceExisting=replace)
+                _validate_output(reply, destination, params)
+                return reply
+
+    with tempfile.TemporaryDirectory(prefix=".splicekit-", dir=destination.parent) as folder:
+        staged = Path(folder) / destination.name
+        if audio:
+            reply = bridge.call("flexmusic.renderToFile", outputPath=str(staged), replaceExisting=replace, **params)
+        else:
+            reply = bridge.call("fcpxml.export", path=str(staged), replaceExisting=False)
+        _validate_output(reply, staged, params)
+        _check_destination(destination, replace)
+        if replace:
+            os.replace(staged, destination)
+        else:
+            os.link(staged, destination)
+        return {**reply, "path": str(destination)}
+
+
+def _export_project(destination, replace):
+    package = destination.suffix.lower() == ".fcpxmld"
+    created = False
+    if package:
+        if destination.is_symlink():
+            raise ValueError("The FCPXML package must not be a symbolic link")
+        if not destination.exists():
+            destination.mkdir(parents=True)
+            created = True
+    try:
+        target = destination / "Info.fcpxml" if package else destination
+        return _native_output(target, replace)
+    except BaseException:
+        if created:
+            try:
+                destination.rmdir()  # Only remove our new package if still empty.
+            except OSError:
+                pass
+        raise
+
+
 @mcp.tool(annotations=_tool_annotations("export_xml"))
-def export_xml(path: str = "/tmp/splicekit_export.fcpxml") -> str:
+def export_xml(path: str = "", replace_existing: StrictBool = True) -> str:
     """Export the current project/sequence as FCPXML to a file — no save dialog.
 
     Programmatically serializes the active timeline's sequence to FCPXML format
@@ -4242,7 +4332,8 @@ def export_xml(path: str = "/tmp/splicekit_export.fcpxml") -> str:
 
     Args:
         path: Output file path for the FCPXML.
-              Default: /tmp/splicekit_export.fcpxml
+              Omit for a unique temporary file.
+        replace_existing: Set false to refuse replacement of a named regular file.
 
     The exported FCPXML contains the full project structure including clips,
     effects, titles, markers, and timing. Useful for:
@@ -4250,10 +4341,10 @@ def export_xml(path: str = "/tmp/splicekit_export.fcpxml") -> str:
     - Backing up before destructive edits
     - Transferring projects between systems
     """
-    r = bridge.call("fcpxml.export", path=path)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    try:
+        return _fmt(_export_project(_output_path(path, ".fcpxml"), replace_existing if path else False))
+    except (BridgeError, OSError, ValueError) as exc:
+        return f"Error: export failed: {exc}"
 
 
 # ============================================================
@@ -4273,7 +4364,7 @@ _adapter_spec.loader.exec_module(otio_adapter)
 
 
 @mcp.tool(annotations=_tool_annotations("export_otio"))
-def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> str:
+def export_otio(path: str = "", rate: float = 0) -> str:
     """Export the current project/sequence via OpenTimelineIO.
 
     Universal export that handles all OTIO-supported formats including FCPXML.
@@ -4291,25 +4382,20 @@ def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> st
 
     Args:
         path: Output file path. Extension determines format.
-              Default: /tmp/splicekit_export.otio
+              Omit for a unique temporary .otio file. Named files may be replaced.
         rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).
               A value of 0 uses the timeline's frame rate.
 
     Returns:
         JSON with status, output path, timeline name, track/clip counts, and duration.
     """
-    import tempfile
-
-    if not path:
-        return "Error: an output path is required"
+    named = bool(path)
+    path = str(_output_path(path, ".otio"))
     ext = Path(path).suffix.lower()
     try:
         if ext in (".fcpxml", ".fcpxmld"):
-            destination = Path(path).absolute()
-            if ext == ".fcpxmld":
-                destination.mkdir(parents=True, exist_ok=True)
-                destination /= "Info.fcpxml"
-            _call("fcpxml.export", path=str(destination))
+            receipt = _export_project(Path(path), named)
+            destination = Path(receipt["path"])
             summary = {}
             try:
                 result = otio_adapter._otio_read_fcpx_string(destination.read_text(encoding="utf-8"))
@@ -4322,8 +4408,11 @@ def export_otio(path: str = "/tmp/splicekit_export.otio", rate: float = 0) -> st
         # Each request owns its intermediate export, including on adapter failure.
         with tempfile.TemporaryDirectory(prefix="splicekit-otio-") as folder:
             source = str(Path(folder) / "timeline.fcpxml")
-            _call("fcpxml.export", path=source)
-            return _fmt(otio_adapter.convert({"operation": "export", "source": source, "path": path, "rate": rate}))
+            _native_output(Path(source), False)
+            result = otio_adapter.convert({"operation": "export", "source": source, "path": path, "rate": rate})
+            if result.get("status") != "ok" or result.get("path") != path or result.get("bytes", 0) <= 0:
+                return FailedResult(_fmt(result))
+            return _fmt(result)
     except ImportError as exc:
         return f"Error: install opentimelineio and the required format adapters: {exc}"
     except Exception as exc:
@@ -5296,7 +5385,8 @@ def flexmusic_get_timing(song_uid: str, duration_seconds: float) -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("flexmusic_render_to_file"))
-def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path: str, format: str = "m4a") -> str:
+def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path: str, format: str = "m4a",
+                             replace_existing: StrictBool = False) -> str:
     """Render a FlexMusic song fitted to a specific duration as an audio file.
 
     The song arrangement is dynamically computed to perfectly fill the duration,
@@ -5307,12 +5397,15 @@ def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path
         duration_seconds: Target duration in seconds.
         output_path: Where to save the rendered audio file.
         format: Audio format - "m4a" (AAC, default) or "wav".
+        replace_existing: Set true to replace an existing regular file after successful rendering.
     """
-    r = bridge.call("flexmusic.renderToFile", songUID=song_uid,
-                     durationSeconds=duration_seconds, outputPath=output_path, format=format)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    if not output_path or format not in ("m4a", "wav") or not _finite(duration_seconds) or duration_seconds <= 0:
+        return "Error: provide an output file, m4a or wav format and a positive duration"
+    try:
+        return _fmt(_native_output(_output_path(output_path, ""), replace_existing, songUID=song_uid,
+                                   durationSeconds=duration_seconds, format=format))
+    except (BridgeError, OSError, ValueError) as exc:
+        return f"Error: audio export failed: {exc}"
 
 
 @mcp.tool(annotations=_tool_annotations("flexmusic_add_to_timeline"))

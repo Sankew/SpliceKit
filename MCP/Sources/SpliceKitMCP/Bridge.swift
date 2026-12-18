@@ -63,6 +63,12 @@ actor Bridge {
         return try call(request)
     }
 
+    func exportIfSupported(_ request: BridgeRequest) throws -> Value? {
+        let version = try call(BridgeRequest("system.version"))
+        guard version["capabilities"]["otioTimelineConversionV2"] == true else { return nil }
+        return try call(request)
+    }
+
     func call(_ request: BridgeRequest) throws -> Value {
         // A cancelled workflow may have been queued behind another request.
         try Task.checkCancellation()

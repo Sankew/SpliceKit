@@ -59,7 +59,8 @@ struct EditingWorkflows {
             default: throw ToolFailure("Expected list, inspect, release, or release_all.")
             }
         case "generate_fcpxml": return try TimelineXML.generate(a)
-        case "import_fcpxml", "export_otio", "import_otio": return try await TimelineExchange(bridge: bridge).run(name, a)
+        case "import_fcpxml", "export_xml", "export_otio", "import_otio", "flexmusic_render_to_file":
+            return try await TimelineExchange(bridge: bridge).run(name, a)
         case "batch_timeline_actions": return try await batchActions(a)
         case "batch_apply_effect", "batch_color_correct": return try await batchEffects(name, a)
         case "trim_clips_to_beats", "sync_clips_to_song_beats", "build_song_cut", "assemble_random_clips_to_song_beats":

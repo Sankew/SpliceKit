@@ -359,6 +359,72 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     #expect(try document.nodes(forXPath: "//transition").count == 2)
 }
 
+@Test func stagedOutputsPublishOnlyCompleteFilesAndAvoidClobbering() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("京都 " + UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge())
+    let destination = folder.appendingPathComponent("Saved cut.fcpxml")
+    let stage = folder.appendingPathComponent("Stage.fcpxml")
+    let prior = Data("saved".utf8)
+    try prior.write(to: destination)
+    func receipt(_ bytes: Int) -> Value {
+        ["status": "ok", "path": .string(stage.path), "bytes": .int(bytes)]
+    }
+    let clipOnly = Data("<fcpxml><clip/></fcpxml>".utf8)
+    try clipOnly.write(to: stage)
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(receipt(clipOnly.count), staged: stage, to: destination, replace: true, format: nil)
+    }
+    let project = Data(projectXML.text.utf8)
+    try project.write(to: stage)
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(receipt(0), staged: stage, to: destination, replace: true, format: nil)
+    }
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(receipt(project.count), staged: stage, to: destination, replace: false, format: nil)
+    }
+    #expect(try Data(contentsOf: destination) == prior)
+    let result = try exchange.publish(receipt(project.count), staged: stage, to: destination, replace: true, format: nil)
+    #expect(result["path"].text == destination.path)
+    #expect(try Data(contentsOf: destination) == project)
+
+    let audio = folder.appendingPathComponent("新 音.wav")
+    let bytes = Data("new audio".utf8)
+    try prior.write(to: audio)
+    try bytes.write(to: stage)
+    let reply: Value = ["status": "ok", "path": .string(stage.path), "format": "wav", "durationSeconds": 2,
+                        "fileSizeBytes": .int(bytes.count)]
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "m4a")
+    }
+    #expect(try Data(contentsOf: audio) == prior)
+    _ = try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "wav")
+    #expect(try Data(contentsOf: audio) == bytes)
+}
+
+@Test func flexMusicRefusesExistingFileByDefaultAndUsesAPrivatePathOnFailure() async throws {
+    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+    let audio = Data("original".utf8)
+    try audio.write(to: output)
+    defer { try? FileManager.default.removeItem(at: output) }
+    let name = "flexmusic_render_to_file"
+    let requests = try await recordedRequests(replies: [reply(1, ["error": "failed"])]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        var options: [String: Value] = ["song_uid": "song", "duration_seconds": 2,
+                                       "output_path": .string(output.path), "format": "wav"]
+        let defaults = try arguments(name, options)
+        await #expect(throws: ToolFailure.self) { try await flow.call(name, defaults) }
+        options["replace_existing"] = true
+        let explicit = try arguments(name, options)
+        await #expect(throws: ToolFailure.self) { try await flow.call(name, explicit) }
+    }
+    #expect(requests.count == 1)
+    #expect(requests.first?["params"]["replaceExisting"] == true)
+    #expect(requests.first?["params"]["outputPath"].text != output.path)
+    #expect(try Data(contentsOf: output) == audio)
+}
+
 @Test func repeatedFrameActionsSeekOnceAtProjectFrameRate() async throws {
     let actions: Value = [["type": "playback", "action": "nextFrame", "repeat": 30],
                           ["type": "playback", "action": "prevFrame10", "repeat": 100]]

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MCP
 
@@ -28,26 +29,58 @@ struct TimelineExchange {
         if name == "import_fcpxml" {
             return try await insert(a["xml"].text, internalImport: a["internal"] == true).json()
         }
+        if name == "flexmusic_render_to_file" {
+            guard !a["output_path"].text.isEmpty, ["m4a", "wav"].contains(a["format"].text),
+                  a["duration_seconds"].isFiniteNumber, a["duration_seconds"].number > 0 else {
+                throw ToolFailure("Provide an output file, m4a or wav format and a positive duration.")
+            }
+            let output = URL(fileURLWithPath: (a["output_path"].text as NSString).expandingTildeInPath)
+            return try await write(output, replace: a["replace_existing"] == true,
+                                   audio: ["songUID": a["song_uid"], "durationSeconds": a["duration_seconds"],
+                                           "format": a["format"]]).json()
+        }
         let path = a["path"].text
-        let url = URL(fileURLWithPath: path)
+        let url: URL
+        if path.isEmpty && name != "import_otio" {
+            url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(name == "export_xml" ? "fcpxml" : "otio")
+        } else {
+            url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+        }
         let ext = url.pathExtension.lowercased()
         let nativeXML = ["fcpxml", "fcpxmld"].contains(ext)
         let xmlURL = ext == "fcpxmld" ? url.appendingPathComponent("Info.fcpxml") : url
-        if name == "export_otio" {
-            guard !path.isEmpty else { throw ToolFailure("An output path is required.") }
-            if nativeXML {
-                if ext == "fcpxmld" { try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true) }
-                _ = try await bridge.call(BridgeRequest("fcpxml.export", ["path": .string(xmlURL.path)]))
-                let data = try Data(contentsOf: xmlURL)
-                var summary = (try? metadata(data).first?.fields) ?? [:]
-                summary.merge(["status": "ok", "path": .string(path), "format": .string(ext), "bytes": .int(data.count)]) { _, new in new }
+        if name == "export_xml" || name == "export_otio" {
+            if nativeXML || name == "export_xml" {
+                let replace = !path.isEmpty && (name == "export_otio" || a["replace_existing"] == true)
+                let files = FileManager.default
+                var created = false
+                if ext == "fcpxmld" {
+                    if let type = try outputType(url) {
+                        guard type == .typeDirectory else { throw ToolFailure("Expected an FCPXML package directory.") }
+                    } else {
+                        try files.createDirectory(at: url, withIntermediateDirectories: true)
+                        created = true
+                    }
+                }
+                let receipt: Value
+                do { receipt = try await write(xmlURL, replace: replace) }
+                catch {
+                    if created { _ = url.path.withCString { Darwin.rmdir($0) } }
+                    throw error
+                }
+                if name == "export_xml" { return try receipt.json() }
+                var summary = (try? metadata(Data(contentsOf: xmlURL)).first?.fields) ?? [:]
+                summary.merge(receipt.fields) { _, new in new }
+                summary["path"] = .string(url.path)
+                summary["format"] = .string(ext)
                 return try Value.object(summary).json()
             }
             let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("fcpxml")
             defer { try? FileManager.default.removeItem(at: source) }
-            _ = try await bridge.call(BridgeRequest("fcpxml.export", ["path": .string(source.path)]))
-            let result = try await convert(["operation": "export", "source": .string(source.path), "path": a["path"], "rate": a["rate"]])
-            guard result["status"] == "ok" else {
+            _ = try await write(source, replace: false)
+            let result = try await convert(["operation": "export", "source": .string(source.path), "path": .string(url.path), "rate": a["rate"]])
+            guard result["status"] == "ok", result["path"] == .string(url.path), (result["bytes"].intValue ?? 0) > 0 else {
                 throw ToolFailure(result["error"].stringValue ?? "Invalid export response from OpenTimelineIO adapter.")
             }
             return try result.json()
@@ -75,6 +108,80 @@ struct TimelineExchange {
         try Task.checkCancellation()
         let documents = try await convert(["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]])
         return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext)
+    }
+
+    private func write(_ destination: URL, replace: Bool, audio: [String: Value]? = nil) async throws -> Value {
+        try checkDestination(destination, replace: replace)
+        let files = FileManager.default
+        if audio == nil {
+            let request = BridgeRequest("fcpxml.export", ["path": .string(destination.path), "replaceExisting": .bool(replace)])
+            if let receipt = try await bridge.exportIfSupported(request) {
+                try verifyOutput(receipt, url: destination, format: nil)
+                return receipt
+            }
+        }
+        // Legacy XML and FlexMusic may delete or truncate their destination before rendering.
+        let folder = destination.deletingLastPathComponent().appendingPathComponent(".splicekit-" + UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: folder) }
+        let staged = folder.appendingPathComponent(destination.lastPathComponent)
+        let request: BridgeRequest
+        if var params = audio {
+            params["outputPath"] = .string(staged.path)
+            params["replaceExisting"] = .bool(replace)
+            request = BridgeRequest("flexmusic.renderToFile", params)
+        } else {
+            request = BridgeRequest("fcpxml.export", ["path": .string(staged.path), "replaceExisting": false])
+        }
+        let reply = try await bridge.call(request)
+        try Task.checkCancellation()
+        return try publish(reply, staged: staged, to: destination, replace: replace, format: audio?["format"])
+    }
+
+    func publish(_ reply: Value, staged: URL, to destination: URL, replace: Bool, format: Value?) throws -> Value {
+        try verifyOutput(reply, url: staged, format: format)
+        try checkDestination(destination, replace: replace)
+        if replace {
+            guard Darwin.rename(staged.path, destination.path) == 0 else {
+                throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))")
+            }
+        } else {
+            try FileManager.default.linkItem(at: staged, to: destination)
+        }
+        var result = reply.fields
+        result["path"] = .string(destination.path)
+        return .object(result)
+    }
+
+    private func outputType(_ url: URL) throws -> FileAttributeType? {
+        do { return try FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType }
+        catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return nil }
+    }
+
+    private func checkDestination(_ url: URL, replace: Bool) throws {
+        if let type = try outputType(url) {
+            guard type == .typeRegular, replace else {
+                throw ToolFailure("Refusing to replace output at \(url.path). Check the path and replace_existing.")
+            }
+        }
+    }
+
+    private func verifyOutput(_ reply: Value, url: URL, format: Value?) throws {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard reply["status"] == "ok", reply["path"] == .string(url.path),
+              let size = reply[format == nil ? "bytes" : "fileSizeBytes"].intValue, size > 0,
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              (attributes[.size] as? NSNumber)?.intValue == size else {
+            throw ToolFailure("Unconfirmed export to \(url.path): \(try reply.json())")
+        }
+        if let format {
+            guard reply["format"] == format, reply["durationSeconds"].isFiniteNumber, reply["durationSeconds"].number > 0 else {
+                throw ToolFailure("Unconfirmed audio format or duration.")
+            }
+        } else {
+            let document = try XMLDocument(data: Data(contentsOf: url), options: [.nodeLoadExternalEntitiesNever])
+            guard try Self.kind(document) == "project" else { throw ToolFailure("Missing project in FCPXML export.") }
+        }
     }
 
     func importDocuments(_ documents: Value, format: String) async throws -> String {

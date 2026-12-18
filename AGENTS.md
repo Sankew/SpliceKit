@@ -412,14 +412,16 @@ set_viewer_zoom(2.0)                 # 200% — any float value accepted
 
 ## Export FCPXML (No Dialog)
 ```
-export_xml()                                       # export to /tmp/splicekit_export.fcpxml
+export_xml()                                       # unique temporary FCPXML file
 export_xml(path="/tmp/my_project.fcpxml")           # export to custom path
 ```
-Programmatic export — no save dialog. Returns the FCPXML file path.
+Programmatic export returns the FCPXML file path. A named regular file may be
+replaced. Pass `replace_existing=False` to `export_xml` to refuse replacement.
+For `flexmusic_render_to_file` the default is to refuse replacement.
 
 ## OpenTimelineIO Import & Export
 ```
-export_otio()                                      # export to /tmp/splicekit_export.otio
+export_otio()                                      # unique temporary OTIO file
 export_otio(path="/tmp/my_project.otio")           # export as .otio (DaVinci Resolve native)
 export_otio(path="/tmp/my_project.fcpxml")         # export as .fcpxml (native FCP exporter)
 export_otio(path="/tmp/my_project.edl")            # export as EDL (Premiere/Resolve/Avid)
@@ -443,7 +445,9 @@ Supported formats:
 - `.aaf` — Avid AAF (requires Avid-specific metadata on clips)
 - `.otioz` / `.otiod` — OTIO bundles (media files must exist on disk)
 
-FCPXML and single-timeline OTIO JSON import run natively. For other conversions,
+Project import requires `capabilities.fcpxmlImportAcknowledgement`. Treat
+`accepted` as handoff only and check Final Cut Pro before retrying a lost reply.
+Native OTIO conversion requires `capabilities.otioTimelineConversionV2`. For other conversions,
 the Swift MCP server can call the checkout’s optional `MCP/otio-adapter`. Set
 `SPLICEKIT_OTIO_ADAPTER` to its absolute path in the MCP client, or link it at
 `~/.local/bin/splicekit-otio-adapter` for the installed app and Final Cut Pro’s

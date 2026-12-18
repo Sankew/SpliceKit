@@ -237,6 +237,80 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertTrue(all(not source.exists() for source in sources))
             self.assertEqual(list(Path(folder).iterdir()), [destination])
 
+    def test_legacy_xml_writer_cannot_truncate_or_reuse_an_existing_project(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "Été 東京.fcpxml"
+            target.write_text("saved edit")
+            for outcome in ("lost", "truncated", "wrong path", "zero bytes", "ok"):
+                def export(method, **params):
+                    if method == "system.version":
+                        return {"capabilities": {"otioTimelineConversionV2": 1}}
+                    staged = Path(params["path"])
+                    self.assertNotEqual(staged, target)
+                    self.assertFalse(staged.exists())
+                    self.assertEqual(target.read_text(), "saved edit")
+                    staged.write_text("<fcpxml>" if outcome == "truncated" else PROJECT)
+                    if outcome == "lost":
+                        return {"error": "lost reply"}
+                    return {"status": "ok", "path": str(target if outcome == "wrong path" else staged),
+                            "bytes": 0 if outcome == "zero bytes" else staged.stat().st_size}
+                with self.subTest(outcome=outcome), patch.object(self.module.bridge, "call", side_effect=export) as call:
+                    result = self.module.export_xml(str(target))
+                    self.assertEqual(call.call_count, 2)
+                    self.assertEqual(target.read_text(), PROJECT if outcome == "ok" else "saved edit")
+                    self.assertEqual(list(Path(folder).iterdir()), [target])
+                    if outcome != "ok":
+                        self.assertIn("Error:", result)
+                    else:
+                        self.assertEqual(json.loads(result)["path"], str(target))
+
+    def test_v2_uses_unique_paths_and_respects_no_replace(self):
+        with tempfile.TemporaryDirectory() as folder, patch("tempfile.gettempdir", return_value=folder):
+            def export(method, **params):
+                if method == "system.version":
+                    return READY
+                self.assertIs(params["replaceExisting"], False)
+                target = Path(params["path"])
+                self.assertFalse(target.exists())
+                target.write_text(PROJECT)
+                return {"status": "ok", "path": str(target), "bytes": target.stat().st_size}
+            with patch.object(self.module.bridge, "call", side_effect=export) as call:
+                paths = [json.loads(self.module.export_xml())["path"] for _ in range(2)]
+                self.assertNotEqual(*paths)
+                self.assertIn("Error:", self.module.export_xml(paths[0], replace_existing=False))
+                self.assertEqual(call.call_count, 4)
+
+    def test_flexmusic_replacement_is_opt_in_and_failure_preserves_original(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "My 音.wav"
+            target.write_bytes(b"good audio")
+            link = target.with_suffix(".link")
+            link.symlink_to(target)
+            render = self.module.flexmusic_render_to_file
+            with patch.object(self.module.bridge, "call") as call:
+                for path, replace in ((target, False), (target, 1), (link, True), (folder, True)):
+                    self.assertIn("Error:", render("song", 2, str(path), "wav", replace))
+                call.assert_not_called()
+            for outcome in ("lost", "empty", "bad format", "ok"):
+                def write(method, **params):
+                    self.assertEqual(method, "flexmusic.renderToFile")
+                    self.assertIs(params["replaceExisting"], True)
+                    output = Path(params["outputPath"])
+                    self.assertNotEqual(output, target)
+                    output.write_bytes(b"" if outcome == "empty" else b"new audio")
+                    if outcome == "lost":
+                        return {"error": "lost reply"}
+                    return {"status": "ok", "path": str(output), "format": "m4a" if outcome == "bad format" else "wav",
+                            "durationSeconds": 2, "fileSizeBytes": output.stat().st_size}
+                with patch.object(self.module.bridge, "call", side_effect=write) as call:
+                    result = render("song", 2, str(target), "wav", True)
+                    call.assert_called_once()
+                    self.assertEqual(target.read_bytes(), b"new audio" if outcome == "ok" else b"good audio")
+                    if outcome == "ok":
+                        self.assertEqual(json.loads(result)["path"], str(target))
+                    else:
+                        self.assertIn("Error:", result)
+
     def test_adapter_operation_falls_back_to_legacy_name(self):
         with self.fake_otio(available_adapters=["fcpxml", "fcpx_xml"]):
             calls = []

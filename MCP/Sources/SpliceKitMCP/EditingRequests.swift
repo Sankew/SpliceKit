@@ -442,8 +442,6 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
             parameters["class_name"] = arguments["class_name"]
         }
         return BridgeRequest("inspector.capture", parameters)
-    case "export_xml":
-        return BridgeRequest("fcpxml.export", ["path": arguments["path"]])
     case "get_playhead_position":
         return BridgeRequest("playback.getPosition")
     case "detect_dialog":
@@ -493,8 +491,6 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
         return BridgeRequest("flexmusic.getSong", ["songUID": arguments["song_uid"]])
     case "flexmusic_get_timing":
         return BridgeRequest("flexmusic.getTiming", ["songUID": arguments["song_uid"], "durationSeconds": arguments["duration_seconds"]])
-    case "flexmusic_render_to_file":
-        return BridgeRequest("flexmusic.renderToFile", ["songUID": arguments["song_uid"], "durationSeconds": arguments["duration_seconds"], "outputPath": arguments["output_path"], "format": arguments["format"]])
     case "flexmusic_add_to_timeline":
         return BridgeRequest("flexmusic.addToTimeline", ["songUID": arguments["song_uid"], "durationSeconds": arguments["duration_seconds"]])
     case "montage_analyze_clips":
