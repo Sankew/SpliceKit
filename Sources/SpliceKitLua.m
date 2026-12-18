@@ -15,6 +15,7 @@
 #include "lua.h"
 #include "lualib.h"
 #include "lauxlib.h"
+#include <sys/stat.h>
 
 // ============================================================================
 #pragma mark - Extern Declarations (handlers in SpliceKitServer.m)
@@ -502,9 +503,42 @@ static int sk_import_url_cancel(lua_State *L) {
 
 // --- Generic RPC Passthrough ---
 
+// The 4.0.1 example sends a dB value as whole-clip gain. Check the calling
+// chunk here so renamed files, auto/menu scripts, dofile and pasted copies
+// get the same warning. A zero gain on its own is intentional silence.
+static BOOL SpliceKitLua_legacyDuckingCaller(lua_State *L) {
+    lua_Debug caller;
+    if (!lua_getstack(L, 1, &caller) || !lua_getinfo(L, "S", &caller) ||
+        strcmp(caller.what, "main") || !caller.source) return NO;
+    NSString *source = @(caller.source);
+    if ([source hasPrefix:@"@"]) {
+        // Avoid reopening ordinary scripts on a poll or an inspector write.
+        BOOL hasSetting = NO;
+        const char *name;
+        for (int i = 1; (name = lua_getlocal(L, &caller, i)); ++i) {
+            lua_pop(L, 1);
+            if (!strcmp(name, "DUCK_AMOUNT")) { hasSetting = YES; break; }
+        }
+        if (!hasSetting) return NO;
+        NSString *path = [source substringFromIndex:1];
+        struct stat file;
+        if (!path.fileSystemRepresentation || stat(path.fileSystemRepresentation, &file) ||
+            !S_ISREG(file.st_mode) || file.st_size > 128 * 1024) return NO;
+        source = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    }
+    return [source containsString:@"DUCK_AMOUNT"] && [source containsString:@"addKeyframe"] &&
+           [source containsString:@"inspector.set"] &&
+           [source rangeOfString:@"\\bvalue\\s*=\\s*pt\\.volume\\b" options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
 // sk.rpc("method.name", {param = value}) → calls any RPC method
 static int sk_rpc(lua_State *L) {
     const char *method = luaL_checkstring(L, 1);
+    if ((!strcmp(method, "timeline.getDetailedState") || !strcmp(method, "inspector.set")) &&
+        SpliceKitLua_legacyDuckingCaller(L)) {
+        return luaL_error(L, "The old ducking example can mute the whole clip. "
+                             "Use examples/audio_ducking_4_1.lua with lib/skducking_4_1.lua.");
+    }
     NSDictionary *params = @{};
     if (lua_istable(L, 2)) {
         params = SpliceKitLua_toNSDictionary(L, 2) ?: @{};
@@ -1772,7 +1806,7 @@ static void SpliceKitLua_fsEventCallback(
         BOOL isAuto = NO;
         for (NSString *watchPath in sWatchedPaths) {
             NSString *autoDir = [watchPath stringByAppendingPathComponent:@"auto"];
-            if ([path hasPrefix:autoDir]) {
+            if ([path hasPrefix:[autoDir stringByAppendingString:@"/"]]) {
                 isAuto = YES;
                 break;
             }

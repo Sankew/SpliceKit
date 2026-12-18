@@ -34,6 +34,30 @@ int main(void) {
         CHECK([lastRequest[@"params"][@"value"] isEqual:@0.25]);
         puts("PASS Lua RPC preserves Boolean flags and linear gain");
 
+        // Keep the 4.0.1 calling pattern, including a customized level. The
+        // first timeline query must stop before the script can select or edit.
+        NSString *legacy = @"local DUCK_AMOUNT = -9\nlocal pt = {volume=0}\n"
+            "sk.rpc('timeline.getDetailedState', {})\nsk.timeline('addKeyframe')\n"
+            "sk.rpc('inspector.set', {property='volume', value = pt.volume})";
+        NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+        NSFileManager *files = NSFileManager.defaultManager;
+        CHECK([files createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:nil]);
+        NSString *script = [folder stringByAppendingPathComponent:@"01_My_Ducking.lua"];
+        CHECK([legacy writeToFile:script atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        dispatch_sync(sLuaQueue, ^{
+            lua_pushstring(sLuaState, script.UTF8String);
+            lua_setglobal(sLuaState, "fixturePath");
+        });
+        lastRequest = nil;
+        CHECK([SpliceKitLua_execute(legacy)[@"error"] containsString:@"audio_ducking_4_1.lua"]);
+        CHECK([SpliceKitLua_executeFile(script)[@"error"] containsString:@"audio_ducking_4_1.lua"]);
+        CHECK([SpliceKitLua_execute(@"dofile(fixturePath)")[@"error"] containsString:@"audio_ducking_4_1.lua"]);
+        CHECK(!lastRequest && [[NSString stringWithContentsOfFile:script encoding:NSUTF8StringEncoding error:nil] isEqual:legacy]);
+        CHECK([files removeItemAtPath:folder error:nil]);
+        CHECK([SpliceKitLua_execute(@"sk.rpc('inspector.set', {property='volume', value=0})")[@"ok"] boolValue]);
+        CHECK([lastRequest[@"params"][@"value"] isEqual:@0] && !lastRequest[@"params"][@"atPlayhead"]);
+        puts("PASS legacy ducking stops in pasted code, renamed files and dofile while deliberate silence remains available");
+
         CHECK([SpliceKitLua_execute(@"sk.register('gain', function(p) return p.value end)")[@"ok"] boolValue]);
         SpliceKitMethodHandler handler = methods[@"gain"];
         CHECK(handler && (__bridge CFTypeRef)handler(@{@"value": @YES})[@"result"] == kCFBooleanTrue);
