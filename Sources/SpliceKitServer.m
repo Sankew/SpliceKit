@@ -27275,6 +27275,9 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
         return @{@"error": @{@"code": @(-32600), @"message": @"Invalid Request: method required"}};
     }
 
+    // Capability discovery must not alter the editor or dismiss a modal sheet.
+    if ([method isEqualToString:@"system.version"])
+        return @{@"result": SpliceKit_handleSystemVersion(params)};
 
     SpliceKit_installEffectDragSwizzlesNow();
 
@@ -27308,9 +27311,7 @@ NSDictionary *SpliceKit_handleRequest(NSDictionary *request) {
     NSDictionary *result = nil;
 
     // system.* namespace
-    if ([method isEqualToString:@"system.version"]) {
-        result = SpliceKit_handleSystemVersion(params);
-    } else if ([method isEqualToString:@"system.getClasses"]) {
+    if ([method isEqualToString:@"system.getClasses"]) {
         result = SpliceKit_handleSystemGetClasses(params);
     } else if ([method isEqualToString:@"system.getMethods"]) {
         result = SpliceKit_handleSystemGetMethods(params);

@@ -284,7 +284,8 @@ static void checkGain(void) {
     CHECK(SpliceKit_handleInspectorSet(@{@"property":@"opacity", @"value":@1, @"atPlayhead":@YES})[@"error"]);
     CHECK(b.staticWrites == 9 && !b.points.count);
     puts("PASS invalid gain and ambiguous timed requests fail before writing");
-    CHECK([SpliceKit_handleSystemVersion(@{})[@"capabilities"][@"volumeAtPlayhead"] isEqual:@YES]);
+    NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"});
+    CHECK([version[@"result"][@"capabilities"][@"volumeAtPlayhead"] isEqual:@YES]);
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};
     NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane":@0});
     CHECK([selection[@"handle"] isEqual:handle] && [selection[@"startTime"][@"seconds"] isEqual:@3603] &&
