@@ -174,7 +174,43 @@ NSString *SpliceKit_otioToFCPXML(NSString *path) {
     return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
 }
 
+@interface TestMixedRangeTimeline : TestTimeline
+@property SpliceKit_CMTimeRange effective;
+@end
+@implementation TestMixedRangeTimeline
+- (SpliceKit_CMTimeRange)effectiveRangeOfObject:(TestClip *)clip { return self.effective; }
+@end
+
+static void checkRangeEnds(void) {
+    TestMixedRangeTimeline *module = [TestMixedRangeTimeline new];
+    timeline = module;
+    TestClip *clip = [TestClip new];
+    module.clips = @[clip];
+    SpliceKit_CMTimeRange ranges[] = {
+        {{0, 1, 1, 0}, {12, 24, 1, 0}},
+        {{0, 1, 1, 0}, {3, 2, 1, 0}},
+        {{1, 2, 1, 0}, {1001, 24000, 1, 0}},
+        {{10, 24, 1, 0}, {1, 24, 1, 0}}
+    };
+    double expected[] = {0.5, 1.5, 13001.0 / 24000, 11.0 / 24};
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(*ranges); i++) {
+        module.effective = ranges[i];
+        module.playhead = ranges[i].start;
+        NSDictionary *detail = SpliceKit_handleTimelineGetDetailedState(@{})[@"items"][0];
+        NSDictionary *browser = SpliceKit_browserTimelineItemSummary(clip, module);
+        NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane": @0});
+        NSDictionary *end = detail[@"endTime"];
+        CHECK([end isEqual:browser[@"endTime"]] && [end isEqual:selection[@"endTime"]]);
+        CHECK(fabs([end[@"seconds"] doubleValue] - expected[i]) < 1e-12);
+        CHECK(fabs([end[@"value"] doubleValue] / [end[@"timescale"] doubleValue] - expected[i]) < 1e-12);
+    }
+    CHECK(!SpliceKit_serializedRangeEnd((SpliceKit_CMTimeRange){{1,1,1,0}, {0,0,17,0}}));
+    CHECK(!SpliceKit_serializedRangeEnd((SpliceKit_CMTimeRange){{INT64_MAX,1,1,0}, {1,1,1,0}}));
+    puts("PASS detailed, browser and selection ranges share exact mixed-scale ends");
+}
+
 static void checkImports(void) {
+    checkRangeEnds();
     timeline = [TestTimeline new];
     NSDictionary *input = @{@"xml": @"<fcpxml><project><asset-clip name='Other'>"
         "<adjust-volume amount='-6dB'/><adjust-blend amount='0.4'/></asset-clip></project></fcpxml>"};

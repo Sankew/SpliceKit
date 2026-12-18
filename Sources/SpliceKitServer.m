@@ -251,6 +251,26 @@ static NSDictionary *SpliceKit_serializeCMTime(SpliceKit_CMTime t) {
     return @{@"value": @(t.value), @"timescale": @(t.timescale), @"seconds": @(seconds)};
 }
 
+// Duration is relative (epoch zero). Keep both fractions until addition and
+// reject a rounded or overflowing result instead of inventing an edit point.
+static BOOL SpliceKit_addExactDuration(SpliceKit_CMTime start, SpliceKit_CMTime duration,
+                                      SpliceKit_CMTime *end) {
+    CMTime a = {start.value, start.timescale, start.flags, start.epoch};
+    CMTime b = {duration.value, duration.timescale, duration.flags, duration.epoch};
+    if (!CMTIME_IS_NUMERIC(a) || !CMTIME_IS_NUMERIC(b) || a.timescale <= 0 ||
+        b.timescale <= 0 || b.value < 0 || b.epoch != 0) return NO;
+    CMTime sum = CMTimeAdd(CMTimeMake(a.value, a.timescale), CMTimeMake(b.value, b.timescale));
+    if (!CMTIME_IS_NUMERIC(sum) || CMTIME_HAS_BEEN_ROUNDED(sum)) return NO;
+    *end = (SpliceKit_CMTime){sum.value, sum.timescale, sum.flags, start.epoch};
+    return YES;
+}
+
+static NSDictionary *SpliceKit_serializedRangeEnd(SpliceKit_CMTimeRange range) {
+    SpliceKit_CMTime end;
+    return SpliceKit_addExactDuration(range.start, range.duration, &end)
+        ? SpliceKit_serializeCMTime(end) : nil;
+}
+
 // Takes an NSInvocation that's already been invoked and serializes whatever it returned
 // into a JSON-safe dictionary. Handles objects, primitives, BOOL, CMTime structs, etc.
 // If returnHandle is YES, objects get stored in the handle system instead of stringified.
@@ -1185,24 +1205,15 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
                 if (pObj && [pObj respondsToSelector:@selector(containedItems)]) {
                     id cItems = ((id (*)(id, SEL))objc_msgSend)(pObj, @selector(containedItems));
                     if ([cItems isKindOfClass:[NSArray class]]) {
-                        int64_t totalValue = 0;
-                        int32_t totalTs = 0;
+                        SpliceKit_CMTime total = {0, 1, kCMTimeFlags_Valid, 0};
+                        BOOL haveDuration = NO;
                         for (id ci in (NSArray *)cItems) {
                             if (![ci respondsToSelector:@selector(duration)]) continue;
                             SpliceKit_CMTime cd = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(ci, @selector(duration));
-                            if (cd.timescale > 0) {
-                                if (totalTs == 0) totalTs = cd.timescale;
-                                if (cd.timescale == totalTs) {
-                                    totalValue += cd.value;
-                                } else {
-                                    totalValue += cd.value * totalTs / cd.timescale;
-                                }
-                            }
+                            haveDuration = SpliceKit_addExactDuration(total, cd, &total);
+                            if (!haveDuration) break;
                         }
-                        if (totalTs > 0) {
-                            SpliceKit_CMTime computed = {totalValue, totalTs, 1, 0};
-                            state[@"duration"] = SpliceKit_serializeCMTime(computed);
-                        }
+                        if (haveDuration) state[@"duration"] = SpliceKit_serializeCMTime(total);
                     }
                 }
             }
@@ -1286,15 +1297,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
                                 SpliceKit_CMTimeRange range = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
                                     primaryObj, erSel, item);
                                 info[@"startTime"] = SpliceKit_serializeCMTime(range.start);
-                                // Compute end time = start + duration
-                                SpliceKit_CMTime endTime = range.start;
-                                if (range.duration.timescale == range.start.timescale) {
-                                    endTime.value = range.start.value + range.duration.value;
-                                } else if (range.duration.timescale > 0) {
-                                    endTime.value = range.start.value +
-                                        (range.duration.value * range.start.timescale / range.duration.timescale);
-                                }
-                                info[@"endTime"] = SpliceKit_serializeCMTime(endTime);
+                                info[@"endTime"] = SpliceKit_serializedRangeEnd(range);
                             } @catch (NSException *e) {
                                 // Silently skip if effectiveRangeOfObject: fails for this item
                             }
@@ -1332,6 +1335,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
                                                     SpliceKit_CMTimeRange nr = ((SpliceKit_CMTimeRange (*)(id, SEL, id))STRET_MSG)(
                                                         innerPrimary, innerErSel, nestedItem);
                                                     ni[@"startTime"] = SpliceKit_serializeCMTime(nr.start);
+                                                    ni[@"endTime"] = SpliceKit_serializedRangeEnd(nr);
                                                 } @catch (NSException *e) {}
                                             }
                                             [nested addObject:ni];
@@ -13390,18 +13394,7 @@ static NSDictionary *SpliceKit_browserTimelineItemSummary(id item, id container)
             if (SpliceKit_browserCMTimeIsUsable(range.start)) {
                 summary[@"startTime"] = SpliceKit_serializeCMTime(range.start);
             }
-            if (SpliceKit_browserCMTimeIsUsable(range.duration)) {
-                SpliceKit_CMTime endTime = range.start;
-                if (range.duration.timescale == range.start.timescale) {
-                    endTime.value = range.start.value + range.duration.value;
-                } else if (range.duration.timescale > 0 && range.start.timescale > 0) {
-                    endTime.value = range.start.value +
-                        (range.duration.value * range.start.timescale / range.duration.timescale);
-                }
-                if (SpliceKit_browserCMTimeIsUsable(endTime)) {
-                    summary[@"endTime"] = SpliceKit_serializeCMTime(endTime);
-                }
-            }
+            if (summary[@"startTime"]) summary[@"endTime"] = SpliceKit_serializedRangeEnd(range);
         } @catch (__unused NSException *e) {}
     }
 
@@ -19260,8 +19253,7 @@ static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *para
             } mutableCopy];
             if (canGetRange) {
                 selection[@"startTime"] = SpliceKit_serializeCMTime(selectedRange.start);
-                selection[@"endTime"] = @{@"seconds": @(SpliceKit_secondsFromTime(selectedRange.start) +
-                                                         SpliceKit_secondsFromTime(selectedRange.duration))};
+                selection[@"endTime"] = SpliceKit_serializedRangeEnd(selectedRange);
             }
             result = selection;
         } @catch (NSException *e) {
