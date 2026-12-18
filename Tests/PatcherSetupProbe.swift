@@ -92,6 +92,10 @@ struct PatcherSetupProbe {
                     },
                     signingIdentity: { nil }, locateTool: { _ in nil },
                     move: { source, target, flags in
+                        if scenario == "late-lua-edit" && target.lastPathComponent == "added.lua" {
+                            precondition(flags == UInt32(RENAME_EXCL))
+                            try! Data("my script".utf8).write(to: target, options: .withoutOverwriting)
+                        }
                         if scenario.hasPrefix("split-") && source.path.hasPrefix(library) != target.path.hasPrefix(library) {
                             errno = EXDEV
                             return -1

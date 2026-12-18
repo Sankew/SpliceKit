@@ -462,6 +462,24 @@ class PatcherSetupTests(unittest.TestCase):
     def test_split_home_rejects_cross_device_moves_during_update_and_rollback(self):
         self.check_split_installation("split-")
 
+    def test_new_lua_file_created_during_publication_survives_rollback_and_retry(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        examples = self.payload / "Scripts/lua/examples"
+        examples.mkdir()
+        (examples / "added.lua").write_text("bundled")
+        installed = self.root / "Library/Application Support/SpliceKit/lua/examples"
+        tool = self.destination.parent / "tools/silence-detector"
+        tool.write_text("previous")
+        self.assertIn("added.lua", self.invoke("update", "late-lua-edit", success=False))
+        self.assertEqual((installed / "added.lua").read_text(), "my script")
+        self.assertEqual(tool.read_text(), "previous")
+        (examples / "another.lua").write_text("new example")
+        self.invoke("update", "ok")
+        self.assertEqual((installed / "added.lua").read_text(), "my script")
+        self.assertEqual((installed / "another.lua").read_text(), "new example")
+        self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+
     @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
     def test_split_home_on_two_volumes(self):
         with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
