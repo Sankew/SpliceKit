@@ -201,13 +201,26 @@ static NSSet *rbx_disabledUIDs(id root) {
 // With the mixes hidden, M flips the saved bus's "enabled" flag (saved with the library, no undo step); S falls back to the role's real clips (never mix clips).
 // State per strip: 1 = pressed here, 2 = implied (its role or the Master is muted / its role is soloed), shown dimmed.
 static void rbsm_setClipOn(id seq, id clip, BOOL on); static BOOL rbsm_busEnabled(id root, NSString *uid);      // RoleBusSubMix.m
-static void rbx_setMuted(NSString *uuid, BOOL muted) {
-    id root = rbm_root(), seq = activeSequence(); if (!root || !seq || !uuid) return;
+static BOOL rbx_setMuted(NSString *uuid, BOOL muted) {
+    id root = rbm_root(), seq = activeSequence(); if (!root || !seq || !uuid) return NO;
     id clip = rbm_clipFor(root, uuid);
-    if (clip) { rbsm_setClipOn(seq, clip, !muted); rb_log(@"mixer: %@ %@ (mix clip disabled=%d)", muted ? @"mute" : @"unmute", str(msg0(clip, "displayName")), muted); return; }
-    NSMutableDictionary *ents = rbm_entries(root, NO); NSMutableDictionary *e = ents[uuid];
-    if (![e isKindOfClass:[NSMutableDictionary class]]) { NSBeep(); rb_log(@"mixer: mute %@: no mix clip and no saved bus (show the role mixes first)", uuid); return; }
-    e[@"enabled"] = @(!muted); rbm_saveNow(); rbm_rebuild(); rb_log(@"mixer: %@ hidden bus %@", muted ? @"mute" : @"unmute", uuid);
+    if (clip) {
+        if (!rb_playback(clip)) return NO;
+        rbsm_setClipOn(seq, clip, !muted);
+        return rbm_clipFor(root, uuid) == clip && [rb_playback(clip) isEqual:@(!muted)];
+    }
+    if (gEditDepth || !rbs_sync(seqKeyOf(root), seq)) return NO;
+    NSMutableDictionary *entry = rbm_entries(root, NO)[uuid];
+    if (![entry isKindOfClass:[NSMutableDictionary class]]) return NO;
+    NSNumber *old = entry[@"enabled"];
+    entry[@"enabled"] = @(!muted);
+    if (![rbm_saveRoot(root) isEqual:@"saved"]) {
+        entry[@"enabled"] = old;
+        rb_log(@"Mute not saved for %@. Previous state retained.", uuid);
+        return NO;
+    }
+    rbm_rebuild();
+    return YES;
 }
 static NSInteger rbx_muteState(id root, NSString *uuid) {
     if (!rbsm_busEnabled(root, uuid)) return 1;
@@ -1101,7 +1114,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
         if (rbx_A() && NSPointInRect(p, g.plate)) { if (gRBXMixView) ((void(*)(id,SEL,id))objc_msgSend)(gRBXMixView, @selector(pinSel:), _uid); return; }      // v611: name plate = highlight this strip (mixer only)
         if (!rbx_A() && !_isMaster && NSPointInRect(p, g.fx)) { [self showFx]; return; }
         if (NSPointInRect(p, g.arm)) { [RBBusModel setArmed:![RBBusModel isArmedForRole:_uid] forRole:_uid]; self.needsDisplay = YES; return; }
-        if (NSPointInRect(p, g.mute)) { rbx_setMuted(_uid, !_muted); _muted = !_muted; self.needsDisplay = YES; [[RBMixerCtl shared] performSelector:@selector(slowSoon) withObject:nil afterDelay:0.1]; return; }
+        if (NSPointInRect(p, g.mute)) { if (rbx_setMuted(_uid, !_muted)) _muted = !_muted; else NSBeep(); self.needsDisplay = YES; [[RBMixerCtl shared] performSelector:@selector(slowSoon) withObject:nil afterDelay:0.1]; return; }
         if (!_isMaster && NSPointInRect(p, g.solo)) { rbx_setSolo(_uid, !_soloed); _soloed = !_soloed; self.needsDisplay = YES; [[RBMixerCtl shared] performSelector:@selector(slowSoon) withObject:nil afterDelay:0.1]; return; }
         if (NSPointInRect(p, NSInsetRect(g.panPanel, -2, -2))) {      // master too: a balance control on the stereo sum
             if (dbl) { [RBBusModel beginEdit:@"Set Bus Pan"]; if ([RBBusModel hasPanKeysForRole:_uid]) [RBBusModel clearPanKeysForRole:_uid]; NSString *pr = [RBBusModel setPan:0 forRole:_uid]; rb_log(@"pan reset %@ -> %@", _uid, pr); [RBBusModel endEdit]; _pan = 0; self.needsDisplay = YES; return; }
@@ -2538,7 +2551,7 @@ static NSString *x_probe(id s, SEL c, NSString *what) {
                 [o appendFormat:@"%@ uid=%@ ip=%@ rgb=(%.2f %.2f %.2f) roleUIDs=%@ disabledAll=%@ muted=%d items=%lu soloed=%d\n", r[@"name"], r[@"uid"], r[@"ip"], rr, gg, bb, uids, dis, rbx_isMuted(root, uids, dis), (unsigned long)rbx_roleItems(root, r[@"uid"]).count, rbx_isSoloed(root, r[@"uid"], rbx_soloed())]; }
         } else if ([what hasPrefix:@"mute:"] || [what hasPrefix:@"solo:"]) {      // mute:<role>:<0|1>  -- same FCP call a change made elsewhere would use, bypassing the strip
             NSArray *p = [what componentsSeparatedByString:@":"]; NSString *u = rbm_resolve(root, p[1]); BOOL on = [p[2] boolValue];
-            if (u) { if ([p[0] isEqual:@"mute"]) rbx_setMuted(u, on); else rbx_setSolo(u, on); [o appendString:@"done"]; }
+            if (u) { if ([p[0] isEqual:@"mute"]) [o appendString:rbx_setMuted(u, on) ? @"done" : @"ERR mute not saved"]; else { rbx_setSolo(u, on); [o appendString:@"done"]; } }
         } else if ([what hasPrefix:@"menu:"]) {      // menu:Window/Show in Workspace/Browser[:list]  (item.action sent through NSApp, no bridge menu executor)
             NSArray *p = [[what substringFromIndex:5] componentsSeparatedByString:@"/"]; NSMenu *m = NSApp.mainMenu; NSMenuItem *it = nil; BOOL list = [[p lastObject] hasSuffix:@":list"];
             for (NSString *part0 in p) { NSString *part = [part0 hasSuffix:@":list"] ? [part0 substringToIndex:part0.length - 5] : part0; it = nil;

@@ -287,30 +287,29 @@ static BOOL rbm_syncStack(id dst, id src) {
     } @catch (id e) { rb_log(@"rbm: sync exception %@", e); return NO; }
 }
 // Put a snapshot back: plugin-owned stack -> replace or remove the stack entry; shown clip -> sync in place.
-static void rbm_restore(id root, NSString *uuid, id snapObj) {
+static BOOL rbm_restore(id root, NSString *uuid, id snapObj) {
     NSData *snap = [snapObj isKindOfClass:[NSData class]] ? (NSData *)snapObj : nil;
     BOOL isClip = NO; id cur = rbm_stack(root, uuid, NO, &isClip);
     if (!snap || !snap.length) {
-        if (isClip) return;
+        if (isClip) return NO;
         rbf_closeEditorsFor(uuid);
         NSMutableDictionary *ents = rbm_entries(root, NO);
         if ([ents isKindOfClass:[NSMutableDictionary class]]) [ents removeObjectForKey:uuid];
-        return;
+        return !ents[uuid];
     }
-    id tmp = unarchive(snap); if (!tmp) { rb_log(@"rbm: restore failed to unarchive"); return; }
+    id tmp = unarchive(snap); if (!tmp) { rb_log(@"rbm: restore failed to unarchive"); return NO; }
     if (isClip) {           // v587: windows stay open when the effect list is unchanged (sync is in place then)
         NSArray *de = [msg0(cur, "effects") copy], *se = [msg0(tmp, "effects") copy]; BOOL same = de.count == se.count;
         for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
         if (!same) rbf_closeEditorsFor(uuid);
-        rbm_syncStack(cur, tmp); if (same) rbf_rebaseline(uuid); return;
+        BOOL ok = rbm_syncStack(cur, tmp); if (same) rbf_rebaseline(uuid); return ok;
     }
     if (cur) {              // v631: hidden bus, same effect list -> restore in place too (open window stays, stack keeps its owner)
         NSArray *de = [msg0(cur, "effects") copy], *se = [msg0(tmp, "effects") copy]; BOOL same = de.count == se.count;
         for (NSUInteger i = 0; same && i < de.count; i++) same = [str(msg0(de[i], "effectID")) isEqual:str(msg0(se[i], "effectID"))];
-        if (same) {
-            rbm_syncStack(cur, tmp);
+        if (same && rbm_syncStack(cur, tmp)) {
             NSMutableDictionary *e0 = rbm_entries(root, YES)[uuid];
-            if ([e0 isKindOfClass:[NSMutableDictionary class]]) { e0[@"stackData"] = archive(cur) ?: snap; rbf_rebaseline(uuid); return; }
+            if ([e0 isKindOfClass:[NSMutableDictionary class]]) { e0[@"stackData"] = snap; rbf_rebaseline(uuid); return YES; }
         }
     }
     rbf_closeEditorsFor(uuid);          // effect windows hold the old effect objects
@@ -318,6 +317,7 @@ static void rbm_restore(id root, NSString *uuid, id snapObj) {
     NSMutableDictionary *e = ents[uuid];
     if (!e) { e = [@{ @"name": [kBusPrefix stringByAppendingString:rbm_nameOf(root, uuid) ?: @"?"] } mutableCopy]; ents[uuid] = e; }
     e[@"stack"] = tmp; e[@"stackData"] = snap;
+    return ents[uuid] == e && e != nil;
 }
 
 // ---------- rebuild, save, notify ----------
@@ -338,13 +338,17 @@ static NSString *rbm_saveRoot(id root) {
     if (!root || !key) return @"no project";
     NSMutableDictionary *ents = rbm_entries(root, NO);
     if (!ents) return [[NSFileManager defaultManager] fileExistsAtPath:key] ? @"NOT saved" : @"nothing to save";
+    NSMutableDictionary *prepared = [NSMutableDictionary dictionary];
     for (NSString *u in ents) {
-        NSMutableDictionary *e = ents[u];
-        NSData *d = archive(e[@"stack"]);
-        if (!d.length) return @"NOT saved";
-        e[@"stackData"] = d;
+        NSMutableDictionary *entry = [ents[u] mutableCopy];
+        NSData *data = archive(entry[@"stack"]);
+        if (!data.length || !rbm_channelsMatch(unarchive(data), entry[@"stack"])) return @"NOT saved";
+        entry[@"stackData"] = data;
+        prepared[u] = entry;
     }
-    return writeStore(key, seqNameOf(root), ents) ? @"saved" : @"NOT saved";
+    if (![seqKeyOf(root) isEqual:key] || !writeStore(key, seqNameOf(root), prepared)) return @"NOT saved";
+    for (NSString *u in ents) ents[u][@"stackData"] = prepared[u][@"stackData"];
+    return @"saved";
 }
 static NSString *rbm_saveNow(void) { return rbm_saveRoot(rbm_root()); }
 static void rbm_notify(NSString *what, NSArray *uuids) {
@@ -386,7 +390,11 @@ static void rbm_flushDeferredDirty(void) {
     for (id st in stacks) rbm_markDirty(st);
     rb_log(@"rbm: playback stopped, deferred save mark applied to %lu bus(ses)", (unsigned long)stacks.count);
 }
-static void rbm_afterChange(NSArray *uuids, NSString *what) {
+static BOOL rbm_afterChange(NSArray *uuids, NSString *what) {
+    id owner = rbm_root();
+    BOOL hidden = NO;
+    for (NSString *uid in uuids) if (!rbm_clipFor(owner, uid)) hidden = YES;
+    if (hidden && ![rbm_saveRoot(owner) isEqual:@"saved"]) return NO;
     BOOL defer = gRBSkipRebuild && !gRBDeferOff && rbm_isPlayingNow();
     { id root = rbm_root(); for (NSString *u in uuids) { BOOL isClip = NO; id st = rbm_stack(root, u, NO, &isClip); if (!isClip) continue;
         if (defer) {
@@ -397,10 +405,26 @@ static void rbm_afterChange(NSArray *uuids, NSString *what) {
     if (defer && gRBDeferDirty.count) { rb_log(@"rbm: parameter-only change during playback, save mark deferred until stop (no stream rebuild)");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbm_flushDeferredDirty(); }); }
     rbRefreshLiveMix();
-    NSString *saved = rbm_saveNow();
     BOOL rb = rbm_rebuild();
     rbm_notify(what, uuids);
-    rb_log(@"rbm: %@ %@ -> %@, rebuild=%d", what, uuids, saved, rb);
+    rb_log(@"rbm: %@ %@ committed, rebuild=%d", what, uuids, rb);
+    return YES;
+}
+// Do not create an undo step or publish playback for a failed disk edit.
+static NSString *rbm_revert(id root, NSDictionary *before) {
+    BOOL restored = YES;
+    for (NSString *u in before) if (!rbm_restore(root, u, before[u])) restored = NO;
+    if (root == rbm_root()) {
+        rbRefreshLiveMix();
+        BOOL skip = gRBSkipRebuild; gRBSkipRebuild = NO;
+        @try { rbm_rebuild(); } @finally { gRBSkipRebuild = skip; }
+        rbm_notify(@"save failed", before.allKeys);
+    }
+    NSString *message = restored ? @"ERR Mix not saved. The previous settings were restored." :
+        @"ERR Mix not saved. Could not confirm rollback. Reopen the project and check the mix.";
+    rb_log(@"%@ %@", seqKeyOf(root), message);
+    if (NSApp) NSBeep();
+    return message;
 }
 
 // ---------- undo ----------
@@ -417,23 +441,28 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
             if (st && !d) return;
             cur[u] = d ?: [NSNull null];
         }
-        for (NSString *u in states) rbm_restore(root, u, states[u]);
-        rbm_registerUndo(manager, cur, name);               // the inverse (undo <-> redo)
-        rbm_afterChange(states.allKeys, @"undo");
+        BOOL ok = YES;
+        for (NSString *u in states) if (!rbm_restore(root, u, states[u])) ok = NO;
+        if (!ok || !rbm_afterChange(states.allKeys, @"undo")) { rbm_revert(root, cur); return; }
+        rbm_registerUndo(manager, cur, name);
     }];
     [um setActionName:name];
 }
-static void rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
+static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
+    id root = rbm_root();
     NSUndoManager *um = seqUndoManager();
+    if (!rbm_afterChange(before.allKeys, what)) return rbm_revert(root, before);
+    if (root != rbm_root() || um != seqUndoManager()) return @"ERR Project changed after saving. Undo unavailable.";
     if (um) { [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name); } @finally { [um endUndoGrouping]; } }
-    rbm_afterChange(before.allKeys, what);
+    return nil;
 }
 
 // ---------- edit grouping ----------
 static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
 static id gEditRoot;
+static NSString *gEditKey;
 static NSString *rbm_begin(NSString *name) {
-    if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
+    if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditKey = seqKeyOf(gEditRoot); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
 static NSString *rbm_end(void) {
@@ -441,22 +470,36 @@ static NSString *rbm_end(void) {
     if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
     NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
     id root = gEditRoot; gEditRoot = nil;
+    NSString *key = gEditKey; gEditKey = nil;
+    if (b.count && ![seqKeyOf(root) isEqual:key]) {
+        @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
+        return @"ERR Project location changed. Edit cancelled.";
+    }
     if (b.count && root != rbm_root()) {
+        BOOL hidden = NO;
         for (NSString *u in b) {
             BOOL clip = NO;
             id st = rbm_stack(root, u, NO, &clip);
-            if (clip) rbm_markDirty(st);
+            if (clip) rbm_markDirty(st); else hidden = YES;
         }
-        return [NSString stringWithFormat:@"edit finished after switching projects: %@", rbm_saveRoot(root)];
+        if (hidden && ![rbm_saveRoot(root) isEqual:@"saved"]) {
+            // No editor or undo calls against the newly active project.
+            @synchronized (gStore) { [gStore removeObjectForKey:key]; }
+            return @"ERR Hidden changes could not be saved to the previous library.";
+        }
+        return @"edit finished after switching projects";
     }
-    if (b.count) rbm_commit(b, n, w);
+    NSString *error = b.count ? rbm_commit(b, n, w) : nil;
+    if (error) return error;
     return [NSString stringWithFormat:@"edit ended: %lu busses, one undo step '%@'", (unsigned long)b.count, n];
 }
 // run a mutation on a role's bus. blk returns nil on success or an error string.
 static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
     id root = rbm_root(); if (!root) return @"ERR no open project";
-    if (gEditDepth && root != gEditRoot) return @"ERR project changed during the edit";
+    if (gEditDepth && (root != gEditRoot || ![gEditKey isEqual:seqKeyOf(root)])) return @"ERR project changed during the edit";
     NSString *u = rbm_resolve(root, roleArg); if (!u) return [NSString stringWithFormat:@"ERR no audio role '%@' in this project", roleArg];
+    NSString *key = seqKeyOf(root);
+    if (!rbm_clipFor(root, u) && !rbs_sync(key, activeSequence())) return @"ERR Could not verify the saved mix timecode.";
     id existing = rbm_stack(root, u, NO, NULL);
     id callBefore = existing ? archive(existing) : [NSNull null];
     if (!callBefore) return @"ERR could not snapshot the bus";
@@ -477,7 +520,15 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
         if (addedEditEntry) [gEditBefore removeObjectForKey:u];
         return [@"ERR " stringByAppendingString:err];
     }
-    if (gEditDepth == 0) rbm_commit(@{ u: callBefore }, action, what);
+    if (root != rbm_root() || ![key isEqual:seqKeyOf(root)]) {
+        @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
+        return @"ERR Project changed during edit";
+    }
+    if (gEditDepth == 0) {
+        NSString *failure = rbm_commit(@{ u: callBefore }, action, what);
+        if (failure) return failure;
+    } else return @"edit pending";
+
     return [NSString stringWithFormat:@"%@ ok: fx=%lu lvl0=%.2fdB keys=%@", rbm_nameOf(root, u), (unsigned long)[msg0(st, "effects") count], rbm_dB(rbm_levelAt(st, 0)), rbm_keysStr(st)];
 }
 
@@ -874,10 +925,9 @@ static NSMutableDictionary *gBusObjs;
 }
 + (NSString *)setLevelDB:(double)dB atSeconds:(double)t forRole:(NSString *)role {
     if (isnan(dB) || !isfinite(t)) { rb_log(@"setLevelDB:atSeconds: NaN skipped (%@)", role); return @"ERR NaN level/time skipped"; }
-    BOOL had = NO;
-    { id st = [[RBBusModel busForRoleName:role] stack]; CMTime ex; had = st && rbm_keyTime(st, t, &ex); }
-    return RBM_ON_MAIN(rbm_mutate(role, had ? @"Move Bus Keyframe" : @"Add Bus Keyframe", @"keyframe", ^NSString *(id st) {
-        if (had) { NSString *err = rbm_removeKey(st, t); if (err) return err; }
+    return RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Keyframe", @"keyframe", ^NSString *(id st) {
+        CMTime ex;
+        if (rbm_keyTime(st, t, &ex)) { NSString *err = rbm_removeKey(st, t); if (err) return err; }
         return rbm_setKey(st, t, dB); }));
 }
 + (NSString *)moveKeyFrom:(double)t0 to:(double)t1 toDB:(double)dB forRole:(NSString *)role {
@@ -954,7 +1004,11 @@ static NSString *m_forget(id s, SEL c, NSString *role) {
     return RBM_ON_MAIN(({
         id root = rbm_root(); NSString *u = rbm_resolve(root, role); NSMutableDictionary *ents = rbm_entries(root, NO);
         NSString *r = @"nothing to forget";
-        if (u && ents[u]) { [ents removeObjectForKey:u]; rbm_saveNow(); r = @"forgot (saved entry removed)"; }
+        if (u && ents[u]) {
+            id was = ents[u]; [ents removeObjectForKey:u];
+            if ([rbm_saveNow() isEqual:@"saved"]) r = @"forgot (saved entry removed)";
+            else { ents[u] = was; r = @"ERR not saved"; }
+        }
         r; }));
 }
 static NSString *m_meter(id s, SEL c) {

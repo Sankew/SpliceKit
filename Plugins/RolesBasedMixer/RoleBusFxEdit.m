@@ -82,7 +82,7 @@ static void rbf_commit(NSString *uuid) {
     [gFxLast removeObjectForKey:uuid];
     if (!st || !before || !now) return;
     if (rbf_fnv(before) == rbf_fnv(now)) { gFxNote = @"commit skipped: no net change"; return; }
-    gFxCommits++; gFxNote = [NSString stringWithFormat:@"committed %@", rbm_nameOf(root, uuid)];
+    NSString *failure = nil;
     BOOL isClip = NO; rbm_stack(root, uuid, NO, &isClip);
     // v604 (2026-11-23): an edit in the effect window changes the RUNNING audio unit directly, so a parameter-only change needs no
     // stream rebuild. The rebuild (seek +0.05 s while playing) made FCP build two root streams in a big project (a long test project) and, with a
@@ -103,8 +103,10 @@ static void rbf_commit(NSString *uuid) {
     [gFxCustomRoles removeObject:uuid];
     @try {
     if (isClip && !customEdit) rbm_afterChange(@[uuid], @"effects (clip, FCP's own undo)");   // v587: a shown mix clip's stack is FCP's model; FCP records the native AU editor's undo itself
-    else rbm_commit(@{ uuid: before }, @"Edit Bus Effect", @"effects");            // undo step + save + rebuild + notification
+    else failure = rbm_commit(@{ uuid: before }, @"Edit Bus Effect", @"effects");            // undo step + save + rebuild + notification
     } @finally { gRBSkipRebuild = NO; }
+    if (failure) { gFxNote = failure; rbf_rebaseline(uuid); return; }
+    gFxCommits++; gFxNote = [NSString stringWithFormat:@"committed %@", rbm_nameOf(root, uuid)];
     if (rbf_windowOpenFor(st)) { gFxSnap[uuid] = now; gFxHash[uuid] = @(rbf_fnv(now)); } else { [gFxSnap removeObjectForKey:uuid]; [gFxHash removeObjectForKey:uuid]; [gFxWindowRoles removeObject:uuid]; }
 }
 static BOOL gFxWatchOff;   // v624 test switch: pause the effect-window watcher (rb_f_watchOff:)

@@ -155,6 +155,40 @@ static void audioTests(void) {
         project(YES); rbm_flushDeferredDirty();
         return edited.dirty && !dialogue().dirty;
     });
+    test("hidden levels, mute and grouped edits roll back when the library disappears", ^BOOL{
+        project(YES); doHideUser();
+        host.undoManager.groupsByEvent = NO;
+        NSString *library = host.URL.path, *moved = [library stringByAppendingString:@".moved"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSDictionary *disk = file();
+        if (![fm moveItemAtPath:library toPath:moved error:nil]) return NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            dialogue().gain != 0.5 || rbx_setMuted(@"dialogue", YES) || !rbsm_busEnabled(rbm_root(), @"dialogue")) return NO;
+        rbm_begin(@"Two buses");
+        [RBBusModel setLevelDB:-9 forRole:@"dialogue"]; [RBBusModel setLevelDB:-11 forRole:kMasterUID];
+        NSString *result = rbm_end();
+        if (![result hasPrefix:@"ERR"] || dialogue().gain != 0.5 || host.undoManager.canUndo ||
+            ![fm moveItemAtPath:moved toPath:library error:nil]) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        return [disk isEqual:file()] && dialogue().gain == 0.5 &&
+            stackVolume(rbm_stack(rbm_root(), kMasterUID, NO, NULL)) == 0.8 && rbsm_busEnabled(rbm_root(), @"dialogue");
+    });
+    test("successful hidden edit persists and failed undo retains its committed value", ^BOOL{
+        project(YES); doHideUser();
+        host.undoManager.groupsByEvent = NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"] ||
+            !rbx_setMuted(@"dialogue", YES)) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        double gain = dialogue().gain;
+        if (fabs(gain - rbm_lin(-12)) > 1e-6 || rbsm_busEnabled(rbm_root(), @"dialogue")) return NO;
+        NSString *library = host.URL.path, *moved = [library stringByAppendingString:@".moved"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (![fm moveItemAtPath:library toPath:moved error:nil]) return NO;
+        [host.undoManager undo];
+        if (dialogue().gain != gain || ![fm moveItemAtPath:moved toPath:library error:nil]) return NO;
+        [gStore removeAllObjects]; [gStartRec removeAllObjects];
+        return dialogue().gain == gain && !rbsm_busEnabled(rbm_root(), @"dialogue");
+    });
     test("a delayed fader mutation cannot enter a different project", ^BOOL{
         project(YES); rbm_begin(@"Level"); project(YES);
         __block BOOL wrote = NO;
