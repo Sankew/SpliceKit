@@ -141,6 +141,45 @@ static void switchTests(void) {
         host.undoManager = [NSUndoManager new]; rb_restoreOnOpen();
         return intact(0.5) && !host.editsWithUndo;
     });
+    test("rejected mute plus failed removal preserves the muted archive across retries", ^BOOL{
+        project(YES); toggle();
+        // Restore a hidden mute added after the enabled clip was archived.
+        NSMutableDictionary *entry = rbm_entries(rbm_root(), NO)[@"dialogue"];
+        entry[@"enabled"] = @NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        host.rejectToggle = YES; host.removalLimit = 0; toggle();
+        if (!file()[@"offRecovery"] || countMixes() != 3 || !rb_flagged(storeFile())) return NO;
+        [gUnconfirmedShows removeAllObjects]; [gStore removeAllObjects];
+        rb_restoreOnOpen(); toggle();
+        return file()[@"offRecovery"] && ![file()[@"busses"][@"dialogue"][@"enabled"] boolValue] &&
+            host.primaryObject.anchoredItems.count == 3;
+    });
+    test("the group save must preserve the actual new stack", ^BOOL{
+        project(YES); toggle(); host.loseLevelOnSave = YES; toggle();
+        return countMixes() == 3 && file()[@"offRecovery"] && rb_flagged(storeFile());
+    });
+    test("a rejected subrole save has one recovery owner until delayed rollback", ^BOOL{
+        project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
+        host.rejectAnchor = nil; host.rejectSave = YES;
+        rbsm_reconcile();
+        if (countMixes() != 2) return NO;
+        rb_restoreOnOpen(); rb_restoreOnOpen();
+        if (!file()[@"offRecovery"] || countMixes() != 3 || host.openEdits) return NO;
+        [host.primaryObject.anchoredItems removeLastObject]; gRBGen++; host.rejectSave = NO;
+        rb_restoreOnOpen();
+        return !file()[@"offRecovery"] && intact(0.5);
+    });
+    test("unreadable mute or live stack never consumes the journal", ^BOOL{
+        project(YES);
+        FFAnchoredClip *sub = host.primaryObject.anchoredItems.lastObject;
+        sub.throwPlayback = YES; toggle();
+        if (host.removeCalls || !countMixes()) return NO;
+        sub.throwPlayback = NO; host.removalLimit = 0; rb_sweepWhileOff();
+        FixtureStack *stack = sub.localAudioEffects; sub.localAudioEffects = nil;
+        toggle(); if (!file()[@"offRecovery"]) return NO;
+        sub.localAudioEffects = stack; rb_restoreOnOpen();
+        return !file()[@"offRecovery"] && intact(0.5);
+    });
     test("explicit Hide during interrupted restore overrides the retry", ^BOOL{
         project(YES); toggle(); host.rejectAnchor = kRoleMixName; toggle();
         doHideUser(); host.rejectAnchor = nil; rb_restoreOnOpen();

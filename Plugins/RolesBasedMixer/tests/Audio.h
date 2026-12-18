@@ -58,6 +58,36 @@ static void audioTests(void) {
         return !rbSPTake(subKey(b, roles), NULL) && !rbSPTake(subKey(a, [NSSet set]), NULL) &&
                rbSPTake(subKey(a, roles), NULL) == cfg && !rbSPTake(subKey(a, roles), NULL);
     });
+    test("equal counts and initial levels cannot conceal different automation or missing state", ^BOOL{
+        FixtureStack *src = [FixtureStack new], *dst = [FixtureStack new];
+        src.points = [@[@[@0,@24,@1], @[@120,@24,@0.6]] mutableCopy];
+        dst.points = [@[@[@0,@24,@1], @[@120,@24,@0.7]] mutableCopy];
+        if (rbm_channelsMatch(dst, src)) return NO;
+        dst.points[1] = @[@121,@24,@0.6];
+        if (rbm_channelsMatch(dst, src)) return NO;
+        src.noState = YES;
+        if (rbm_syncStack(dst, src) || [dst.points[1][0] intValue] != 121) return NO;
+        src.noState = NO; src.truncate = YES;
+        if (rbm_stackState(src)) return NO;
+        src.truncate = NO;
+        return rbm_syncStack(dst, src) && rbm_channelsMatch(dst, src);
+    });
+    test("effect order, bypass, parameters and pan are checked after sync", ^BOOL{
+        FixtureEffect *fx = [FixtureEffect new];
+        fx.enabled = YES; fx.parameter = @4; fx.effectID = @"EQ";
+        FixtureStack *src = [FixtureStack new]; src.effects = @[fx];
+        src.surroundPannerEffect = [FixtureStack new];
+        src.surroundPannerEffect.points = [@[@[@0,@1,@0], @[@3,@1,@10]] mutableCopy];
+        FixtureStack *dst = unarchive(archive(src));
+        FixtureEffect *copy = dst.effects.firstObject;
+        copy.parameter = @5; copy.reject = YES;
+        if (rbm_syncStack(dst, src)) return NO;
+        copy.reject = NO; if (!rbm_syncStack(dst, src)) return NO;
+        copy.enabled = NO; if (rbm_channelsMatch(dst, src)) return NO;
+        copy.enabled = YES;
+        dst.surroundPannerEffect.points[1] = @[@3,@1,@20];
+        return !rbm_channelsMatch(dst, src) && rbm_syncStack(dst, src);
+    });
     test("deferred saving marks the edited stack after switching projects", ^BOOL{
         project(YES); host.isPlaying = YES;
         FixtureStack *edited = dialogue();

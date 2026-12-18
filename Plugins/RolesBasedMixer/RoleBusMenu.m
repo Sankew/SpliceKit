@@ -80,6 +80,7 @@ static BOOL rb_clearRecovery(NSString *key) {
     if (!file) return NO;
     if (file[kOffRecovery]) {
         [file removeObjectForKey:kOffRecovery];
+        [file removeObjectForKey:kVerifyAnchors];
         if (![file writeToFile:key atomically:YES]) return NO;
     }
     if (rb_flagged(key)) rb_flagShown(key, NO);
@@ -126,6 +127,10 @@ static void rb_sweepWhileOff(void) {
     // the project ID, and a later edit or undo may bring clips back.
     if (!gEnabled) rb_hideIfShown(rbm_root());
 }
+static BOOL rb_restorePending(id root) {
+    NSString *key = rbdup_storeFile(msg0(root, "sequence"));
+    return !key || rb_showBlocked(root) || rb_flagged(key) || [NSDictionary dictionaryWithContentsOfFile:key][kOffRecovery];
+}
 static void rb_restoreIfFlagged(id root) {
     NSString *key = rb_switchKey(root);
     if (!gEnabled || !key || (root == gRestoredRoot && [gRestoreKey isEqual:key])) return;
@@ -141,7 +146,7 @@ static void rb_restoreIfFlagged(id root) {
     if (!saved.count) return;
     for (NSString *uid in pending) if (!saved[uid][@"stack"]) return;
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
-    if (!live) return;
+    if (!live || rb_showBlocked(root) || !rb_verifyRestored(file, live, saved)) return;
     // User edits while off can change the role set. Keep dormant busses saved.
     // Check every currently applicable role and subrole, even on a partial retry.
     NSMutableSet *expected = [NSMutableSet setWithObject:kMasterUID];
@@ -153,6 +158,14 @@ static void rb_restoreIfFlagged(id root) {
         rb_quiet(^{
             if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
             if (![expected isSubsetOfSet:[NSSet setWithArray:live.allKeys]]) {
+                // Persist the difference between an independent survivor and a
+                // newly restored anchor before the host can partially commit.
+                NSMutableDictionary *journal = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
+                NSMutableSet *verify = [NSMutableSet setWithArray:journal[kVerifyAnchors] ?: @[]];
+                for (NSString *uid in expected) if (!live[uid] && saved[uid]) [verify addObject:uid];
+                journal[kVerifyAnchors] = verify.allObjects;
+                if (!journal[kOffRecovery]) journal[kOffRecovery] = verify.allObjects;
+                if (![journal writeToFile:key atomically:YES]) return;
                 NSString *result = live.count ? doShow() : doShowUser();
                 rb_log(@"on: %@", result);
                 gRBGen++;
@@ -161,6 +174,7 @@ static void rb_restoreIfFlagged(id root) {
             if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
             NSDictionary *after = rb_liveByKey(scanBusClips(root));
             if (!after || [gUnconfirmedShows containsObject:root] ||
+                !rb_verifyRestored([NSDictionary dictionaryWithContentsOfFile:key], after, saved) ||
                 ![expected isSubsetOfSet:[NSSet setWithArray:after.allKeys]]) return;
             if (rb_clearRecovery(key)) { gRestoreKey = key; gRestoredRoot = root; }
         });

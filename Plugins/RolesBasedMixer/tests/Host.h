@@ -41,24 +41,101 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     return r;
 }
 
-@interface FixtureStack : NSObject <NSCoding>
-@property double gain;
-@property BOOL dirty;
-@property BOOL refuseGain;
-@property NSArray *effects;
+@interface FixtureEffect : NSObject <NSCoding, NSCopying>
+@property NSString *effectID;
+@property NSNumber *parameter;
+@property BOOL enabled, reject;
 @end
-@implementation FixtureStack
-- (void)encodeWithCoder:(NSCoder *)coder { [coder encodeDouble:self.gain forKey:@"gain"]; }
-- (instancetype)initWithCoder:(NSCoder *)coder {
-    if ((self = [super init])) self.gain = [coder decodeDoubleForKey:@"gain"];
+@implementation FixtureEffect
+- (id)channelFolder { return self; }
+- (id)channelState { return self.parameter; }
+- (void)configureWithChannelState:(NSNumber *)v { if (!self.reject) self.parameter = v; }
+- (id)copyWithZone:(NSZone *)zone { return unarchive(archive(self)); }
+- (void)encodeWithCoder:(NSCoder *)c {
+    [c encodeObject:self.parameter forKey:@"value"]; [c encodeObject:self.effectID forKey:@"id"];
+    [c encodeBool:self.enabled forKey:@"on"];
+}
+- (instancetype)initWithCoder:(NSCoder *)c {
+    if ((self = [super init])) {
+        self.parameter = [c decodeObjectForKey:@"value"]; self.effectID = [c decodeObjectForKey:@"id"];
+        self.enabled = [c decodeBoolForKey:@"on"];
+    }
     return self;
 }
+@end
+
+@interface FixtureStack : NSObject <NSCoding>
+@property double gain;
+@property BOOL dirty, refuseGain, refuseRemoval, throwOnInsert, noState, truncate;
+@property NSInteger dropInsert;
+@property NSArray *effects;
+@property NSMutableArray<NSArray<NSNumber *> *> *points;
+@property FixtureStack *surroundPannerEffect;
+@end
+@implementation FixtureStack
+- (instancetype)init {
+    if ((self = [super init])) { self.effects = @[]; self.points = [NSMutableArray array]; }
+    return self;
+}
+- (void)encodeWithCoder:(NSCoder *)c {
+    [c encodeDouble:self.gain forKey:@"gain"]; [c encodeObject:self.effects forKey:@"fx"];
+    [c encodeObject:self.points forKey:@"keys"]; [c encodeObject:self.surroundPannerEffect forKey:@"pan"];
+    [c encodeBool:self.refuseRemoval forKey:@"refuseRemoval"]; [c encodeBool:self.throwOnInsert forKey:@"throw"];
+    [c encodeInteger:self.dropInsert forKey:@"drop"];
+}
+- (instancetype)initWithCoder:(NSCoder *)c {
+    if ((self = [super init])) {
+        self.gain = [c decodeDoubleForKey:@"gain"]; self.effects = [c decodeObjectForKey:@"fx"];
+        self.points = [[c decodeObjectForKey:@"keys"] mutableCopy]; self.surroundPannerEffect = [c decodeObjectForKey:@"pan"];
+        self.refuseRemoval = [c decodeBoolForKey:@"refuseRemoval"]; self.throwOnInsert = [c decodeBoolForKey:@"throw"];
+        self.dropInsert = [c decodeIntegerForKey:@"drop"];
+    }
+    return self;
+}
+- (NSString *)effectID { return @"Pan"; }
+- (BOOL)enabled { return YES; }
+- (id)channelFolder { return self; }
+- (NSString *)name { return @"Amount"; }
+- (double)minUIDoubleValue { return -100; }
+- (double)maxUIDoubleValue { return 100; }
 - (id)audioLevelChannel { return self; }
 - (double)curveDoubleValueAtTime:(CMTime)t { return self.gain; }
-- (id)channelState { return @(self.gain); }
-- (void)configureWithChannelState:(NSNumber *)n { if (!self.refuseGain) self.gain = n.doubleValue; }
-- (BOOL)getFirstKeyframeTime:(CMTime *)t curveDoubleValue:(double *)v { return NO; }
+- (double)initialCurveDoubleValue { return self.gain; }
+- (void)setInitialCurveDoubleValue:(double)v { if (!self.refuseGain) self.gain = v; }
+- (id)channelState { return self.noState ? nil : @[@(self.gain), [self.points copy]]; }
+- (void)configureWithChannelState:(NSArray *)state {
+    if (!self.refuseGain) { self.gain = [state[0] doubleValue]; self.points = [state[1] mutableCopy]; }
+}
+- (long)keyframeCount { return self.points.count; }
+- (BOOL)getKeyframeAfterTime:(CMTime)a time:(CMTime *)t curveDoubleValue:(double *)v {
+    if (self.truncate && CMTIME_IS_VALID(a)) return NO;
+    for (NSArray *p in self.points) {
+        CMTime time = CMTimeMake([p[0] longLongValue], [p[1] intValue]);
+        if (CMTIME_IS_VALID(a) && CMTimeCompare(time, a) <= 0) continue;
+        *t = time; *v = [p[2] doubleValue]; return YES;
+    }
+    return NO;
+}
+- (BOOL)getFirstKeyframeTime:(CMTime *)t curveDoubleValue:(double *)v {
+    return [self getKeyframeAfterTime:kCMTimeInvalid time:t curveDoubleValue:v];
+}
+- (BOOL)removeKeyframeAtTime:(CMTime)t {
+    if (self.refuseRemoval) return NO;
+    for (NSUInteger i = 0; i < self.points.count; i++) {
+        NSArray *p = self.points[i];
+        if (CMTimeCompare(CMTimeMake([p[0] longLongValue], [p[1] intValue]), t) == 0) {
+            [self.points removeObjectAtIndex:i]; return YES;
+        }
+    }
+    return NO;
+}
+- (void)setCurveDoubleValue:(double)v atTime:(CMTime)t options:(unsigned)options {
+    if (self.throwOnInsert) [NSException raise:@"Fixture" format:@"rejected insertion"];
+    if (self.dropInsert == (NSInteger)self.points.count + 1) return;
+    [self.points addObject:@[@(t.value), @(t.timescale), @(v)]];
+}
 - (void)removeAllEffects { self.effects = @[]; }
+- (void)addEffect:(id)effect { self.effects = [self.effects arrayByAddingObject:effect]; }
 - (void)markAsDirty:(id)sender { self.dirty = YES; }
 @end
 
@@ -67,7 +144,8 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSString *displayName;
 @property NSSet *roles;
 @property FixtureStack *localAudioEffects;
-@property BOOL isPlaybackEnabled, badCopy;
+@property (nonatomic) BOOL isPlaybackEnabled;
+@property BOOL badCopy, throwPlayback;
 @property NSString *mediaIdentifier;
 @property NSURL *fileURL;
 @property NSArray *refs, *sources, *anchoredItems, *containedItems;
@@ -76,6 +154,10 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property CMTimeRange clippedRange;
 @end
 @implementation FFAnchoredClip
+- (BOOL)isPlaybackEnabled {
+    if (self.throwPlayback) [NSException raise:@"Fixture" format:@"playback unavailable"];
+    return _isPlaybackEnabled;
+}
 - (NSArray *)assetRefs { return self.refs ?: (self.mediaIdentifier ? @[self] : @[]); }
 - (NSArray *)assets { return self.sources ?: @[self]; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
@@ -123,7 +205,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSInteger removalLimit, editsWithUndo, selectionDeletes, openEdits, focus, removeCalls;
 @property NSString *rejectAnchor, *rejectRole;
 @property BOOL sawSnapshot;
-@property BOOL rejectSave;
+@property BOOL rejectSave, rejectToggle, loseLevelOnSave;
 @end
 static FixtureProject *host;
 id SpliceKit_getActiveTimelineModule(void) { return host; }
@@ -160,7 +242,11 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     return YES;
 }
 - (void)actionBegin:(id)title { self.openEdits++; }
-- (BOOL)actionEnd:(id)title save:(BOOL)save error:(NSError **)error { self.openEdits--; return !self.rejectSave; }
+- (BOOL)actionEnd:(id)title save:(BOOL)save error:(NSError **)error {
+    self.openEdits--;
+    if (self.loseLevelOnSave) self.primaryObject.anchoredItems.lastObject.localAudioEffects.gain = 0.98;
+    return !self.rejectSave;
+}
 - (BOOL)actionAnchorItem:(FFAnchoredClip *)clip withAnchorInLocalTime:(CMTime)a atTime:(CMTime)b
              inContainer:(id)root inContainerAnchorLane:(long)lane error:(NSError **)err {
     [self recordEdit];
@@ -176,6 +262,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     return YES;
 }
 - (BOOL)actionToggleEnabled:(NSArray *)items error:(NSError **)err {
+    if (self.rejectToggle) return NO;
     for (FFAnchoredClip *clip in items) clip.isPlaybackEnabled = !clip.isPlaybackEnabled;
     return YES;
 }

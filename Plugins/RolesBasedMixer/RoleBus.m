@@ -269,6 +269,14 @@ static NSArray *scanBusClips(id root) {
 }
 static NSArray *findBusClips(id root) { return scanBusClips(root) ?: @[]; }
 
+static NSDictionary *rbm_stackState(id stack);
+static BOOL rbm_channelsMatch(id dst, id src);
+static NSNumber *rb_playback(id clip) {
+    @try {
+        return [clip respondsToSelector:SEL_("isPlaybackEnabled")] ? @(bool0(clip, "isPlaybackEnabled")) : nil;
+    } @catch (id e) { return nil; }
+}
+static BOOL rb_busRoleMatchesTitle(id clip);
 // A partial read, two clips for one bus, or a missing role is unsafe for a
 // destructive edit. Never choose one of two live stacks to overwrite the other.
 static NSDictionary *rb_liveByKey(NSArray *clips) {
@@ -277,7 +285,8 @@ static NSDictionary *rb_liveByKey(NSArray *clips) {
     for (NSDictionary *record in clips) {
         id clip = record[@"clip"];
         NSString *uid = busKeyOfClip(clip);
-        if ([msg0(clip, "roles") count] != 1 || !uid.length || byKey[uid]) return nil;
+        if (!uid.length || byKey[uid] || !rb_busRoleMatchesTitle(clip) || !rb_playback(clip) ||
+            !rbm_stackState(msg0(clip, "localAudioEffects"))) return nil;
         byKey[uid] = clip;
     }
     return byKey;
@@ -385,7 +394,8 @@ static NSMutableDictionary *loadStoreFile(NSString *path) {
         if (![e isKindOfClass:[NSDictionary class]] || ![e[@"stackData"] isKindOfClass:[NSData class]]) return;
         id stack = unarchive(e[@"stackData"]);
         if (!stack) { rb_log(@"saved bus %@ could not be restored", e[@"name"]); return; }
-        if (rb_sanitizeStack(stack, [NSString stringWithFormat:@"saved bus %@", e[@"name"]])) { NSData *nd = archive(stack); if (nd) { NSMutableDictionary *e2 = [e mutableCopy]; e2[@"stackData"] = nd; e = e2; } }   // v470
+        if (!rbm_stackState(stack) || (e[@"enabled"] && ![e[@"enabled"] isKindOfClass:[NSNumber class]]) ||
+            (e[@"subMix"] && ![e[@"subMix"] isKindOfClass:[NSNumber class]])) return;
         NSMutableDictionary *me = [e mutableCopy]; me[@"stack"] = stack; m[uuid] = me;
     }];
     if (m.count != [file[@"busses"] count]) return nil; // never cache or re-save a partial decode
@@ -1502,6 +1512,17 @@ static NSString *doShow(void) { if (rbIsNative(seqKeyOf(msg0(activeSequence(), "
 static NSString *rbrg_heal(void);
 static BOOL rb_removeClips(id seq, id root, NSArray *items);
 static __weak id gAnchorRollback;
+// Track the exact new objects and their expected state through actionEnd.
+// An old, still-live role may contain legitimate edits made while switched off.
+static char rbNewAnchors, rbRefusedAnchors;
+static BOOL rb_trackAnchor(id root, id clip, id role, NSString *uid, NSDictionary *entry) {
+    NSDictionary *state = rbm_stackState(msg0(clip, "localAudioEffects"));
+    NSMutableDictionary *attempt = objc_getAssociatedObject(root, &rbNewAnchors);
+    if (!state || !uidOfRole(role) || !attempt || attempt[uid] || !rbMediaIsSilence(clip) ||
+        (entry && ![state isEqual:rbm_stackState(entry[@"stack"])])) return NO;
+    attempt[uid] = @{@"clip": clip, @"role": uidOfRole(role), @"on": @(entryOn(entry)), @"state": state};
+    return YES;
+}
 static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NSDictionary *entry) {
     BOOL ok = rbHasRole(clip, role);
     @try {
@@ -1511,8 +1532,11 @@ static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NS
             NSError *err = nil;
             ok = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), role, @[clip], &err);
         }
-        if (ok && clipOn(clip) != entryOn(entry)) rbsm_setClipOn(seq, clip, entryOn(entry));
-        if (ok && [busKeyOfClip(clip) isEqual:uid] && clipOn(clip) == entryOn(entry)) return YES;
+        NSNumber *on = rb_playback(clip);
+        if (ok && on && on.boolValue != entryOn(entry)) rbsm_setClipOn(seq, clip, entryOn(entry));
+        if (ok && [busKeyOfClip(clip) isEqual:uid] && [rb_playback(clip) isEqual:@(entryOn(entry))] &&
+            [uidOfRole(rbFirstRole(clip)) isEqual:uidOfRole(role)] &&
+            (!entry || rbm_channelsMatch(msg0(clip, "localAudioEffects"), entry[@"stack"]))) return YES;
     } @catch (id e) { rb_log(@"anchor setup exception %@", e); }
     // Only roll back the object created by this attempt. Leaving it on the
     // default role can mask another bus and duplicate it on every retry.
@@ -1525,9 +1549,62 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRole
 // Failed actionEnd can leave the edit visible until Final Cut rolls it
 // back. Keep recovery until a successful edit or a fresh project load.
 static NSHashTable *gUnconfirmedShows;
+static BOOL rb_showBlocked(id root) {
+    if (![gUnconfirmedShows containsObject:root]) return NO;
+    NSArray *records = scanBusClips(root);
+    if (!records) return YES;
+    for (NSDictionary *refused in objc_getAssociatedObject(root, &rbRefusedAnchors)) {
+        id clip = refused[@"clip"];
+        for (NSDictionary *record in records) if (record[@"clip"] == clip) return YES;
+    }
+    // Final Cut rolled back every affected object. A fresh attempt is safe.
+    objc_setAssociatedObject(root, &rbRefusedAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [gUnconfirmedShows removeObject:root];
+    return NO;
+}
+static void rb_beginShow(id root) {
+    objc_setAssociatedObject(root, &rbNewAnchors, [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static BOOL rb_endShow(id seq, id root, NSString *title) {
+    NSDictionary *attempt = objc_getAssociatedObject(root, &rbNewAnchors);
+    objc_setAssociatedObject(root, &rbNewAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSError *err = nil;
+    BOOL saved = NO;
+    @try { saved = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), title, YES, &err); }
+    @catch (id e) { rb_log(@"group end exception %@", e); }
+    NSDictionary *after = nil;
+    @try { if (activeSequence() == seq && msg0(seq, "primaryObject") == root) after = rb_liveByKey(scanBusClips(root)); }
+    @catch (id e) { rb_log(@"post-save inspection failed %@", e); }
+    NSMutableArray *bad = [NSMutableArray array];
+    for (NSString *uid in attempt) {
+        NSDictionary *want = attempt[uid];
+        id clip = after[uid];
+        if (!saved || err || clip != want[@"clip"] || ![uidOfRole(rbFirstRole(clip)) isEqual:want[@"role"]] ||
+            ![rb_playback(clip) isEqual:want[@"on"]] ||
+            ![rbm_stackState(msg0(clip, "localAudioEffects")) isEqual:want[@"state"]]) [bad addObject:want];
+    }
+    if (!bad.count && saved && !err && after) return YES;
+    if (!gUnconfirmedShows) gUnconfirmedShows = [NSHashTable weakObjectsHashTable];
+    [gUnconfirmedShows addObject:root];
+    objc_setAssociatedObject(root, &rbRefusedAnchors, bad, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    rb_log(@"Show incomplete. Preserving the saved mix (%@)", err);
+    return NO;
+}
+static NSString *const kVerifyAnchors = @"verifyAnchors";
+static BOOL rb_verifyRestored(NSDictionary *file, NSDictionary *live, NSDictionary *saved) {
+    id verify = file[kVerifyAnchors];
+    if (verify && ![verify isKindOfClass:[NSArray class]]) return NO;
+    for (NSString *uid in verify) {
+        id clip = live[uid];
+        if (clip && (![rb_playback(clip) isEqual:@(entryOn(saved[uid]))] ||
+            !rbm_channelsMatch(msg0(clip, "localAudioEffects"), saved[uid][@"stack"]))) return NO;
+    }
+    return YES;
+}
 static NSString *doShowCore(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
     if (!root) return @"no open project";
+    if (rb_showBlocked(root)) return @"Previous Show is still unconfirmed. Reopen the project and check the mix.";
     (void)rbrg_heal();       // v266: a deleted Master Mix role is recreated and given back to the Master Mix clip
     NSDictionary *shownNow = rb_liveByKey(scanBusClips(root));
     if (!shownNow) return @"mix clips unavailable";
@@ -1562,6 +1639,7 @@ static NSString *doShowCore(void) {
     NSString *actName = gRBFNoFocus ? @"Show Subrole Mixes" : @"Show Role Mixes"; BOOL grouped = NO;
     @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), actName); grouped = YES; } @catch (id e) { rb_log(@"group begin exception %@", e); }
     if (!grouped) return @"could not start mix edit";
+    rb_beginShow(root);
     @try {
     for (NSString *u in uuids) {
         if (activeSequence() != seq) break;
@@ -1592,6 +1670,7 @@ static NSString *doShowCore(void) {
         if (!subRoleFor[u]) { rb_log(@"show: role of saved bus %@ is not used in this project; kept saved, not shown", saved[u][@"name"]); continue; }
         ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), mixClipNameFor(u, subRoleFor[u]));
         fitClipToSequence(clip, seq); rbPreRole(clip, subRoleFor[u]);
+        if (!rb_trackAnchor(root, clip, subRoleFor[u], u, saved[u])) { failed++; continue; }
         NSError *err = nil; BOOL ok = NO;
         @try {
             ok = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)
@@ -1606,16 +1685,7 @@ static NSString *doShowCore(void) {
     if (activeSequence() == seq && (made || restored || shownNow.count)) { @try { NSString *sr = rbsm_addInShow(root); if (sr.length) rb_log(@"show (same edit): %@", sr); } @catch (id e) { rb_log(@"show: sub mixes exception %@", e); } }      // v512
     if (activeSequence() == seq && (made || restored)) { @try { gRBLInGroup = YES; NSUInteger nfix = 0; @try { nfix = rbl_repair(root); } @finally { gRBLInGroup = NO; } if (nfix) rb_log(@"show (same edit): lane order repaired for %lu mix clip(s)", (unsigned long)nfix); } @catch (id e) { rb_log(@"show: order repair exception %@", e); } }      // 2026-11-22: re-anchoring the role mixes pushes subrole mixes down a lane (expanded roles); fixed in the same edit instead of 2 s later by the poll (Brian saw Interview A above its subrole mix, then a jump)
     } @finally {
-        NSError *gerr = nil;
-        BOOL committed = NO;
-        @try { committed = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), actName, YES, &gerr); }
-        @catch (id e) { rb_log(@"group end exception %@", e); }
-        if (committed && !gerr) [gUnconfirmedShows removeObject:root];
-        else {
-            if (!gUnconfirmedShows) gUnconfirmedShows = [NSHashTable weakObjectsHashTable];
-            [gUnconfirmedShows addObject:root];
-            rb_log(@"show: Final Cut did not confirm the save (%@)", gerr);
-        }
+        rb_endShow(seq, root, actName);
     }
     if ([gUnconfirmedShows containsObject:root]) return @"could not confirm the mix edit was saved";
     if (!made && !restored && !failed) return @"busses are already shown";
@@ -1682,9 +1752,11 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
     if (!seqID || msg0(root, "sequence") != seq || rbIsNative(seqID)) return @"project unavailable";
     NSDictionary *requested = rb_liveByKey(clips);
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
-    if (!requested || !live) return @"missing or duplicate bus role";
+    if (!requested || !live || rb_showBlocked(root)) return @"Missing, unreadable or unconfirmed mix. Kept the saved settings.";
     NSDictionary *saved = savedBusses(seqID, seqName);
     if (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) return @"saved busses unreadable";
+    if (!rb_verifyRestored([NSDictionary dictionaryWithContentsOfFile:seqID], live, saved))
+        return @"The restored clips differ from the saved mix. Kept both versions.";
     NSMutableDictionary *entries = [saved mutableCopy] ?: [NSMutableDictionary dictionary];
     for (NSString *u in requested) {
         id clip = requested[u];
@@ -1693,10 +1765,12 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
         id stack = msg0(clip, "localAudioEffects");
         NSData *sd = archive(stack), *cd = archive([clip copy]);
         id restored = unarchive(sd);
-        if (!msg0(restored, "audioLevelChannel") || !msg0(unarchive(cd), "localAudioEffects"))
+        NSNumber *on = rb_playback(clip);
+        if (!on || !rbm_channelsMatch(restored, stack) ||
+            !rbm_channelsMatch(msg0(unarchive(cd), "localAudioEffects"), stack))
             return [NSString stringWithFormat:@"could not save the bus '%@'", msg0(clip, "displayName")];
         NSMutableDictionary *e = [@{ @"stackData": sd, @"clipData": cd, @"stack": restored,
-                                     @"name": str(msg0(clip, "displayName")) ?: @"", @"enabled": @(clipOn(clip)) } mutableCopy];
+                                     @"name": str(msg0(clip, "displayName")) ?: @"", @"enabled": on } mutableCopy];
         if (isSubMixClip(clip)) e[@"subMix"] = @YES;
         entries[u] = e;
         noteMedia(clip);

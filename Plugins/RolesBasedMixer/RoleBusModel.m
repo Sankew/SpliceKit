@@ -32,19 +32,33 @@ static long rbm_keyCount(id stack) {
     id ch = rbm_levelCh(stack);
     return (ch && [ch respondsToSelector:SEL_("keyframeCount")]) ? ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount")) : 0;
 }
-// -> @[ @{seconds, dB} ]
-static NSArray *rbm_keys(id stack) {
-    id ch = rbm_levelCh(stack); NSMutableArray *out = [NSMutableArray array]; if (!ch) return out;
-    CMTime t = kCMTimeZero; double v = 0;
-    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v);
-    int n = 0;
-    while (ok && n++ < 500) {
-        [out addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"dB": @(rbm_dB(v)), @"linear": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }];
-        CMTime a = t;
-        ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), a, &t, &v);
-    }
-    return out;
+static CMTime rbm_pointTime(NSDictionary *point) {
+    CMTime t = kCMTimeInvalid;
+    [point[@"t"] getValue:&t size:sizeof t];
+    return t;
 }
+// A complete, ordered enumeration, also used for persistence and readback.
+// Refuse a truncated, repeating, non-numeric or self-contradictory curve.
+static NSArray *rbm_points(id ch) {
+    if (![ch respondsToSelector:SEL_("keyframeCount")] ||
+        ![ch respondsToSelector:SEL_("getFirstKeyframeTime:curveDoubleValue:")]) return nil;
+    long count = ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount"));
+    if (count < 0) return nil;
+    CMTime t = kCMTimeInvalid, prev = kCMTimeInvalid;
+    double v = NAN;
+    NSMutableArray *points = [NSMutableArray array];
+    BOOL ok = ((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(ch, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v);
+    while (ok) {
+        if (points.count >= (NSUInteger)count || !isfinite(v) || !CMTIME_IS_NUMERIC(t) ||
+            (points.count && CMTimeCompare(t, prev) <= 0)) return nil;
+        [points addObject:@{ @"seconds": @(CMTimeGetSeconds(t)), @"dB": @(rbm_dB(v)),
+                             @"linear": @(v), @"t": [NSValue valueWithBytes:&t objCType:@encode(CMTime)] }];
+        prev = t;
+        ok = ((BOOL(*)(id,SEL,CMTime,CMTime*,double*))objc_msgSend)(ch, SEL_("getKeyframeAfterTime:time:curveDoubleValue:"), prev, &t, &v);
+    }
+    return points.count == (NSUInteger)count ? [points copy] : nil;
+}
+static NSArray *rbm_keys(id stack) { return rbm_points(rbm_levelCh(stack)) ?: @[]; }
 static NSString *rbm_keysStr(id stack) {
     NSMutableString *s = [NSMutableString string];
     for (NSDictionary *k in rbm_keys(stack)) [s appendFormat:@"%.3f=%.3f ", [k[@"seconds"] doubleValue], [k[@"linear"] doubleValue]];
@@ -134,7 +148,7 @@ static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key]
 static BOOL rbm_stackOK(id st) {
     if (!st || !rbm_levelCh(st)) return NO;
     NSData *d = archive(st); id back = unarchive(d);
-    return d.length > 0 && back && rbm_levelCh(back);
+    return d.length > 0 && rbm_channelsMatch(back, st);
 }
 // A valid empty stack. Preferred: a fresh unattached FFEffectStack. Fallback: copy of another bus/clip stack, emptied.
 static id rbm_newEmptyStack(id root, NSString **how) {
@@ -172,21 +186,72 @@ static id rbm_stack(id root, NSString *uuid, BOOL create, BOOL *isClip) {
     rb_log(@"rbm: created empty stack for %@ (%@)", nm, how);
     return st;
 }
-// Make dst carry exactly src's effects + level curve (used when a restored bus clip must show the edited stack).
-// 2026-12-11: configureWithChannelState: does not remove keyframes the channel already has, so an in-place restore (undo of an
-// armed ride on a shown mix) left the ride's keys behind. Clear the destination's keys first, then configure.
-static void rbm_chSync(id dc, id sc) {
-    if (!dc || !sc || dc == sc) return; id st = msg0(sc, "channelState"); if (!st) return;
-    for (int g = 0; g < 2000; g++) { CMTime t = kCMTimeZero; double v = 0;
-        if (!((BOOL(*)(id,SEL,CMTime*,double*))objc_msgSend)(dc, SEL_("getFirstKeyframeTime:curveDoubleValue:"), &t, &v)) break;
-        if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(dc, SEL_("removeKeyframeAtTime:"), t)) break; }
-    ((void(*)(id,SEL,id))objc_msgSend)(dc, SEL_("configureWithChannelState:"), st);
+// Retain the serialized channel state (interpolation and effect parameters)
+// as well as actual values. Acknowledged setters can leave stale points.
+static NSDictionary *rbm_curveState(id ch) {
+    NSArray *points = rbm_points(ch);
+    id state = [msg0(ch, "channelState") copy];
+    if (!points || !state || ![ch respondsToSelector:SEL_("initialCurveDoubleValue")] ||
+        ![ch respondsToSelector:SEL_("curveDoubleValueAtTime:")]) return nil;
+    double initial = ((double(*)(id,SEL))objc_msgSend)(ch, SEL_("initialCurveDoubleValue"));
+    double zero = ((double(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("curveDoubleValueAtTime:"), kCMTimeZero);
+    if (!isfinite(initial) || !isfinite(zero)) return nil;
+    return @{@"initial": @(initial), @"zero": @(zero), @"points": points, @"state": state};
+}
+static NSArray *rbm_effectState(id effect) {
+    NSString *identifier = str(msg0(effect, "effectID"));
+    id parameters = [msg0(msg0(effect, "channelFolder"), "channelState") copy];
+    const char *enabled = [effect respondsToSelector:SEL_("enabled")] ? "enabled" : "isEnabled";
+    if (!identifier.length || !parameters || ![effect respondsToSelector:SEL_(enabled)]) return nil;
+    return @[[identifier copy], @(bool0(effect, enabled)), parameters];
+}
+static NSDictionary *rbm_stackState(id stack) {
+    @try {
+        NSDictionary *level = rbm_curveState(rbm_levelCh(stack));
+        NSArray *effects = [msg0(stack, "effects") copy];
+        if (!level || ![effects isKindOfClass:[NSArray class]]) return nil;
+        NSMutableArray *states = [NSMutableArray array];
+        for (id effect in effects) {
+            NSArray *state = rbm_effectState(effect);
+            if (!state) return nil;
+            [states addObject:state];
+        }
+        id pan = msg0(stack, "surroundPannerEffect");
+        NSDictionary *amount = pan ? rbm_curveState(rbn_panCh(stack)) : @{};
+        NSArray *panner = pan ? rbm_effectState(pan) : @[];
+        if (!amount || !panner) return nil;
+        return @{@"level": level, @"pan": amount, @"panner": panner, @"effects": [states copy]};
+    } @catch (id e) { return nil; }
+}
+static BOOL rbm_channelsMatch(id dst, id src) {
+    return [rbm_stackState(dst) isEqual:rbm_stackState(src)];
+}
+static BOOL rbm_clearChannel(id ch) {
+    NSArray *points = rbm_points(ch);
+    if (!points) return NO;
+    for (NSDictionary *point in points) {
+        CMTime t = rbm_pointTime(point);
+        if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), t)) return NO;
+    }
+    return ((long(*)(id,SEL))objc_msgSend)(ch, SEL_("keyframeCount")) == 0;
+}
+static BOOL rbm_chSync(id dc, id sc) {
+    id state = msg0(sc, "channelState");
+    if (!dc || !state) return NO;
+    if (dc == sc) return YES;
+    if (!rbm_clearChannel(dc)) return NO;
+    ((void(*)(id,SEL,id))objc_msgSend)(dc, SEL_("configureWithChannelState:"), state);
+    return YES;
 }
 static void rbm_syncPan(id dst, id src) {
     if (!dst || !src || dst == src) return;
     id spSrc = msg0(src, "surroundPannerEffect"), spDst = msg0(dst, "surroundPannerEffect");
     if (spSrc) {
         if (!spDst) ((id(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addSurroundPannerEffectWithPanMode:"), @1);
+        id panner = msg0(dst, "surroundPannerEffect");
+        id folder = msg0(panner, "channelFolder");
+        id state = msg0(msg0(spSrc, "channelFolder"), "channelState");
+        if (folder && state) ((void(*)(id,SEL,id))objc_msgSend)(folder, SEL_("configureWithChannelState:"), state);
         rbm_chSync(rbn_panCh(dst), rbn_panCh(src));
     } else if (spDst) {
         id c0 = rbn_panCh(dst);
@@ -197,15 +262,10 @@ static void rbm_syncPan(id dst, id src) {
         ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeSurroundPannerEffect"));
     }
 }
-// These host setters return void and can silently reject a channel state.
-static BOOL rbm_channelsMatch(id dst, id src) {
-    return rbm_levelCh(dst) && rbm_levelCh(src) &&
-        fabs(stackVolume(dst) - stackVolume(src)) < 1e-5 && rbm_keyCount(dst) == rbm_keyCount(src) &&
-        fabs(rbn_panOf(dst) - rbn_panOf(src)) < 1e-4 && rbn_panKeyCount(dst) == rbn_panKeyCount(src);
-}
 static BOOL rbm_syncStack(id dst, id src) {
-    if (!rbm_levelCh(dst) || !rbm_levelCh(src)) return NO;
-    if (dst == src) return YES;
+    NSDictionary *expected = rbm_stackState(src);
+    if (!expected || !rbm_levelCh(dst)) return NO;
+    if ([expected isEqual:rbm_stackState(dst)]) return YES;
     @try {
         // v587: same effects in the same order -> put the parameters back on the EXISTING effect objects (open editor windows and
         // FCP's own undo entries keep pointing at live effects); only a changed effect list replaces objects
@@ -217,15 +277,13 @@ static BOOL rbm_syncStack(id dst, id src) {
                 if (cs && df) ((void(*)(id,SEL,id))objc_msgSend)(df, SEL_("configureWithChannelState:"), cs);
                 BOOL en = [se[i] respondsToSelector:SEL_("enabled")] ? bool0(se[i], "enabled") : bool0(se[i], "isEnabled"); BOOL den = [de[i] respondsToSelector:SEL_("enabled")] ? bool0(de[i], "enabled") : bool0(de[i], "isEnabled"); if (den != en) ((void(*)(id,SEL,BOOL))objc_msgSend)(de[i], SEL_("setEnabled:"), en);
             }
-            rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
-            rb_sanitizeStack(dst, @"synced stack (in place)");
-            return rbm_channelsMatch(dst, src);
+        } else {
+            ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
+            for (id fx in se) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
         }
-        ((void(*)(id,SEL))objc_msgSend)(dst, SEL_("removeAllEffects"));
-        for (id fx in [msg0(src, "effects") copy]) ((void(*)(id,SEL,id))objc_msgSend)(dst, SEL_("addEffect:"), [fx copy]);
-        rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src)); rbm_syncPan(dst, src);
-        rb_sanitizeStack(dst, @"synced stack");      // v470
-        return [msg0(dst, "effects") count] == se.count && rbm_channelsMatch(dst, src);
+        if (!rbm_chSync(rbm_levelCh(dst), rbm_levelCh(src))) return NO;
+        rbm_syncPan(dst, src);
+        return [expected isEqual:rbm_stackState(dst)];
     } @catch (id e) { rb_log(@"rbm: sync exception %@", e); return NO; }
 }
 // Put a snapshot back: plugin-owned stack -> replace or remove the stack entry; shown clip -> sync in place.
@@ -440,8 +498,12 @@ static NSString *rbm_setConstant(id st, double dB) {
 static NSString *rbm_setKey(id st, double t, double dB) {
     dB = rb_clampDB(dB); if (isnan(dB) || !isfinite(t)) { rb_log(@"rbm_setKey: NaN input skipped"); return @"NaN level/time skipped"; }
     id ch = rbm_levelCh(st);
-    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), rbm_lin(dB), rbm_t(t), 1u);   // 1 = add keyframe (0 shifts the curve while playing)
-    return nil;
+    double value = rbm_lin(dB);
+    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), value, rbm_t(t), 1u);
+    for (NSDictionary *point in rbm_points(ch))
+        if (CMTimeCompare(rbm_pointTime(point), rbm_t(t)) == 0 &&
+            fabs([point[@"linear"] doubleValue] - value) < 1e-5) return nil;
+    return @"keyframe was not saved";
 }
 static NSString *rbm_moveKey(id st, double t0, double t1, double dB /* NAN = keep */) {
     id ch = rbm_levelCh(st);
@@ -449,24 +511,18 @@ static NSString *rbm_moveKey(id st, double t0, double t1, double dB /* NAN = kee
     double v = rbm_levelAt(st, CMTimeGetSeconds(ex));
     if (!isnan(dB)) v = rbm_lin(rb_clampDB(dB));
     if (!isfinite(t1)) return @"NaN time skipped";
-    ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
-    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), v, rbm_t(t1), 1u);
-    return nil;
+    if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex)) return @"could not remove keyframe";
+    return rbm_setKey(st, t1, rbm_dB(v));
 }
 static NSString *rbm_removeKey(id st, double t) {
     id ch = rbm_levelCh(st);
     CMTime ex; if (!rbm_keyTime(st, t, &ex)) return [NSString stringWithFormat:@"no keyframe at %.3f", t];
-    ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
+    if (!((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex)) return @"could not remove keyframe";
     return nil;
 }
 static NSString *rbm_clearKeys(id st) {
     id ch = rbm_levelCh(st);
-    for (int guard = 0; guard < 500 && rbm_keyCount(st) > 0; guard++) {
-        NSArray *k = rbm_keys(st); if (!k.count) break;
-        CMTime ex; [k[0][@"t"] getValue:&ex size:sizeof(CMTime)];
-        ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), ex);
-    }
-    if (rbm_keyCount(st) > 0) return @"could not remove all keyframes";
+    if (!rbm_clearChannel(ch)) return @"could not remove all keyframes";
     return nil;
 }
 // v596: an Effects Preset (FCP "Save Audio Effects Preset") holds a whole stack; FFEffect newEffectWithID: on its ID
@@ -821,7 +877,7 @@ static NSMutableDictionary *gBusObjs;
     BOOL had = NO;
     { id st = [[RBBusModel busForRoleName:role] stack]; CMTime ex; had = st && rbm_keyTime(st, t, &ex); }
     return RBM_ON_MAIN(rbm_mutate(role, had ? @"Move Bus Keyframe" : @"Add Bus Keyframe", @"keyframe", ^NSString *(id st) {
-        if (had) { rbm_removeKey(st, t); }
+        if (had) { NSString *err = rbm_removeKey(st, t); if (err) return err; }
         return rbm_setKey(st, t, dB); }));
 }
 + (NSString *)moveKeyFrom:(double)t0 to:(double)t1 toDB:(double)dB forRole:(NSString *)role {
