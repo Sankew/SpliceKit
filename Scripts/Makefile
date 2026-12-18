@@ -104,8 +104,13 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 all: $(OUTPUT) $(LUA_LICENSE)
 
-.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence
-test-native: test-plugins test-runtime test-bridge test-lua test-silence
+.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence test-task-output
+test-native: test-plugins test-runtime test-bridge test-lua test-silence test-task-output
+
+test-task-output: | $(BUILD_DIR)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
+		Tests/task_output.m -o "$(BUILD_DIR)/test-task-output"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-task-output"
 
 test-silence: | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
@@ -286,7 +291,7 @@ $(LUA_LICENSE): $(LUA_DIR)/lua.h
 
 $(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitDebugUI.o: Sources/SpliceKitMenuResolver.h
 $(BUILD_DIR)/obj/SpliceKitLua.o: $(LUA_DIR)/lua.h
-$(BUILD_DIR)/obj/SpliceKitCommandPalette.o: Sources/SpliceKitSilenceDetector.h
+$(BUILD_DIR)/obj/SpliceKitCommandPalette.o: Sources/SpliceKitSilenceDetector.h Sources/SpliceKitTaskOutput.h
 $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitWindowCapture.o: Sources/SpliceKitWindowCapture.h
 
 $(BUILD_DIR)/obj/%.o: Sources/%.m Sources/SpliceKit.h $(VERSION_FILE) | $(BUILD_DIR)/obj
