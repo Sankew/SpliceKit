@@ -1,0 +1,188 @@
+// Golden positions for the real native converter. Compare rational seconds
+// so canonical SMPTE denominators and equivalent media times both work.
+static NSDictionary *testRT(double count, double rate) {
+    return @{@"OTIO_SCHEMA": @"RationalTime.1", @"value": @(count), @"rate": @(rate)};
+}
+
+static NSDictionary *testRange(double start, double duration, double rate) {
+    return @{@"OTIO_SCHEMA": @"TimeRange.1", @"start_time": testRT(start, rate),
+             @"duration": testRT(duration, rate)};
+}
+
+static NSDictionary *testGap(double duration, double rate) {
+    return @{@"OTIO_SCHEMA": @"Gap.1", @"source_range": testRange(0, duration, rate)};
+}
+
+static NSDictionary *testClip(NSString *file, double start, double duration, double rate) {
+    NSDictionary *ref = @{@"OTIO_SCHEMA": @"ExternalReference.1", @"target_url": file,
+                          @"available_range": NSNull.null};
+    return @{@"OTIO_SCHEMA": @"Clip.2", @"name": file.lastPathComponent,
+             @"source_range": testRange(start, duration, rate), @"active_media_reference_key": @"A",
+             @"media_references": @{@"A": ref}};
+}
+
+static NSDictionary *testTrack(NSString *kind, NSArray *items) {
+    return @{@"OTIO_SCHEMA": @"Track.1", @"kind": kind, @"source_range": NSNull.null, @"children": items};
+}
+
+static NSString *testTimelineJSON(NSArray *tracks) {
+    NSDictionary *root = @{@"OTIO_SCHEMA": @"Timeline.1", @"name": @"A & B", @"global_start_time": NSNull.null,
+                           @"tracks": @{@"OTIO_SCHEMA": @"Stack.1", @"children": tracks}};
+    return [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:root options:0 error:nil]
+                                encoding:NSUTF8StringEncoding];
+}
+
+static NSXMLElement *onlyElement(NSXMLNode *parent, NSString *query) {
+    NSArray *matches = [parent nodesForXPath:query error:nil];
+    CHECK(matches.count == 1 && [matches.firstObject isKindOfClass:NSXMLElement.class]);
+    return matches.firstObject;
+}
+
+static void checkXMLTime(NSXMLElement *node, NSString *attribute, int64_t value, int32_t scale) {
+    NSString *time = [node attributeForName:attribute].stringValue;
+    CHECK([time hasSuffix:@"s"]);
+    NSArray *parts = [[time substringToIndex:time.length - 1] componentsSeparatedByString:@"/"];
+    int64_t denominator = parts.count == 2 ? [parts[1] longLongValue] : 1;
+    CHECK(parts.count <= 2 && denominator > 0 && [parts[0] longLongValue] * scale == value * denominator);
+}
+
+static NSXMLElement *convertedSequence(NSArray *tracks) {
+    NSString *previous = lastOTIOPath;
+    NSDictionary *reply = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": testTimelineJSON(tracks)});
+    CHECK([reply[@"status"] isEqual:@"ok"] && !reply[@"error"]);
+    CHECK(lastOTIOPath && ![previous isEqual:lastOTIOPath] &&
+          ![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:reply[@"fcpxml"]
+        options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    CHECK([onlyElement(doc, @"/fcpxml/event/project") attributeForName:@"name"].stringValue.length);
+    return onlyElement(doc, @"/fcpxml/event/project/sequence");
+}
+
+static void checkNativeOTIO(void) {
+    NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[testGap(24,24), testGap(30,30)])]);
+    checkXMLTime(sequence, @"duration", 2, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/gap[2]"), @"offset", 1, 1);
+    sequence = convertedSequence(@[testTrack(@"Video", @[testGap(24,24000.0/1001), testGap(30,29.97)])]);
+    checkXMLTime(sequence, @"duration", 2002, 1000);
+    checkXMLTime(onlyElement(sequence, @"spine/gap[2]"), @"offset", 1001, 1000);
+    puts("PASS inline OTIO stages are unique and mixed-rate gaps preserve exact NTSC durations");
+
+    NSString *movie = @"/Volumes/Media/Camera A.mov";
+    NSDictionary *picture = testTrack(@"Video", @[testClip(movie, 48, 24, 24), testClip(movie, 90, 30, 30)]);
+    NSDictionary *sound = testTrack(@"Audio", @[testClip(movie, 6, 24, 24), testClip(movie, 45, 30, 30)]);
+    NSDictionary *score = testTrack(@"Audio", @[testGap(24000,48000), testClip(@"/Score.wav", 4801, 96000, 48000)]);
+    NSDictionary *broll = testTrack(@"Video", @[testGap(30,30), testClip(@"/B.mov", 50, 25, 25)]);
+    sequence = convertedSequence(@[sound, picture, score, broll]);
+    checkXMLTime(sequence, @"duration", 5, 2);
+    CHECK([sequence nodesForXPath:@"spine/clip" error:nil].count == 2);
+    CHECK([sequence nodesForXPath:@"spine//audio" error:nil].count == 3);
+    NSXMLElement *first = onlyElement(sequence, @"spine/clip[1]");
+    NSXMLElement *second = onlyElement(sequence, @"spine/clip[2]");
+    checkXMLTime(first, @"duration", 1, 1);
+    checkXMLTime(second, @"offset", 1, 1);
+    checkXMLTime(second, @"duration", 1, 1);
+    checkXMLTime(onlyElement(second, @"video"), @"start", 3, 1);
+    NSXMLElement *take1 = onlyElement(first, @"audio[@lane='-1']");
+    NSXMLElement *take2 = onlyElement(second, @"audio[@lane='-1']");
+    CHECK([[take1 attributeForName:@"ref"].stringValue isEqual:[take2 attributeForName:@"ref"].stringValue]);
+    checkXMLTime(take1, @"offset", 2, 1);
+    checkXMLTime(take1, @"start", 1, 4);
+    checkXMLTime(take2, @"offset", 3, 1);
+    checkXMLTime(take2, @"start", 3, 2);
+    NSXMLElement *wav = onlyElement(first, @"audio[@lane='-2']");
+    CHECK(![[wav attributeForName:@"ref"].stringValue isEqual:[take1 attributeForName:@"ref"].stringValue]);
+    checkXMLTime(wav, @"offset", 5, 2);
+    checkXMLTime(wav, @"start", 4801, 48000);
+    checkXMLTime(wav, @"duration", 2, 1);
+    checkXMLTime(onlyElement(second, @"asset-clip[@lane='1']"), @"offset", 3, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/gap"), @"duration", 1, 2);
+    puts("PASS repeated URL, independent WAV, shifted takes, exact cut anchoring, B-roll and extended audio");
+
+    NSDictionary *recorder = @{@"OTIO_SCHEMA": @"Clip.1", @"source_range": testRange(24120, 24, 24),
+        @"media_reference": @{@"OTIO_SCHEMA": @"ExternalReference.1", @"target_url": @"/solo.wav",
+                              @"available_range": testRange(24000, 240, 24)}};
+    sequence = convertedSequence(@[testTrack(@"Audio", @[testGap(12,24), recorder])]);
+    checkXMLTime(sequence, @"duration", 3, 2);
+    checkXMLTime(onlyElement(sequence, @"spine/gap"), @"duration", 3, 2);
+    NSXMLElement *solo = onlyElement(sequence, @"spine/gap/audio[@lane='-1']");
+    checkXMLTime(solo, @"offset", 1, 2);
+    checkXMLTime(solo, @"start", 5, 1);
+    checkXMLTime(solo, @"duration", 1, 1);
+    puts("PASS audio-only spine and trim relative to nonzero available range");
+
+    NSDictionary *title = @{@"OTIO_SCHEMA": @"Clip.1", @"name": @"Title & Intro",
+        @"source_range": testRange(0, 24, 24),
+        @"media_reference": @{@"OTIO_SCHEMA": @"GeneratorReference.1", @"generator_kind": @"Title"}};
+    sequence = convertedSequence(@[testTrack(@"Video", @[title]), testTrack(@"Audio", @[
+        testGap(1, 48000), testClip(@"/preroll.wav", 0.5, 24000, 48000)])]);
+    NSXMLElement *underTitle = onlyElement(sequence, @"spine/title/audio");
+    checkXMLTime(underTitle, @"offset", 3600 * 48000 + 1, 48000);
+    checkXMLTime(underTitle, @"start", 1, 96000);
+    checkXMLTime(underTitle, @"duration", 1, 2);
+    puts("PASS title anchors retain connected audio and subframe positions");
+
+    // Reference edit: three 10s clips and two one-second dissolves centered
+    // on cuts at 10s and 20s. In/out halves deliberately use different rates.
+    NSDictionary *transition = @{@"OTIO_SCHEMA": @"Transition.1", @"transition_type": @"SMPTE_Dissolve",
+                                  @"in_offset": testRT(15,30), @"out_offset": testRT(12,24)};
+    NSArray *cut = @[testClip(@"/a.mov", 30, 300, 30), transition, testClip(@"/b.mov", 60, 300, 30),
+                     transition, testClip(@"/c.mov", 90, 300, 30)];
+    sequence = convertedSequence(@[testTrack(@"Video", cut)]);
+    checkXMLTime(sequence, @"duration", 30, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/transition[1]"), @"offset", 19, 2);
+    checkXMLTime(onlyElement(sequence, @"spine/transition[2]"), @"offset", 39, 2);
+    checkXMLTime(onlyElement(sequence, @"spine/transition[2]"), @"duration", 1, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/clip[2]"), @"offset", 10, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/clip[2]"), @"duration", 10, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/clip[2]"), @"start", 2, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/clip[3]"), @"offset", 20, 1);
+    puts("PASS two dissolves preserve 30s timeline, cut offsets and full source trims");
+
+    NSMutableDictionary *global = [[NSJSONSerialization JSONObjectWithData:
+        [testTimelineJSON(@[picture, sound]) dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] mutableCopy];
+    global[@"global_start_time"] = testRT(86400, 24);
+    NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:global options:0 error:nil]
+                                          encoding:NSUTF8StringEncoding];
+    NSString *xml = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": json})[@"fcpxml"];
+    CHECK(xml.length);
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    sequence = onlyElement(doc, @"//sequence");
+    checkXMLTime(sequence, @"tcStart", 3600, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/clip[2]"), @"offset", 3601, 1);
+    checkXMLTime(onlyElement(sequence, @"spine/clip[2]/audio"), @"offset", 3, 1);
+    puts("PASS project timecode is separate from source and connected offsets");
+
+    NSUInteger before = imports, beforeClips = clipImports;
+    NSString *unsupported = testTimelineJSON(@[picture, testTrack(@"Audio", @[transition])]);
+    timeoutMain = YES;
+    NSDictionary *preflight = SpliceKit_handleRequest(@{@"method": @"otio.toFCPXML",
+        @"params": @{@"otio_json": unsupported}});
+    timeoutMain = NO;
+    CHECK(preflight[@"error"] && !deferredMain);
+    for (NSString *json in @[unsupported, @"{}", testTimelineJSON(@[testTrack(@"Video", @[testGap(1,0)])]),
+            testTimelineJSON(@[testTrack(@"Audio", @[@{@"OTIO_SCHEMA": @"Clip.2",
+                                                       @"source_range": testRange(0,24,24)}])])]) {
+        NSDictionary *reply = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": json});
+        CHECK(reply[@"error"] && !reply[@"fcpxml"] && imports == before && clipImports == beforeClips);
+        CHECK(![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
+    }
+    NSString *folder = testExportFolder();
+    NSString *input = [folder stringByAppendingPathComponent:@"cut.otio"];
+    __block NSUInteger fallback = 0;
+    NSString *(^adapter)(NSString *, NSString *) = ^NSString *(NSString *source, NSString *dest) {
+        CHECK(imports == before && clipImports == beforeClips && [source isEqual:input]);
+        fallback++;
+        CHECK([projectXML writeToFile:dest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        return nil;
+    };
+    CHECK([unsupported writeToFile:input atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([SpliceKit_importTimelineFile(input, adapter)[@"status"] isEqual:@"accepted"]);
+    CHECK(fallback == 1 && imports == before + 1 && [importedXML isEqual:projectXML]);
+    CHECK([testTimelineJSON(@[picture, sound]) writeToFile:input atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    acceptImport = NO;
+    CHECK(SpliceKit_importTimelineFile(input, adapter)[@"error"]);
+    CHECK(imports == before + 2 && clipImports == beforeClips && fallback == 1);
+    acceptImport = YES;
+    CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
+    puts("PASS unsupported conversions fail without mutation and fallback is available only before import");
+}

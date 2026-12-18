@@ -2,8 +2,9 @@
 // for editor objects. Never access the real pasteboard or start the bridge.
 #import <AppKit/AppKit.h>
 #include <float.h>
-static NSUInteger generalReads, releases, imports;
-static BOOL acceptImport;
+static NSUInteger generalReads, releases, imports, clipImports;
+static BOOL acceptImport, importPartially, missingDocumentSelector;
+static id importReceipt, importResults;
 static NSString *importedXML;
 @interface TestPasteboard : NSPasteboard
 + (instancetype)generalPasteboard;
@@ -16,6 +17,7 @@ static NSString *importedXML;
 - (void)clearContents { self.data = nil; }
 - (BOOL)setData:(NSData *)data forType:(NSString *)type { self.data = data; return YES; }
 - (BOOL)containsXML { return self.data.length > 0; }
+- (NSString *)stringForType:(NSString *)type { return [[NSString alloc] initWithData:self.data encoding:NSUTF8StringEncoding]; }
 - (void)releaseGlobally { releases++; }
 @end
 @implementation TestPasteboard
@@ -38,7 +40,7 @@ static BOOL rejectFile;
    configuration:(NSWorkspaceOpenConfiguration *)config
 completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
     lastImportURL = urls.firstObject;
-    completion(nil, rejectFile ? [NSError errorWithDomain:@"fixture" code:1 userInfo:nil] : nil);
+    completion(rejectFile ? nil : (id)self, rejectFile ? [NSError errorWithDomain:@"fixture" code:1 userInfo:nil] : nil);
 }
 @end
 #define NSWorkspace TestImportWorkspace
@@ -68,15 +70,50 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 @end
 @interface FFXMLImportOptions : NSObject @end
 @implementation FFXMLImportOptions @end
-@interface FFXMLTranslationTask : NSObject @end
+@interface FFAnchoredSequence : NSObject
+@property (copy) NSString *displayName;
+@end
+@implementation FFAnchoredSequence @end
+@interface FFLibrary : NSObject @end
+@implementation FFLibrary
++ (id)eventClipForSequence:(id)sequence { return sequence; }
+@end
+static BOOL (^xmlWriter)(NSURL *);
+@interface FFXMLTranslationTask : NSObject
+@property BOOL attempted;
+@end
 @implementation FFXMLTranslationTask
++ (id)translationTaskForClips:(NSArray *)clips { return [self new]; }
+- (BOOL)exportToFile:(NSURL *)url withOptions:(id)options { return xmlWriter(url); }
 - (instancetype)initForPasteboard:(TestBoardContents *)board {
     CHECK(board.containsXML);
     importedXML = [[NSString alloc] initWithData:board.data encoding:NSUTF8StringEncoding];
     return [super init];
 }
+- (BOOL)respondsToSelector:(SEL)sel {
+    if (missingDocumentSelector && sel == @selector(importWithOptions:)) return NO;
+    return [super respondsToSelector:sel];
+}
+- (NSError *)error {
+    return self.attempted && importPartially ? [NSError errorWithDomain:@"partial" code:1 userInfo:nil] : nil;
+}
+- (id)importWithOptions:(id)options {
+    imports++;
+    self.attempted = YES;
+    return acceptImport ? (importReceipt ?: options) : nil;
+}
+- (BOOL)importClipsWithOptions:(id)options { clipImports++; return YES; }
+- (id)importResults { return importResults; }
+@end
+
+@interface TestBooleanImporter : NSObject
+@property BOOL accept;
+@property NSUInteger projects, clips;
+@end
+@implementation TestBooleanImporter
 - (NSError *)error { return nil; }
-- (id)importWithOptions:(id)options { imports++; return acceptImport ? options : nil; }
+- (BOOL)importWithOptions:(id)options { self.projects++; return self.accept; }
+- (BOOL)importClipsWithOptions:(id)options { self.clips++; return YES; }
 @end
 
 @interface TestClip : NSObject
@@ -165,43 +202,137 @@ static TestTimeline *timeline;
 static NSString *lastOTIOPath;
 void SpliceKit_log(NSString *format, ...) {}
 NSDictionary *SpliceKit_getSwizzleResults(void) { return @{}; }
-void SpliceKit_executeOnMainThread(dispatch_block_t block) { block(); }
+static BOOL timeoutMain;
+static dispatch_block_t deferredMain;
+void SpliceKit_executeOnMainThread(dispatch_block_t block) {
+    if (timeoutMain) deferredMain = block;
+    else block();
+}
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
 BOOL SpliceKit_isDualTimelineInstalled(void) { return YES; }
 id SpliceKit_dualTimelineFocusedEditorContainer(void) { return timeline; }
-NSString *SpliceKit_otioToFCPXML(NSString *path) {
+// Observe path ownership without replacing conversion with a JSON echo.
+#define SPLICEKIT_OTIO_CONVERTER_ONLY 1
+#define SpliceKit_otioToFCPXMLWithError TestProductionOTIOToFCPXML
+#import "../Sources/SpliceKit.m"
+#undef SpliceKit_otioToFCPXMLWithError
+#undef SPLICEKIT_OTIO_CONVERTER_ONLY
+NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
     lastOTIOPath = path;
-    return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+    return TestProductionOTIOToFCPXML(path, error);
 }
 
+@interface TestMixedRangeTimeline : TestTimeline
+@property SpliceKit_CMTimeRange effective;
+@end
+@implementation TestMixedRangeTimeline
+- (SpliceKit_CMTimeRange)effectiveRangeOfObject:(TestClip *)clip { return self.effective; }
+@end
+
+static void checkRangeEnds(void) {
+    TestMixedRangeTimeline *module = [TestMixedRangeTimeline new];
+    timeline = module;
+    TestClip *clip = [TestClip new];
+    module.clips = @[clip];
+    SpliceKit_CMTimeRange ranges[] = {
+        {{0, 1, 1, 0}, {12, 24, 1, 0}},
+        {{0, 1, 1, 0}, {3, 2, 1, 0}},
+        {{1, 2, 1, 0}, {1001, 24000, 1, 0}},
+        {{10, 24, 1, 0}, {1, 24, 1, 0}}
+    };
+    double expected[] = {0.5, 1.5, 13001.0 / 24000, 11.0 / 24};
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(*ranges); i++) {
+        module.effective = ranges[i];
+        module.playhead = ranges[i].start;
+        NSDictionary *detail = SpliceKit_handleTimelineGetDetailedState(@{})[@"items"][0];
+        NSDictionary *browser = SpliceKit_browserTimelineItemSummary(clip, module);
+        NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(@{@"lane": @0});
+        NSDictionary *end = detail[@"endTime"];
+        CHECK([end isEqual:browser[@"endTime"]] && [end isEqual:selection[@"endTime"]]);
+        CHECK(fabs([end[@"seconds"] doubleValue] - expected[i]) < 1e-12);
+        CHECK(fabs([end[@"value"] doubleValue] / [end[@"timescale"] doubleValue] - expected[i]) < 1e-12);
+    }
+    CHECK(!SpliceKit_serializedRangeEnd((SpliceKit_CMTimeRange){{1,1,1,0}, {0,0,17,0}}));
+    CHECK(!SpliceKit_serializedRangeEnd((SpliceKit_CMTimeRange){{INT64_MAX,1,1,0}, {1,1,1,0}}));
+    puts("PASS detailed, browser and selection ranges share exact mixed-scale ends");
+}
+
+#import "native_exchange_exports.h"
+#import "native_exchange_otio.h"
+
 static void checkImports(void) {
+    checkRangeEnds();
     timeline = [TestTimeline new];
-    NSDictionary *input = @{@"xml": @"<fcpxml><project><asset-clip name='Other'>"
-        "<adjust-volume amount='-6dB'/><adjust-blend amount='0.4'/></asset-clip></project></fcpxml>"};
+    checkXMLExports();
+    checkMusicExports();
+    NSDictionary *input = @{@"xml": @"<fcpxml><library><event><asset-clip/><project name='Edit'><sequence><spine>"
+        "<asset-clip name='Other'><adjust-volume amount='-6dB'/><adjust-blend amount='0.4'/></asset-clip>"
+        "</spine></sequence></project></event></library></fcpxml>"};
+    NSDictionary *internal = @{@"xml": input[@"xml"], @"internal": @YES, @"allowFileFallback": @YES};
     acceptImport = YES;
     NSDictionary *result = SpliceKit_handlePasteboardImportXML(input);
     CHECK([result[@"importOK"] boolValue] && imports == 1);
+    CHECK([result[@"status"] isEqual:@"accepted"] && [result[@"importKind"] isEqual:@"project"]);
     CHECK(timeline.selections == 0);
     CHECK(generalReads == 0 && releases == 1);
     puts("PASS import preserves unrelated timeline and clipboard");
     acceptImport = NO;
-    CHECK(SpliceKit_handlePasteboardImportXML(input)[@"error"]);
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"]);
     CHECK(imports == 2 && releases == 2 && generalReads == 0);
-    puts("PASS rejected import runs once and releases the board");
+    acceptImport = YES;
+    importPartially = YES;
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 3);
+    importPartially = NO;
+    importReceipt = @NO;
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 4);
+    importReceipt = nil;
+    importResults = @{@"clips": @[@"browser"]};
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 5);
+    FFAnchoredSequence *project = [FFAnchoredSequence new];
+    project.displayName = @"Different";
+    importResults = @[project];
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 6);
+    project.displayName = @"Edit";
+    CHECK([SpliceKit_handleFCPXMLImport(internal)[@"status"] isEqual:@"imported"] && imports == 7);
+    importResults = nil;
+    missingDocumentSelector = YES;
+    CHECK(SpliceKit_handlePasteboardImportXML(input)[@"error"]);
+    missingDocumentSelector = NO;
+    for (NSString *bad in @[@"<fcpxml>", @"<fcpxml><project/><asset-clip/></fcpxml>", @"<fcpxml/>"])
+        CHECK(SpliceKit_handleFCPXMLImport(@{@"xml": bad, @"internal": @YES, @"allowFileFallback": @YES})[@"error"]);
+    CHECK(!clipImports && !lastImportURL && imports == 7 && releases == 8);
+    NSString *clips = @"<fcpxml><resources><media><sequence><spine/></sequence></media></resources>"
+                       "<event><asset-clip/></event></fcpxml>";
+    result = SpliceKit_handlePasteboardImportXML(@{@"xml": clips});
+    CHECK([result[@"importKind"] isEqual:@"clips"] && [result[@"importOK"] boolValue]);
+    CHECK([result[@"status"] isEqual:@"accepted"] && clipImports == 1 && imports == 7);
+    [[TestPasteboard generalPasteboard] setData:[clips dataUsingEncoding:NSUTF8StringEncoding] forType:@"fixture.xml"];
+    CHECK([SpliceKit_handlePasteboardImportXML(@{})[@"importKind"] isEqual:@"clips"] && clipImports == 2);
+    TestBooleanImporter *booleanTask = [TestBooleanImporter new];
+    CHECK(SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[@"Edit"])[@"error"]);
+    CHECK(booleanTask.projects == 1 && !booleanTask.clips);
+    booleanTask.accept = YES;
+    CHECK([SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[@"Edit"])[@"status"] isEqual:@"accepted"]);
+    CHECK(booleanTask.projects == 2 && !booleanTask.clips);
+    timeoutMain = YES;
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && !lastImportURL);
+    timeoutMain = NO;
+    deferredMain = nil;
+    CHECK(imports == 7 && clipImports == 2);
+    importReceipt = @[];
+    CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 8 && clipImports == 2 && !lastImportURL);
+    importReceipt = nil;
+    puts("PASS only the requested importer runs and project confirmation requires the expected sequence");
 
-    NSDictionary *raw = @{@"otio_json": @"{\"name\":\"one\"}"};
-    CHECK([SpliceKit_handleOTIOToFCPXML(raw)[@"fcpxml"] isEqual:raw[@"otio_json"]]);
-    NSString *first = lastOTIOPath;
-    CHECK(![NSFileManager.defaultManager fileExistsAtPath:first]);
-    CHECK(SpliceKit_handleOTIOToFCPXML(raw)[@"fcpxml"]);
-    CHECK(![lastOTIOPath isEqual:first] && ![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
-    puts("PASS inline OTIO input uses isolated temporary files");
+    checkNativeOTIO();
 
     // The app may not have consumed the first URL by the next request.
-    NSDictionary *second = @{@"xml":@"<fcpxml><project name='two'/></fcpxml>"};
-    CHECK([SpliceKit_handleFCPXMLImport(input)[@"status"] isEqual:@"ok"]);
+    NSDictionary *second = @{@"xml":clips};
+    missingDocumentSelector = YES;
+    CHECK([SpliceKit_handleFCPXMLImport(internal)[@"status"] isEqual:@"accepted"]);
+    missingDocumentSelector = NO;
     NSURL *firstURL = lastImportURL;
-    CHECK([SpliceKit_handleFCPXMLImport(second)[@"status"] isEqual:@"ok"]);
+    CHECK([SpliceKit_handleFCPXMLImport(second)[@"status"] isEqual:@"accepted"]);
     CHECK(firstURL && lastImportURL && ![firstURL isEqual:lastImportURL]);
     CHECK([[NSString stringWithContentsOfURL:firstURL encoding:NSUTF8StringEncoding error:nil] isEqual:input[@"xml"]]);
     CHECK([[NSString stringWithContentsOfURL:lastImportURL encoding:NSUTF8StringEncoding error:nil] isEqual:second[@"xml"]]);
@@ -355,8 +486,8 @@ static void checkGain(void) {
     acceptImport = YES;
     for (NSString *attribute in @[@"amount='0dB'", @"amount='-15dB'", @"amount='+6dB'",
                                   @"amount='-infdB'", @"amount='invalid'", @""]) {
-        NSString *xml = [NSString stringWithFormat:@"<fcpxml><project><asset-clip name='Other'>"
-            "<adjust-volume %@/></asset-clip></project></fcpxml>", attribute];
+        NSString *xml = [NSString stringWithFormat:@"<fcpxml><project><sequence><spine><asset-clip name='Other'>"
+            "<adjust-volume %@/></asset-clip></spine></sequence></project></fcpxml>", attribute];
         CHECK([SpliceKit_handlePasteboardImportXML(@{@"xml": xml})[@"importOK"] boolValue]);
         CHECK([importedXML isEqual:xml] && !timeline.selections && !b.staticWrites && !b.points.count);
     }
