@@ -450,14 +450,27 @@ static NSString *editTranscriptSelection(BOOL panel, NSUInteger start, NSUIntege
     return result[@"error"] ?: result[@"lastError"];
 }
 
-static FixtureTimeline *wordCoverageHost(NSString *kind) {
+static FixtureTimeline *wordCoverageMedia(NSString *kind, NSURL *link) {
     FixtureTimeline *host = transcriptHost();
     host.clips = @[piece(0, 6, 0), piece(6, 6, 6)];
     host.selectedItems = @[];
+    if (link) {
+        FixtureAnchoredClip *first = host.clips.firstObject;
+        first.fileURL = first.originalMediaURL = link;
+        FixtureLibraryIdentity *library = [FixtureLibraryIdentity new];
+        library.URL = timelineMedia.URLByDeletingLastPathComponent;
+        host.library = library;
+        fixturePanel.silenceThreshold = 2;
+    }
     fixturePanel.editSession = [FixtureEdit capture];
     fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
     NSDictionary *clip = @{@"mediaURL":timelineMedia, @"timelineStart":@0, @"trimStart":@100,
                            @"mediaOrigin":@100, @"duration":@6};
+    if (link) {
+        CHECK([[fixturePanel getMediaURLForClip:host.clips.firstObject] isEqual:link]);
+        clip = [fixturePanel collectClipInfosForSequence:host primaryObject:host errorMessage:NULL].firstObject;
+        CHECK([[clip[@"mediaURL"] path] isEqual:timelineMedia.path]);
+    }
     BOOL edge = [kind isEqual:@"edge"], anchor = [kind isEqual:@"anchor"];
     NSMutableArray *raw = [NSMutableArray arrayWithObject:
         @{@"word":@"before", @"startTime":edge ? @1.02 : @1, @"endTime":@1.5}];
@@ -469,8 +482,9 @@ static FixtureTimeline *wordCoverageHost(NSString *kind) {
         double left = edge ? 101.001 : anchor ? 104 : 102;
         [unknown addObject:SpliceKitTranscript_untranscribedEntryForSourceRange(clip, left, left + 0.01)];
     }
+    if (link) addSpokenWord(6, 1);
     addSpokenWord(7, 0.4);
-    addSpokenWord(9, 0.4);
+    addSpokenWord(link ? 7.4 : 9, 0.4);
     NSUInteger index = 0;
     for (SpliceKitTranscriptWord *word in fixturePanel.mutableWords) {
         word.wordIndex = index;
@@ -480,6 +494,12 @@ static FixtureTimeline *wordCoverageHost(NSString *kind) {
     [fixturePanel detectSilences];
     return host;
 }
+
+static FixtureTimeline *wordCoverageHost(NSString *kind) {
+    return wordCoverageMedia(kind, nil);
+}
+
+#import "timeline_coverage.h"
 
 static void checkUnknownWordEdits(void) {
     for (NSNumber *panel in @[@YES, @NO]) {
@@ -585,6 +605,7 @@ static void checkTranscriptBatchPreflight(void) {
 }
 
 static void checkTranscriptPauses(void) {
+    checkLinkedCoverage();
     checkTranscriptBatchPreflight();
     checkUnknownWordEdits();
     checkNativeCoverage();

@@ -155,14 +155,19 @@ static SpliceKitTranscriptWord *SpliceKitTranscript_wordFromDictionary(NSDiction
     return word;
 }
 
-// A clip the engine couldn't transcribe, keyed by source media so its timeline
-// range can be recomputed after edits (see -remapUntranscribedRangesToClips:).
+// Keep the resolved original, like SKEditMediaURL. Subsequent edits compare
+// this captured identity directly, even if the link is later retargeted.
+static NSURL *SKTranscriptOriginalURL(NSURL *url) {
+    return url.isFileURL ? url.URLByResolvingSymlinksInPath : url;
+}
+
+// A clip the engine couldn't transcribe, keyed by source time and occurrence.
 // trimStart/duration are in FCP's timecode space, as returned by
 // -collectClipInfosForSequence:primaryObject:errorMessage:.
 static NSDictionary *SpliceKitTranscript_untranscribedEntryForSourceRange(NSDictionary *clipInfo,
                                                                          double sourceStart,
                                                                          double sourceEnd) {
-    NSURL *mediaURL = clipInfo[@"mediaURL"];
+    NSURL *mediaURL = SKTranscriptOriginalURL(clipInfo[@"mediaURL"]);
     double trimStart = [clipInfo[@"trimStart"] doubleValue];
     double timelineStart = [clipInfo[@"timelineStart"] doubleValue] + (sourceStart - trimStart);
     return @{
@@ -221,6 +226,7 @@ static SpliceKitTranscriptWord *SKTranscriptWordInRange(double start, double end
 static NSUInteger SKProjectParakeetWords(NSArray *words, NSDictionary *clip,
                                           NSMutableArray *output, NSMutableArray *unknown) {
     NSUInteger before = output.count;
+    NSString *path = SKTranscriptOriginalURL(clip[@"mediaURL"]).path;
     double origin = [clip[@"mediaOrigin"] doubleValue], trim = [clip[@"trimStart"] doubleValue];
     double duration = [clip[@"duration"] doubleValue], timeline = [clip[@"timelineStart"] doubleValue];
     BOOL invalid = NO;
@@ -238,7 +244,7 @@ static NSUInteger SKProjectParakeetWords(NSArray *words, NSDictionary *clip,
         word.text = raw[@"word"];
         word.confidence = [raw[@"confidence"] doubleValue];
         word.clipHandle = clip[@"handle"];
-        word.sourceMediaPath = [clip[@"mediaURL"] path];
+        word.sourceMediaPath = path;
         NSString *speaker = raw[@"speaker"] ?: @"Unknown";
         word.speaker = speaker.length <= 3 && [speaker hasPrefix:@"S"]
             ? [@"Speaker " stringByAppendingString:[speaker substringFromIndex:1]] : speaker;
@@ -600,6 +606,8 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
 // never reports pauses inside these, so "delete silences" can't remove footage just
 // because its transcription failed.
 @property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *untranscribedRanges;
+- (BOOL)wordMatchesSource:(SpliceKitTranscriptWord *)word;
+- (BOOL)remapUnknownRemoving:(NSArray *)removed insertion:(NSNumber *)insertion length:(double)length;
 // Apple Speech collects failures here while clips transcribe one by one.
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *pendingUntranscribedClips;
 @property (nonatomic, readwrite, copy) NSString *fullText;
@@ -1309,6 +1317,24 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
         }
     }
     self.untranscribedClips = restoredClips;
+    // Format 5 could cache link spellings and an empty derived range list.
+    // An alias is usable only in its saved project, library and media revision.
+    if (self.editRevision) {
+        BOOL intact = [self.editRevision isEqual:self.editSession.sourceRevision] &&
+            (!transcript[@"untranscribedRanges"] || rangeList) && (!transcript[@"untranscribedClips"] || clipList) &&
+            restoredRanges.count == rangeList.count && restoredClips.count == clipList.count &&
+            self.mutableWords.count == wordDicts.count;
+        NSMutableDictionary *paths = [NSMutableDictionary dictionary];
+        for (SpliceKitTranscriptWord *word in self.mutableWords) {
+            if (!intact) break;
+            NSString *path = word.sourceMediaPath;
+            if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath) { intact = NO; break; }
+            if (!paths[path]) paths[path] = SKTranscriptOriginalURL([NSURL fileURLWithPath:path]).path;
+            word.sourceMediaPath = paths[path];
+            if (![self wordMatchesSource:word]) intact = NO;
+        }
+        if (!intact || ![self remapUnknownRemoving:nil insertion:nil length:0]) self.editRevision = nil;
+    }
 
     if ([engineName isEqualToString:@"fcpNative"]) {
         self.engine = SpliceKitTranscriptEngineFCPNative;
@@ -2107,7 +2133,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
 
     NSURL *mediaURL = [self getMediaURLForClip:clip];
     if (mediaURL) {
-        info[@"mediaURL"] = mediaURL;
+        info[@"mediaURL"] = SKTranscriptOriginalURL(mediaURL);
     }
 
     SpliceKit_log(@"[Transcript] Clip at %.2fs (dur=%.2fs, trim=%.2fs, mediaOrigin=%.2fs): %@ -> %@",
@@ -3533,35 +3559,43 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     }
 }
 
-// After an edit, find where each untranscribed clip's source range now sits on
-// the timeline. Use the same path and source time as the word refresh.
-- (void)remapUntranscribedRangesToClips:(NSArray<NSDictionary *> *)actualClips {
-    if (self.untranscribedClips.count == 0) return;
-    NSMutableArray<NSArray<NSNumber *> *> *ranges = [NSMutableArray array];
-    for (NSDictionary *failed in self.untranscribedClips) {
-        NSString *path = failed[@"path"];
-        double srcStart = [failed[@"sourceStart"] doubleValue];
-        double srcEnd = [failed[@"sourceEnd"] doubleValue];
-        if (path.length == 0) {
-            // No source identity to rematch with; keep the last known range.
-            [ranges addObject:@[failed[@"timelineStart"] ?: @0, failed[@"timelineEnd"] ?: @0]];
-            continue;
+// Unknown speech cannot be removed by a verified edit. Follow each occurrence
+// through the same ripple and insertion as the words, then prove the entire
+// interval against its live row. Another use of the file is not a substitute.
+- (BOOL)remapUnknownRemoving:(NSArray *)removed insertion:(NSNumber *)insertion length:(double)length {
+    BOOL restoring = !removed;
+    NSMutableArray *clips = [NSMutableArray array], *ranges = [NSMutableArray array];
+    for (NSDictionary *entry in self.untranscribedClips) {
+        NSString *path = entry[@"path"];
+        if (!path.isAbsolutePath) return NO;
+        if (restoring) path = SKTranscriptOriginalURL([NSURL fileURLWithPath:path]).path;
+        for (NSString *key in @[@"sourceStart", @"sourceEnd", @"timelineStart", @"timelineEnd"]) {
+            id value = entry[key];
+            if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+                !isfinite([value doubleValue])) return NO;
         }
-        for (NSDictionary *clip in actualClips) {
-            if (![clip[@"path"] isEqualToString:path]) continue;
-            double clipTrimStart = [clip[@"trimStart"] doubleValue];
-            double clipEnd = clipTrimStart + [clip[@"duration"] doubleValue];
-            double overlapStart = MAX(srcStart, clipTrimStart);
-            double overlapEnd = MIN(srcEnd, clipEnd);
-            if (overlapEnd <= overlapStart) continue;
-            double clipTimelineStart = [clip[@"timelineStart"] doubleValue];
-            [ranges addObject:@[@(clipTimelineStart + (overlapStart - clipTrimStart)),
-                                @(clipTimelineStart + (overlapEnd - clipTrimStart))]];
-        }
+        double src = [entry[@"sourceStart"] doubleValue], duration = [entry[@"sourceEnd"] doubleValue] - src;
+        double start = SKEditRippleTime([entry[@"timelineStart"] doubleValue], removed);
+        double end = SKEditRippleTime([entry[@"timelineEnd"] doubleValue], removed);
+        if (duration <= 0 || fabs(end - start - duration) > 1e-6) return NO;
+        if (insertion && start >= insertion.doubleValue - 1e-6) { start += length; end += length; }
+        NSDictionary *row = [self.editSession rowAt:start], *source = row[@"source"];
+        double mapped = [source[@"origin"] doubleValue] + [source[@"trim"] doubleValue] +
+                        start - [row[@"start"] doubleValue];
+        if (![source[@"linear"] boolValue] || ![path isEqual:source[@"path"]] ||
+            fabs(src - mapped) > 1e-6 || end > [row[@"end"] doubleValue] + 1e-6) return NO;
+        NSMutableDictionary *current = [entry mutableCopy];
+        current[@"path"] = path;
+        current[@"timelineStart"] = @(start);
+        current[@"timelineEnd"] = @(end);
+        [clips addObject:current];
+        [ranges addObject:@[@(start), @(end)]];
     }
+    if (restoring && ![[NSSet setWithArray:self.untranscribedRanges] isSubsetOfSet:[NSSet setWithArray:ranges]])
+        return NO;
+    self.untranscribedClips = clips;
     self.untranscribedRanges = ranges;
-    SpliceKit_log(@"[Transcript] Resync: %lu untranscribed clip(s) now cover %lu timeline range(s)",
-                  (unsigned long)self.untranscribedClips.count, (unsigned long)ranges.count);
+    return YES;
 }
 
 - (NSString *)untranscribedStatusSuffix {
@@ -4669,37 +4703,27 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     NSDictionary *row = [self.editSession rowAt:word.startTime];
     NSDictionary *source = row[@"source"];
     double offset = [source[@"origin"] doubleValue] + [source[@"trim"] doubleValue];
-    return [source[@"linear"] boolValue] && [source[@"path"] isEqual:word.sourceMediaPath.stringByResolvingSymlinksInPath] &&
+    return [source[@"linear"] boolValue] && [source[@"path"] isEqual:word.sourceMediaPath] &&
            isfinite(word.duration) && word.duration > 0 && word.endTime <= [row[@"end"] doubleValue] + 1e-6 &&
            fabs(word.sourceMediaTime - offset - (word.startTime - [row[@"start"] doubleValue])) < 1e-6;
 }
 
 // Rebind by predicted position AND immutable file time. Reused media can
 // contain several occurrences of exactly the same source time.
-- (BOOL)refreshAfterEdits {
-    if (![self.editSession matches]) return NO;
-    NSMutableArray *clips = [NSMutableArray array];
-    for (NSDictionary *row in self.editSession.rows) {
-        NSDictionary *source = row[@"source"];
-        if (![source[@"linear"] boolValue]) continue;
-        [clips addObject:@{@"timelineStart":row[@"start"], @"path":source[@"path"],
-            @"trimStart":@([source[@"origin"] doubleValue] + [source[@"trim"] doubleValue]),
-            @"duration":@([row[@"end"] doubleValue] - [row[@"start"] doubleValue])}];
-    }
+- (BOOL)refreshAfterRemoving:(NSArray *)removed insertion:(NSNumber *)insertion length:(double)length {
+    self.editRevision = nil;
+    if (![self.editSession matches] ||
+        ![self remapUnknownRemoving:removed insertion:insertion length:length]) return NO;
     for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
         SpliceKitTranscriptWord *word = self.mutableWords[i];
         word.wordIndex = i;
-        if (![self wordMatchesSource:word]) {
-            self.editRevision = nil;
-            return NO;
-        }
+        if (![self wordMatchesSource:word]) return NO;
         NSDictionary *row = [self.editSession rowAt:word.startTime];
         word.clipTimelineStart = [row[@"start"] doubleValue];
         word.sourceMediaOffset = [row[@"source"][@"origin"] doubleValue] + [row[@"source"][@"trim"] doubleValue];
         word.clipHandle = SpliceKit_storeHandle(row[@"item"]);
     }
     self.editRevision = self.editSession.sourceRevision;
-    [self remapUntranscribedRangesToClips:clips];
     [self detectSilences];
     [self rebuildTextView];
     self.deleteSilencesButton.enabled = self.mutableSilences.count > 0;
@@ -4785,7 +4809,9 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             [self.mutableWords insertObjects:moved atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(index, count)]];
         }
     }
-    if (![self refreshAfterEdits] || self.editSession.selectionWarning) {
+    NSArray *removed = @[@{@"start":@(start), @"end":@(end)}];
+    if (![self refreshAfterRemoving:removed insertion:destination ? @(inserted) : nil length:length] ||
+        self.editSession.selectionWarning) {
         self.editRevision = nil;
         return [self.editSession mutationFailure:@"Edit applied but refresh or selection restoration failed"];
     }
@@ -4854,7 +4880,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                 word.duration = SKEditRippleTime(originalEnd, removed) - word.startTime;
             }
         }
-        if (![self refreshAfterEdits]) {
+        if (![self refreshAfterRemoving:removed insertion:nil length:0]) {
             response[@"status"] = @"partial";
             response[@"lastError"] = response[@"lastError"] ?: @"Cuts applied. Refresh the transcript";
         }
