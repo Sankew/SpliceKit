@@ -2527,6 +2527,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             SpliceKit_log(@"[Transcript] %@ source %.2f-%.2fs was not submitted for transcription; "
                           "excluding it from silence detection", partial[@"name"],
                           [partial[@"sourceStart"] doubleValue], [partial[@"sourceEnd"] doubleValue]);
+        }
         for (NSDictionary *clipInfo in occurrences) {
             if (![coveredClipInfos containsObject:clipInfo])
                 [failedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
