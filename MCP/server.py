@@ -1613,7 +1613,8 @@ def _xml_kind(xml):
     raise ValueError("FCPXML has no project or browser items")
 
 
-def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallback=None):
+def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallback=None,
+                collection=False, expected_token=None):
     if type(internal) is not bool or (allow_file_fallback is not None and type(allow_file_fallback) is not bool):
         raise ValueError("Import mode and fallback must be Boolean")
     kind = _xml_kind(xml)
@@ -1622,9 +1623,26 @@ def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallbac
     params = {"xml": xml, "internal": internal, "requireProject": kind == "project"}
     if allow_file_fallback is not None:
         params["allowFileFallback"] = allow_file_fallback
+    project_count = len(list(ET.fromstring(xml).iter("project")))
+    collection = collection or project_count > 1 or expected_token is not None
+    verified = False
+    if expected_token is not None:
+        if not (internal and kind == "project" and isinstance(expected_token, str) and expected_token.strip()):
+            raise ValueError("Expected an internal project and a nonempty destination token")
+        params["expectedDestinationToken"] = expected_token
     if internal and kind == "project":
-        r = bridge.guarded_call("fcpxml.import", ["fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified"],
-                                **params)
+        if collection:
+            params["allowFileFallback"] = False
+        with bridge._lock:
+            version = bridge.call("system.version")
+            caps = version.get("capabilities") if not _unconfirmed(version) else None
+            if not isinstance(caps, dict) or not all(caps.get(key) is True for key in
+                    ("fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified")):
+                raise BridgeError("Update the SpliceKit bridge before internal project import")
+            verified = caps.get("fcpxmlImportDestinationVerified") is True
+            if collection and not verified:
+                raise BridgeError("Update the SpliceKit bridge to keep all projects in one destination")
+            r = bridge.call("fcpxml.import", **params)
     else:
         r = bridge.call("fcpxml.import", **params)
     if (_unconfirmed(r) or r.get("importOK") is not True or r.get("importKind") != kind
@@ -1633,9 +1651,16 @@ def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallbac
             or r.get("status") not in (("accepted", "imported") if internal else ("accepted",))
             or (kind == "project" and r["status"] == "imported"
                 and (type(r.get("verifiedProjectCount")) is not int
-                     or r["verifiedProjectCount"] != len(list(ET.fromstring(xml).iter("project")))))
-            or (r["status"] == "accepted" and (r.get("verifiedProjectCount") or r.get("imported")))):
+                     or r["verifiedProjectCount"] != project_count))
+            or (r["status"] == "accepted" and ("verifiedProjectCount" in r or r.get("imported")))
+            or (verified and not (allow_file_fallback and not collection and r["status"] == "accepted")
+                and (not isinstance(r.get("destinationToken"), str) or not r["destinationToken"].strip()
+                     or (expected_token is not None and r["destinationToken"] != expected_token)))):
         raise BridgeError(f"Unconfirmed {kind} import. Check Final Cut Pro before retrying: {_fmt(r)}")
+    if internal and kind == "project" and not verified:
+        # Older hosts could promote pending evidence to completion.
+        r = dict(r, status="accepted", imported=False)
+        r.pop("verifiedProjectCount", None)
     return r
 
 
@@ -2868,7 +2893,8 @@ def raw_call(method: str, params: str = "{}") -> str:
     if method == "fcpxml.import":
         try:
             return _fmt(_insert_xml(p.get("xml"), p.get("internal", False), require_project=p.get("requireProject", False),
-                                    allow_file_fallback=p.get("allowFileFallback")))
+                                    allow_file_fallback=p.get("allowFileFallback"),
+                                    expected_token=p.get("expectedDestinationToken")))
         except (BridgeError, ValueError) as exc:
             return f"Error: {exc}"
     if method in _TRANSCRIPT_EDITS:
@@ -4834,7 +4860,7 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
         # Only conversion can fall back to the adapter. Never replay an import
         # after a lost reply, or after a failure in optional summary generation.
         params = {"path": str(Path(path).absolute())} if path else {"path": "/dev/null", "otio_json": otio_json}
-        converted = bridge.guarded_call("otio.toFCPXML", ["otioTimelineConversionV3"], **params)
+        converted = bridge.guarded_call("otio.toFCPXML", ["otioTimelineConversionV4"], **params)
         if not _unconfirmed(converted) and converted.get("status") == "ok":
             try:
                 candidate = otio_adapter._otio_fcpxml_clean_for_paste(converted["fcpxml"])
@@ -4872,6 +4898,7 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     imported = accepted = 0
     entries = []
     failed = None
+    destination_token = None
     for index, document in enumerate(documents):
         document = document if isinstance(document, dict) else {}
         entry = dict(document.get("summary") or {})
@@ -4886,7 +4913,9 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
                 xml = document.get("xml")
                 if _xml_kind(xml) != "project" or len(list(ET.fromstring(xml).iter("project"))) != 1:
                     raise ValueError("Expected one project per converted timeline")
-                reply = _insert_xml(xml, require_project=True)
+                reply = _insert_xml(xml, require_project=True, collection=len(documents) > 1,
+                                    expected_token=destination_token)
+                destination_token = reply.get("destinationToken")
                 entry.update(reply)
                 imported += reply["status"] == "imported"
                 accepted += reply["status"] == "accepted"

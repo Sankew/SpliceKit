@@ -103,7 +103,7 @@ struct TimelineExchange {
             if path.isEmpty { input["otio_json"] = a["otio_json"] }
             // Only the conversion is retriable. Never import a timeline twice after an ambiguous reply.
             let request = BridgeRequest("otio.toFCPXML", input)
-            if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV3"]),
+            if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV4"]),
                !converted.rejectsEdit, converted["status"] == "ok", let xml = converted["fcpxml"].stringValue,
                let prepared = try? prepareProject(xml) {
                 let reply = try await insert(prepared, requireProject: true)
@@ -472,7 +472,8 @@ struct TimelineExchange {
         }
     }
 
-    func importDocuments(_ documents: Value, format: String) async throws -> String {
+    func importDocuments(_ documents: Value, format: String,
+                         checkCancellation: (Int) throws -> Void = { _ in try Task.checkCancellation() }) async throws -> String {
         guard !documents.list.isEmpty else {
             throw ToolFailure(documents["error"].stringValue ?? "OpenTimelineIO adapter returned no timelines.")
         }
@@ -480,13 +481,14 @@ struct TimelineExchange {
         var imported = 0
         var accepted = 0
         var failed: Int?
+        var destinationToken: String?
         for (index, doc) in documents.list.enumerated() {
-            try Task.checkCancellation()
             var summary = doc["summary"].fields
             if failed != nil {
                 summary["status"] = "skipped"
             } else {
                 do {
+                    try checkCancellation(index)
                     guard !doc.rejectsEdit, let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull else {
                         throw ToolFailure(doc["error"].stringValue ?? "Missing FCPXML from adapter.")
                     }
@@ -495,12 +497,14 @@ struct TimelineExchange {
                         throw ToolFailure("Expected one project per converted timeline.")
                     }
                     summary["converter"] = summary["converter"] ?? "external_adapter"
-                    let reply = try await insert(xml, requireProject: true)
+                    let reply = try await insert(xml, requireProject: true, collection: documents.list.count > 1,
+                                                 expectedToken: destinationToken)
+                    destinationToken = reply["destinationToken"].stringValue
                     summary.merge(reply.fields) { _, new in new }
                     if reply["status"] == "imported" { imported += 1 } else { accepted += 1 }
-                } catch is CancellationError { throw CancellationError() }
-                catch {
+                } catch {
                     failed = index
+                    if error is CancellationError { summary["cancelled"] = true }
                     summary["status"] = "error"
                     summary["error"] = .string(error.localizedDescription)
                 }
@@ -558,27 +562,44 @@ struct TimelineExchange {
         return "clips"
     }
 
-    private func insert(_ xml: String, internalImport: Bool = true, requireProject: Bool = false) async throws -> Value {
+    private func insert(_ xml: String, internalImport: Bool = true, requireProject: Bool = false,
+                        collection: Bool = false, expectedToken: String? = nil) async throws -> Value {
         let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
         let kind = try Self.kind(document)
         let projectCount = try document.nodes(forXPath: "//project").count
         guard !requireProject || kind == "project" else { throw ToolFailure("Expected a converted project.") }
-        let request = BridgeRequest("fcpxml.import", ["xml": .string(xml), "internal": .bool(internalImport),
-                                                        "requireProject": .bool(kind == "project")])
+        let multiple = collection || projectCount > 1
+        var params: [String: Value] = ["xml": .string(xml), "internal": .bool(internalImport),
+                                       "requireProject": .bool(kind == "project")]
+        if internalImport && multiple { params["allowFileFallback"] = false }
+        if let expectedToken { params["expectedDestinationToken"] = .string(expectedToken) }
+        let request = BridgeRequest("fcpxml.import", params)
         let result: Value
+        let verified: Bool
         if internalImport && kind == "project" {
-            result = try await bridge.guardedCall(request, requiring: ["fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified"])
+            (result, verified) = try await bridge.importProject(request, collection: multiple)
         } else {
             result = try await bridge.call(request)
+            verified = false
         }
-        let accepted = result["status"] == "accepted" && !result["verifiedProjectCount"].truthy && !result["imported"].truthy
+        let token = result["destinationToken"].stringValue
+        let accepted = result["status"] == "accepted" && result.fields["verifiedProjectCount"] == nil && !result["imported"].truthy
         let imported = internalImport && result["status"] == "imported" &&
             (result.fields["imported"] == nil || result["imported"] == true) &&
             (kind != "project" || result["verifiedProjectCount"].intValue == projectCount)
         guard !result.rejectsEdit, result["importOK"] == true, result["importKind"] == .string(kind),
+              !verified || token?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
+              expectedToken == nil || token == expectedToken,
               ["accepted", "parseOK"].allSatisfy({ result.fields[$0] == nil || result[$0] == true }),
               accepted || imported else {
             throw ToolFailure("Unconfirmed \(kind) import. Check Final Cut Pro before retrying: \(try result.json())")
+        }
+        if internalImport && kind == "project" && !verified {
+            var handoff = result.fields
+            handoff["status"] = "accepted"
+            handoff["imported"] = false
+            handoff.removeValue(forKey: "verifiedProjectCount")
+            return .object(handoff)
         }
         return result
     }

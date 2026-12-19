@@ -21,6 +21,15 @@ def _otio_prepare_for_fcp(timeline):
     import opentimelineio as otio
     if not isinstance(timeline, otio.schema.Timeline):
         return timeline
+    # The FCPXML writer cannot represent notes on containers. Refuse the
+    # conversion before handing a silently changed timeline to the editor.
+    containers = [timeline.tracks]
+    while containers:
+        container = containers.pop()
+        if getattr(container, "markers", None):
+            raise ValueError("Track and Stack markers cannot be preserved in FCPXML")
+        containers.extend(child for child in container
+                          if isinstance(child, (otio.schema.Track, otio.schema.Stack)))
     for track in timeline.tracks:
         for i, item in enumerate(list(track)):
             if (isinstance(item, otio.schema.Clip) and

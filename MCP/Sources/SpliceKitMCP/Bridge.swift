@@ -63,6 +63,17 @@ actor Bridge {
         return try exchange(request)
     }
 
+    func importProject(_ request: BridgeRequest, collection: Bool) throws -> (Value, Bool) {
+        let version = try call(BridgeRequest("system.version"))
+        let caps = version["capabilities"]
+        let verified = caps["fcpxmlImportDestinationVerified"] == true
+        guard !version.rejectsEdit, caps["fcpxmlImportAcknowledgement"] == true,
+              caps["fcpxmlProjectReceiptVerified"] == true, !collection || verified else {
+            throw ToolFailure("Update the SpliceKit bridge before importing these projects.")
+        }
+        return (try exchange(request), verified)
+    }
+
     func exportIfSupported(_ request: BridgeRequest, requiring keys: [String]) throws -> Value? {
         let version = try call(BridgeRequest("system.version"))
         guard !version.rejectsEdit else { throw ToolFailure("Cannot verify export support.") }

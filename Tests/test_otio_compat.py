@@ -20,12 +20,14 @@ else:
 
 PROJECT = '<fcpxml><event><project name="京都"><sequence duration="0s"><spine/></sequence></project></event></fcpxml>'
 READY = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
+                          "fcpxmlImportDestinationVerified": True, "otioTimelineConversionV4": True,
                           "otioTimelineConversionV3": True, "otioTimelineConversionV2": True,
                           "fcpxmlVerifiedPublication": True, "fcpxmlStructureVerified": True, "fileRevisionVerified": True}}
 XML_RECEIPT = {"status": "ok", "projectName": "京都", "durationSeconds": 0, "durationValue": 0, "durationTimescale": 24}
 MUSIC_READY = {"capabilities": {"flexMusicSafePublication": True, "flexMusicVerifiedDuration": True, "fileRevisionVerified": True}}
-IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1}
-ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted"}
+IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1,
+            "destinationToken": "Event-A"}
+ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted", "destinationToken": "Event-A"}
 
 
 class FakeTrack(list):
@@ -92,6 +94,7 @@ class OTIOCompatTests(unittest.TestCase):
                 Timeline=FakeTimeline,
                 SerializableCollection=FakeSerializableCollection,
                 Track=FakeTrack,
+                Stack=FakeTrack,
                 Gap=FakeGap,
                 Clip=FakeClip,
                 GeneratorReference=FakeGeneratorReference,
@@ -196,6 +199,9 @@ class OTIOCompatTests(unittest.TestCase):
     def test_project_receipts_fail_closed_and_never_replay_after_cancellation(self):
         docs = [{"xml": PROJECT}, {"xml": PROJECT}, {"xml": PROJECT}]
         for bad in (dict(ACCEPTED, accepted=False), dict(ACCEPTED, status="cancelled"),
+                    dict(IMPORTED, imported=False), dict(IMPORTED, parseOK=False), dict(ACCEPTED, parseOK=False),
+                    dict(IMPORTED, destinationToken="event-a"), dict(ACCEPTED, destinationToken=""),
+                    {"error": {"message": "Parse veto", "code": -1, "data": {"parseOK": False, "importOK": False}}},
                     dict(ACCEPTED, status="failed"), dict(ACCEPTED, cancelled=True),
                     dict(ACCEPTED, success=False), dict(ACCEPTED, status="imported"),
                     dict(IMPORTED, verifiedProjectCount=True), dict(IMPORTED, verifiedProjectCount=2),
@@ -209,6 +215,10 @@ class OTIOCompatTests(unittest.TestCase):
                                  ("partial", 1, 0))
                 self.assertEqual(report["skippedIndices"], [2])
                 self.assertEqual(call.call_count, 4)
+                self.assertEqual(call.call_args.kwargs["expectedDestinationToken"], "Event-A")
+                self.assertEqual(report["details"][0]["destinationToken"], "Event-A")
+                if isinstance(bad.get("error"), dict):
+                    self.assertIn("parseOK", report["details"][1]["error"])
         two = PROJECT.replace("</event>", '<project name="京都"><sequence><spine/></sequence></project></event>')
         for n in (1, 2, 3):
             with patch.object(self.module.bridge, "call", side_effect=[READY, dict(IMPORTED, verifiedProjectCount=n)]) as call:
@@ -221,11 +231,43 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(json.loads(self.module.import_fcpxml(PROJECT, internal=False)), ACCEPTED)
             self.assertEqual(call.call_count, 2)
 
+    def test_collection_uses_first_destination_and_legacy_allows_only_a_single_handoff(self):
+        docs = [{"xml": PROJECT}, {"xml": PROJECT}]
+        with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
+                patch.object(self.module.bridge, "call", side_effect=[READY, ACCEPTED, READY, IMPORTED]) as call:
+            report = json.loads(self.module.import_otio(path="collection.aaf"))
+            self.assertEqual((report["timelines_accepted"], report["timelines_imported"]), (1, 1))
+            first, second = [c.kwargs for c in call.call_args_list if c.args[0] == "fcpxml.import"]
+            self.assertNotIn("expectedDestinationToken", first)
+            self.assertEqual(second["expectedDestinationToken"], "Event-A")
+            self.assertIs(first["allowFileFallback"], False)
+            self.assertIs(second["allowFileFallback"], False)
+        legacy = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True}}
+        with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
+                patch.object(self.module.bridge, "call", side_effect=[legacy, legacy, IMPORTED]) as call:
+            self.assertIn("Update", self.module.import_otio(path="collection.aaf"))
+            result = json.loads(self.module.import_fcpxml(PROJECT))
+            self.assertEqual(result["status"], "accepted")
+            self.assertIs(result["imported"], False)
+            self.assertNotIn("verifiedProjectCount", result)
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "system.version", "fcpxml.import"])
+
+    def test_adapter_refuses_container_marks_before_any_import(self):
+        with self.fake_otio() as otio, patch.object(self.module.bridge, "call") as call:
+            for index in range(3):
+                track = FakeTrack()
+                nested = FakeTrack([track])
+                stack = FakeTrack([nested])
+                (stack, nested, track)[index].markers = ["Keep this note"]
+                otio.adapters.read_from_file = Mock(return_value=FakeTimeline(stack))
+                self.assertIn("Track and Stack markers", self.module.import_otio(path="collection.aaf"))
+            call.assert_not_called()
+
     def test_adapter_only_host_accepts_without_claiming_completion(self):
         timeline = '<asset-clip duration="300/30s"><audio lane="-1" ref="music" duration="240/24s"/></asset-clip>'
         xml = PROJECT.replace("<spine/>", "<spine>" + timeline + "</spine>")
         probe = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
-                                  "otioTimelineConversionV2": True, "otioTimelineConversionV3": 1}}
+                                  "otioTimelineConversionV3": True, "otioTimelineConversionV4": 1}}
         docs = [{"summary": {"name": "Mixed"}, "xml": xml}]
         with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
                 patch.object(self.module.bridge, "call", side_effect=[probe, probe, ACCEPTED]) as call:
