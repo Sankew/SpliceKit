@@ -135,6 +135,8 @@ For Blackmagic RAW (`.braw`), use [BRAW Toolbox](https://brawtoolbox.io) — Spl
 
 ## Install SpliceKit
 
+> **Before opening the enhanced editor after an upgrade**, quit all copies of Final Cut Pro, back up your Lua scripts outside watched folders and move the 4.0.1 `audio_ducking.lua` example out of `auto/`. It can run at launch and silence an entire clip. Updates preserve existing scripts. [Migrate the example and helper together](#updating-lua-examples).
+
 The patcher runs on macOS 14 or later on Apple silicon and Intel. Your Mac must also meet the requirements for your version of Final Cut Pro. Open the original Final Cut Pro once, finish setup and quit it. Back up your libraries before editing.
 
 The SpliceKit patcher requires a paid LateNite app, such as BRAW Toolbox or Marker Toolbox, installed from the Mac App Store. If you need to install one, the patcher shows the list of eligible apps. Return to the patcher after installation or click **Check Again** to continue. [Browse LateNite apps on the Mac App Store](https://apps.apple.com/au/developer/latenite-films-pty-ltd/id1652018641).
@@ -143,33 +145,42 @@ The SpliceKit patcher requires a paid LateNite app, such as BRAW Toolbox or Mark
 
 1. Download **SpliceKit** from the [latest release](https://github.com/latenitefilms/SpliceKit/releases/latest). Choose the app download. The source code is for building from source and installing [optional plug-ins](#optional-plug-ins).
 2. Open the downloaded ZIP, drag **SpliceKit** to **Applications** and open it there. Keep the app there if you use its built-in MCP server.
-3. Select your original Final Cut Pro or Final Cut Pro Creator Studio app and click **Continue**. Use **Browse for Final Cut Pro…** if necessary.
-4. If the patcher asks for [Command Line Tools](#apple-command-line-tools), follow the steps below. Wait for setup to finish, then click **Launch FCP**.
+3. Connect to the internet. Select your original Final Cut Pro or Final Cut Pro Creator Studio app and click **Continue**. Use **Browse for Final Cut Pro…** if necessary.
+4. If the patcher asks for [Command Line Tools](#apple-command-line-tools), follow the steps below. Once setup is complete and you’ve checked any [existing Lua scripts](#updating-lua-examples), click **Launch FCP**.
 
 SpliceKit creates a separate copy in `~/Applications/SpliceKit/`. You can also open that copy in Finder. Press **Cmd+Shift+P** in it to open the Command Palette.
 
 ### Apple Command Line Tools
 
-These free Apple tools build a small setup helper when the patcher doesn’t include one. This requires an internet connection. They also build optional plug-ins from source. A working copy of Xcode includes the tools. Launching an installed copy, updating SpliceKit in it and setting up the bundled MCP server don’t require a compiler.
+For a **new installation** or **Rebuild**, the release patcher downloads the source for a small setup helper, checks its SHA-256 digest and builds it on your Mac. You need an internet connection and Apple’s free Command Line Tools or a working copy of Xcode. The tools also build optional plug-ins from source.
+
+**Update SpliceKit**, **Repair SpliceKit**, **Restore SpliceKit**, launching an installed copy and setting up the bundled MCP server work without a compiler.
 
 1. In SpliceKit, click **Open Installer…**. When installing a plug-in in Terminal, type **y** and press Return if asked. To start the same Apple installer manually, open **Terminal** with Spotlight and enter `/usr/bin/xcode-select --install`.
 2. In Apple’s window, click **Install**. Review the license and agree if you accept it. Wait for the installation to finish and click **Done**. A message that installation was requested only means macOS received the request.
-3. Return to SpliceKit and click **Retry**. For a plug-in, run the same command again. Both check that the tools can build a program before proceeding. You can cancel and try again later.
+3. Return to SpliceKit and click **Retry**. For a plug-in, run the same command again. Both check that the tools can build a program before proceeding. If you cancel Apple’s installer, use **Retry** or rerun the plug-in command when you’re ready to resume.
 
 If the installer is already open, finish it first. If no window appears or macOS says the tools are already installed, check **System Settings → General → Software Update**. If you use Xcode, open it to finish setup and check **Xcode → Settings → Locations → Command Line Tools**. See [Apple’s installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools) for other download options and [Apple’s selection guide](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings) for an incorrect or missing developer directory.
 
 ### Optional plug-ins
 
-[Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Download and expand this repository’s **Code → Download ZIP** to keep the shared build scripts together. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
+[Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
 
-To update Roles Based Mixer, quit Final Cut Pro and run the plug-in installer again from the updated source. Run Final Cut Pro natively on Apple silicon. In **Splices → Roles Based Mixer**, **Hide Role Mixes** leaves processing active. Turning the mixer off bypasses processing and saves visible mixes as you open each project. If cleanup is incomplete, leave the project open and check that the library is writable. **Convert to Native Mix** works on a duplicate. Read the report and listen to the copy before sharing it.
+**Roles Based Mixer 1.1** requires macOS 14 or later and a native Apple silicon editor. The standalone SpliceKit Mixer ships separately inside the patcher. Use the following steps for a first install or an update from 1.0.
+
+1. Save your work and quit **all** original and enhanced copies of Final Cut Pro, including Creator Studio. Keep them closed until the installer reports success. Leave existing preferences, library settings and the mixer’s silent media in place.
+2. Download and expand the [full SpliceKit 4.1.0-build-3 source ZIP](https://github.com/latenitefilms/SpliceKit/archive/refs/tags/4.1.0-build-3.zip). Keep the folders together so the installer can find `Scripts/developer-tools.sh`.
+3. In Terminal, type `cd` followed by a space, drag the expanded source’s `Plugins/RolesBasedMixer` folder into the window and press Return. Run `tools/install.sh`. If prompted, follow the [Apple installer steps](#apple-command-line-tools), then rerun `tools/install.sh`.
+4. Wait for **installed in** and the destination path. After checking any [existing Lua scripts](#updating-lua-examples), open the enhanced editor natively and choose **Splices → Roles Based Mixer**. The latest launch entry in `~/Library/Logs/RolesBasedMixer/rb.log` identifies the loaded version.
+
+**Hide Role Mixes** leaves processing active. Turning the mixer off bypasses processing and saves verified mixes as you open each project. If cleanup is incomplete, leave remaining clips in place and check that the library is writable. **Convert to Native Mix** works on a duplicate. Keep the original, read the report and listen to the copy before sharing it. Do not deliver a copy marked **UNVERIFIED**.
 
 ### Updating or removing SpliceKit
 
-Quit the enhanced Final Cut Pro copies. Choose **SpliceKit → View Releases on GitHub**, open the new app ZIP from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases), quit the patcher and replace `SpliceKit.app` in Applications. Open it again. Allow space for a temporary app copy and for any new tools and scripts on their destination drives.
+Quit the enhanced Final Cut Pro copies. [Check for old ducking scripts](#updating-lua-examples) before reopening them. Choose **SpliceKit → View Releases on GitHub**, open the new app ZIP from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases), quit the patcher and replace `SpliceKit.app` in Applications. Open it again. Allow space for a temporary app copy and for any new tools and scripts on their destination drives.
 
 - Choose **Update SpliceKit** or **Repair SpliceKit** to keep your existing enhanced editor, even if the original app has changed or its drive is disconnected. These actions work without a compiler.
-- Choose **Rebuild** to make a fresh copy from the changed original. This may need [Command Line Tools](#apple-command-line-tools).
+- Choose **Rebuild** to make a fresh copy from the changed original. This requires internet access and [Command Line Tools or Xcode](#apple-command-line-tools).
 - If two editions have the same filename, SpliceKit stops before replacing the other edition. Select the matching original or use distinct filenames. To find an existing enhanced copy while the original is offline, use **Browse for Final Cut Pro…** or **Choose Another Copy…** and select the app inside `~/Applications/SpliceKit/`.
 
 **Uninstall** moves only the selected enhanced Final Cut Pro copy to the Trash. Your original app, other editions, libraries, scripts and shared tools stay in place.
