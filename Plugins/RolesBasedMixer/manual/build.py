@@ -257,6 +257,7 @@ BODY = f"""
 <li>The mixer captures saved settings when you start <b>Duplicate Project</b>, <b>Snapshot Project</b> or a cross-library transfer. It applies them to the copy when Final Cut confirms completion and identifies the exact new project. If that information is unavailable, hidden settings can stay behind. Check the destination before removing the original.</li>
 <li>When you change project start timecode, the mixer moves saved level and pan keys together. If it cannot verify the whole change, it keeps the previous saved timing. If playback or Share fails, restore the previous start timecode and check the rides before retrying.</li>
 <li>Bus settings are saved inside the library, in a folder called <code>__RoleBus</code>. Keep this folder with the library. If the mixer loses access to a saved mix, playback or Share can stop. Restore access to the original library and its settings, reopen the project and check that muted roles stay silent before sharing.</li>
+<li>Back up the library with its mix settings. If a hidden mix was deleted before you opened Final Cut and no recovery record remains, the mixer may treat the project as new. Check the saved mix and listen to the exported file before delivery.</li>
 <li>Without the plugin, mix components are just silent clips in the timeline and the busses do nothing. Use Convert to Native Mix to hand a project to someone who does not have the plugin.</li>
 </ul>
 

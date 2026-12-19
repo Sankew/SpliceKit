@@ -55,6 +55,8 @@ Finish any fader or effect adjustments before sharing. If the mixer cannot confi
 
 Playback or Share can stop if the mixer loses access to a known saved mix, cannot read its effects or detects an unfinished timecode change. Restore access to the original library and its `__RoleBus` folder. For an interrupted shift, restore the previous start timecode. Reopen the project, check the rides and listen for any muted roles before trying Share again.
 
+Back up the library with its mix settings. After a restart the mixer may treat a project as new if its hidden mix was deleted and no recovery record remains. If settings are missing, preserve the library and restore a known good backup before making further changes. Listen to the exported file to confirm that muted roles stayed silent.
+
 ## Convert to Native Mix
 
 Open the source project and choose **Splices > Roles Based Mixer > Convert to Native Mix…**. The plugin works on a duplicate, putting subrole busses on the inner compound’s subrole components and role busses on the outer compound’s role components. The Master bus goes on the outer clip. Unused buses stay saved in the original. Final Cut must identify the specific Duplicate task and the new project. Keep the duplicate open until conversion finishes. The plugin checks that Audio Lanes and Focus are off on that copy before removing mix clips or creating compounds. If the copy or its layout cannot be confirmed, conversion stops. A copy may still appear in the browser.
