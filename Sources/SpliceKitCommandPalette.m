@@ -5058,9 +5058,8 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                 result = @{@"error": [NSString stringWithFormat:@"HTTP %ld: %@",
                            (long)[(NSHTTPURLResponse *)resp statusCode], body]};
             } else {
-                NSError *parseErr = nil;
-                id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseErr];
-                if (parseErr || ![parsed isKindOfClass:[NSDictionary class]]) {
+                id parsed = SKParseActionJSON(data);
+                if (![parsed isKindOfClass:[NSDictionary class]]) {
                     result = @{@"error": @"Failed to parse MLX response"};
                 } else {
                     result = parsed;
@@ -5387,7 +5386,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
     // Batch actions
     addTool(@"batch_timeline_actions",
-        @"Execute multiple timeline/playback actions in sequence. Each action: {type:'timeline'|'playback'|'seek', action:'name', repeat:N, seconds:N}.",
+        @"Execute timeline/playback steps with action and optional repeat, or seek steps with seconds. A delete removes the whole selected clip. Ranges are unsupported.",
         @{@"type": @"object",
           @"properties": @{
               @"actions": @{@"type": @"string", @"description": @"JSON array of action objects"}
@@ -5553,13 +5552,6 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
             mapped[@"frameRate"] = mapped[@"frame_rate"];
             [mapped removeObjectForKey:@"frame_rate"];
         }
-    } else if ([toolName isEqualToString:@"batch_timeline_actions"]) {
-        // Parse actions JSON string to array if needed
-        if ([mapped[@"actions"] isKindOfClass:[NSString class]]) {
-            NSData *d = [(NSString *)mapped[@"actions"] dataUsingEncoding:NSUTF8StringEncoding];
-            NSArray *arr = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
-            if (arr) mapped[@"actions"] = arr;
-        }
     } else if ([toolName isEqualToString:@"blade_at_times"]) {
         // Parse times JSON string to array if needed
         if ([mapped[@"times"] isKindOfClass:[NSString class]]) {
@@ -5573,11 +5565,6 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
         // Bridge expects: type -> type, role -> role (same)
     } else if ([toolName isEqualToString:@"share_project"]) {
         // Bridge expects: destination -> destination (same)
-    } else if ([toolName isEqualToString:@"apply_transition"]) {
-        if (mapped[@"freeze_extend"]) {
-            mapped[@"freezeExtend"] = mapped[@"freeze_extend"];
-            [mapped removeObjectForKey:@"freeze_extend"];
-        }
     }
     return mapped;
 }
@@ -5748,6 +5735,10 @@ static NSString * const kGemmaSystemPrompt =
 
             NSString *finishReason = choices[0][@"finish_reason"] ?: @"?";
             NSArray *toolCalls = message[@"tool_calls"];
+            if (toolCalls && ![toolCalls isKindOfClass:NSArray.class]) {
+                finalError = @"Malformed tool call list";
+                break;
+            }
 
             // If no tool calls, the model is done — extract text response
             if (!toolCalls || toolCalls.count == 0) {
@@ -5761,10 +5752,16 @@ static NSString * const kGemmaSystemPrompt =
             SpliceKit_log(@"[Gemma] Step %ld: %lu tool call(s) (finish=%@, LLM=%.1fs)",
                           (long)iteration, (unsigned long)toolCalls.count, finishReason, llmElapsed);
 
+            NSArray *arguments = SKPreflightToolArguments(toolCalls, SpliceKit_gemmaToolBridgeMap());
+            if (!arguments) {
+                finalError = @"Invalid or ambiguous tool arguments. No calls from this step were submitted";
+                break;
+            }
             // Append assistant message (with tool_calls) to conversation
             [messages addObject:message];
 
             // Execute each tool call
+            NSUInteger callIndex = 0;
             for (NSDictionary *toolCall in toolCalls) {
                 if (self.gemmaCancelled) break;
 
@@ -5772,17 +5769,7 @@ static NSString * const kGemmaSystemPrompt =
                 NSString *toolName = function[@"name"];
                 NSString *toolCallId = toolCall[@"id"] ?: [[NSUUID UUID] UUIDString];
 
-                // Parse arguments (may be string or dict)
-                NSDictionary *args = nil;
-                id argsRaw = function[@"arguments"];
-                if ([argsRaw isKindOfClass:[NSString class]]) {
-                    NSData *argsData = [(NSString *)argsRaw dataUsingEncoding:NSUTF8StringEncoding];
-                    if (argsData) {
-                        args = [NSJSONSerialization JSONObjectWithData:argsData options:0 error:nil];
-                    }
-                } else if ([argsRaw isKindOfClass:[NSDictionary class]]) {
-                    args = argsRaw;
-                }
+                NSDictionary *args = arguments[callIndex++];
 
                 [self updateGemmaStatus:[NSString stringWithFormat:@"Calling %@...", toolName]];
                 totalToolCalls++;

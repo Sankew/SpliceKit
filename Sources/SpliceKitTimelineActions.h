@@ -101,6 +101,42 @@ static BOOL SKActionName(id value) {
         [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
 }
 
+static BOOL SKOnlyKeys(NSDictionary *object, NSArray *keys) {
+    if (![object isKindOfClass:NSDictionary.class]) return NO;
+    for (id key in object) if (![keys containsObject:key]) return NO;
+    return YES;
+}
+
+static BOOL SKTimelineTransition(NSString *action) {
+    return [action isEqual:@"addTransition"] || [action isEqual:@"addTransitionToAll"];
+}
+
+// An unrecognized range, nested plan or target must never be discarded
+// on the way to a selector that operates on the entire current selection.
+static NSString *SKSingleTimelineIssue(NSDictionary *params) {
+    if (!SKOnlyKeys(params, @[@"action", @"type", @"repeat", @"dry_run", @"async", @"freezeExtend"]) ||
+        !SKActionName(params[@"action"]) || (params[@"type"] && ![params[@"type"] isEqual:@"timeline"]) ||
+        (params[@"repeat"] && (!SpliceKit_validSeconds(params[@"repeat"]) || ![params[@"repeat"] isEqual:@1])) ||
+        !SKFreezeOption(params[@"dry_run"]) || !SKFreezeOption(params[@"async"]) ||
+        (params[@"freezeExtend"] && (!SKTimelineTransition(params[@"action"]) || !SKFreezeOption(params[@"freezeExtend"]))))
+        return @"Unsupported timeline action fields. No action submitted";
+    return nil;
+}
+
+static BOOL SKStepFields(NSDictionary *step, NSString *type) {
+    if ([type isEqual:@"timeline"] && SKTimelineTransition(step[@"action"]))
+        return SKOnlyKeys(step, @[@"type", @"action", @"repeat", @"freezeExtend"]);
+    if ([type isEqual:@"timeline"] || [type isEqual:@"playback"])
+        return SKOnlyKeys(step, @[@"type", @"action", @"repeat"]);
+    if ([type isEqual:@"wait"] || [type isEqual:@"seek"])
+        return SKOnlyKeys(step, @[@"type", @"seconds", @"repeat"]);
+    if ([type isEqual:@"effect"] || [type isEqual:@"transition"])
+        return !!step[@"name"] != !!step[@"effectID"] &&
+            SKOnlyKeys(step, [type isEqual:@"effect"] ? @[@"type", @"name", @"effectID", @"repeat"] :
+                @[@"type", @"name", @"effectID", @"repeat", @"freezeExtend"]);
+    return NO;
+}
+
 static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
     if (![actions isKindOfClass:NSArray.class] || !actions.count || actions.count > 1000)
         return @"Provide 1–1000 actions";
@@ -110,8 +146,8 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
         if (![step isKindOfClass:NSDictionary.class]) return @"Expected action objects";
         NSString *type = step[@"type"] ?: @"timeline", *action = step[@"action"];
         NSNumber *repeat = step[@"repeat"] ?: @1;
-        if (!SKFreezeOption(step[@"freezeExtend"]) || step[@"freeze_extend"])
-            return @"freezeExtend must be a Boolean";
+        if (!SKStepFields(step, type)) return @"Unexpected or conflicting action fields. No actions submitted";
+        if (!SKFreezeOption(step[@"freezeExtend"])) return @"freezeExtend must be a Boolean";
         if (!SpliceKit_validSeconds(repeat) || repeat.doubleValue != repeat.integerValue ||
             repeat.integerValue < 1 || repeat.integerValue > 10000 || (total += repeat.integerValue) > 10000)
             return @"Use positive integer repeats, at most 10000 in total";
@@ -127,8 +163,7 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
         } else if ([type isEqual:@"playback"]) {
             if (!SKActionName(action) || !SpliceKit_playbackActions()[action]) return @"Unknown playback action in batch";
         } else if ([type isEqual:@"effect"] || [type isEqual:@"transition"]) {
-            if ((!step[@"name"] && !step[@"effectID"]) || (step[@"name"] && !SKActionName(step[@"name"])) ||
-                (step[@"effectID"] && !SKActionName(step[@"effectID"]))) return @"Supply an effect or transition name or ID";
+            if (!SKActionName(step[@"name"] ?: step[@"effectID"])) return @"Supply an effect or transition name or ID";
         } else return @"Unknown action type in batch";
         if (clipCount && (actions.count != 1 || repeat.integerValue != 1 ||
             !([type isEqual:@"effect"] || ([type isEqual:@"timeline"] && SKColorAction(action))) ||
@@ -137,6 +172,14 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
             return @"clipCount requires one effect or color correction and a count of 0–1000";
     }
     return nil;
+}
+
+static NSString *SKBatchIssue(NSDictionary *params) {
+    if (!SKOnlyKeys(params, @[@"actions", @"clipCount", @"expectedPlanToken", @"async"]) ||
+        !SKFreezeOption(params[@"async"]) ||
+        (params[@"expectedPlanToken"] && !SKActionName(params[@"expectedPlanToken"])))
+        return @"Unsupported batch fields. No actions submitted";
+    return SKValidateActions(params[@"actions"], params[@"clipCount"]);
 }
 
 // Immutable snapshots also serve as timeout receipts. The caller can observe
@@ -433,7 +476,7 @@ static BOOL SKCanRebind(SKTimelineTarget *before, SKTimelineTarget *after, NSStr
 static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target, SKTimelineRequest *request) {
     NSArray *actions = params[@"actions"];
     NSNumber *clipCount = params[@"clipCount"];
-    NSString *failure = SKValidateActions(actions, clipCount);
+    NSString *failure = SKBatchIssue(params);
     if (failure) return @{@"error":failure};
     if (!request.active || ![target matches]) return @{@"error":@"No current project with a verifiable selection and playhead"};
     SpliceKitEditSession *original = target.edit;
@@ -511,6 +554,8 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
 }
 
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
+    NSString *issue = SKBatchIssue(params);
+    if (issue) return @{@"error":issue};
     SKTimelineRequest *request = [SKTimelineRequest new];
     SpliceKit_executeOnMainThread(^{
         @try {

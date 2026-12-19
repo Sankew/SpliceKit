@@ -199,6 +199,84 @@ static FixtureTimeline *twoTargets(void) {
     return host;
 }
 
+static void checkBatchFields(void) {
+    NSDictionary *remove = @{@"action":@"delete"}, *select = @{@"action":@"selectClipAtPlayhead"};
+    NSDictionary *ranged = @{@"type":@"timeline", @"action":@"delete", @"start":@2, @"end":@4};
+    NSDictionary *nested = @{@"type":@"repeat_pattern", @"count":@2, @"actions":@[remove, ranged]};
+    NSArray *badSteps = @[ranged, nested, @{@"action":@"delete", @"range":@[@2,@4]},
+        @{@"action":@"delete", @"actions":@[select]}, @{@"action":@"delete", @"seconds":@2},
+        @{@"action":@"delete", @"freezeExtend":@NO}, @{@"type":@"playback", @"action":@"nextFrame", @"start":@0},
+        @{@"type":@"wait", @"action":@"delete"}, @{@"type":@"seek", @"seconds":@1, @"action":@"delete"},
+        @{@"type":@"effect", @"name":@"Blur", @"effectID":@"other"},
+        @{@"type":@"transition", @"name":@"Flow", @"freeze_extend":@NO}];
+    FixtureTimeline *host = twoTargets();
+    host.clips = @[piece(0, 10, 0), piece(10, 3, 10)];
+    host.selectedItems = @[host.clips.firstObject];
+    id selected = host.selectedItems.firstObject;
+    CHECK(SpliceKit_handleTimelineAction(ranged)[@"error"]);
+    CHECK(SpliceKit_handleRequest(@{@"method":@"timeline.action", @"params":remove, @"end":@4})[@"error"]);
+    CHECK(SpliceKit_handleBatchActions(@{@"actions":@[remove], @"start":@1})[@"error"]);
+    for (NSDictionary *bad in badSteps) {
+        NSDictionary *params = @{@"actions":@[remove, bad]};
+        CHECK(SpliceKit_handleBatchActions(params)[@"error"]);
+        CHECK(SpliceKit_handleRequest(@{@"method":@"timeline.batchActions", @"params":params})[@"error"]);
+        CHECK(SKValidateStandardPlan(@[remove, bad]));
+        for (NSNumber *external in @[@NO, @YES]) {
+            NSString *token = SpliceKit_beginAgentActions();
+            CHECK(agentCall(external.boolValue, token, @"timeline.batchActions", params)[@"error"]);
+            CHECK(agentCall(external.boolValue, token, @"timeline.action", remove)[@"error"]);
+            CHECK(SpliceKit_endAgentActions(token));
+        }
+    }
+    CHECK(host.selectedItems.firstObject == selected && host.clips.count == 2 && !host.deletions.count && !host.seeks);
+    for (NSNumber *external in @[@NO, @YES]) {
+        for (NSDictionary *step in @[ranged, @{@"type":@"seek", @"action":@"delete"}]) {
+            NSString *token = SpliceKit_beginAgentActions();
+            CHECK(agentCall(external.boolValue, token, @"timeline.action", step)[@"error"] && !host.deletions.count);
+            CHECK(SpliceKit_endAgentActions(token));
+        }
+    }
+    // Duplicates at the wire, the MLX arguments string and its nested
+    // action string must fail even when the last value alone would be valid.
+    NSDictionary *methods = @{@"batch":@"timeline.batchActions", @"single":@"timeline.action"};
+    NSDictionary *first = @{@"function":@{@"name":@"single", @"arguments":remove}};
+    for (NSString *bad in @[@"[{\"action\":\"cut\",\"action\":\"delete\"}]",
+            @"[{\"action\":\"cut\",\"\\u0061ction\":\"delete\"}]",
+            @"[{\"type\":\"seek\",\"type\":\"timeline\",\"action\":\"delete\"}]",
+            @"[{\"action\":\"delete\",\"repeat\":0,\"repeat\":1}]"]) {
+        NSDictionary *call = @{@"function":@{@"name":@"batch", @"arguments":@{@"actions":bad}}};
+        CHECK(!SKPreflightToolArguments(@[first, call], methods));
+        for (NSString *suffix in @[@"", @",\"agentToken\":\"fixture\""]) {
+            NSString *line = [NSString stringWithFormat:@"{\"method\":\"timeline.batchActions\",\"params\":{\"actions\":%@}%@}\n", bad, suffix];
+            FILE *stream = tmpfile();
+            CHECK(stream && fputs(line.UTF8String, stream) >= 0);
+            rewind(stream);
+            NSDictionary *error = nil;
+            CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32600)]);
+            fclose(stream);
+        }
+    }
+    CHECK(!SKPreflightToolArguments(@[first, @{@"function":@{@"name":@"single", @"arguments":ranged}}], methods));
+    CHECK(!SKPreflightToolArguments(@[first, @{@"function":@{@"name":@"single",
+        @"arguments":@"{\"action\":\"cut\",\"action\":\"delete\"}"}}], methods));
+    CHECK(!SKParseActionJSON([@"{\"a\":{},\"a\":{}}" dataUsingEncoding:NSUTF8StringEncoding]));
+    CHECK(!SKValidateStandardPlan(@[@{@"type":@"effect", @"effectID":@"fx:1"}]));
+    CHECK(!SKValidateActions(@[@{@"action":@"addTransition", @"freezeExtend":@NO}], nil));
+    NSString *ordinary = @"[{\"action\":\"selectClipAtPlayhead\"},{\"action\":\"delete\"}]";
+    NSDictionary *call = @{@"function":@{@"name":@"batch", @"arguments":@{@"actions":ordinary}}};
+    NSArray *args = SKPreflightToolArguments(@[call], methods);
+    CHECK([args.firstObject[@"actions"] isEqual:@[select, remove]] && !host.deletions.count);
+    CHECK([SpliceKit_handleBatchActions(args.firstObject)[@"executed"] isEqual:@2]);
+    CHECK([host.deletions isEqual:@[@[@0,@10]]]);
+    for (NSNumber *external in @[@NO, @YES]) {
+        host = twoTargets();
+        NSString *token = SpliceKit_beginAgentActions();
+        CHECK([agentCall(external.boolValue, token, @"timeline.batchActions", args.firstObject)[@"result"][@"executed"] isEqual:@2]);
+        CHECK(!SpliceKit_endAgentActions(token) && [host.deletions isEqual:@[@[@0,@3]]]);
+    }
+    puts("PASS full action preflight, nested and duplicate fields, both agent transports and ordinary selection deletion");
+}
+
 static void checkNavigationBeforeWrite(void) {
     NSDictionary *seek = @{@"type":@"seek", @"seconds":@4};
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"}, *remove = @{@"action":@"delete"};
@@ -316,6 +394,7 @@ static void checkIntervalConfirmation(void) {
 #import "timeline_transitions.h"
 
 static void checkAgentActions(void) {
+    checkBatchFields();
     checkTransitionDecisions();
     checkNavigationBeforeWrite();
     checkStandardPlans();

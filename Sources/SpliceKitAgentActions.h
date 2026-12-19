@@ -70,18 +70,31 @@ static BOOL SKIndependentMenu(NSArray *path) {
         ([path[0] isEqual:@"File"] && [@[@"New", @"Open Library", @"Import"] containsObject:path[1]]);
 }
 
+static NSString *SKAgentStepType(NSString *method) {
+    return (@{@"timeline.action":@"timeline", @"playback.action":@"playback",
+              @"playback.seekToTime":@"seek", @"transitions.apply":@"transition"})[method];
+}
+
+static NSDictionary *SKAgentStep(NSString *type, NSDictionary *params) {
+    if ((params[@"type"] && ![params[@"type"] isEqual:type]) || !SKStepFields(params, type)) return nil;
+    NSMutableDictionary *step = [params mutableCopy];
+    step[@"type"] = type;
+    return step;
+}
+
 static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, NSDictionary *params,
                                           SKTimelineRequest *operation) {
     SKTimelineTarget *target = state.target;
     SpliceKitEditSession *edit = target.edit;
     if (![target matches] || !operation.active) return @{@"error":@"Original project, selection or playhead lost"};
-    if ([method isEqual:@"timeline.batchActions"]) return SKRunActions(params, target, operation);
-    if ([method isEqual:@"timeline.action"] || [method isEqual:@"playback.action"] ||
-        [method isEqual:@"playback.seekToTime"] || [method isEqual:@"transitions.apply"]) {
-        NSMutableDictionary *step = [params mutableCopy];
-        step[@"type"] = [method isEqual:@"timeline.action"] ? @"timeline" :
-            [method isEqual:@"playback.action"] ? @"playback" :
-            [method isEqual:@"playback.seekToTime"] ? @"seek" : @"transition";
+    if ([method isEqual:@"timeline.batchActions"]) {
+        if (!SKOnlyKeys(params, @[@"actions", @"clipCount"])) return @{@"error":@"Unsupported agent batch fields"};
+        return SKRunActions(params, target, operation);
+    }
+    NSString *type = SKAgentStepType(method);
+    if (type) {
+        NSDictionary *step = SKAgentStep(type, params);
+        if (!step) return @{@"error":@"Unsupported or conflicting agent action fields"};
         return SKRunActions(@{@"actions":@[step]}, target, operation);
     }
     if ([method isEqual:@"timeline.selectClipInLane"]) {
@@ -245,15 +258,6 @@ static BOOL SKPlanShape(NSArray *actions, NSUInteger depth) {
         if ([type isEqual:@"repeat_pattern"]) {
             keys = @[@"type", @"count", @"actions"];
             if (!SKPlanShape(step[@"actions"], depth + 1)) return NO;
-        } else if ([type isEqual:@"timeline"] || [type isEqual:@"playback"]) {
-            keys = @[@"type", @"repeat", @"action"];
-        } else if ([type isEqual:@"seek"] || [type isEqual:@"wait"]) {
-            keys = @[@"type", @"repeat", @"seconds"];
-            if (!step[@"seconds"]) return NO;
-        } else if ([type isEqual:@"effect"] || [type isEqual:@"transition"]) {
-            keys = [type isEqual:@"transition"] ? @[@"type", @"repeat", @"name", @"effectID", @"freezeExtend"] :
-                @[@"type", @"repeat", @"name", @"effectID"];
-            if (!!step[@"name"] == !!step[@"effectID"]) return NO;
         } else if ([type isEqual:@"menu"] || [@[@"scene_detect", @"scene_markers"] containsObject:type]) {
             if (depth || actions.count != 1 || (step[@"repeat"] &&
                 (!SpliceKit_validSeconds(step[@"repeat"]) || ![step[@"repeat"] isEqual:@1]))) return NO;
@@ -263,8 +267,12 @@ static BOOL SKPlanShape(NSArray *actions, NSUInteger depth) {
                 for (id part in step[@"path"]) if (!SKActionName(part)) return NO;
                 keys = [keys arrayByAddingObject:@"path"];
             }
-        } else return NO;
-        for (NSString *key in step) if (![keys containsObject:key]) return NO;
+        } else {
+            if (!SKStepFields(step, type) || (([type isEqual:@"seek"] || [type isEqual:@"wait"]) && !step[@"seconds"]))
+                return NO;
+            continue;
+        }
+        if (!SKOnlyKeys(step, keys)) return NO;
     }
     return YES;
 }
@@ -278,8 +286,8 @@ NSString *SKValidateStandardPlan(NSArray *actions) {
     return SKValidateActions(flat, nil);
 }
 
-// Foundation collapses duplicate object keys. In this schema only action
-// objects have members. Count the separators outside JSON strings as a
+// Foundation collapses duplicate object keys. Count the separators
+// outside JSON strings at every level of the original UTF-8 payload as a
 // check that parsing did not silently replace a prerequisite or option.
 static NSUInteger SKPlanMemberCount(id node) {
     NSUInteger count = 0;
@@ -292,8 +300,9 @@ static NSUInteger SKPlanMemberCount(id node) {
     return count;
 }
 
-static BOOL SKPlanMembersPreserved(NSData *output, NSArray *actions) {
+static BOOL SKPlanMembersPreserved(NSData *output, id actions) {
     const uint8_t *bytes = output.bytes;
+    if (!output.length || memchr(bytes, 0, output.length)) return NO;
     BOOL quoted = NO;
     NSUInteger members = 0;
     for (NSUInteger i = 0; i < output.length; ++i) {
@@ -304,12 +313,61 @@ static BOOL SKPlanMembersPreserved(NSData *output, NSArray *actions) {
     return !quoted && members == SKPlanMemberCount(actions);
 }
 
+id SKParseActionJSON(NSData *output) {
+    if (!output.length) return nil;
+    id parsed = [NSJSONSerialization JSONObjectWithData:output options:0 error:nil];
+    return parsed && SKPlanMembersPreserved(output, parsed) ? parsed : nil;
+}
+
+// A model can return multiple tool calls at once, with JSON inside a
+// string inside another JSON string. Validate every action before call 1.
+NSArray *SKPreflightToolArguments(NSArray *calls, NSDictionary *methods) {
+    if (![calls isKindOfClass:NSArray.class] || !calls.count) return nil;
+    NSMutableArray *arguments = [NSMutableArray array];
+    for (NSDictionary *call in calls) {
+        if (![call isKindOfClass:NSDictionary.class]) return nil;
+        NSDictionary *function = call[@"function"];
+        if (![function isKindOfClass:NSDictionary.class] || !SKActionName(function[@"name"])) return nil;
+        NSString *method = methods[function[@"name"]];
+        if (!method) return nil;
+        NSString *type = SKAgentStepType(method);
+        if ((type || [method isEqual:@"timeline.batchActions"]) &&
+            (!SKOnlyKeys(function, @[@"name", @"arguments"]) ||
+             !SKOnlyKeys(call, @[@"id", @"index", @"type", @"function"]))) return nil;
+        id raw = function[@"arguments"] ?: @{};
+        NSDictionary *params = [raw isKindOfClass:NSString.class] ?
+            SKParseActionJSON([raw dataUsingEncoding:NSUTF8StringEncoding]) : raw;
+        if (![params isKindOfClass:NSDictionary.class]) return nil;
+        if ([method isEqual:@"timeline.batchActions"]) {
+            if (!SKOnlyKeys(params, @[@"actions", @"clipCount"])) return nil;
+            id actions = params[@"actions"];
+            if ([actions isKindOfClass:NSString.class])
+                actions = SKParseActionJSON([actions dataUsingEncoding:NSUTF8StringEncoding]);
+            if (SKValidateActions(actions, params[@"clipCount"])) return nil;
+            NSMutableDictionary *decoded = [params mutableCopy];
+            decoded[@"actions"] = actions;
+            params = decoded;
+        } else if (type) {
+            if ([type isEqual:@"transition"] && params[@"freeze_extend"]) {
+                if (params[@"freezeExtend"]) return nil;
+                NSMutableDictionary *mapped = [params mutableCopy];
+                mapped[@"freezeExtend"] = params[@"freeze_extend"];
+                [mapped removeObjectForKey:@"freeze_extend"];
+                params = mapped;
+            }
+            NSDictionary *step = SKAgentStep(type, params);
+            if (!step || SKValidateActions(@[step], nil)) return nil;
+        }
+        [arguments addObject:params];
+    }
+    return arguments;
+}
+
 NSArray *SKParseStandardPlan(NSData *output, NSString *query, NSString **failure) {
     NSArray *actions = nil;
     if (output) {
         // Parse the entire reply, never a bracketed substring or a prefix.
-        actions = [NSJSONSerialization JSONObjectWithData:output options:0 error:nil];
-        if (actions && !SKPlanMembersPreserved(output, actions)) actions = nil;
+        actions = SKParseActionJSON(output);
     } else {
         // Only exact navigation requests have a fallback when inference is
         // unavailable. A failed or invalid plan never enters this branch.
