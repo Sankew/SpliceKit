@@ -6,7 +6,8 @@
 @end
 
 @interface FixtureShareSource : NSObject <NSMutableCopying>
-@property (strong) id sequence;
+@property (strong) id sequence, library, sourceSequence;
+@property (copy) NSString *mediaIdentifier;
 @property (strong) NSValue *inPoint, *outPoint;
 @property BOOL ignoreRange;
 @end
@@ -14,6 +15,8 @@
 - (id)mutableCopyWithZone:(NSZone *)zone {
     FixtureShareSource *copy = [FixtureShareSource new];
     copy.sequence = self.sequence;
+    copy.library = self.library;
+    copy.mediaIdentifier = self.mediaIdentifier;
     copy.ignoreRange = self.ignoreRange;
     return copy;
 }
@@ -80,6 +83,12 @@ static id fixtureDestination;
     if ([shareMode isEqual:@"ignoredShare"]) return;
     FixtureShareSource *source = [FixtureShareSource new];
     source.sequence = [shareMode isEqual:@"wrongProject"] ? [NSObject new] : timeline;
+    if ([shareMode isEqual:@"detached"]) {
+        source.sequence = nil;
+        source.mediaIdentifier = @"same";
+    }
+    if ([shareMode isEqual:@"otherLibrary"]) source.library = [NSObject new];
+    if ([shareMode isEqual:@"conflict"]) source.sourceSequence = [NSObject new];
     source.ignoreRange = [shareMode isEqual:@"ignoredRange"];
     [self showSharePanelWithSources:@[source] destination:dest destinationURL:nil parentWindow:nil];
 }
@@ -150,6 +159,7 @@ static void checkExportCleanup(void) {
     host.selectedItems = @[host.clips.lastObject];
     host.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
     host.shareHelper = [FFSequenceExporter new];
+    host.mediaIdentifier = @"same";
     host.ignoreMark = YES;
     CHECK(SpliceKit_handleSetRange(mark)[@"error"] && !host.marked);
     host.ignoreMark = NO;
@@ -167,7 +177,7 @@ static void checkExportCleanup(void) {
     NSString *existing = [folder stringByAppendingPathComponent:@"Untitled.mp4"];
     CHECK([@"protected" writeToFile:existing atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     for (NSString *mode in @[@"throw", @"ignoredShare", @"missing", @"ignored", @"wrongOutput", @"switch",
-                             @"wrongProject", @"ignoredRange", @"partial", @"ok"]) {
+                             @"wrongProject", @"detached", @"otherLibrary", @"conflict", @"ignoredRange", @"partial", @"ok"]) {
         shareMode = mode;
         host.otherSequence = nil;
         queueCalls = 0;

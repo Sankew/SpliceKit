@@ -595,10 +595,15 @@ int main(void) {
     @autoreleasepool {
         checkImports();
         checkMenuDispatch();
+        timelineMedia = [[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+            NSUUID.UUID.UUIDString]] URLByResolvingSymlinksInPath];
+        CHECK([@"fixture" writeToURL:timelineMedia atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         checkExportCleanup();
         checkFraming();
         checkTimedEdits();
         checkTranscriptPauses();
+        checkOriginalMedia();
+        CHECK([NSFileManager.defaultManager removeItemAtURL:timelineMedia error:nil]);
         checkGain();
         checkRegistries();
     }

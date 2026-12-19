@@ -977,6 +977,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         @"status": @"ready",
         @"formatVersion": @3,
         @"sourceRevision": self.editRevision ?: @[],
+        @"sourceLibrary": self.editSession.libraryIdentity ?: @[],
         @"sourceSequenceID": SpliceKit_sequenceIdentity(self.editSession.sequence)[@"mediaIdentifier"] ?: @"",
         @"frameRate": @(self.frameRate),
         @"silenceThreshold": @(self.silenceThreshold),
@@ -1099,6 +1100,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // cannot rebind a cached transcript for destructive edits.
     NSString *liveID = SpliceKit_sequenceIdentity(sequence)[@"mediaIdentifier"];
     self.editRevision = liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
+        [self.editSession.libraryIdentity isEqual:transcript[@"sourceLibrary"]] &&
         [transcript[@"sourceRevision"] isKindOfClass:NSArray.class] ? transcript[@"sourceRevision"] : nil;
     @synchronized (self.mutableWords) {
         [self.mutableWords removeAllObjects];
@@ -4600,7 +4602,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     NSDictionary *row = [self.editSession rowAt:word.startTime];
     NSDictionary *source = row[@"source"];
     double offset = [source[@"origin"] doubleValue] + [source[@"trim"] doubleValue];
-    return [source[@"linear"] boolValue] && [source[@"path"] isEqual:word.sourceMediaPath] &&
+    return [source[@"linear"] boolValue] && [source[@"path"] isEqual:word.sourceMediaPath.stringByResolvingSymlinksInPath] &&
            isfinite(word.duration) && word.duration > 0 && word.endTime <= [row[@"end"] doubleValue] + 1e-6 &&
            fabs(word.sourceMediaTime - offset - (word.startTime - [row[@"start"] doubleValue])) < 1e-6;
 }

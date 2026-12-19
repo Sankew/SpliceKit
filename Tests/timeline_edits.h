@@ -1,11 +1,12 @@
 // Included by the standalone native bridge harness. Model effective ranges,
 // object identity and selection independently of action dispatch.
+static NSURL *timelineMedia;
 @interface FixtureAnchoredClip : TestClip
 @property double left, length, trim;
 @property BOOL retimed, reversed;
 @property (copy) NSString *missingMetadata;
 @property (copy) NSArray *anchoredItems;
-@property (copy) NSURL *fileURL;
+@property (copy) NSURL *fileURL, *originalMediaURL;
 @end
 @implementation FixtureAnchoredClip
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -28,7 +29,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     clip.length = length;
     clip.trim = trim;
     clip.anchoredItems = @[];
-    clip.fileURL = [NSURL fileURLWithPath:@"/Test/Dialogue.wav"];
+    clip.fileURL = timelineMedia;
     return clip;
 }
 
@@ -43,7 +44,9 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 @property NSUInteger reads, ignoreDeleteNumber, audioTracks;
 @property int32_t fps;
 @property NSInteger changeCount;
-@property BOOL ignoreCopy, ignorePaste, ignoreRestore;
+@property BOOL ignoreCopy, ignorePaste, ignoreRestore, replaceOnSelect;
+@property (strong) id library;
+@property (copy) NSString *mediaIdentifier;
 @property (strong) FixtureAnchoredClip *copied;
 @property (strong) NSMutableArray *deletions;
 @property (copy) NSString *missing;
@@ -118,6 +121,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 }
 - (void)selectClipAtPlayhead:(id)sender {
     if (self.ignoreSelection) return;
+    if (self.replaceOnSelect) CHECK([@"changed" writeToURL:timelineMedia atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     double t = SpliceKit_secondsFromTime(self.playhead);
     for (FixtureAnchoredClip *c in self.clips)
         if (t >= c.left && t < c.left + c.length) self.selectedItems = @[c];
@@ -250,7 +254,7 @@ static void checkSceneEdits(void) {
     FixtureEdit *edit = [FixtureEdit capture];
     NSDictionary *row = SpliceKit_sceneTarget(edit, nil);
     CHECK(!SpliceKit_sceneTarget(edit, @"/Test/Other.mov"));
-    CHECK(row == SpliceKit_sceneTarget(edit, @"/Test/Dialogue.wav"));
+    CHECK(row == SpliceKit_sceneTarget(edit, timelineMedia.path));
     NSArray *changes = @[@{@"time":@9, @"score":@1}, @{@"time":@12, @"score":@1}, @{@"time":@20, @"score":@1}];
     NSArray *revision = edit.sourceRevision;
     host.otherSequence = [NSObject new];
@@ -264,7 +268,7 @@ static void checkSceneEdits(void) {
     CHECK(SpliceKit_secondsFromTime(host.lastRange.start) == 7);
     NSDictionary *cut = SpliceKit_applyScenes(edit, revision, row, changes, @"blade");
     CHECK([cut[@"applied"] isEqual:@1] && [cut[@"excludedCount"] isEqual:@2] && [host.splits isEqual:@[@7]]);
-    CHECK(!SpliceKit_sceneTarget(edit, @"/Test/Dialogue.wav"));
+    CHECK(!SpliceKit_sceneTarget(edit, timelineMedia.path));
     puts("PASS bound scene source, trim, project switch, unrelated file and excluded out-of-range scenes");
 }
 

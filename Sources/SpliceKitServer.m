@@ -6082,12 +6082,11 @@ static IMP sOrigShowSharePanel;
 static NSMutableDictionary *sBatchShare;
 
 static BOOL SpliceKit_sourceBelongsTo(id source, id sequence) {
-    id owner = SKEditObject(source, @"sequence") ?: SKEditObject(source, @"sourceSequence");
-    if (owner) return owner == sequence;
-    id identifier = SKEditObject(sequence, @"mediaIdentifier");
-    id sourceID = SKEditObject(source, @"mediaIdentifier") ?: SKEditObject(source, @"sequenceIdentifier");
-    return identifier && [identifier isEqual:sourceID] &&
-           (![identifier isKindOfClass:NSString.class] || [identifier length] > 0);
+    id owner = SKEditObject(source, @"sequence"), other = SKEditObject(source, @"sourceSequence");
+    id library = SKEditObject(source, @"library");
+    // A copied library can contain the very same mediaIdentifier.
+    if (!sequence || (!owner && !other) || (owner && owner != sequence) || (other && other != sequence)) return NO;
+    return !library || library == SKEditObject(sequence, @"library");
 }
 
 static BOOL SpliceKit_sourceRangeMatches(id source, CMTimeRange range) {
@@ -6313,8 +6312,10 @@ static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *
     id destination = SKEditObject(objc_getClass("FFShareDestination"), @"defaultUserDestination");
     NSArray *selected = SKEditSelection(edit.timeline);
     if (!edit || !selected || !destination || !helper) return @{@"error":@"Cannot verify timeline, selection or default share destination"};
+    NSArray *revision = edit.sourceRevision;
+    if (!revision) return @{@"error":@"Cannot establish unique source media for batch share"};
     NSMutableDictionary *context = [@{@"edit":edit, @"selected":selected, @"helper":helper, @"destination":destination,
-        @"revision":edit.sourceRevision, @"reserved":[NSMutableSet set]} mutableCopy];
+        @"revision":revision, @"reserved":[NSMutableSet set]} mutableCopy];
     if ([edit.timeline respondsToSelector:@selector(selectedRangesOrItems)]) {
         NSArray *ranges = SpliceKit_rangeItems(edit.timeline);
         if (!ranges) return @{@"error":@"Cannot read current ranges"};
@@ -7212,7 +7213,7 @@ static NSDictionary *SpliceKit_sceneTarget(SpliceKitEditSession *edit, NSString 
     double longest = 0;
     for (NSDictionary *row in edit.rows) {
         NSString *media = row[@"source"][@"path"];
-        if (!media || (path && ![path.stringByStandardizingPath isEqual:media.stringByStandardizingPath])) continue;
+        if (!media || (path && ![path.stringByResolvingSymlinksInPath isEqual:media])) continue;
         if (path && best) return nil;
         double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
         if (length > longest) { best = row; longest = length; }
@@ -7263,6 +7264,7 @@ NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession 
     if (!file) return @{@"error":@"No media found. Supply a file for detection only"};
     NSURL *mediaURL = [NSURL fileURLWithPath:file];
     NSArray *revision = shouldEdit ? edit.sourceRevision : nil;
+    if (shouldEdit && !revision) return @{@"error":@"Cannot identify all original media for scene edits"};
 
     SpliceKit_log(@"Scene detection starting on: %@ (threshold=%.2f, interval=%.2fs)",
                   mediaURL.path, threshold, sampleInterval);

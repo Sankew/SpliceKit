@@ -5,6 +5,7 @@
 #import <AppKit/AppKit.h>
 #include <math.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if defined(__x86_64__)
 #define SK_EDIT_STRET objc_msgSend_stret
@@ -135,7 +136,7 @@ static BOOL SKEditPiece(NSDictionary *piece, NSDictionary *whole, double start, 
         return NO;
     NSDictionary *a = piece[@"source"], *b = whole[@"source"];
     if (![a[@"class"] isEqual:b[@"class"]] || ![a[@"lane"] isEqual:b[@"lane"]]) return NO;
-    if (b[@"path"] && ![a[@"path"] isEqual:b[@"path"]]) return NO;
+    if (b[@"path"] && (![a[@"path"] isEqual:b[@"path"]] || ![a[@"file"] isEqual:b[@"file"]])) return NO;
     if (![b[@"linear"] boolValue]) return YES; // Ordinary blade, no source-time translation.
     return [a[@"linear"] boolValue] &&
            SKEditClose([a[@"trim"] doubleValue], [b[@"trim"] doubleValue] + (start - [whole[@"start"] doubleValue]));
@@ -163,25 +164,67 @@ static BOOL SKEditNormalSpeed(id item) {
     return YES;
 }
 
-// Some FFAnchoredClip versions expose a single FFAsset through clipRef.
-// Never pick the first of multiple assets or media representatives.
-static NSURL *SKEditMediaURL(id item, id media) {
+// Compare the resolved originals reported by all available accessors. A
+// relink can leave a stale representative alongside a new clip asset.
+static NSURL *SKEditMediaURL(id item, id media, BOOL *ambiguous) {
     id rep = SKEditObject(media, @"originalMediaRep");
-    NSArray *urls = SKEditArray(SKEditObject(rep, @"fileURLs"));
-    NSArray *assets = SKEditArray(SKEditObject(SKEditObject(item, @"clipRef"), @"assets"));
-    if (urls.count > 1 || assets.count > 1) return nil;
-    id url = SKEditObject(media, @"originalMediaURL") ?: SKEditObject(rep, @"fileURL") ?:
-        urls.firstObject ?: SKEditObject(rep, @"URL") ?: SKEditObject(assets.firstObject, @"originalMediaURL");
-    return [url isKindOfClass:NSURL.class] && [url isFileURL] ? url : nil;
+    id paths = SKEditObject(rep, @"fileURLs");
+    id references = SKEditObject(SKEditObject(item, @"clipRef"), @"assets");
+    NSArray *urls = SKEditArray(paths), *assets = SKEditArray(references);
+    *ambiguous = YES;
+    if ((paths && !urls) || (references && !assets) || urls.count > 1 || assets.count > 1) return nil;
+    NSURL *original = nil;
+    for (id candidate in @[SKEditObject(media, @"originalMediaURL") ?: NSNull.null,
+                            SKEditObject(rep, @"fileURL") ?: NSNull.null, urls.firstObject ?: NSNull.null,
+                            SKEditObject(rep, @"URL") ?: NSNull.null,
+                            SKEditObject(assets.firstObject, @"originalMediaURL") ?: NSNull.null]) {
+        if (candidate == NSNull.null) continue;
+        if (![candidate isKindOfClass:NSURL.class] || ![candidate isFileURL]) return nil;
+        NSURL *resolved = [candidate URLByResolvingSymlinksInPath];
+        if (!resolved.path.length || (original && ![original.path isEqual:resolved.path])) return nil;
+        original = resolved;
+    }
+    *ambiguous = NO;
+    return original;
 }
 
-static NSDictionary *SKEditSource(id item, id media, CMTime duration) {
+static NSArray *SKEditStatStamp(struct stat st) {
+    return @[@(st.st_dev), @(st.st_ino), @(st.st_size),
+             @(st.st_mtimespec.tv_sec), @(st.st_mtimespec.tv_nsec),
+             @(st.st_ctimespec.tv_sec), @(st.st_ctimespec.tv_nsec)];
+}
+
+static NSArray *SKEditFileStamp(NSURL *url) {
+    struct stat st;
+    if (!url.isFileURL || stat(url.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) return nil;
+    return SKEditStatStamp(st);
+}
+
+static NSArray *SKEditLibraryIdentity(id library) {
+    NSURL *url = SKEditObject(library, @"URL");
+    if (![url isKindOfClass:NSURL.class] || !url.isFileURL) return nil;
+    url = url.URLByResolvingSymlinksInPath;
+    struct stat st;
+    // The bundle's timestamps change with normal editing. Its inode and
+    // device distinguish a copied library with the same project identifiers.
+    if (!url.path.length || stat(url.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode)) return nil;
+    return @[url.path, @(st.st_dev), @(st.st_ino)];
+}
+
+static NSDictionary *SKEditSource(id item, id media, CMTime duration, NSMutableDictionary *stamps) {
     NSString *cls = NSStringFromClass([item class]);
     NSMutableDictionary *source = [@{@"class":cls} mutableCopy];
     if ([item respondsToSelector:@selector(anchoredLane)])
         source[@"lane"] = @(((NSInteger (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane)));
-    NSURL *url = SKEditMediaURL(item, media);
-    if (url.path.length) source[@"path"] = url.path;
+    BOOL ambiguous = NO;
+    NSURL *url = SKEditMediaURL(item, media, &ambiguous);
+    if (ambiguous) source[@"unavailable"] = @YES;
+    if (url.path.length) {
+        source[@"path"] = url.path;
+        NSArray *stamp = stamps[url.path] ?: SKEditFileStamp(url);
+        if (stamp) source[@"file"] = stamps[url.path] = stamp;
+        else source[@"unavailable"] = @YES;
+    }
     CMTimeRange clipped = SKEditRange(item, @"clippedRange");
     CMTimeRange full = SKEditRange(item, @"mediaRange");
     if (SKEditNumericRange(clipped)) source[@"clipped"] = [NSValue valueWithCMTimeRange:clipped];
@@ -191,7 +234,7 @@ static NSDictionary *SKEditSource(id item, id media, CMTime duration) {
     BOOL direct = [cls containsString:@"MediaComponent"] || [cls containsString:@"AnchoredClip"] ||
                   [cls containsString:@"MediaRef"];
     if (direct && ![cls containsString:@"Collection"] && [source[@"lane"] isEqual:@0] &&
-        source[@"path"] && source[@"clipped"] && source[@"full"] &&
+        source[@"file"] && source[@"clipped"] && source[@"full"] &&
         CMTimeRangeContainsTimeRange(full, clipped) && CMTimeCompare(duration, clipped.duration) == 0 &&
         SKEditNormalSpeed(item) && SKEditNoChildren(item, @"containedItems", NO) &&
         SKEditNoChildren(item, @"anchoredItems", YES)) {
@@ -275,6 +318,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         edit->_timeline = SpliceKit_getActiveTimelineModule();
         edit->_sequence = SKEditObject(edit.timeline, @"sequence");
         edit->_primary = SKEditObject(edit.sequence, @"primaryObject");
+        edit->_library = SKEditObject(edit.sequence, @"library");
+        edit->_libraryIdentity = SKEditLibraryIdentity(edit.library);
         edit->_frame = SKEditTime(edit.sequence, @"frameDuration");
         if (!edit.primary || !CMTIME_IS_NUMERIC(edit.frame) || edit.frame.value <= 0) return nil;
         edit->_rows = [edit readRows];
@@ -286,6 +331,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 
 - (BOOL)active {
     return SKEditActive(_timeline, _sequence) && SKEditObject(_sequence, @"primaryObject") == _primary &&
+           SKEditObject(_sequence, @"library") == _library &&
+           (!_libraryIdentity || [_libraryIdentity isEqual:SKEditLibraryIdentity(_library)]) &&
            CMTimeCompare(SKEditTime(_sequence, @"frameDuration"), _frame) == 0;
 }
 
@@ -295,6 +342,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     SEL rangeSel = NSSelectorFromString(@"effectiveRangeOfObject:");
     if (![items isKindOfClass:NSArray.class] || ![_primary respondsToSelector:rangeSel]) return nil;
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:items.count];
+    NSMutableDictionary *stamps = [NSMutableDictionary dictionary];
     for (id item in [items copy]) {
         CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))SK_EDIT_STRET)(_primary, rangeSel, item);
         if (!SKEditNumericRange(range)) return nil;
@@ -304,7 +352,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         [rows addObject:@{@"item":item, @"media":media ?: NSNull.null,
             @"range":[NSValue valueWithCMTimeRange:range],
             @"start":@(CMTimeGetSeconds(range.start)), @"end":@(CMTimeGetSeconds(end)),
-            @"source":SKEditSource(item, media, range.duration)}];
+            @"source":SKEditSource(item, media, range.duration, stamps)}];
     }
     return [self active] ? [rows copy] : nil;
 }
@@ -344,19 +392,14 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 
 - (NSArray *)sourceRevision {
     NSMutableArray *revision = [NSMutableArray array];
-    NSMutableDictionary *stamps = [NSMutableDictionary dictionary];
     for (NSDictionary *row in _rows) {
         NSDictionary *source = row[@"source"];
         NSString *path = source[@"path"];
         NSMutableDictionary *record = [@{@"start":row[@"start"], @"end":row[@"end"],
             @"class":source[@"class"], @"linear":source[@"linear"] ?: @NO} mutableCopy];
+        if (source[@"unavailable"]) return nil;
         if (path) {
-            if (!stamps[path]) {
-                NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-                stamps[path] = attrs ? @[attrs[NSFileSystemFileNumber] ?: @0, attrs[NSFileSize] ?: @0,
-                    @([attrs[NSFileModificationDate] timeIntervalSince1970])] : @[];
-            }
-            record[@"file"] = stamps[path];
+            record[@"file"] = source[@"file"];
             record[@"path"] = path;
         }
         for (NSString *key in @[@"origin", @"trim", @"lane", @"mediaDuration", @"audioAligned"])
@@ -445,7 +488,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 - (NSString *)bladeAt:(double)time {
     NSDictionary *row = [self rowAt:time];
     SEL blade = @selector(blade:);
-    if (!row || time <= [row[@"start"] doubleValue] + SKEditEpsilon || ![row[@"source"][@"lane"] isEqual:@0])
+    if (!row || row[@"source"][@"unavailable"] || time <= [row[@"start"] doubleValue] + SKEditEpsilon ||
+        ![row[@"source"][@"lane"] isEqual:@0])
         return @"No unique primary clip to split at this frame";
     NSArray *previous = SKEditSelection(_timeline);
     if (![self selectionIsItems:previous] || ![_timeline respondsToSelector:blade] ||
@@ -588,7 +632,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if ((failure = [self selectSegment:segment])) return failure;
         NSUInteger index = [_rows indexOfObjectIdenticalTo:segment];
         if (index == NSNotFound || ![segment[@"source"][@"linear"] boolValue] ||
-            ![self selectionIsItems:@[segment[@"item"]]] || ![self active])
+            ![self selectionIsItems:@[segment[@"item"]]] || ![self matches])
             return @"Original selection, mapping or sequence changed";
         [self beginChange:@"delete" start:[segment[@"start"] doubleValue] end:[segment[@"end"] doubleValue]];
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);

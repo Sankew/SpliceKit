@@ -14,7 +14,8 @@ BOOL SKEditSeek(id timeline, id sequence, CMTime target, CMTime *actual);
 NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *successStatus);
 
 @interface SpliceKitEditSession : NSObject
-@property (nonatomic, readonly, strong) id timeline, sequence, primary;
+@property (nonatomic, readonly, strong) id timeline, sequence, primary, library;
+@property (nonatomic, readonly, copy) NSArray *libraryIdentity;
 @property (nonatomic, readonly) CMTime frame;
 @property (nonatomic, readonly, copy) NSArray<NSDictionary *> *rows;
 @property (nonatomic, readonly) double origin;

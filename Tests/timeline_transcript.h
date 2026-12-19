@@ -47,6 +47,56 @@ static NSDictionary *runPauseEdit(BOOL selected) {
     return SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":@0.3});
 }
 
+@interface FixtureLibraryIdentity : NSObject
+@property (copy) NSURL *URL;
+@end
+@implementation FixtureLibraryIdentity @end
+
+static void checkOriginalMedia(void) {
+    struct stat original = {0};
+    original.st_size = 7;
+    original.st_mtimespec.tv_sec = 12345;
+    struct stat restored = original;
+    restored.st_ctimespec.tv_nsec = 1;
+    CHECK(![SKEditStatStamp(original) isEqual:SKEditStatStamp(restored)]);
+    restored = original;
+    restored.st_dev = 1;
+    CHECK(![SKEditStatStamp(original) isEqual:SKEditStatStamp(restored)]);
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *alias = [timelineMedia URLByAppendingPathExtension:@"link"];
+    NSURL *second = [timelineMedia URLByAppendingPathExtension:@"copy"];
+    CHECK([files copyItemAtURL:timelineMedia toURL:second error:nil]);
+    CHECK([files createSymbolicLinkAtURL:alias withDestinationURL:timelineMedia error:nil]);
+    FixtureTimeline *host = editFixture();
+    FixtureAnchoredClip *clip = host.clips.firstObject;
+    clip.originalMediaURL = alias;
+    FixtureEdit *session = [FixtureEdit capture];
+    CHECK([session matches] && session.sourceRevision && [session.rows.firstObject[@"source"][@"path"] isEqual:timelineMedia.path]);
+    CHECK([files removeItemAtURL:alias error:nil]);
+    CHECK([files createSymbolicLinkAtURL:alias withDestinationURL:second error:nil]);
+    CHECK(![session matches] && ![FixtureEdit capture].sourceRevision);
+    clip.originalMediaURL = nil;
+    clip.fileURL = alias;
+    session = [FixtureEdit capture];
+    CHECK([files removeItemAtURL:alias error:nil]);
+    CHECK(![session matches] && ![FixtureEdit capture].sourceRevision);
+    CHECK([files removeItemAtURL:second error:nil]);
+
+    host = editFixture();
+    host.replaceOnSelect = YES;
+    NSDictionary *receipt = [[FixtureEdit capture] removePauses:@[@{@"start":@2, @"end":@3}]];
+    CHECK([receipt[@"status"] isEqual:@"partial"] && host.blades == 2 && !host.deletions.count);
+    host = editFixture();
+    FixtureLibraryIdentity *lib = [FixtureLibraryIdentity new];
+    lib.URL = timelineMedia.URLByDeletingLastPathComponent;
+    host.library = lib;
+    session = [FixtureEdit capture];
+    CHECK(session.libraryIdentity && [session matches]);
+    host.library = [FixtureLibraryIdentity new];
+    CHECK(![session matches] && [session bladeAt:2] && !host.blades);
+    puts("PASS conflicting URLs, relink, missing file, replacement during selection and library switch");
+}
+
 static void checkScanScopeAndProgress(void) {
     for (NSNumber *count in @[@1, @2, @501]) {
         FixtureTimeline *host = editFixture();
