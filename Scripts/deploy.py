@@ -182,11 +182,15 @@ def consumers(parent):
     return active_consumers(parent, result.stdout.splitlines())
 
 
-def active_consumers(parent, lines):
+def shared_tools(parent):
     home = parent.parents[1]
-    roots = {parent, parent.resolve()}
     tools = {parent / "tools", home / SUPPORT / "tools", home / "Library/Caches/SpliceKit/tools"}
-    tools |= {folder.resolve() for folder in tools}
+    return tools | {folder.resolve() for folder in tools}
+
+
+def active_consumers(parent, lines):
+    roots = {parent, parent.resolve()}
+    tools = shared_tools(parent)
     running = {}
     for line in lines:
         fields = line.strip().split(None, 1)
@@ -262,12 +266,41 @@ def select(parent, *, edition="", requested=None, allow_running=False):
     return (*candidates[0], set(running))
 
 
+class BusyInstallation(RuntimeError):
+    """Once observed, defer the entire remaining transaction until explicit recovery."""
+
+
+def require_idle(parent, *, restoring_editor=False):
+    active = consumers(parent)
+    if not active:
+        return
+    if restoring_editor:
+        # Only an empty editor name can be restored alongside unrelated shared
+        # tools. A process in the editor, its backup or a staging tree forbids it.
+        tools = shared_tools(parent)
+        if all(any(folder in path.parents for folder in tools) for path in active.values()):
+            return
+    raise BusyInstallation("An enhanced editor or shared tool started. Close it and retry.")
+
+
+def publication_guard(parent, verify_lock):
+    pending = parent / PENDING
+    directory(pending)
+    journal = identity(pending)
+
+    def check(*, restoring_editor=False, retired=None):
+        verify_lock()
+        check_pending(parent, recovering=retired is None)
+        verify_item(retired or pending, journal, None)
+        require_idle(parent, restoring_editor=restoring_editor)
+    return check
+
+
 def ready(app, expected, *, runnable=False, recovering=False):
     check_pending(app.parent, recovering=recovering)
     if managed_identity(app, runnable=runnable) != expected:
         raise RuntimeError(f"The managed copy changed at {app}. Select it again.")
-    if consumers(app.parent):
-        raise RuntimeError("An enhanced editor or shared tool started. Close it and retry.")
+    require_idle(app.parent)
 
 
 def launch(app, expected):
@@ -297,6 +330,7 @@ def install_media_helpers(parent):
         for source, target in media_links(tools):
             verify()
             check_pending(parent)
+            require_idle(parent)
             try:
                 target.symlink_to(source)
             except FileExistsError:
@@ -362,10 +396,27 @@ def verify_item(path, expected, digest):
         raise RuntimeError(f"Destination changed at {path}. Stop and inspect it.")
 
 
-def replace_item(staged, target, backup, previous, record):
+def fill_vacancy(backup, target, previous, digest, guard, *, editor):
+    """Restore only a verified object into its still-empty public name."""
+    verify_item(backup, previous, digest)
+    verify_item(target, None, None)
+    try:
+        guard()
+    except BusyInstallation:
+        if editor:
+            guard(restoring_editor=True)
+            move(backup, target)
+            verify_item(target, previous, digest)
+        raise
+    move(backup, target)
+    verify_item(target, previous, digest)
+
+
+def replace_item(staged, target, backup, previous, record, guard, *, editor):
     verify_item(staged, record["incoming"], record.get("payload"))
     verify_item(target, previous, record.get("original"))
     if previous is not None:
+        guard()
         try:
             move(staged, target, swap=True)
         except OSError as exc:
@@ -377,8 +428,15 @@ def replace_item(staged, target, backup, previous, record):
             return
         # HFS+ lacks RENAME_SWAP. The recovery directory stays visible across
         # the gap, including if the process stops between these two renames.
+        guard()
         move(target, backup)
         verify_item(backup, previous, record.get("original"))
+    try:
+        guard()
+    except BusyInstallation:
+        if editor and previous is not None:
+            fill_vacancy(backup, target, previous, record["original"], guard, editor=True)
+        raise
     move(staged, target)
     verify_item(target, record["incoming"], record.get("payload"))
 
@@ -505,19 +563,24 @@ class Publication:
         move(self.folder, pending)
         self.keep = True
         try:
+            guard = publication_guard(self.parent, verify_lock)
             for index, (target, previous) in enumerate(self.items):
                 if target == app:
                     verify_lock()
                     ready(app, expected, recovering=True)
                 slot = pending / str(index)
                 check_parents(target.parent, self.home)
-                replace_item(slot / target.name, target, slot / "previous", previous, plan[index])
+                replace_item(slot / target.name, target, slot / "previous", previous, plan[index],
+                             guard, editor=target == app)
             verify_lock()
             check_pending(self.parent, recovering=True)
             if identity(app) != plan[-1]["incoming"] or managed_identity(app, runnable=True)[0] != expected[0]:
                 raise RuntimeError("Cannot verify the published edition.")
-            retire(self.parent, plan, self.folder, published=True)
+            retire(self.parent, plan, self.folder, guard, published=True)
             self.keep = False
+        except BusyInstallation as failure:
+            raise RuntimeError(f"{failure} Keep {pending}. After the editors and tools close, "
+                               "run make -f Scripts/Makefile recover-deploy before retrying.") from failure
         except BaseException as failure:
             try:
                 restore(self.parent, verify_lock, self.folder)
@@ -551,7 +614,7 @@ def recovery_target(parent, name):
     raise RuntimeError(f"Unexpected recovery target {name}")
 
 
-def retire(parent, plan, archive, *, published):
+def retire(parent, plan, archive, guard, *, published):
     """Recheck both sides after all moves and the captured backups at their disposal names."""
     pending = parent / PENDING
     captured = []
@@ -581,12 +644,14 @@ def retire(parent, plan, archive, *, published):
         captured.append((staged.relative_to(pending), saved, digest, target,
                          new if published else old, payload if published else original))
     journal = identity(pending)
+    guard()
     move(pending, archive)
     try:
         verify_item(archive, journal, None)
         for relative, saved, digest, target, live, revision in captured:
             verify_item(target, live, revision)
             verify_item(archive / relative, saved, digest)
+        guard(retired=archive)
     except BaseException as failure:
         # Keep the recovery gate in place on a late edit. Never overwrite a
         # newly created marker or discard the private directory on failure.
@@ -595,6 +660,8 @@ def retire(parent, plan, archive, *, published):
             move(archive, pending)
         except BaseException as conflict:
             raise RuntimeError(f"Keep {archive} and {pending}. {conflict}") from failure
+        if isinstance(failure, BusyInstallation):
+            raise
         raise RuntimeError(f"Files changed during retirement. Keep {pending}. {failure}") from failure
 
 
@@ -605,7 +672,7 @@ def restore(parent, verify_lock, retired=None):
     if consumers(parent):
         raise RuntimeError("Close all enhanced copies and shared tools before recovery.")
     pending = parent / PENDING
-    directory(pending)
+    guard = publication_guard(parent, verify_lock)
     plan_path = pending / "plan.json"
     if not regular(plan_path):
         raise RuntimeError("Unexpected recovery plan. Keep the folder and contact support.")
@@ -631,6 +698,7 @@ def restore(parent, verify_lock, retired=None):
                 if actual != new or not digest or file_digest(target, new) != digest:
                     conflicts.append(str(target))
                     continue
+                guard()
                 move(target, staged)
             if identity(staged) is not None:
                 scripts.append((index, target, staged, new, digest))
@@ -646,6 +714,7 @@ def restore(parent, verify_lock, retired=None):
             verify_item(target, new, record.get("payload"))
         if old and identity(staged) == old and actual == new:
             verify_item(staged, old, record.get("original"))
+            guard()
             move(staged, target, swap=True)
         else:
             if old and identity(backup) != old:
@@ -655,11 +724,11 @@ def restore(parent, verify_lock, retired=None):
             if actual is None:
                 verify_item(staged, new, record.get("payload"))
             if actual == new:
+                guard()
                 move(target, staged)
                 verify_item(staged, new, record.get("payload"))
             if old:
-                verify_item(backup, old, record.get("original"))
-                move(backup, target)
+                fill_vacancy(backup, target, old, record.get("original"), guard, editor=target.parent == parent)
         verify_item(target, old, record.get("original"))
         if "payload" in record:
             verify_item(staged, new, record["payload"])
@@ -670,6 +739,7 @@ def restore(parent, verify_lock, retired=None):
     for index, target, staged, new, digest in scripts:
         if digest and (identity(staged) != new or file_digest(staged, new) != digest):
             if identity(staged) == new and identity(target) is None:
+                guard()
                 move(staged, target)
             conflicts.append(f"{target} (check {staged} too)")
     if conflicts:
@@ -691,7 +761,7 @@ def restore(parent, verify_lock, retired=None):
     # Explicit recovery keeps the incoming files for inspection. Never recursively
     # delete a directory read from a journal.
     archive = retired or parent / (".SpliceKit-deploy-recovered-" + uuid.uuid4().hex)
-    retire(parent, plan, archive, published=False)
+    retire(parent, plan, archive, guard, published=False)
     return archive
 
 

@@ -342,6 +342,119 @@ class DeveloperDeploymentTests(unittest.TestCase):
         self.assertEqual((archive / resource.relative_to(self.pending)).read_bytes(), original)
         self.assert_preserved()
 
+    def check_late_consumer(self, phase, *, fallback=False):
+        move = self.model_move(fallback)
+        helper = self.shared / "whisper-transcriber"
+        helper.write_text("old reader")
+        incoming = self.root / "build" / helper.name
+        incoming.write_text("new reader")
+        incoming.chmod(0o700)
+        resource = self.shared / "Tokenizer.bundle/version"
+        resource.parent.mkdir()
+        resource.write_text("old data")
+        bundle = self.root / "build" / resource.parent.name
+        bundle.mkdir()
+        (bundle / "version").write_text("new data")
+        self.args.tool.extend([incoming, bundle])
+        first_script = self.scripts / "lib/skducking_4_1.lua"
+        helper_revision = []
+
+        def race(source, target, *, swap=False):
+            if phase.startswith("reverse") and target == self.app:
+                raise OSError("could not promote editor")
+            move(source, target, swap=swap)
+            if ((phase == "second" and target == self.tool)
+                    or (phase == "tool-gap" and source == self.tool)
+                    or (phase in ("app-gap", "embedded-gap") and source == self.app)
+                    or (phase == "final" and target == self.app)
+                    or (phase == "retired" and source == self.pending)
+                    or (phase == "reverse" and source == first_script)
+                    or (phase == "reverse-gap" and source == helper and target.name == helper.name)):
+                # A process starts at this boundary and continues to use its
+                # version of the resource until after the publisher exits.
+                busy = helper
+                if phase == "embedded-gap":
+                    busy = target / deploy.FRAMEWORK / "Versions/A/Resources/parakeet-transcriber"
+                if phase == "reverse-gap":
+                    busy = self.tool
+                self.consumers.return_value = {307: busy}
+                helper_revision.append((busy, resource.read_text()))
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=race), \
+                self.assertRaisesRegex(RuntimeError, "recover-deploy") as failure:
+            deploy.deploy(self.parent, self.args)
+        self.assertIn(str(self.pending), str(failure.exception))
+        self.assertTrue((self.pending / "plan.json").is_file())
+        (busy, version), = helper_revision
+        self.assertEqual(resource.read_text(), version)
+        if phase in ("second", "tool-gap"):
+            self.assertEqual(helper.read_text(), "old reader")
+            self.assertEqual(version, "old data")
+        elif phase == "reverse-gap":
+            self.assertFalse(helper.exists())
+            self.assertEqual(self.tool.read_text(), "new payload")
+        else:
+            self.assertEqual(helper.read_text(), "new reader")
+            self.assertEqual(version, "new data")
+        if phase == "tool-gap":
+            self.assertFalse(self.tool.exists())
+        if phase == "embedded-gap":
+            self.assertFalse(self.app.exists())
+            self.assertIn(self.pending, busy.parents)
+        elif phase in ("final", "retired"):
+            self.assertNotEqual(deploy.managed_identity(self.app), self.saved)
+        else:
+            self.assertEqual(deploy.managed_identity(self.app), self.saved)
+        with deploy.install_lock(self.parent) as verify, self.assertRaisesRegex(RuntimeError, "Close"):
+            deploy.restore(self.parent, verify)
+        self.assertEqual(resource.read_text(), version)
+        self.consumers.return_value = {}
+        with patch.object(deploy, "move", side_effect=move), deploy.install_lock(self.parent) as verify:
+            archive = deploy.restore(self.parent, verify)
+        self.assertTrue((archive / "plan.json").is_file())
+        self.assert_preserved()
+        self.assertEqual(helper.read_text(), "old reader")
+        self.assertEqual(resource.read_text(), "old data")
+        self.assertFalse(self.pending.exists())
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=move):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(helper.read_text(), "new reader")
+        self.assertEqual(resource.read_text(), "new data")
+        self.assertFalse(self.pending.exists())
+
+    def test_busy_before_second_tool_stops_swap(self):
+        self.check_late_consumer("second")
+
+    def test_busy_before_second_tool_stops_fallback(self):
+        self.check_late_consumer("second", fallback=True)
+
+    def test_busy_in_exclusive_tool_gap_stops_final_rename(self):
+        self.check_late_consumer("tool-gap", fallback=True)
+
+    def test_busy_in_exclusive_editor_gap_restores_only_vacant_editor(self):
+        self.check_late_consumer("app-gap", fallback=True)
+
+    def test_process_inside_displaced_app_defers_even_editor_restoration(self):
+        self.check_late_consumer("embedded-gap", fallback=True)
+
+    def test_busy_after_editor_swap_defers_retirement(self):
+        self.check_late_consumer("final")
+
+    def test_busy_after_exclusive_editor_promotion_defers_retirement(self):
+        self.check_late_consumer("final", fallback=True)
+
+    def test_busy_during_retirement_restores_journal(self):
+        self.check_late_consumer("retired")
+
+    def test_busy_during_swap_rollback_preserves_remaining_resources(self):
+        self.check_late_consumer("reverse")
+
+    def test_busy_during_fallback_rollback_preserves_remaining_resources(self):
+        self.check_late_consumer("reverse", fallback=True)
+
+    def test_busy_in_reverse_exclusive_gap_resumes_from_withdrawn_tool(self):
+        self.check_late_consumer("reverse-gap", fallback=True)
+
     def check_script_conflict(self, mode):
         original = deploy.move
         script = self.scripts / "lib/skducking_4_1.lua"
