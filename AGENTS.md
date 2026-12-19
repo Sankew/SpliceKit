@@ -98,10 +98,15 @@ batches, transitions, AI commands and live beat cuts require
 one-use layout revision before analysis, even with zero offset. Recheck the
 project after a refusal. A preview with no frame shift works offline.
 
-Transcript, silence and scene edits need original media on local APFS with
-subsecond change timestamps. HFS+, remote media and ambiguous APFS timestamps
-can cause a refusal. Review the media, then analyze it again on a supported
-volume. An explicit manual blade does not rely on the analysis result.
+Transcript edits check the original media involved in each cut, move and
+pause, including the words that supply the timing. Scene edits check the
+resolved source. These files need local APFS and a nonzero fractional change
+time. An unrelated HFS+, exFAT or remote clip can remain, though a change
+anywhere in the project may invalidate the revision. Whole-project silence
+removal checks every primary source, even those without cuts. After a
+refusal, read the transcript again before changing the selection. If needed,
+preserve and relink affected media to a suitable local APFS copy and analyze
+again. An explicit manual blade does not rely on the analysis result.
 Inspect `verifiedChanges` and any pending `attemptedChange` before continuing.
 
 ### Undo After Mistakes

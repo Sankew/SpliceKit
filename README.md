@@ -156,7 +156,8 @@ Press **Cmd+Shift+P** in the enhanced editor to open the Command Palette.
 
 - **Command Palette.** Typing searches without running a command. Use **Tab** to preview a request, check the selected clip and project, then press **Return** to run it. **Escape** dismisses the preview.
 - **Transitions.** If a clip lacks handles, decide how to proceed in Final Cut Pro’s prompt. SpliceKit no longer adds a freeze-frame repair or answers the prompt. Final Cut Pro can trim the clips before asking. Check the edit point and project duration before trying another transition.
-- **Transcript, silence and scene edits.** Keep the original media on local APFS and analyze it again if verification fails. SpliceKit declines analysis-based edits when it cannot verify changes to the media, including on HFS+, network storage and APFS files with whole-second change timestamps. You can still review the material and place cuts manually.
+- **Transcript and scene edits.** SpliceKit checks the original media used by the edit, including move destinations, the words around a pause and any material the cut removes. For scenes it checks the chosen source. These files need local APFS storage and a change timestamp with a nonzero fraction of a second. An unrelated clip on HFS+, exFAT or network storage can stay in the project. A change anywhere in the project can still invalidate the analysis.
+- **Whole-project silence removal.** Every primary source in the scan must pass the same checks, even if it contains no pauses. If verification fails, preserve the originals, relink the affected media to a suitable local APFS copy and analyze again. You can also review the material and place cuts manually. The location of the app or library alone does not determine eligibility.
 
 ### Apple Command Line Tools
 
