@@ -124,6 +124,11 @@ struct PatcherSetupProbe {
                     },
                     signingIdentity: { nil }, locateTool: { _ in nil },
                     move: { source, target, flags in
+                        if source.deletingLastPathComponent().path == parent.path &&
+                            ((scenario == "hold-marker-retirement" && source.lastPathComponent == ".SpliceKit-install-pending") ||
+                             (scenario == "hold-receipt-retirement" && source.lastPathComponent.hasPrefix(".SpliceKit-recovery-"))) {
+                            awaitResume()
+                        }
                         if scenario == "hold-script-failure", target.path == destination.path {
                             awaitResume() // A user can now edit a successfully published script.
                             errno = EIO

@@ -62,8 +62,9 @@ struct PatchRecovery: Codable, Equatable, Sendable {
         defer { close(descriptor) }
         let identity = try InstallationFile(descriptor, at: file)
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        guard identity.size > 0, identity.size <= 4096,
-              let data = try handle.read(upToCount: Int(identity.size)), data.count == identity.size,
+        guard identity.size > 0, identity.size <= 4096 else { throw problem }
+        let contents = try PatchContents(file)
+        guard let data = try handle.read(upToCount: Int(identity.size)), data.count == identity.size,
               var value = try? JSONDecoder().decode(Self.self, from: data),
               value.incomingDigest == nil || value.incomingDigest?.count == SHA256.Digest.byteCount,
               FinalCutBundle.identifiers.contains(value.edition),
@@ -72,7 +73,9 @@ struct PatchRecovery: Codable, Equatable, Sendable {
               record(for: file.deletingLastPathComponent().appendingPathComponent(value.name)).path == file.path else {
             throw problem
         }
-        value.recordContents = try PatchContents(file)
+        guard try InstallationFile(descriptor, at: file) == identity else { throw problem }
+        try PatchContents.require(contents, at: file)
+        value.recordContents = contents
         return value
     }
 
@@ -143,11 +146,13 @@ struct PatchRecovery: Codable, Equatable, Sendable {
 
     /// Called only under the publication lock. Retire the small record,
     /// leaving every file from the interrupted transaction in place.
-    func clear(in parent: URL) throws {
+    func clear(in parent: URL, using move: PatchTransaction.Move) throws {
         let app = parent.appendingPathComponent(name)
         try verify(in: parent)
-        guard unlink(Self.record(for: app).path) == 0 else {
-            throw PatchError.msg("The recovery record for \(name) changed. Keep the recovery folder and contact support.")
+        let record = Self.record(for: app)
+        guard let recordContents else { throw PatchContents.changed(record) }
+        try PatchTransaction.retireRecord(record, using: move) { file in
+            try PatchContents.require(recordContents, at: file)
         }
     }
 }

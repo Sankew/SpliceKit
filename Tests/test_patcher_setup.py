@@ -1082,6 +1082,38 @@ int main(int argc, char **argv) {
         self.invoke("update", "ok", success=False)
         self.assertEqual(marker.read_bytes(), edited)
 
+    def replace_during_retirement(self, operation, scenario, path):
+        with self.paused([self.probe, operation, self.root, scenario], "Couldn’t safely clear") as messages:
+            original_data = path.read_bytes()
+            saved = self.root / "writer-copy"
+            saved.write_bytes(original_data)
+            identity = saved.stat()
+            os.replace(saved, path)
+        self.assertIn(str(path), messages[0])
+        self.assertTrue(os.path.samestat(identity, path.stat()))
+        self.assertEqual(path.read_bytes(), original_data)
+        self.assertEqual(self.invoke("pending"), "true")
+        self.deployment(refused=True)
+        self.invoke("update", "missing")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.invoke("pending"), "false")
+        self.deployment()
+
+    def test_pending_marker_substituted_during_retirement_survives_until_retry(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        marker = self.destination.parent / ".SpliceKit-install-pending"
+        self.replace_during_retirement("update", "hold-marker-retirement", marker)
+
+    def test_app_receipt_substituted_during_offline_restore_survives_until_retry(self):
+        self.two_offline_copies()
+        self.interrupt("update", "fallback-FCP.app")
+        record, = self.destination.parent.glob(".SpliceKit-recovery-*")
+        saved, = self.destination.parent.glob(".SpliceKit-*/Replacement-*.app")
+        self.replace_during_retirement("restore", "hold-receipt-retirement", record)
+        self.assertTrue(saved.is_dir())
+        self.assertEqual(self.invoke("status"), "current true false false")
+
     def test_after_interruption_offline_repair_keeps_changed_tool_and_previous_backup(self):
         self.fixture()
         self.invoke("install", "ok")

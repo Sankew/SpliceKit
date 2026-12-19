@@ -214,6 +214,21 @@ struct PatchTransaction {
         }
     }
 
+    /// A writer can replace a record after the last check. Claim the name
+    /// exclusively and check the captured file before unlinking it.
+    static func retireRecord(_ url: URL, using move: Move, verify: (URL) throws -> Void) throws {
+        let captured = url.deletingLastPathComponent().appendingPathComponent(".SpliceKit-retiring-\(UUID().uuidString)")
+        try verify(url)
+        guard move(url, captured, UInt32(RENAME_EXCL)) == 0 else { throw PatchContents.changed(url) }
+        do {
+            try verify(captured)
+            guard unlink(captured.path) == 0 else { throw PatchContents.changed(url) }
+        } catch {
+            let saved = Self.move(captured, url, UInt32(RENAME_EXCL)) == 0 ? url : captured
+            throw PatchError.msg("Couldn’t safely clear \(url.path). Keep \(saved.path) and check the installation.")
+        }
+    }
+
     private var changes: [PatchChange] = []
     private(set) var needsRecovery = false
     private(set) var keptBackups = false
@@ -373,19 +388,17 @@ struct PatchTransaction {
             throw PatchError.msg("The pending installation changed. Go back and check the installation.")
         }
         let publicationLock = lock
-        func verifyMarker() throws {
+        func verifyMarkerFile(_ file: URL) throws {
             try publicationLock.verify()
             try handle.seek(toOffset: 0)
-            guard try InstallationFile(handle.fileDescriptor, at: pending) == original,
+            guard try InstallationFile(handle.fileDescriptor, at: file) == original,
                   try handle.read(upToCount: Self.markerData.count) == Self.markerData else {
                 throw PatchContents.changed(pending)
             }
         }
+        func verifyMarker() throws { try verifyMarkerFile(pending) }
         func clearMarker() throws {
-            try verifyMarker()
-            guard unlink(pending.path) == 0 else {
-                throw PatchError.msg("Couldn’t clear \(pending.path). Go back and repair the installation.")
-            }
+            try Self.retireRecord(pending, using: move, verify: verifyMarkerFile)
         }
 
         let transaction = identifier
@@ -432,11 +445,12 @@ struct PatchTransaction {
                     do {
                         if let superseded {
                             try verifyMarker()
-                            try created?.clear(in: parent)
+                            try created?.clear(in: parent, using: move)
                             created = nil
                             try superseded.relocate(in: parent, backup: priorBackup, restoring: true)
                         }
-                        try finish(published: false, keepDisplaced: false, record: created, verifyMarker: verifyMarker)
+                        try finish(published: false, keepDisplaced: false, record: created,
+                                   using: move, verifyMarker: verifyMarker)
                         if !repairing { try clearMarker() }
                     } catch {
                         needsRecovery = true
@@ -452,7 +466,7 @@ struct PatchTransaction {
         do {
             if let superseded { privateItems[priorBackup] = superseded.recordContents }
             try finish(published: true, keepDisplaced: repairing || prior != nil, record: created ?? prior,
-                       verifyMarker: verifyMarker)
+                       using: move, verifyMarker: verifyMarker)
             try clearMarker()
         } catch {
             needsRecovery = true
@@ -464,7 +478,7 @@ struct PatchTransaction {
     /// Check the live names again after the last move. Only retire known
     /// objects. A changed backup or an unexpected entry belongs to the user.
     private mutating func finish(published: Bool, keepDisplaced: Bool, record: PatchRecovery?,
-                                 verifyMarker: () throws -> Void) throws {
+                                 using move: Move, verifyMarker: () throws -> Void) throws {
         var disposable = privateItems
         for change in changes.reversed() {
             try change.verify(published: published)
@@ -478,7 +492,7 @@ struct PatchTransaction {
         // paths. We no longer know their contents at the time of the move.
         if keepDisplaced && changes.contains(where: { $0.previous != nil }) {
             keptBackups = true
-            try record?.clear(in: lock.parent)
+            try record?.clear(in: lock.parent, using: move)
             return
         }
         for change in changes {
@@ -492,7 +506,7 @@ struct PatchTransaction {
         }
         for (item, contents) in disposable { try discard(item, matching: contents) }
         try verifyMarker()
-        try record?.clear(in: lock.parent)
+        try record?.clear(in: lock.parent, using: move)
         try removeEmptyFolders()
         staging.removeAll()
     }
