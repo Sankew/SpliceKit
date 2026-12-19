@@ -4530,6 +4530,20 @@ NSDictionary *SpliceKit_handlePlaybackGetPosition(NSDictionary *params) {
                 SEL seqSel = @selector(sequence);
                 if ([timeline respondsToSelector:seqSel]) {
                     id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, seqSel);
+                    id primary = SKEditObject(sequence, @"primaryObject");
+                    NSArray *items = SKEditObject(primary, @"containedItems");
+                    SpliceKit_CMTimeRange first, last;
+                    SpliceKit_CMTime end;
+                    if ([items isKindOfClass:NSArray.class] &&
+                        SpliceKit_tryReadTimelineRange(primary, items.firstObject, &first) &&
+                        SpliceKit_tryReadTimelineRange(primary, items.lastObject, &last) &&
+                        CMTIME_IS_NUMERIC(first.start) && !first.start.epoch && !last.start.epoch &&
+                        SpliceKit_addExactDuration(last.start, last.duration, &end) &&
+                        SKEditActive(timeline, sequence)) {
+                        r[@"startSeconds"] = SpliceKit_serializeCMTime(first.start)[@"seconds"];
+                        r[@"endSeconds"] = SpliceKit_serializeCMTime(end)[@"seconds"];
+                        r[@"sequenceHandle"] = SpliceKit_storeHandle(sequence);
+                    }
                     if (sequence && [sequence respondsToSelector:@selector(duration)]) {
                         SpliceKit_CMTime dur = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, @selector(duration));
                         r[@"duration"] = SpliceKit_serializeCMTime(dur);
@@ -4894,7 +4908,9 @@ static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *m
         [results addObject:entry];
         @try {
             if (!edit) { entry[@"error"] = @"Cannot verify marker timeline"; break; }
-            double ticks = round(([m[@"time"] doubleValue] + edit.origin) * edit.frame.timescale);
+            double aligned = [edit align:[m[@"time"] doubleValue] + edit.origin direction:0];
+            double ticks = round(aligned * edit.frame.timescale);
+            if (isfinite(aligned)) entry[@"timelineTime"] = @(aligned);
             NSDictionary *row = [edit rowAt:ticks / edit.frame.timescale];
             id target = row[@"item"];
             if (!edit || !target || !isfinite(ticks) || ticks < -0x1p63 || ticks >= 0x1p63 ||
@@ -4958,7 +4974,9 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
     return result ?: @{@"error": @"Failed to add markers"};
 }
 
-static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *times) {
+// Public timed edits are relative to the start of the project. Internal
+// scene and repeat helpers have already converted to absolute playhead time.
+static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *times, BOOL relative) {
     NSMutableArray *order = [NSMutableArray array], *results = [NSMutableArray array];
     for (NSUInteger i = 0; i < times.count; ++i) [order addObject:@(i)];
     [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
@@ -4968,10 +4986,12 @@ static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *t
     for (NSNumber *index in order) {
         NSNumber *time = times[index.unsignedIntegerValue];
         NSString *failure = nil;
+        double aligned = [edit align:time.doubleValue + (relative ? edit.origin : 0) direction:0];
         @try {
-            failure = edit ? [edit bladeAt:[edit align:time.doubleValue direction:0]] : @"Cannot verify timeline layout";
+            failure = edit ? [edit bladeAt:aligned] : @"Cannot verify timeline layout";
         } @catch (NSException *e) { failure = e.reason ?: @"Split not confirmed"; }
         NSMutableDictionary *entry = [@{@"index":index, @"time":time, @"success":failure ? @NO : @YES} mutableCopy];
+        if (edit && isfinite(aligned)) entry[@"timelineTime"] = @(aligned);
         [results addObject:entry];
         if (failure) { entry[@"error"] = failure; break; }
         ++applied;
@@ -4994,7 +5014,15 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     }
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        result = SpliceKit_bladeTimes([SpliceKitEditSession capture], times);
+        SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+        id expected = params[@"expectedSequenceHandle"], rate = params[@"expectedFrameRate"];
+        if ((expected || rate) && (![expected isKindOfClass:NSString.class] || !SpliceKit_validSeconds(rate) ||
+            !edit || SpliceKit_resolveHandle(expected) != edit.sequence ||
+            fabs([rate doubleValue] - (double)edit.frame.timescale / edit.frame.value) > 1e-9)) {
+            result = @{@"error":@"Sequence or frame rate changed since reading the beat offset"};
+            return;
+        }
+        result = SpliceKit_bladeTimes(edit, times, YES);
     });
     return result ?: @{@"error": @"Failed to blade at times"};
 }
@@ -5982,7 +6010,7 @@ NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *a
         double t = interval * i;
         [entries addObject:blade ? (id)@(edit.origin + t) : @{@"time":@(t), @"kind":kind}];
     }
-    return blade ? SpliceKit_bladeTimes(edit, entries) : SpliceKit_addMarkers(edit, entries);
+    return blade ? SpliceKit_bladeTimes(edit, entries, NO) : SpliceKit_addMarkers(edit, entries);
 }
 
 // A range is a half-open CMTimeRange. Use the timeline's direct range
@@ -7312,7 +7340,7 @@ static NSDictionary *SpliceKit_applyScenes(SpliceKitEditSession *edit, NSArray *
         [visible addObject:@{@"time":scene[@"time"], @"score":scene[@"score"], @"timelineTime":@(frame)}];
         [arguments addObject:blade ? (id)@(frame) : @{@"time":@(frame - edit.origin)}];
     }
-    NSMutableDictionary *result = [(blade ? SpliceKit_bladeTimes(edit, arguments) :
+    NSMutableDictionary *result = [(blade ? SpliceKit_bladeTimes(edit, arguments, NO) :
                                              SpliceKit_addMarkers(edit, arguments)) mutableCopy];
     result[@"sceneChanges"] = visible;
     result[@"detectedCount"] = @(changes.count);
@@ -7320,16 +7348,23 @@ static NSDictionary *SpliceKit_applyScenes(SpliceKitEditSession *edit, NSArray *
     return result;
 }
 
+static double SpliceKit_sceneThreshold(NSDictionary *params) {
+    id value = params[@"threshold"];
+    if (!value) return 0.35;
+    return SpliceKit_validSeconds(value) && [value doubleValue] <= 1 ? [value doubleValue] : NAN;
+}
+
 NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession *edit) {
     NSString *action = params[@"action"] ?: @"detect";
     NSString *path = params[@"fileURL"];
     if (![@[@"detect", @"blade", @"markers"] containsObject:action] ||
         (path && (![path isKindOfClass:NSString.class] || !path.length)) ||
-        (params[@"threshold"] && !SpliceKit_validSeconds(params[@"threshold"])) ||
-        (params[@"sampleInterval"] && !SpliceKit_validSeconds(params[@"sampleInterval"])))
-        return @{@"error":@"Invalid scene detection parameters"};
-    double threshold = [params[@"threshold"] doubleValue] ?: 0.35;
-    double sampleInterval = [params[@"sampleInterval"] doubleValue] ?: 0.1;
+        !isfinite(SpliceKit_sceneThreshold(params)) ||
+        (params[@"sampleInterval"] && (!SpliceKit_validSeconds(params[@"sampleInterval"]) ||
+                                       [params[@"sampleInterval"] doubleValue] <= 0)))
+        return @{@"error":@"Invalid scene parameters. Use sensitivity 0–1 and a positive sample interval"};
+    double threshold = SpliceKit_sceneThreshold(params);
+    double sampleInterval = params[@"sampleInterval"] ? [params[@"sampleInterval"] doubleValue] : 0.1;
     BOOL shouldEdit = ![action isEqual:@"detect"];
     NSDictionary *target = shouldEdit || !path ? SpliceKit_sceneTarget(edit, path) : nil;
     if (shouldEdit && ![target[@"source"][@"linear"] boolValue])
@@ -7469,6 +7504,7 @@ NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession 
         return @{@"error":reader.error.localizedDescription ?: @"Scene analysis incomplete. No edits applied"};
 
     NSMutableDictionary *summary = [@{
+        @"status": @"ok", @"detectedCount": @(sceneChanges.count), @"excludedCount": @0,
         @"sceneChanges": sceneChanges,
         @"count": @(sceneChanges.count),
         @"duration": @(duration),

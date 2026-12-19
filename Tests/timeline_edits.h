@@ -246,6 +246,11 @@ static void checkTranscriptEdits(void) {
 }
 
 static void checkSceneEdits(void) {
+    CHECK(0.20 > SpliceKit_sceneThreshold(@{@"threshold":@0}));
+    CHECK(0.20 < SpliceKit_sceneThreshold(@{}) && SpliceKit_sceneThreshold(@{@"threshold":@1}) == 1);
+    for (id invalid in @[@YES, @(-0.1), @1.01, @(NAN), @"0"]) {
+        CHECK(SpliceKit_detectScenes(@{@"threshold":invalid}, nil)[@"error"]);
+    }
     FixtureTimeline *host = editFixture();
     FixtureAnchoredClip *title = piece(0, 5, 0);
     title.fileURL = nil;
@@ -263,13 +268,41 @@ static void checkSceneEdits(void) {
     [(FixtureAnchoredClip *)host.clips.lastObject setTrim:11];
     CHECK(SpliceKit_applyScenes(edit, revision, row, changes, @"markers")[@"error"] && !host.targets.count);
     [(FixtureAnchoredClip *)host.clips.lastObject setTrim:10];
+    NSDictionary *excluded = SpliceKit_applyScenes(edit, revision, row, @[changes[0], changes[2]], @"markers");
+    CHECK([excluded[@"detectedCount"] isEqual:@2] && [excluded[@"excludedCount"] isEqual:@2] &&
+          [excluded[@"applied"] isEqual:@0] && !host.targets.count);
     NSDictionary *marked = SpliceKit_applyScenes(edit, revision, row, changes, @"markers");
     CHECK([marked[@"applied"] isEqual:@1] && host.targets.firstObject == host.clips.lastObject);
     CHECK(SpliceKit_secondsFromTime(host.lastRange.start) == 7);
     NSDictionary *cut = SpliceKit_applyScenes(edit, revision, row, changes, @"blade");
     CHECK([cut[@"applied"] isEqual:@1] && [cut[@"excludedCount"] isEqual:@2] && [host.splits isEqual:@[@7]]);
     CHECK(!SpliceKit_sceneTarget(edit, timelineMedia.path));
-    puts("PASS bound scene source, trim, project switch, unrelated file and excluded out-of-range scenes");
+    host = editFixture();
+    host.clips = @[piece(3600, 6, 0)];
+    host.playhead = (SpliceKit_CMTime){3601, 1, 1, 0};
+    host.selectedItems = @[];
+    NSDictionary *position = SpliceKit_handlePlaybackGetPosition(@{});
+    CHECK([position[@"startSeconds"] isEqual:@3600] && [position[@"endSeconds"] isEqual:@3606]);
+    NSString *handle = position[@"sequenceHandle"];
+    CHECK(handle && [position[@"frameRate"] isEqual:@24]);
+    CHECK(SpliceKit_handleBladeAtTimes(@{@"times":@[@2], @"expectedSequenceHandle":handle,
+                                         @"expectedFrameRate":@25})[@"error"] && !host.blades);
+    NSDictionary *markers = SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]});
+    NSDictionary *relative = SpliceKit_handleBladeAtTimes(@{@"times":@[@2], @"expectedSequenceHandle":handle,
+                                                           @"expectedFrameRate":@24});
+    CHECK([markers[@"markers"][0][@"timelineTime"] isEqual:@3602] && [host.splits isEqual:@[@3602]]);
+    CHECK([relative[@"cuts"][0][@"time"] isEqual:@2] && [relative[@"cuts"][0][@"timelineTime"] isEqual:@3602]);
+    CHECK([SpliceKit_repeatOnTimeline([FixtureEdit capture], @"blade", 4)[@"status"] isEqual:@"ok"]);
+    CHECK([host.splits isEqual:@[@3602, @3604]]);
+    host = editFixture();
+    host.clips = @[piece(3600, 6, 0)];
+    host.selectedItems = @[];
+    CHECK(SpliceKit_handleBladeAtTimes(@{@"times":@[@2], @"expectedSequenceHandle":handle,
+                                         @"expectedFrameRate":@24})[@"error"] && !host.blades);
+    edit = [FixtureEdit capture];
+    CHECK([SpliceKit_applyScenes(edit, edit.sourceRevision, edit.rows.firstObject, @[@{@"time":@2, @"score":@1}],
+                                @"blade")[@"applied"] isEqual:@1] && [host.splits isEqual:@[@3602]]);
+    puts("PASS source, trim, threshold zero, excluded scenes, nonzero origin and guarded offsets");
 }
 
 static void checkTimedEdits(void) {

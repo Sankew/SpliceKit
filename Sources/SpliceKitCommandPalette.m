@@ -3930,28 +3930,20 @@ static NSString *FCPStripStopWords(NSString *query) {
         [self dismissProcessingHUD:hud];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSAlert *a = [[NSAlert alloc] init];
-            if (r[@"error"] || r[@"lastError"]) {
-                a.messageText = @"Scene Detection Incomplete";
-                a.informativeText = r[@"error"] ?: [NSString stringWithFormat:@"Confirmed %@ of %@ edits. %@",
-                    r[@"applied"], r[@"count"], r[@"lastError"]];
-                a.alertStyle = NSAlertStyleWarning;
-            } else {
-                NSUInteger count = [r[@"count"] unsignedIntegerValue];
-                double dur = [r[@"duration"] doubleValue];
-                NSString *actionDesc = @"detected";
-                if ([action isEqualToString:@"markers"]) actionDesc = @"marked";
-                else if ([action isEqualToString:@"blade"]) actionDesc = @"bladed";
-                a.messageText = count > 0
-                    ? [NSString stringWithFormat:@"Scene Changes %@", [actionDesc capitalizedString]]
-                    : @"No Scene Changes Found";
-                a.informativeText = [NSString stringWithFormat:
-                    @"%lu scene change%@ %@ in %.1fs of media.\n\nSensitivity: %.2f, Interval: %.2fs",
-                    (unsigned long)count, count == 1 ? @"" : @"s", actionDesc, dur, threshold, interval];
-                if (count == 0) {
-                    a.informativeText = [a.informativeText stringByAppendingString:
-                        @"\n\nTry lowering the sensitivity value to detect more subtle changes."];
-                }
-            }
+            NSUInteger detected = [r[@"detectedCount"] unsignedIntegerValue];
+            BOOL failed = !r || r[@"error"] || r[@"lastError"];
+            a.messageText = failed ? @"Scene Detection Incomplete" :
+                (!detected ? @"No Scene Changes Found" :
+                 ([r[@"excludedCount"] unsignedIntegerValue] == detected ? @"All Changes Outside the Edit" :
+                  @"Scene Changes Detected"));
+            if (failed) a.alertStyle = NSAlertStyleWarning;
+            NSString *counts = [NSString stringWithFormat:@"Detected %lu changes in %.1fs of media.",
+                (unsigned long)detected, [r[@"duration"] doubleValue]];
+            if (r[@"applied"]) counts = [counts stringByAppendingFormat:@" Excluded %@. Confirmed %@ of %@ edits.",
+                r[@"excludedCount"], r[@"applied"], r[@"count"]];
+            a.informativeText = r[@"error"] ?: [counts stringByAppendingFormat:@"\n\n%@",
+                r[@"lastError"] ?: (r ? [NSString stringWithFormat:@"Sensitivity %.2f, interval %.2fs", threshold, interval]
+                                     : @"No response. Inspect the timeline before retrying.")];
             [a runModal];
         });
     });
