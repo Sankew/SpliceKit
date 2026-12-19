@@ -25,7 +25,7 @@ struct EditingWorkflows {
                                                                    "volumeCurveVerified"])
             guard result["status"] == "ok", result["property"] == "volume",
                   !result["warning"].truthy, result["atPlayhead"] == true,
-                  result["volumeCurveVerified"] == true, !result["partial"].truthy, !result["uncertain"].truthy,
+                  result["volumeCurveVerified"] == true, !result.rejectsEdit,
                   result["keyframeVerified"] == true, result["clipHandle"].stringValue?.isEmpty == false,
                   !a["clip_handle"].truthy || result["clipHandle"] == a["clip_handle"],
                   numeric(result["value"]), abs(result["value"].number - a["value"].number) <= 0.000001,

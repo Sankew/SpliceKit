@@ -306,6 +306,19 @@ class BridgeTests(unittest.TestCase):
             self.assertIs(json.loads(self.server.timeline_navigation_action("selectClipAtPlayhead"))["verified"], True)
             self.assertEqual(call.call_count, 5)
 
+    def test_command_and_raw_aliases_cannot_treat_generic_ok_as_verified(self):
+        with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, {"status": "ok"}] * 3) as call:
+            for result in (self.server.execute_command("selectClipAtPlayhead"),
+                           self.server.raw_call("command.execute", '{"action":"selectClipAtPlayhead"}'),
+                           self.server.raw_call("timeline.batchActions", '{"actions":[{"action":"delete"}]}')):
+                self.assertIsInstance(result, self.server.FailedResult)
+            self.assertEqual([c.args[0] for c in call.call_args_list[1::2]],
+                             ["timeline.action", "timeline.action", "timeline.batchActions"])
+        with patch.object(self.bridge, "call", return_value={"capabilities": {"volumeAtPlayhead": True}}) as call:
+            self.assertIsInstance(self.server.raw_call("inspector.set", '{"property":"volume","value":1,"atPlayhead":true}'),
+                                  self.server.FailedResult)
+            call.assert_called_once_with("system.version")
+
     def test_failed_repeat_preserves_progress_even_in_first_entry(self):
         failure = dict(self.guarded_result(2), status="partial", executed=0, failedIndex=0, failedRepetition=1,
                        lastError="lost reply", completedIndices=[], skippedIndices=[1])
@@ -355,6 +368,20 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(self.server.ai_command_gemma("blur", "model"), "done")
             self.assertIsInstance(self.server.ai_command_gemma("blur", "model"), self.server.FailedResult)
             self.assertEqual([c.args[0] for c in call.call_args_list], ["command.aiGemma"] * 2)
+
+    def test_consumed_plan_token_is_never_replayed_after_refusal(self):
+        ready = {"result": self.timeline_ready}
+        plan = {"result": {"actions": [{"type": "effect", "name": "Blur"}], "planToken": "once"}}
+        self._script_replies([ready, plan, ready, {"result": self.guarded_result(1)},
+                              ready, plan, ready, {"error": {"message": "token consumed"}}])
+        self.assertIn("AI executed 1", self.server.ai_command("blur"))
+        refused = self.server.ai_command("blur again")
+        self.assertIsInstance(refused, self.server.FailedResult)
+        self.assertIn("token consumed", refused)
+        requests = [json.loads(c.args[0]) for c in self.sock.sendall.call_args_list]
+        self.assertEqual([r["method"] for r in requests],
+                         ["system.version", "command.ai", "system.version", "timeline.batchActions"] * 2)
+        self.assertEqual([r["params"]["expectedPlanToken"] for r in requests[3::4]], ["once", "once"])
 
     def test_batch_diagnostics_include_unconfirmed_names_failed_cuts_and_partial_queue(self):
         warning = {"status": "partial", "applied": 1, "count": 1, "failedIndex": 0, "completedIndices": [],

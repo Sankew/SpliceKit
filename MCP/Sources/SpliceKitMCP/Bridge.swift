@@ -57,7 +57,7 @@ actor Bridge {
     // cannot carry capabilities or a pending mutation over to a new connection.
     func guardedCall(_ request: BridgeRequest, requiring keys: [String]) throws -> Value {
         let version = try call(BridgeRequest("system.version"))
-        guard keys.allSatisfy({ version["capabilities"][$0] == true }) else {
+        guard !version.rejectsEdit, keys.allSatisfy({ version["capabilities"][$0] == true }) else {
             throw ToolFailure("Update the SpliceKit bridge before \(request.method). Requires \(keys.joined(separator: ", ")).")
         }
         return try exchange(request)
@@ -263,7 +263,7 @@ private extension BridgeRequest {
             let share = method == "timeline.batchExport"
             let marker = method == "timeline.addMarkers"
             let items = result[share ? "clips" : marker ? "markers" : "cuts"].list
-            guard result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
+            guard share || !result.rejectsEdit, result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
                   !result["warning"].truthy, result["skippedIndices"].arrayValue == [],
                   let count = result[share ? "total" : "count"].intValue, count > 0, items.count == count,
                   share || parameters[marker ? "markers" : "times"]?.arrayValue?.count == count,
@@ -272,7 +272,7 @@ private extension BridgeRequest {
                   result["completedIndices"].list.compactMap(\.intValue).sorted() == Array(0..<count) else { return false }
             return items.allSatisfy { item in
                 !item["error"].truthy && !item["warning"].truthy &&
-                    item["success"] == true && (share ? item["status"] == "queued" : item["timelineTime"].isFiniteNumber)
+                    item["success"] == true && (share ? item["status"] == "queued" : !item.rejectsEdit && item["timelineTime"].isFiniteNumber)
             }
         case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
             return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&

@@ -258,6 +258,9 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
     case "search_commands":
         return BridgeRequest("command.search", ["query": arguments["query"], "limit": arguments["limit"]])
     case "execute_command":
+        if arguments["type"] == "timeline", arguments["action"] == "selectClipAtPlayhead" {
+            return BridgeRequest("timeline.action", ["action": arguments["action"]])
+        }
         return BridgeRequest("command.execute", ["action": arguments["action"], "type": arguments["type"]])
     case "ai_command_gemma":
         return BridgeRequest("command.aiGemma", ["query": arguments["query"], "model": arguments["model"]])

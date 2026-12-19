@@ -297,6 +297,26 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     #expect(gemma.map { $0["method"].text } == ["command.aiGemma", "command.aiGemma"])
 }
 
+@Test func aConsumedPlanStopsWithoutAnIndependentFallback() async throws {
+    let plan: Value = ["planToken": "once", "actions": [["type": "effect", "name": "Blur"]]]
+    let replies: [Value] = [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady), reply(4, guardedResult([1])),
+                            reply(5, timelineReady), reply(6, plan), reply(7, timelineReady),
+                            ["id": 8, "error": ["message": "token consumed"]], reply(9, timelineReady), reply(10, ["status": "ok"])]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let args = try arguments("ai_command", ["query": "blur"])
+        let result = try await flow.call("ai_command", args)
+        #expect(result.contains("AI executed 1"))
+        await #expect(throws: ToolFailure.self) { try await flow.call("ai_command", args) }
+        let select = try arguments("execute_command", ["action": "selectClipAtPlayhead", "type": "timeline"])
+        await #expect(throws: ToolFailure.self) { try await flow.call("execute_command", select) }
+    }
+    let batch = ["system.version", "command.ai", "system.version", "timeline.batchActions"]
+    #expect(requests.map { $0["method"].text } == batch + batch + ["system.version", "timeline.action"])
+    #expect(requests[3]["params"]["expectedPlanToken"] == "once")
+    #expect(requests[7]["params"]["expectedPlanToken"] == "once")
+}
+
 @Test func clipTraversalRequiresOneConfirmedReceiptPerClip() async throws {
     let cases: [(String, [String: Value], Value)] = [
         ("batch_apply_effect", ["effectID": "blur"], ["type": "effect", "effectID": "blur"]),

@@ -741,7 +741,7 @@ class BridgeConnection:
         """Probe on the same connection. A later request must probe again after reconnect."""
         with self._lock:
             version = self.call("system.version")
-            capabilities = version.get("capabilities") if isinstance(version, dict) and "error" not in version else None
+            capabilities = version.get("capabilities") if not _unconfirmed(version) else None
             if not isinstance(capabilities, dict) or not all(capabilities.get(key) is True for key in required):
                 return {"error": f"Update the SpliceKit bridge before {method}. Requires {', '.join(required)}.",
                         "probe": version}
@@ -831,6 +831,20 @@ def _err(r):
 def _fmt(r):
     """Pretty-print a bridge response as indented JSON."""
     return json.dumps(r, indent=2, default=str)
+
+
+def _unconfirmed(reply):
+    return (not isinstance(reply, dict) or "error" in reply
+            or reply.get("status") in ("partial", "error", "failed", "cancelled", "canceled")
+            or any(reply.get(k) for k in ("warning", "lastError", "partial", "uncertain", "cancelled", "canceled", "failed"))
+            or any(k in reply and reply[k] is not True for k in ("ok", "success", "confirmed"))
+            or reply.get("failedIndex") is not None or reply.get("failedRepetition") is not None)
+
+
+def _edit_failure(reply):
+    details = dict(reply) if isinstance(reply, dict) else {"reply": reply}
+    details["recovery"] = "Edit unconfirmed. Inspect the timeline and read fresh state before any further edit. Do not replay."
+    return FailedResult(_fmt(details))
 
 
 def _call_or_error(method: str, /, **params) -> str:
@@ -1599,15 +1613,20 @@ def _xml_kind(xml):
     raise ValueError("FCPXML has no project or browser items")
 
 
-def _insert_xml(xml, internal=True, *, require_project=False):
+def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallback=None):
+    if type(internal) is not bool or (allow_file_fallback is not None and type(allow_file_fallback) is not bool):
+        raise ValueError("Import mode and fallback must be Boolean")
     kind = _xml_kind(xml)
     if require_project and kind != "project":
         raise ValueError("Timeline conversion did not produce a project")
+    params = {"xml": xml, "internal": internal, "requireProject": kind == "project"}
+    if allow_file_fallback is not None:
+        params["allowFileFallback"] = allow_file_fallback
     if internal and kind == "project":
         r = bridge.guarded_call("fcpxml.import", ["fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified"],
-                                xml=xml, internal=True, requireProject=True)
+                                **params)
     else:
-        r = bridge.call("fcpxml.import", xml=xml, internal=internal, requireProject=kind == "project")
+        r = bridge.call("fcpxml.import", **params)
     if (_unconfirmed(r) or r.get("importOK") is not True or r.get("importKind") != kind
             or (r.get("status") == "imported" and "imported" in r and r["imported"] is not True)
             or any(key in r and r[key] is not True for key in ("accepted", "parseOK"))
@@ -1905,7 +1924,7 @@ def _batch_result(r, key, expected=None):
             or any(isinstance(item, dict) and item.get("status") == "queued" and item.get("queueConfirmed") is not True
                    for item in items)):
         return FailedResult(_fmt({**r, "submission": f"{applied} submitted and unconfirmed. Check Final Cut Pro before retrying."}))
-    if (r.get("status") != ("queued" if share else "ok") or r.get("error") or r.get("warning")
+    if ((not share and _unconfirmed(r)) or r.get("status") != ("queued" if share else "ok") or r.get("error") or r.get("warning")
             or r.get("failedIndex") is not None or r.get("skippedIndices") != []
             or type(total) is not int or total <= 0 or type(applied) is not int or applied != total
             or (expected is not None and total != expected) or not isinstance(items, list) or len(items) != total
@@ -1913,7 +1932,7 @@ def _batch_result(r, key, expected=None):
             or not all(type(i) is int for i in completed) or sorted(completed) != list(range(total))
             or any(not isinstance(item, dict) or item.get("warning") or item.get("error")
                    or item.get("success") is not True or (share and item.get("status") != "queued")
-                   or (not share and not _finite(item.get("timelineTime")))
+                   or (not share and (_unconfirmed(item) or not _finite(item.get("timelineTime"))))
                    for item in items)):
         return FailedResult(_fmt(r))
     return _fmt(r)
@@ -1978,6 +1997,10 @@ def _guarded_actions(actions, *, token=None, clip_count=None):
     if clip_count is not None:
         params["clipCount"] = clip_count
     r = _guarded_timeline("timeline.batchActions", **params)
+    return _action_report(r, actions, clip_count, token=token)
+
+
+def _action_report(r, actions, clip_count, *, token=None, raw=False):
     if _unconfirmed(r) or r.get("guarded") is not True or r.get("status") != "ok":
         return _edit_failure(r)
     n = len(actions) if clip_count is None else r.get("count")
@@ -1995,6 +2018,8 @@ def _guarded_actions(actions, *, token=None, clip_count=None):
                 or any(type(receipt.get(k)) is not int or receipt[k] != v
                        for k, v in (("index", i), ("attempted", expected), ("completed", expected)))):
             return _edit_failure(r)
+    if raw:
+        return _fmt(r)
     if clip_count is not None:
         entry = actions[0]
         report = dict(r, applied=n, total=n, errors=0)
@@ -2840,18 +2865,35 @@ def raw_call(method: str, params: str = "{}") -> str:
     if method == "flexmusic.renderToFile":
         return flexmusic_render_to_file(p.get("songUID"), p.get("durationSeconds"), p.get("outputPath"),
                                         p.get("format", "m4a"), p.get("replaceExisting", False))
-    if method == "fcpxml.import" and set(p) <= {"xml", "internal", "requireProject"}:
+    if method == "fcpxml.import":
         try:
-            return _fmt(_insert_xml(p.get("xml"), p.get("internal", True), require_project=p.get("requireProject", False)))
+            return _fmt(_insert_xml(p.get("xml"), p.get("internal", False), require_project=p.get("requireProject", False),
+                                    allow_file_fallback=p.get("allowFileFallback")))
         except (BridgeError, ValueError) as exc:
             return f"Error: {exc}"
     if method in _TRANSCRIPT_EDITS:
         return _transcript_edit(method, **p)
+    if method == "command.execute" and p.get("type", "timeline") == "timeline" and p.get("action") == "selectClipAtPlayhead":
+        return _selection(action=p["action"])
+    if method == "inspector.set" and p.get("atPlayhead"):
+        r = bridge.guarded_call(method, ["volumeAtPlayhead", "volumeKeyframeVerified", "volumeCurveVerified"], **p)
+        if (_unconfirmed(r) or r.get("status") != "ok" or r.get("keyframeVerified") is not True
+                or r.get("volumeCurveVerified") is not True or r.get("atPlayhead") is not True):
+            return FailedResult(_fmt(r))
+        return _fmt(r)
     if method == "timeline.action" and p.get("action") == "selectClipAtPlayhead" and not p.get("dry_run"):
         return _selection(**p)
-    if method in ("timeline.batchActions", "timeline.bladeAtTimes", "timeline.addMarkers"):
+    if method == "timeline.batchActions":
+        actions = p.get("actions")
+        if not isinstance(actions, list) or not actions or any(not isinstance(a, dict) for a in actions):
+            return "Error: Expected a nonempty array of actions"
         r = _guarded_timeline(method, **p)
-        return _edit_failure(r) if _unconfirmed(r) or r.get("status") != "ok" else _fmt(r)
+        return _action_report(r, actions, p.get("clipCount"), raw=True)
+    if method in ("timeline.bladeAtTimes", "timeline.addMarkers"):
+        key, field = ("cuts", "times") if method == "timeline.bladeAtTimes" else ("markers", "markers")
+        if not isinstance(p.get(field), list):
+            return f"Error: Expected an array of {field}"
+        return _batch_result(_guarded_timeline(method, **p), key, len(p[field]))
     r = bridge.call(method, p)
     if method == "inspector.set" and isinstance(r, dict) and _err(r):
         return FailedResult(_fmt(r))
@@ -2900,6 +2942,7 @@ def get_transcript() -> str:
 
     Returns:
     - status: idle/transcribing/ready/error
+    - revision: pass as expected_revision for word, silence and speaker edits
     - wordCount: number of transcribed words
     - silenceCount: number of detected pauses/silences
     - text: full transcript text (with segment headers and silence markers)
@@ -2955,20 +2998,6 @@ def get_transcript() -> str:
         lines.append(f"\nError: {r['error']}")
 
     return "\n".join(lines)
-
-
-def _unconfirmed(reply):
-    return (not isinstance(reply, dict) or "error" in reply
-            or reply.get("status") in ("partial", "error", "failed", "cancelled", "canceled")
-            or any(reply.get(k) for k in ("warning", "lastError", "partial", "uncertain", "cancelled", "canceled", "failed"))
-            or any(k in reply and reply[k] is not True for k in ("ok", "success", "confirmed"))
-            or reply.get("failedIndex") is not None or reply.get("failedRepetition") is not None)
-
-
-def _edit_failure(reply):
-    details = dict(reply) if isinstance(reply, dict) else {"reply": reply}
-    details["recovery"] = "Edit unconfirmed. Inspect the timeline and read fresh state before any further edit. Do not replay."
-    return FailedResult(_fmt(details))
 
 
 _TRANSCRIPT_EDITS = {"transcript.deleteWords", "transcript.moveWords", "transcript.setSpeaker",
@@ -3059,7 +3088,7 @@ def search_transcript(query: str) -> str:
         query: Search text to find in the transcript.
                Special keywords: "pauses" or "silences" to find all detected pauses.
 
-    Returns matching words or silences with timestamps.
+    Returns matching words or silences with timestamps and the revision to use as expected_revision.
     Also updates the UI to highlight matches.
     """
     r = bridge.call("transcript.search", query=query)
@@ -3394,6 +3423,8 @@ def execute_command(action: str, type: str = "timeline") -> str:
 
     This is equivalent to selecting a command in the palette and pressing Enter.
     """
+    if type == "timeline" and action == "selectClipAtPlayhead":
+        return _selection(action=action)
     r = bridge.call("command.execute", action=action, type=type)
     if _err(r):
         return f"Error: {r.get('error', r)}"
@@ -3591,7 +3622,7 @@ def set_inspector_property(property: str, value: float | str | bool,
             values.append(r[key].get("seconds") if isinstance(r.get(key), dict) else None)
         if (r.get("status") != "ok" or r.get("property") != "volume" or r.get("warning") or r.get("atPlayhead") is not True
                 or r.get("keyframeVerified") is not True or r.get("volumeCurveVerified") is not True
-                or r.get("partial") or r.get("uncertain") or r.get("ok") is False
+                or _unconfirmed(r)
                 or not isinstance(r.get("clipHandle"), str) or not r["clipHandle"]
                 or (clip_handle and r.get("clipHandle") != clip_handle)
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in values)
