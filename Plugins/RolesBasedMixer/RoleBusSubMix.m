@@ -87,14 +87,15 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
     if (!live || !silencePath()) return @"Cannot verify the existing mixes or generated media.";
     for (NSString *uid in want) if (live[uid]) return @"A mix already occupies this role.";
     NSDictionary *saved = savedBusses(seqID, seqName);
+    NSDictionary *disk = seqID ? [NSDictionary dictionaryWithContentsOfFile:seqID] : nil;
     if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) ||
-        !rb_cacheMatches(seqID, [NSDictionary dictionaryWithContentsOfFile:seqID])) return @"saved busses unavailable";
+        !rb_cacheMatches(seqID, disk)) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];
     for (id p in parents) for (id a in [msg0(p, "anchoredItems") copy]) { SEL ls = SEL_("anchoredLane"); if ([a respondsToSelector:ls]) { long l = ((long(*)(id,SEL))objc_msgSend)(a, ls); if (l < lane) lane = l; } }
     int made = 0, restored = 0, failed = 0; NSString *actName = gSMActName ?: @"Show Subrole Mixes"; BOOL grouped = NO;
     if (!gSMInGroup) @try { grouped = rb_beginAction(seq, actName); } @catch (id e) {}      // v512: inside Show's own group no group of its own
     if (!grouped && !gSMInGroup) return @"could not start submix edit";
-    if (grouped) rb_beginShow(root);
+    if (grouped) rb_beginShow(root, seqID, disk);
     @try {
     for (NSString *u in want) {
         if (activeSequence() != seq) break;

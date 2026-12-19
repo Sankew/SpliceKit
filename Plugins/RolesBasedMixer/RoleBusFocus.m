@@ -419,7 +419,7 @@ static NSString *doHideUser(void) {
                 id root = rbm_root();
                 NSArray *after = scanBusClips(root);
                 if (root == original && after && !after.count && [hr hasPrefix:@"hidden"]) {
-                    if (!rb_clearRecovery(seqKeyOf(root), YES))
+                    if (!rb_clearRecovery(seqKeyOf(root), YES, nil))
                         hr = @"hidden: could not save the presentation recovery state. Check the library before continuing.";
                     else if (!rbfm_finishPending(root, NO))
                         hr = @"hidden: lane restore incomplete. The previous layout was retained.";

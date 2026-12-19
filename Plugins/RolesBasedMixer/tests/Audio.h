@@ -110,6 +110,84 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
     });
 }
 static void audioTests(void) {
+    test("manual Show preserves a newer saved mute or gain through Share, reopen and a clean retry", ^BOOL{
+        for (int mute = 0; mute < 2; ++mute) {
+            FixtureProject *share = project(YES), *source = project(YES);
+            share.URL = source.URL;
+            if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+            __block NSData *newer = nil;
+            source.afterSave = ^{
+                if (newer || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return;
+                if (mute) {
+                    NSMutableDictionary *save = [file() mutableCopy], *buses = [save[@"busses"] mutableCopy];
+                    NSMutableDictionary *bus = [buses[@"dialogue"] mutableCopy];
+                    bus[@"enabled"] = @NO; buses[@"dialogue"] = bus; save[@"busses"] = buses;
+                    if (![save writeToFile:storeFile() atomically:YES]) return;
+                } else if (!publishGain(@"dialogue", 0.74)) return;
+                newer = [NSData dataWithContentsOfFile:storeFile()];
+            };
+            NSString *result = doShowUser(); source.afterSave = nil;
+            if (!newer || [result hasPrefix:@"shown:"] || !intact(0.5) || !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
+                ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return NO;
+            for (int reopen = 0; reopen < 2; ++reopen) {
+                if (reopen) { FixtureProject *fresh = project(YES); fresh.URL = source.URL; [gStore removeAllObjects]; }
+                if (rbm_controlTarget(rbm_root(), @"dialogue", NULL) || [doHideUser() hasPrefix:@"hidden"]) return NO;
+                if (mute) { if (!fixtureOnlyMusic(host, share)) return NO; }
+                else if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.74 ||
+                         playDialogue(rbPlanForRequest(share.primaryObject, YES)).gain != 0.74) return NO;
+                if (![newer isEqual:[NSData dataWithContentsOfFile:storeFile()]]) return NO;
+            }
+            id old = rbm_clipFor(rbm_root(), @"dialogue");
+            if (!old) return NO;
+            [host.primaryObject.anchoredItems removeObjectIdenticalTo:old]; ++gRBGen;
+            if (![doShowUser() hasPrefix:@"shown:"] || file()[kVerifyAnchors] ||
+                !intact(mute ? 0.5 : 0.74) || !rbm_controlTarget(rbm_root(), @"dialogue", NULL) ||
+                clipOn(rbm_clipFor(rbm_root(), @"dialogue")) == mute) return NO;
+            if (mute && !fixtureOnlyMusic(host, share)) return NO;
+        }
+        return YES;
+    });
+    test("a view-only save during Show preserves the new view and confirms the original audio", ^BOOL{
+        project(YES);
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        __block BOOL changed = NO;
+        host.afterSave = ^{
+            if (changed || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return;
+            NSMutableDictionary *disk = [file() mutableCopy], *view = [disk[@"ui"] mutableCopy] ?: [NSMutableDictionary dictionary];
+            view[@"outside"] = @"keep"; disk[@"ui"] = view;
+            changed = [disk writeToFile:storeFile() atomically:YES];
+        };
+        NSString *result = doShowUser(); host.afterSave = nil;
+        return changed && [result hasPrefix:@"shown:"] && [file()[@"ui"][@"outside"] isEqual:@"keep"] &&
+            !file()[kVerifyAnchors] && intact(0.5) && rbm_controlTarget(rbm_root(), @"dialogue", NULL);
+    });
+    test("standalone subrole repair cannot retire the verification of a newer Alice level", ^BOOL{
+        project(YES);
+        host.primaryObject.anchoredItems[2].isPlaybackEnabled = YES;
+        if (![doHideUser() hasPrefix:@"hidden"] || ![doShowUser() hasPrefix:@"shown:"]) return NO;
+        id old = rbm_clipFor(rbm_root(), @"alice");
+        if (!old) return NO;
+        [host.primaryObject.anchoredItems removeObjectIdenticalTo:old]; ++gRBGen;
+        __block BOOL changed = NO;
+        host.afterSave = ^{
+            if (!changed && [file()[kVerifyAnchors] containsObject:@"alice"]) changed = publishGain(@"alice", 0.37);
+        };
+        NSString *result = rbsm_show(rbsm_desired(rbm_root())); host.afterSave = nil;
+        if (!changed || ![result containsString:@"1 failed"] || ![file()[kVerifyAnchors] containsObject:@"alice"] ||
+            rbm_controlTarget(rbm_root(), @"alice", NULL)) return NO;
+        for (int exporting = 0; exporting < 2; ++exporting) {
+            BOOL found = NO;
+            for (NSDictionary *bus in rbPlanForRequest(rbm_root(), exporting)[@"busses"])
+                if ([bus[@"sub"] isEqual:@"alice"] && stackVolume(bus[@"stack"]) == 0.37) found = YES;
+            if (!found) return NO;
+        }
+        id refused = rbm_clipFor(rbm_root(), @"alice");
+        if (!refused) return NO;
+        [host.primaryObject.anchoredItems removeObjectIdenticalTo:refused]; ++gRBGen;
+        result = rbsm_show(rbsm_desired(rbm_root()));
+        return [result containsString:@"0 failed"] && !file()[kVerifyAnchors] &&
+            stackVolume(rbm_stack(rbm_root(), @"alice", NO, NULL)) == 0.37;
+    });
     test("peaks and role rename guards distinguish real Dialogue Mix and Master Mix assignments from silent owners", ^BOOL{
         project(YES);
         FixtureRoot *root = host.primaryObject;

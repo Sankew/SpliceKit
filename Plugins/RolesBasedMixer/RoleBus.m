@@ -2160,7 +2160,15 @@ static BOOL rb_beginAction(id seq, NSString *name) {
 static __weak id gAnchorRollback;
 // Track the exact new objects and their expected state through actionEnd.
 // An old, still-live role may contain legitimate edits made while switched off.
-static char rbNewAnchors, rbRefusedAnchors;
+static char rbNewAnchors, rbRefusedAnchors, rbShowBaseline;
+static NSDictionary *rb_showBaseline(NSString *key, NSDictionary *file) {
+    return @{@"key":key, @"owner":rb_storeOwner(key) ?: @[], @"image":rb_mixImage(file)};
+}
+static BOOL rb_sameShow(id root, NSDictionary *baseline, NSDictionary *file) {
+    NSString *key = baseline[@"key"];
+    return root == msg0(activeSequence(), "primaryObject") && [key isEqual:seqKeyOf(root)] &&
+        [baseline[@"owner"] isEqual:rb_storeOwner(key)] && [baseline[@"image"] isEqual:rb_mixImage(file)];
+}
 static BOOL rb_trackAnchor(id root, id clip, id role, NSString *uid, NSDictionary *entry) {
     NSDictionary *state = rbm_stackState(msg0(clip, "localAudioEffects"));
     NSMutableDictionary *attempt = objc_getAssociatedObject(root, &rbNewAnchors);
@@ -2170,17 +2178,22 @@ static BOOL rb_trackAnchor(id root, id clip, id role, NSString *uid, NSDictionar
     if (!rb_clipFits(clip, nil, duration)) return NO;
     // Automatic On has already journalled its missing owners. Manual
     // Show and Show Subroles must leave the same evidence across reopen.
+    NSDictionary *baseline = objc_getAssociatedObject(root, &rbShowBaseline);
+    NSString *key = baseline[@"key"];
+    NSMutableDictionary *file = rb_storeForUpdate(key, nil);
+    if (!file || !rb_sameShow(root, baseline, file) || !rb_cacheMatches(key, file)) return NO;
+    NSDictionary *stored = file[@"busses"][uid];
     if (entry) {
-        NSString *key = seqKeyOf(root);
-        NSMutableDictionary *file = rb_storeForUpdate(key, nil);
-        if (!file[@"busses"][uid] || !rb_cacheMatches(key, file)) return NO;
+        if (!stored || entryOn(stored) != entryOn(entry) ||
+            ![state isEqual:rbm_stackState(unarchive(stored[@"stackData"]))]) return NO;
         NSArray *pending = file[kVerifyAnchors] ?: @[];
         if (![pending containsObject:uid]) {
             file[kVerifyAnchors] = [pending arrayByAddingObject:uid];
             if (!rb_saveUpdate(key, file)) return NO;
         }
-    }
+    } else if (stored) return NO;
     attempt[uid] = @{@"clip": clip, @"role": uidOfRole(role), @"on": @(entryOn(entry)), @"state": state,
+                     @"journalled":@(stored != nil),
                      @"duration":CFBridgingRelease(CMTimeCopyAsDictionary(duration, kCFAllocatorDefault))};
     objc_setAssociatedObject(clip, &rbPendingBusUID, uid, OBJC_ASSOCIATION_COPY);
     return YES;
@@ -2211,28 +2224,42 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRole
 // Failed actionEnd can leave the edit visible until Final Cut rolls it
 // back. Keep recovery until a successful edit or a fresh project load.
 static NSHashTable *gUnconfirmedShows;
-static char rbConfirmedAnchors, rbShowBaseline;
+static char rbConfirmedAnchors;
 // A second anchor can fail before it reaches rb_trackAnchor. Retire each
 // successful sibling independently. If the file cannot be updated, retain
 // the exact confirmed objects on their original root and retry the save.
 static BOOL rb_recordProgress(id root) {
     NSDictionary *progress = objc_getAssociatedObject(root, &rbConfirmedAnchors);
     if (!progress) return YES;
-    NSString *key = progress[@"key"];
+    NSDictionary *baseline = progress[@"baseline"];
+    NSString *key = baseline[@"key"];
     if (![key isEqual:seqKeyOf(root)] || root != msg0(activeSequence(), "primaryObject")) return NO;
     NSMutableDictionary *file = rb_storeForUpdate(key, nil);
-    if (![file[kVerifyAnchors] isKindOfClass:NSArray.class] || ![rb_mixImage(file) isEqual:progress[@"image"]]) return NO;
+    if (!file) return NO; // a temporary outage can still recover the same revision
+    if (!rb_sameShow(root, baseline, file) || ![file[kVerifyAnchors] isKindOfClass:NSArray.class]) {
+        // A new saved mix requires a fresh confirmation. Never discard
+        // its journal or promote our older, visible objects to live input.
+        objc_setAssociatedObject(root, &rbConfirmedAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return NO;
+    }
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
     if (!live) return NO;
     NSMutableArray *left = [file[kVerifyAnchors] mutableCopy];
-    for (NSString *uid in progress[@"clips"])
-        if (live[uid] == progress[@"clips"][uid]) {
-            if (!rb_clipFits(live[uid], root, rb_projectEnd(root))) return NO;
+    for (NSString *uid in progress[@"confirmed"]) {
+        NSDictionary *want = progress[@"confirmed"][uid];
+        if (live[uid] == want[@"clip"]) {
+            if (![left containsObject:uid] || ![uidOfRole(rbFirstRole(live[uid])) isEqual:want[@"role"]] ||
+                !rb_clipFits(live[uid], root, rb_projectEnd(root))) return NO;
             [left removeObject:uid];
         }
+    }
     if (left.count) file[kVerifyAnchors] = left;
     else [file removeObjectForKey:kVerifyAnchors];
-    if (!rb_saveUpdate(key, file)) return NO;
+    if (!rb_sameShow(root, baseline, file) || !rb_saveUpdate(key, file)) return NO;
+    for (NSString *uid in progress[@"confirmed"]) {
+        id clip = progress[@"confirmed"][uid][@"clip"];
+        if (live[uid] == clip) objc_setAssociatedObject(clip, &rbPendingBusUID, nil, OBJC_ASSOCIATION_COPY);
+    }
     objc_setAssociatedObject(root, &rbConfirmedAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return YES;
 }
@@ -2250,11 +2277,16 @@ static BOOL rb_showBlocked(id root) {
     [gUnconfirmedShows removeObject:root];
     return NO;
 }
-static void rb_beginShow(id root) {
+static void rb_beginShow(id root, NSString *key, NSDictionary *disk) {
+    // Preserve the exact audio preimage across host callbacks. Appending
+    // verification UIDs or changing view settings does not alter it.
+    objc_setAssociatedObject(root, &rbShowBaseline, rb_showBaseline(key, disk), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(root, &rbNewAnchors, [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 static BOOL rb_endShow(id seq, id root, NSString *title) {
     NSDictionary *attempt = objc_getAssociatedObject(root, &rbNewAnchors);
+    NSDictionary *baseline = objc_getAssociatedObject(root, &rbShowBaseline);
+    objc_setAssociatedObject(root, &rbShowBaseline, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(root, &rbNewAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSError *err = nil;
     BOOL saved = NO;
@@ -2287,21 +2319,15 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
         else [confirmed addObject:uid];
     }
     if (confirmed.count) {
-        for (NSString *uid in confirmed)
-            objc_setAssociatedObject(after[uid], &rbPendingBusUID, nil, OBJC_ASSOCIATION_COPY);
-        // The volume may go offline inside actionEnd. Keep proof against
-        // the revision used to create these clips, even during that outage.
-        NSDictionary *baseline = objc_getAssociatedObject(root, &rbShowBaseline);
-        NSString *key = baseline[@"key"] ?: seqKeyOf(root);
-        NSDictionary *file = baseline[@"file"] ?: (key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil);
-        if ([file[kVerifyAnchors] isKindOfClass:NSArray.class] && [file[@"busses"] isKindOfClass:NSDictionary.class]) {
-            NSMutableDictionary *clips = [NSMutableDictionary dictionary];
-            for (NSString *uid in confirmed) if ([file[kVerifyAnchors] containsObject:uid]) clips[uid] = after[uid];
-            if (clips.count) {
-                objc_setAssociatedObject(root, &rbConfirmedAnchors,
-                    @{@"key":key, @"clips":clips, @"image":rb_mixImage(file)}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                if (!rb_recordProgress(root)) { rb_log(@"Show: could not record progress"); saved = NO; }
-            }
+        NSMutableDictionary *verified = [NSMutableDictionary dictionary];
+        for (NSString *uid in confirmed) {
+            if ([attempt[uid][@"journalled"] boolValue]) verified[uid] = attempt[uid];
+            else objc_setAssociatedObject(after[uid], &rbPendingBusUID, nil, OBJC_ASSOCIATION_COPY);
+        }
+        if (verified.count) {
+            objc_setAssociatedObject(root, &rbConfirmedAnchors,
+                @{@"baseline":baseline, @"confirmed":[verified copy]}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (!rb_recordProgress(root)) { rb_log(@"Show: could not record progress"); saved = NO; }
         }
     }
     gRBGen++;
@@ -2383,8 +2409,12 @@ static NSString *doShowCore(void) {
     NSString *actName = gRBFNoFocus ? @"Show Subrole Mixes" : @"Show Role Mixes"; BOOL grouped = NO;
     @try { grouped = rb_beginAction(seq, actName); } @catch (id e) { rb_log(@"group begin exception %@", e); }
     if (!grouped) return @"could not start mix edit";
-    rb_beginShow(root);
+    rb_beginShow(root, seqID, disk);
     @try {
+    // A retry may retain matching siblings of an unconfirmed bus.
+    // Recheck them against this attempt before retiring their UIDs.
+    for (NSString *u in disk[kVerifyAnchors]) if (shownNow[u] &&
+        !rb_trackAnchor(root, shownNow[u], rbFirstRole(shownNow[u]), u, saved[u])) failed++;
     for (NSString *u in uuids) {
         if (activeSequence() != seq) break;
         if (shownNow[u]) continue;
