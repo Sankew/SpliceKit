@@ -110,6 +110,10 @@ struct PatcherSetupProbe {
                             return ("", 0)
                         }
                         precondition(program == "/usr/bin/codesign" || program == "/usr/bin/xattr")
+                        if scenario == "trust-saved-signature" && arguments.first == "--verify" &&
+                            arguments.last!.contains("/Replacement-") {
+                            return ("", 0) // Isolate the content check from signature validation.
+                        }
                         if scenario == "invalid" && arguments.first == "--verify" {
                             return ("invalid signature", 1)
                         }
@@ -120,6 +124,11 @@ struct PatcherSetupProbe {
                     },
                     signingIdentity: { nil }, locateTool: { _ in nil },
                     move: { source, target, flags in
+                        if scenario == "hold-script-failure", target.path == destination.path {
+                            awaitResume() // A user can now edit a successfully published script.
+                            errno = EIO
+                            return -1
+                        }
                         if scenario == "late-lua-edit" && target.lastPathComponent == "added.lua" {
                             precondition(flags == UInt32(RENAME_EXCL))
                             try! Data("my script".utf8).write(to: target, options: .withoutOverwriting)
@@ -139,6 +148,15 @@ struct PatcherSetupProbe {
                             errno = ENOTSUP
                             return -1
                         }
+                        if scenario == "fallback-retry-failure" && source.lastPathComponent.hasPrefix("Replacement-") &&
+                            target.path == destination.path {
+                            errno = EIO
+                            return -1
+                        }
+                        let mixer = parent.appendingPathComponent("tools/SpliceKitMixer").path
+                        let atSwap = scenario == "hold-swap-change" && flags == UInt32(RENAME_SWAP) && target.path == mixer
+                        let atFallback = scenario == "hold-fallback-change" && flags == UInt32(RENAME_EXCL) && source.path == mixer
+                        if atSwap || atFallback { awaitResume() }
                         if (scenario == "fallback-failed-rollback" || scenario == "interrupt-fallback-rollback")
                             && !inStaging && target.lastPathComponent == "FCP.app" {
                             if scenario == "interrupt-fallback-rollback" && source.lastPathComponent == "FCP.app" {
@@ -159,8 +177,14 @@ struct PatcherSetupProbe {
                             return -1
                         }
                         let status = PatchTransaction.move(source, target, flags)
+                        if status == 0 && scenario == "hold-retire" && target.path == destination.path {
+                            awaitResume() // Last move succeeded. Cleanup still owns the old items.
+                        }
                         if status == 0 && scenario == "hold-consumer" && target.lastPathComponent == "last.lua" {
                             awaitResume()
+                        }
+                        if status == 0 && scenario == "hold-fallback-consumer" && source.path == destination.path {
+                            awaitResume() // The former app is in staging. The final exclusive move is next.
                         }
                         if status == 0 && scenario == "interrupt-fallback-incoming" &&
                             inStaging && target.lastPathComponent.hasPrefix("Replacement-") {
@@ -188,7 +212,7 @@ struct PatcherSetupProbe {
                     }, executables: executables)
                 try await installation.install(step: { step in
                     if (scenario == "hold-staging" && step == .copyApp) ||
-                       (scenario == "hold-publish" && step == .publish) ||
+                       ((scenario == "hold-publish" || scenario == "hold-fallback-publish") && step == .publish) ||
                        (scenario == "hold-cleanup" && step == .done) { awaitResume() }
                     if scenario == "cancel", step == .verifyApp {
                         withUnsafeCurrentTask { $0?.cancel() }
