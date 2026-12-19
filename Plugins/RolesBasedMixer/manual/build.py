@@ -214,7 +214,7 @@ BODY = f"""
         (9, '<b>S</b> Solo: hear only this role or subrole.'),
         (10, '<b>Record</b> (arm): see <a href="#auto">Writing level automation</a>.'),
         (11, '<b>Name plate</b> in the role colour. Click to keep this strip highlighted.'))}
-<p>A dimmed M or S means it is muted or soloed through its role or the Master, not by its own button. <b>M!</b> means a restore for this bus, its role or the Master awaits confirmation. The button shows the mute that playback uses, which keeps a saved mute even if the restored component still looks enabled. A bus awaiting its own restore cannot be muted or unmuted until it completes. <b>?</b> means the mixer cannot read the saved mix or the mix components. Mute is unavailable until you restore access to the library and its <code>__RoleBus</code> folder.</p>
+<p>A dimmed M or S means it is muted or soloed through its role or the Master, not by its own button. <b>M!</b> means a restore for this bus, its role or the Master awaits confirmation. The button shows the mute that playback uses, which keeps a saved mute even if the restored component still looks enabled. A bus awaiting its own restore cannot be muted or unmuted until it completes. <b>?</b> means the mixer cannot read the saved mix or the mix components. Mute is unavailable until you restore access to the library and its <code>__RoleBus</code> folder. On a Native Mix copy the mute button is dimmed and unavailable because the mix is in the compound clips. Leave its settings file in place.</p>
 
 <h3>When the mixes are hidden</h3>
 {F['hidden']}

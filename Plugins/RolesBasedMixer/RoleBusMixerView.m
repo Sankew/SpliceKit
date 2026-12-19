@@ -608,7 +608,7 @@ static BOOL rbx_ensureShown(NSString *uid, NSString *what) {
 @property (copy) NSString *uid, *roleName; @property (strong) NSColor *color;
 @property (strong) RBBus *bus;
 @property double levelDB, pan; @property (readonly) BOOL panDragging; @property BOOL muted, soloed, fxActive, hover, isMaster, isSub, playing, muteImp, soloImp;
-@property BOOL mutePending, muteUnknown;
+@property BOOL mutePending, muteUnknown, muteNative;
 @property BOOL hasKids, kidsOpen;      // v542: role with subrole strips: header band + disclosure triangle
 @property (copy) void (^onDisclose)(NSString *uid);
 @property NSInteger fxState;      // 0 no effects, 1 at least one effect on, 2 effects present but all bypassed
@@ -927,7 +927,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     if (NSIntersectsRect(dirty, g.btnPanel)) {
         NSColor *off = rbx_rgb(58, 58, 60, 1), *offT = rbx_rgb(229, 229, 234, 1); NSFont *bf = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
         CGContextRef cgc = [[NSGraphicsContext currentContext] CGContext];
-        if (_muteImp && !_muted) CGContextSetAlpha(cgc, 0.45);
+        if ((_muteImp && !_muted) || _muteNative) CGContextSetAlpha(cgc, 0.45);
         [(_muted ? blue : _muteImp ? [blue colorWithAlphaComponent:0.35] : off) setFill]; [[NSBezierPath bezierPathWithRoundedRect:g.mute xRadius:5 yRadius:5] fill];
         rbx_txt(_muteUnknown ? @"?" : _mutePending ? @"M!" : @"M", g.mute, bf, (_muted || _muteImp) ? [NSColor whiteColor] : offT);
         CGContextSetAlpha(cgc, 1);
@@ -1047,7 +1047,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     // mute / solo / arm
     if (NSIntersectsRect(dirty, g.btnPanel)) {
         CGContextRef cg = [[NSGraphicsContext currentContext] CGContext];
-        if (_muteImp && !_muted) CGContextSetAlpha(cg, 0.45);
+        if ((_muteImp && !_muted) || _muteNative) CGContextSetAlpha(cg, 0.45);
         rbx_btn(g.mute, _muted || _muteImp, lit, 1, offFill, offEdge);
         if (_muteUnknown || _mutePending) rbx_txt(_muteUnknown ? @"?" : @"M!", g.mute,
             [NSFont boldSystemFontOfSize:11], (_muted || _muteImp) ? NSColor.whiteColor : offGlyph);
@@ -1087,6 +1087,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     intptr_t u = (intptr_t)d;
     if (u == 50) return @"Peak level since the last reset. Click to reset.";
     if (u == 51) {
+        if (_muteNative) return @"Native Mix copy. Its mix is in the compound clips, so mute is unavailable here.";
         if (_muteUnknown) return @"Mute state unavailable. Check the project and its saved mix.";
         if (_mutePending) return @"Restore pending for this bus or its parent. The button shows the effective mute. Check the mix before sharing.";
         return _muteImp ? @"Muted by the parent role or Master." : _muted ? @"Unmute this bus" : @"Mute this bus";
@@ -1816,11 +1817,14 @@ static const CGFloat kRBXMasterBoxW = 8 + 72 + kRBXDivGap;
     [self syncHidden];
     NSSet *solo = rbx_soloed();
     NSDictionary *muteSnapshot = rb_muteSnapshot(root);
+    // A valid Native Mix marker has no saved buses. Mute stays unavailable, but it is not an unreadable mix.
+    BOOL native = !muteSnapshot && rbIsNative(seqKeyOf(root));
     for (RBMixerStrip *s in _strips) {
         BOOL pending = NO;
         NSInteger ms = rbx_muteState(root, s.uid, muteSnapshot, &pending), ss = s.isMaster ? 0 : rbx_soloState(root, s.uid, solo);
-        if (s.muteUnknown != (ms < 0) || s.mutePending != pending) {
-            s.muteUnknown = ms < 0; s.mutePending = pending; s.needsDisplay = YES;
+        BOOL unknown = ms < 0 && !native;
+        if (s.muteUnknown != unknown || s.mutePending != pending || s.muteNative != native) {
+            s.muteUnknown = unknown; s.mutePending = pending; s.muteNative = native; s.needsDisplay = YES;
         }
         BOOL m = ms == 1, so = ss == 1, mi = ms == 2, si = ss == 2;
         if (mi != s.muteImp || si != s.soloImp) { s.muteImp = mi; s.soloImp = si; s.needsDisplay = YES; }
