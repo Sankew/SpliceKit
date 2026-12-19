@@ -49,12 +49,23 @@ class PatcherResourceTests(unittest.TestCase):
                 package.mkdir(parents=True)
                 (package / "Package.swift").write_text(name)
 
-            def bundle(signing_allowed):
+            # Release only asks SwiftPM for the product directories here. Use
+            # the same local universal fixtures without resolving any packages.
+            swift = Path(temp) / "swift"
+            swift.write_text(
+                '#!/bin/bash\n'
+                '[[ "$1" == build && "$2" == --package-path && "${!#}" == --show-bin-path ]] || exit 64\n'
+                'printf "%s/.build/release\\n" "$3"\n'
+            )
+            swift.chmod(0o755)
+
+            def bundle(signing_allowed, configuration="Debug", action="build"):
                 subprocess.run(
                     ["bash", "-c", bundle_phase],
-                    env={**os.environ, "PROJECT_DIR": str(project),
+                    env={**os.environ, "PATH": temp + os.pathsep + os.environ["PATH"],
+                         "PROJECT_DIR": str(project), "ACTION": action,
                          "BUILT_PRODUCTS_DIR": str(products), "PRODUCT_NAME": "SpliceKit",
-                         "CONFIGURATION": "Debug", "CODE_SIGNING_ALLOWED": signing_allowed,
+                         "CONFIGURATION": configuration, "CODE_SIGNING_ALLOWED": signing_allowed,
                          "EXPANDED_CODE_SIGN_IDENTITY": "-"},
                     check=True, capture_output=True, text=True,
                 )
@@ -94,17 +105,46 @@ class PatcherResourceTests(unittest.TestCase):
             assets.mkdir()
             (assets / "tokens.json").write_text("[]")
             (checkout / "build").mkdir()
-            shutil.copy2(executable, checkout / "build/insert_dylib")
-            bundle("YES")
-            self.assertTrue(stale_helper.is_file())
-            self.assertEqual((resources / "tools/Tokenizer.bundle/tokens.json").read_text(), "[]")
-            binaries = [stale_helper, resources / "SpliceKit", resources / "mcp/splicekit-mcp"]
-            binaries.extend(resources / "tools" / name for name in (*tools, *transcribers))
-            for binary in binaries:
-                for arch in ("arm64", "x86_64"):
-                    with self.subTest(binary=binary.name, arch=arch):
-                        signature = subprocess.run(
-                            ["codesign", "--display", "--verbose=4", "--arch", arch, binary],
-                            check=True, capture_output=True, text=True,
-                        )
-                        self.assertRegex(signature.stderr, r"flags=[^\n]*\bruntime\b")
+            local_helper = checkout / "build/insert_dylib"
+            shutil.copy2(executable, local_helper)
+            bundled_tools = resources / "tools"
+            binaries = [resources / "SpliceKit", resources / "mcp/splicekit-mcp"]
+            binaries.extend(bundled_tools / name for name in (*tools, *transcribers))
+
+            # Reuse the same product so the signed Debug helper is already
+            # present when Release runs with a valid ignored checkout helper.
+            for configuration, action, signing, include_helper in (
+                ("Debug", "build", "YES", True),
+                ("Release", "build", "YES", False),
+                ("Release", "install", "NO", False),
+                ("Debug", "install", "NO", False),
+            ):
+                with self.subTest(configuration=configuration, action=action):
+                    if action == "install":
+                        local_helper.write_text("stale local build")
+                        stale_helper.symlink_to(local_helper)
+                    shutil.copy2(executable, bundled_tools / "old-setup-tool")
+                    shutil.copy2(executable, legacy_mcp / "old-server")
+                    original = local_helper.read_bytes()
+                    bundle(signing, configuration, action)
+                    self.assertEqual(local_helper.read_bytes(), original)
+                    expected = {*tools, *transcribers, "Tokenizer.bundle"}
+                    if include_helper:
+                        expected.add("insert_dylib")
+                    self.assertEqual({item.name for item in bundled_tools.iterdir()}, expected)
+                    self.assertEqual({item.name for item in legacy_mcp.iterdir()}, {"splicekit-mcp", "Catalog.json"})
+                    self.assertEqual((bundled_tools / "Tokenizer.bundle/tokens.json").read_text(), "[]")
+                    self.assertEqual((resources / "developer-tools.sh").read_bytes(),
+                                     (ROOT / "Scripts/developer-tools.sh").read_bytes())
+                    if signing == "YES":
+                        self.assert_hardened(binaries + ([stale_helper] if include_helper else []))
+
+    def assert_hardened(self, binaries):
+        for binary in binaries:
+            for arch in ("arm64", "x86_64"):
+                with self.subTest(binary=binary.name, arch=arch):
+                    signature = subprocess.run(
+                        ["codesign", "--display", "--verbose=4", "--arch", arch, binary],
+                        check=True, capture_output=True, text=True,
+                    )
+                    self.assertRegex(signature.stderr, r"flags=[^\n]*\bruntime\b")
