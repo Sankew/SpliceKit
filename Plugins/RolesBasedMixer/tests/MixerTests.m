@@ -19,6 +19,44 @@ static void test(const char *name, BOOL (^body)(void)) {
 }
 
 static void switchTests(void) {
+    test("Show fits the actual two hour source, shorter edits and the automatic in-place repair", ^BOOL{
+        project(YES); doHideUser();
+        FFAnchoredClip *content = host.primaryObject.containedItems.firstObject;
+        content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(7050, 1));
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        for (id clip in host.primaryObject.anchoredItems)
+            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(7050, 1))) return NO;
+        content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(7200, 1));
+        if (!rbg_extendInPlace(rbm_root())) return NO;
+        doHideUser();
+        content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(181, 60));
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        for (id clip in host.primaryObject.anchoredItems)
+            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(181, 60))) return NO;
+        return YES;
+    });
+    test("an overlong project and an ignored range setter never anchor a wrong-length template", ^BOOL{
+        project(YES);
+        for (FFAnchoredClip *clip in host.primaryObject.anchoredItems) clip.refuseRange = YES;
+        doHideUser();
+        NSDictionary *saved = file()[@"busses"];
+        FFAnchoredClip *content = host.primaryObject.containedItems.firstObject;
+        for (NSNumber *length in @[@7201, @5]) {
+            content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(length.intValue, 1));
+            if ([doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || countMixes() ||
+                ![saved isEqual:file()[@"busses"]]) return NO;
+        }
+        return saved.count == 3;
+    });
+    test("actionEnd changing only a mix range blocks confirmation after Show", ^BOOL{
+        project(YES); doHideUser();
+        host.afterSave = ^{
+            host.primaryObject.anchoredItems.lastObject.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(9, 1));
+        };
+        NSString *r = doShowUser(); host.afterSave = nil;
+        return ![r hasPrefix:@"shown:"] && countMixes() == 3 && rb_showBlocked(rbm_root()) &&
+            [file()[@"busses"] count] == 3;
+    });
     test("Show needs a complete persisted baseline before touching focused expanded lanes", ^BOOL{
         project(YES); doHideUser();
         host.focus = 2; host.expanded = YES; host.allAudioLanes = NO;

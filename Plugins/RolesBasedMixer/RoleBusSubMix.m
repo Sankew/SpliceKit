@@ -80,6 +80,7 @@ static void rbsm_raise(id clip, NSString *key, BOOL main) { (void)clip; (void)ke
 static void rbsm_setLane(id s, SEL c, int l) { gSMLane = l; }
 static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {role, name, main}}
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !want.count) return @"";
+    if (!rb_supportedDuration(rb_projectEnd(root))) return @"Cannot verify the project length against the mix source.";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
     if (!rbs_sync(seqID, seq)) return @"Cannot confirm project start time.";
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
@@ -107,7 +108,8 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
             if (!rbm_syncStack(msg0(clip, "localAudioEffects"), saved[u][@"stack"])) { failed++; continue; }
             rbm_markDirty(msg0(clip, "localAudioEffects"));
         }
-        ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), cname); fitClipToSequence(clip, seq);
+        ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), cname);
+        if (!fitClipToSequence(clip, seq)) { failed++; continue; }
         rbPreRole(clip, role);
         if (!rb_trackAnchor(root, clip, role, u, saved[u])) { failed++; continue; }
         NSError *err = nil; BOOL ok = NO; lane = rbsm_subLaneFor(root, role);      // v303/v385: anchored below the role mix (or at -1 without one) = above its subrole's clips

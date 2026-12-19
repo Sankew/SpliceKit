@@ -164,9 +164,11 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property (copy) void (^onCopy)(void);
 @property BOOL relinkOnCopy, changeLevelOnCopy;
 @property long actualAnchoredLane;
-@property CMTimeRange clippedRange;
+@property (nonatomic) CMTimeRange clippedRange;
+@property BOOL refuseRange;
 @end
 @implementation FFAnchoredClip
+- (void)setClippedRange:(CMTimeRange)range { if (!self.refuseRange) _clippedRange = range; }
 - (instancetype)init {
     if ((self = [super init])) self.markers = @[];
     return self;
@@ -190,6 +192,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     [coder encodeObject:self.mediaIdentifier forKey:@"media"];
     [coder encodeObject:self.localAudioEffects forKey:@"stack"];
     [coder encodeBool:self.isPlaybackEnabled forKey:@"enabled"];
+    [coder encodeBool:self.refuseRange forKey:@"refuseRange"];
 }
 - (instancetype)initWithCoder:(NSCoder *)coder {
     if ((self = [super init])) {
@@ -200,6 +203,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
         self.localAudioEffects = [coder decodeObjectForKey:@"stack"];
         self.isPlaybackEnabled = [coder decodeBoolForKey:@"enabled"];
         self.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1));
+        self.refuseRange = [coder decodeBoolForKey:@"refuseRange"];
     }
     return self;
 }

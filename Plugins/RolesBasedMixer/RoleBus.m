@@ -1818,8 +1818,11 @@ static void installWaveObserver(void) {
 #ifndef RB_SILENCE_CHUNKS
 #define RB_SILENCE_CHUNKS 720
 static const UInt32 kRBSilenceChunk = 48000 * 10;
+static const SInt64 kRBTemplateFrames = (SInt64)kRBSilenceChunk * RB_SILENCE_CHUNKS;
 #else
 static const UInt32 kRBSilenceChunk = 8192; // short, packet-aligned ALAC fixtures
+// The model fixture simulates the production source independently of the tiny codec fixture.
+static const SInt64 kRBTemplateFrames = 7200LL * 48000;
 #endif
 static dispatch_queue_t gSilQ;
 static NSString *silenceFile(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/RoleBus/BusSilence.m4a"]; }
@@ -1977,15 +1980,31 @@ static CMTime rb_projectEnd(id root) {
     }
     return any ? CMTimeSubtract(end, rr.start) : ((CMTime(*)(id,SEL))objc_msgSend)(root, SEL_("duration"));
 }
-static void fitClipToSequence(id clip, id seq) {
+static BOOL rb_supportedDuration(CMTime duration) {
+    return CMTIME_IS_NUMERIC(duration) && duration.epoch == 0 && duration.value > 0 &&
+        CMTimeCompare(duration, CMTimeMake(kRBTemplateFrames, 48000)) <= 0;
+}
+static BOOL rb_clipFits(id clip, id root, CMTime duration) {
     @try {
-        CMTime sd = rb_projectEnd(msg0(seq, "primaryObject"));
-        CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(clip, SEL_("clippedRange"));
-        if (CMTIME_IS_NUMERIC(sd) && CMTIME_IS_NUMERIC(r.duration) && (fabs(CMTimeGetSeconds(sd) - CMTimeGetSeconds(r.duration)) > 0.001 || CMTimeGetSeconds(r.start) > 0.001) && CMTimeGetSeconds(sd) > 0.1 && CMTimeGetSeconds(sd) < 7000) {   // v215: also lengthen (project grew)
-            r.duration = sd; if (CMTimeGetSeconds(r.start) > 0.001) r.start = kCMTimeZero;   // a saved clip that was trimmed from the left must come back whole
-            ((void(*)(id,SEL,CMTimeRange))objc_msgSend)(clip, SEL_("setClippedRange:"), r);
-        }
-    } @catch (id e) { rb_log(@"fit exception %@", e); }
+        if (!clip || !rb_supportedDuration(duration)) return NO;
+        CMTimeRange local = ((CMTimeRange(*)(id,SEL))objc_msgSend)(clip, SEL_("clippedRange"));
+        if (!CMTIMERANGE_IS_VALID(local) || CMTimeCompare(local.start, kCMTimeZero) ||
+            CMTimeCompare(local.duration, duration)) return NO;
+        if (!root) return YES;
+        CMTimeRange range = ((CMTimeRange(*)(id,SEL))objc_msgSend)(clip, SEL_("clippedRangeInGlobalSpace"));
+        CMTimeRange sequence = ((CMTimeRange(*)(id,SEL))objc_msgSend)(root, SEL_("clippedRangeInGlobalSpace"));
+        return CMTIME_IS_NUMERIC(sequence.start) && CMTIMERANGE_IS_VALID(range) &&
+            !CMTimeCompare(range.start, sequence.start) && !CMTimeCompare(range.duration, duration);
+    } @catch (id e) { return NO; }
+}
+static BOOL fitClipToSequence(id clip, id seq) {
+    @try {
+        CMTime duration = rb_projectEnd(msg0(seq, "primaryObject"));
+        if (!clip || !rb_supportedDuration(duration)) return NO;
+        if (!rb_clipFits(clip, nil, duration))
+            ((void(*)(id,SEL,CMTimeRange))objc_msgSend)(clip, SEL_("setClippedRange:"), CMTimeRangeMake(kCMTimeZero, duration));
+        return seq == activeSequence() && rb_clipFits(clip, nil, duration);
+    } @catch (id e) { rb_log(@"fit exception %@", e); return NO; }
 }
 
 static BOOL rbm_syncStack(id dst, id src);     // RoleBusModel.m
@@ -2044,7 +2063,10 @@ static BOOL rb_trackAnchor(id root, id clip, id role, NSString *uid, NSDictionar
     NSMutableDictionary *attempt = objc_getAssociatedObject(root, &rbNewAnchors);
     if (!state || !uidOfRole(role) || !attempt || attempt[uid] || !rbMediaIsSilence(clip) ||
         (entry && ![state isEqual:rbm_stackState(entry[@"stack"])])) return NO;
-    attempt[uid] = @{@"clip": clip, @"role": uidOfRole(role), @"on": @(entryOn(entry)), @"state": state};
+    CMTime duration = rb_projectEnd(root);
+    if (!rb_clipFits(clip, nil, duration)) return NO;
+    attempt[uid] = @{@"clip": clip, @"role": uidOfRole(role), @"on": @(entryOn(entry)), @"state": state,
+                     @"duration":CFBridgingRelease(CMTimeCopyAsDictionary(duration, kCFAllocatorDefault))};
     return YES;
 }
 static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NSDictionary *entry) {
@@ -2058,7 +2080,7 @@ static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NS
         }
         NSNumber *on = rb_playback(clip);
         if (ok && on && on.boolValue != entryOn(entry)) rbsm_setClipOn(seq, clip, entryOn(entry));
-        if (ok && rb_busRoleMatchesTitle(clip) && [busKeyOfClip(clip) isEqual:uid] && [rb_playback(clip) isEqual:@(entryOn(entry))] &&
+        if (ok && rb_clipFits(clip, root, rb_projectEnd(root)) && rb_busRoleMatchesTitle(clip) && [busKeyOfClip(clip) isEqual:uid] && [rb_playback(clip) isEqual:@(entryOn(entry))] &&
             [uidOfRole(rbFirstRole(clip)) isEqual:uidOfRole(role)] &&
             (!entry || rbm_channelsMatch(msg0(clip, "localAudioEffects"), entry[@"stack"]))) return YES;
     } @catch (id e) { rb_log(@"anchor setup exception %@", e); }
@@ -2089,7 +2111,10 @@ static BOOL rb_recordProgress(id root) {
     if (!live) return NO;
     NSMutableArray *left = [file[kVerifyAnchors] mutableCopy];
     for (NSString *uid in progress[@"clips"])
-        if (live[uid] == progress[@"clips"][uid]) [left removeObject:uid];
+        if (live[uid] == progress[@"clips"][uid]) {
+            if (!rb_clipFits(live[uid], root, rb_projectEnd(root))) return NO;
+            [left removeObject:uid];
+        }
     file[kVerifyAnchors] = left;
     if (!rb_saveUpdate(key, file)) return NO;
     objc_setAssociatedObject(root, &rbConfirmedAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2117,16 +2142,30 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
     objc_setAssociatedObject(root, &rbNewAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     NSError *err = nil;
     BOOL saved = NO;
-    @try { saved = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), title, YES, &err); }
+    BOOL commit = NO;
+    @try {
+        NSDictionary *pending = rb_liveByKey(scanBusClips(root));
+        CMTime duration = rb_projectEnd(root);
+        commit = seq == activeSequence() && msg0(seq, "primaryObject") == root && rb_supportedDuration(duration);
+        for (NSString *uid in attempt) if (pending[uid] == attempt[uid][@"clip"] &&
+            (CMTimeCompare(CMTimeMakeFromDictionary((__bridge CFDictionaryRef)attempt[uid][@"duration"]), duration) ||
+             !rb_clipFits(pending[uid], root, duration))) commit = NO;
+    } @catch (id e) { commit = NO; }
+    @try { saved = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), title, commit, &err) && commit; }
     @catch (id e) { rb_log(@"group end exception %@", e); }
     NSDictionary *after = nil;
-    @try { if (activeSequence() == seq && msg0(seq, "primaryObject") == root) after = rb_liveByKey(scanBusClips(root)); }
+    CMTime actual = kCMTimeInvalid;
+    @try { if (activeSequence() == seq && msg0(seq, "primaryObject") == root) {
+        after = rb_liveByKey(scanBusClips(root)); actual = rb_projectEnd(root);
+    } }
     @catch (id e) { rb_log(@"post-save inspection failed %@", e); }
     NSMutableArray *bad = [NSMutableArray array], *confirmed = [NSMutableArray array];
     for (NSString *uid in attempt) {
         NSDictionary *want = attempt[uid];
         id clip = after[uid];
         if (!saved || err || clip != want[@"clip"] || ![uidOfRole(rbFirstRole(clip)) isEqual:want[@"role"]] ||
+            CMTimeCompare(CMTimeMakeFromDictionary((__bridge CFDictionaryRef)want[@"duration"]), actual) ||
+            !rb_clipFits(clip, root, actual) ||
             ![rb_playback(clip) isEqual:want[@"on"]] ||
             ![rbm_stackState(msg0(clip, "localAudioEffects")) isEqual:want[@"state"]]) [bad addObject:want];
         else [confirmed addObject:uid];
@@ -2160,7 +2199,9 @@ static BOOL rb_verifyRestored(NSDictionary *file, NSDictionary *live, NSDictiona
     if (verify && ![verify isKindOfClass:[NSArray class]]) return NO;
     for (NSString *uid in verify) {
         id clip = live[uid];
-        if (clip && (![rb_playback(clip) isEqual:@(entryOn(saved[uid]))] ||
+        id root = msg0(activeSequence(), "primaryObject");
+        if (clip && (!root || !rb_clipFits(clip, root, rb_projectEnd(root)) ||
+            ![rb_playback(clip) isEqual:@(entryOn(saved[uid]))] ||
             !rbm_channelsMatch(msg0(clip, "localAudioEffects"), saved[uid][@"stack"]))) return NO;
     }
     return YES;
@@ -2168,6 +2209,7 @@ static BOOL rb_verifyRestored(NSDictionary *file, NSDictionary *live, NSDictiona
 static NSString *doShowCore(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
     if (!root) return @"no open project";
+    if (!rb_supportedDuration(rb_projectEnd(root))) return @"Cannot confirm a positive project length within the two-hour mix source.";
     if (!silencePath()) return @"Cannot verify the generated silent media. Check BusSilence.m4a before trying Show again.";
     if (rb_showBlocked(root)) return @"Previous Show is still unconfirmed. Reopen the project and check the mix.";
     if (!rb_usage(root) || !rb_liveByKey(scanBusClips(root))) return @"Cannot verify the project roles or existing mixes.";
@@ -2246,7 +2288,8 @@ static NSString *doShowCore(void) {
         }
         if (!subRoleFor[u]) { rb_log(@"show: role of saved bus %@ is not used in this project; kept saved, not shown", saved[u][@"name"]); continue; }
         ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setDisplayName:"), mixClipNameFor(u, subRoleFor[u]));
-        fitClipToSequence(clip, seq); rbPreRole(clip, subRoleFor[u]);
+        if (!fitClipToSequence(clip, seq)) { failed++; continue; }
+        rbPreRole(clip, subRoleFor[u]);
         if (!rb_trackAnchor(root, clip, subRoleFor[u], u, saved[u])) { failed++; continue; }
         NSError *err = nil; BOOL ok = NO;
         @try {
@@ -2270,6 +2313,9 @@ static NSString *doShowCore(void) {
     if (failed || !committed || !wantedSubs || ![[NSSet setWithArray:uuids.array] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]] ||
         ![[NSSet setWithArray:wantedSubs.allKeys] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]])
         return @"Show incomplete. Check the role mixes and retry Show.";
+    CMTime duration = rb_projectEnd(root);
+    for (id clip in committed.allValues) if (!rb_clipFits(clip, root, duration))
+        return @"Show incomplete. A mix does not cover the project range.";
     if ((made || restored) && !failed && activeSequence() == seq && msg0(seq, "primaryObject") == root) {
         @try { rbl_repair(root); } @catch (id e) { rb_log(@"show: lane repair deferred %@", e); }
     }

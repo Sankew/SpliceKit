@@ -188,12 +188,12 @@ static BOOL rbg_extendInPlace(id root) {
         for (NSDictionary *e in all) { id x = e[@"item"]; if (isBusClip(x) || x == m) continue; BOOL same = NO; if (isSub) { for (id rr in [msg0(x, "roles") copy]) if ([uidOfRole(rr) isEqual:u]) same = YES; } else same = [mainUUIDOfClip(x) isEqual:u]; if (same && rbg_lane(x) < 0 && rbg_lane(x) >= lm && rbl_overlaps(x, m)) return NO; }
     }
     CMTimeRange rr = ((CMTimeRange(*)(id,SEL))objc_msgSend)(root, SEL_("clippedRangeInGlobalSpace")); CMTime sd = rb_projectEnd(root);
-    if (!CMTIME_IS_NUMERIC(sd) || CMTimeGetSeconds(sd) < 0.1 || CMTimeGetSeconds(sd) >= 7000) return NO;      // v566: never stretch past the 2 h silent media
+    if (!rb_supportedDuration(sd)) return NO;
     NSMutableSet *seen = [NSMutableSet set]; NSMutableArray *fix = [NSMutableArray array];
     for (NSDictionary *d in mixes) { id m = d[@"clip"]; NSString *n = busKeyOfClip(m); if (!n) continue; if ([seen containsObject:n]) return NO; [seen addObject:n];
         CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRangeInGlobalSpace"));
-        if (fabs(CMTimeGetSeconds(r.start) - CMTimeGetSeconds(rr.start)) > 0.02) return NO;
-        if (fabs(CMTimeGetSeconds(r.duration) - CMTimeGetSeconds(sd)) > 0.05) [fix addObject:m]; }
+        if (!CMTIME_IS_NUMERIC(r.start) || CMTimeCompare(r.start, rr.start)) return NO;
+        if (!rb_clipFits(m, root, sd)) [fix addObject:m]; }
     if (!fix.count) return NO;
     id seq = activeSequence(); BOOL ok = NO; BOOL grouped = NO; BOOL completed = NO;
     id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
@@ -204,7 +204,11 @@ static BOOL rbg_extendInPlace(id root) {
     @try {
         grouped = rb_beginAction(seq, @"Fit Role Mixes");
         if (!grouped || root != rbm_root()) return NO;
-        for (id m in fix) { CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRange")); r.duration = sd; ((void(*)(id,SEL,CMTimeRange))objc_msgSend)(m, SEL_("setClippedRange:"), r); }
+        for (id m in fix) {
+            if (root != rbm_root() || !rb_removable(m, seq) || !fitClipToSequence(m, seq) ||
+                !rb_clipFits(m, root, sd)) return NO;
+        }
+        if (root != rbm_root() || CMTimeCompare(sd, rb_projectEnd(root))) return NO;
         completed = YES;
         ok = YES;
     } @catch (id e) { rb_log(@"extend exception %@", e); ok = NO; }
@@ -218,6 +222,11 @@ static BOOL rbg_extendInPlace(id root) {
         }
         gOwnEdit = prevOwn;
         if (dis) [(NSUndoManager *)um enableUndoRegistration];
+    }
+    if (ok) {
+        NSDictionary *live = root == rbm_root() ? rb_liveByKey(scanBusClips(root)) : nil;
+        if (!live || CMTimeCompare(sd, rb_projectEnd(root))) return NO;
+        for (id m in fix) if (live[busKeyOfClip(m) ?: @""] != m || !rb_clipFits(m, root, sd)) return NO;
     }
     rb_log(@"lanes: stretched %lu mix clip(s) to %.3f s in place (ok=%d)", (unsigned long)fix.count, CMTimeGetSeconds(sd), ok);
     return ok;
@@ -589,7 +598,7 @@ static BOOL rbg_mixViolation(id root) {
         NSString *bk = busKeyOfClip(m); if (bk) { if ([seen containsObject:bk]) { rb_log(@"backstop: duplicate %@ (%@)", n, bk); return YES; } [seen addObject:bk]; }      // by role: the titles are no longer unique
         CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRangeInGlobalSpace"));
         if (fabs(CMTimeGetSeconds(r.start) - CMTimeGetSeconds(rr.start)) > 0.02) { rb_log(@"backstop: %@ start %.3f != project start %.3f", n, CMTimeGetSeconds(r.start), CMTimeGetSeconds(rr.start)); return YES; }
-        if (CMTIME_IS_NUMERIC(sd) && CMTimeGetSeconds(sd) > 0.1 && CMTimeGetSeconds(sd) < 7000 && fabs(CMTimeGetSeconds(r.duration) - CMTimeGetSeconds(sd)) > 0.05) { rb_log(@"backstop: %@ dur %.3f != project %.3f", n, CMTimeGetSeconds(r.duration), CMTimeGetSeconds(sd)); return YES; }
+        if (rb_supportedDuration(sd) && !rb_clipFits(m, root, sd)) { rb_log(@"backstop: %@ dur %.3f != project %.3f", n, CMTimeGetSeconds(r.duration), CMTimeGetSeconds(sd)); return YES; }
     }
     return NO;
 }
