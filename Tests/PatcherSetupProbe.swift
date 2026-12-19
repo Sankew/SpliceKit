@@ -9,6 +9,21 @@ struct PatcherSetupProbe {
         guard readLine() == "resume" else { exit(2) }
     }
 
+    // Record the actual return before Foundation or the handshake can
+    // disturb errno. Let the parent inspect both files before cleanup.
+    static func observedMove(_ source: URL, _ target: URL, _ flags: UInt32) -> Int32 {
+        let result = PatchTransaction.move(source, target, flags)
+        let saved = errno
+        if source.lastPathComponent == "beat-detector" || target.lastPathComponent == "beat-detector" {
+            let event: [Any] = [source.path, target.path, flags, result, result == 0 ? 0 : saved]
+            let line = try! JSONSerialization.data(withJSONObject: event)
+            FileHandle.standardOutput.write(line + Data([10]))
+            guard readLine() == "resume" else { exit(2) }
+        }
+        errno = saved
+        return result
+    }
+
     static func main() async {
         let args = CommandLine.arguments
         let root = URL(fileURLWithPath: args[2])
@@ -129,6 +144,10 @@ struct PatcherSetupProbe {
                     },
                     signingIdentity: { nil }, locateTool: { _ in nil },
                     move: { source, target, flags in
+                        // Bypass every simulated refusal, edit and interruption below.
+                        if scenario == "hold-native-publisher" {
+                            return observedMove(source, target, flags)
+                        }
                         if source.deletingLastPathComponent().path == parent.path &&
                             ((scenario == "hold-marker-retirement" && source.lastPathComponent == ".SpliceKit-install-pending") ||
                              (scenario == "hold-receipt-retirement" && source.lastPathComponent.hasPrefix(".SpliceKit-recovery-"))) {
