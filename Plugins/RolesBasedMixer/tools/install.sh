@@ -23,11 +23,23 @@ mkdir -p build/release
 codesign -s - -f build/release/RoleBus.dylib
 /usr/bin/xcrun --sdk macosx nm -gU build/release/RoleBus.dylib | grep -q SpliceKitPlugin_init || { echo "ERROR: SpliceKitPlugin_init not exported"; exit 1; }
 echo "built build/release/RoleBus.dylib"
-[ "$1" = "build" ] && exit 0
-if pgrep -x "Final Cut Pro" >/dev/null && [ -e "$DEST/RoleBus.dylib" ]; then
-  echo "Final Cut Pro is running and RoleBus.dylib is already installed. Quit every copy of Final Cut Pro before running tools/install.sh again." >&2
-  exit 2
-fi
+[ "${1:-}" = "build" ] && exit 0
+
+check_editor() {
+  local status=0
+  pgrep -x "Final Cut Pro" >/dev/null || status=$?
+  # A first install cannot replace a loaded binary. An upgrade requires
+  # pgrep's specific "no matches" result, even when the command is missing.
+  [[ -e "$DEST/RoleBus.dylib" || -L "$DEST/RoleBus.dylib" ]] || return 0
+  case "$status" in
+    1) return 0 ;;
+    0) echo "Final Cut Pro is running and RoleBus.dylib is already installed. Quit every copy of Final Cut Pro before running tools/install.sh again." >&2 ;;
+    *) echo "Could not check whether Final Cut Pro is running (pgrep status $status). Quit every editor, check that pgrep is available and retry tools/install.sh." >&2 ;;
+  esac
+  return 2
+}
+
+check_editor
 mkdir -p "$DEST"
 # Atomic replacement with a fresh inode: avoids keeping the kernel's cached code signature ("Code Signature Invalid") and never leaves a missing or half-written dylib if interrupted.
 TMP_DYLIB="$(mktemp "$DEST/.RoleBus.dylib.XXXXXX")"

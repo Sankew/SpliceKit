@@ -12,9 +12,7 @@ PLUGIN = "com.innerparakeet.rolebus"
 
 class MixerInstaller(unittest.TestCase):
     def setUp(self):
-        build = SOURCE / "build"
-        build.mkdir(exist_ok=True)
-        work = tempfile.TemporaryDirectory(prefix="installer fixture ", dir=build)
+        work = tempfile.TemporaryDirectory(prefix="installer fixture ")
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         self.home = self.root / "Home"
@@ -36,7 +34,7 @@ class MixerInstaller(unittest.TestCase):
         self.bin.mkdir()
         self.stub("codesign", '[[ "$4" == build/release/RoleBus.dylib ]]')
         self.stub("pgrep", '''printf '%s\\n' "$@" > "$HOME/pgrep.args"
-[[ "$RUNNING" == yes ]]''')
+exit "$PGREP_RESULT"''')
         self.stub("xcrun", '''case "$3" in
   clang) [[ "$4 $5 $6" == "-arch arm64 -mmacosx-version-min=14.0" ]] || exit 1
          echo candidate > build/release/RoleBus.dylib ;;
@@ -50,12 +48,13 @@ esac''')
         tool.write_text("#!/bin/bash\n" + body + "\n")
         tool.chmod(0o700)
 
-    def invoke(self, *args, running=False):
+    def invoke(self, *args, running=False, **controls):
         return subprocess.run(
             ["/bin/bash", str(self.script), *args], cwd=self.root,
             env={"HOME": str(self.home), "PATH": f"{self.bin}:/bin:/usr/bin",
-                 "RUNNING": "yes" if running else "no"},
+                 "PGREP_RESULT": "0" if running else "1", **controls},
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=15,
         )
 
     def test_missing_parent_script_points_to_matching_full_source(self):
@@ -72,15 +71,53 @@ esac''')
         self.assertFalse(self.dest.exists())
         self.assertFalse((self.home / "pgrep.args").exists())
 
+    def test_build_only_does_not_need_a_working_process_probe(self):
+        self.dest.mkdir(parents=True)
+        binary = self.dest / "RoleBus.dylib"
+        binary.write_bytes(b"loaded")
+        result = self.invoke("build", PGREP_RESULT="2")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertFalse((self.home / "pgrep.args").exists())
+        self.assertEqual(binary.read_bytes(), b"loaded")
+
+    def check_unavailable_probe(self, status):
+        self.dest.mkdir(parents=True)
+        binary = self.dest / "RoleBus.dylib"
+        manifest = self.dest / "plugin.json"
+        binary.write_bytes(b"old binary")
+        manifest.write_bytes(b"old manifest")
+        result = self.invoke(PGREP_RESULT=str(status))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn(f"pgrep status {status}", result.stdout)
+        self.assertIn("retry", result.stdout)
+        self.assertNotIn("installed in ", result.stdout)
+        self.assertEqual(binary.read_bytes(), b"old binary")
+        self.assertEqual(manifest.read_bytes(), b"old manifest")
+
+    def test_failed_process_probe_prevents_upgrade_then_allows_retry(self):
+        self.check_unavailable_probe(2)
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.dest / "RoleBus.dylib").read_bytes(), b"candidate\n")
+
+    def test_unavailable_process_probe_prevents_upgrade(self):
+        script = self.script.read_text()
+        self.assertIn("pgrep -x", script)
+        self.script.write_text(script.replace("pgrep -x", '"$HOME/missing-pgrep" -x'))
+        self.check_unavailable_probe(127)
+
     def test_running_check_distinguishes_first_install_and_loaded_replacement(self):
         first = self.invoke(running=True)
         self.assertEqual(first.returncode, 0, first.stdout)
         self.assertEqual((self.home / "pgrep.args").read_text().splitlines(), ["-x", "Final Cut Pro"])
         binary = self.dest / "RoleBus.dylib"
         binary.write_text("loaded")
+        manifest = self.dest / "plugin.json"
+        manifest.write_bytes(b"old manifest")
         refused = self.invoke(running=True)
         self.assertEqual(refused.returncode, 2, refused.stdout)
         self.assertEqual(binary.read_text(), "loaded")
+        self.assertEqual(manifest.read_bytes(), b"old manifest")
         self.assertNotIn("installed in ", refused.stdout)
 
     def test_quit_update_keeps_id_api_and_existing_settings(self):
