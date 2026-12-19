@@ -2024,24 +2024,49 @@ static id newBusClip(id seq, id subRole, NSString *clipName) {
     ((void(*)(id,SEL,id))objc_msgSend)(clip, SEL_("setAudioRoleIdentifier:"), msg0(subRole, "uuid"));
     return clip;
 }
-// project length for the mix clips: the end of everything except the mix clips themselves (the root's own duration grows when a mix hangs over the end)
-static CMTime rb_projectEnd(id root) {
-    CMTimeRange rr = ((CMTimeRange(*)(id,SEL))objc_msgSend)(root, SEL_("clippedRangeInGlobalSpace"));
-    CMTime end = rr.start; BOOL any = NO;
-    NSMutableArray *parents = [NSMutableArray array]; id items = msg0(root, "containedItems");
-    if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];
-    [parents addObject:root];
-    for (id p in parents) {
-        if (p != root) { CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(p, SEL_("clippedRangeInGlobalSpace")); CMTime e = CMTimeAdd(r.start, r.duration); if (CMTimeCompare(e, end) > 0) end = e; any = YES; }
-        for (id a in [msg0(p, "anchoredItems") copy]) { if (isBusClip(a)) continue;
-            // v566: lane 0 = attached to its parent (own audio component, markers...), never extends the project; some report source-time ranges (a 10 min timeline came out 240 h)
-            long ln = 0; @try { ln = ((long(*)(id,SEL))objc_msgSend)(a, SEL_("actualAnchoredLane")); } @catch (id e) {}
-            if (ln == 0) continue;
-            CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(a, SEL_("clippedRangeInGlobalSpace"));
-            if (!CMTIME_IS_NUMERIC(r.start) || !CMTIME_IS_NUMERIC(r.duration) || CMTimeGetSeconds(r.duration) <= 0) continue;
-            CMTime e = CMTimeAdd(r.start, r.duration); if (CMTimeCompare(e, end) > 0) end = e; any = YES; }
+// Use global timeline ranges. Source components and lane-zero attachments
+// (including markers) can report source time and do not extend a project.
+static BOOL rb_extendEnd(id parent, BOOL spine, unsigned depth, CMTime *end) {
+    if (depth > 64) return NO;
+    for (NSString *key in @[@"containedItems", @"anchoredItems"]) {
+        BOOL connected = [key isEqual:@"anchoredItems"];
+        if (!connected && !spine) continue;
+        if (![parent respondsToSelector:SEL_(key.UTF8String)]) {
+            if (!depth) return NO;
+            continue;
+        }
+        id children = [msg0(parent, key.UTF8String) copy];
+        if (![children conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+        for (id child in children) {
+            if (connected) {
+                if (isBusClip(child)) continue;
+                if (![child respondsToSelector:SEL_("actualAnchoredLane")]) return NO;
+                if (!((long(*)(id,SEL))objc_msgSend)(child, SEL_("actualAnchoredLane"))) continue;
+            }
+            if (![child respondsToSelector:SEL_("clippedRangeInGlobalSpace")]) return NO;
+            CMTimeRange range = ((CMTimeRange(*)(id,SEL))objc_msgSend)(child, SEL_("clippedRangeInGlobalSpace"));
+            if (!CMTIMERANGE_IS_VALID(range) || !CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(range.duration) ||
+                range.start.epoch || range.duration.epoch || range.duration.value <= 0) return NO;
+            CMTime last = CMTimeRangeGetEnd(range);
+            if (!CMTIME_IS_NUMERIC(last)) return NO;
+            if (CMTimeCompare(last, *end) > 0) *end = last;
+            BOOL collection = [child isKindOfClass:objc_getClass("FFAnchoredCollection")];
+            if (!rb_extendEnd(child, collection, depth + 1, end)) return NO;
+        }
     }
-    return any ? CMTimeSubtract(end, rr.start) : ((CMTime(*)(id,SEL))objc_msgSend)(root, SEL_("duration"));
+    return YES;
+}
+static CMTime rb_projectEnd(id root) {
+    @try {
+        long generation = gRBGen;
+        if (![root respondsToSelector:SEL_("clippedRangeInGlobalSpace")]) return kCMTimeInvalid;
+        CMTimeRange rr = ((CMTimeRange(*)(id,SEL))objc_msgSend)(root, SEL_("clippedRangeInGlobalSpace"));
+        CMTime end = rr.start;
+        // The root duration may include our own stale, overlong templates.
+        if (!CMTIME_IS_NUMERIC(end) || end.epoch || !rb_extendEnd(root, YES, 0, &end) ||
+            generation != gRBGen || CMTimeCompare(end, rr.start) <= 0) return kCMTimeInvalid;
+        return CMTimeSubtract(end, rr.start);
+    } @catch (id e) { return kCMTimeInvalid; }
 }
 static BOOL rb_supportedDuration(CMTime duration) {
     return CMTIME_IS_NUMERIC(duration) && duration.epoch == 0 && duration.value > 0 &&

@@ -168,11 +168,16 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSArray *refs, *sources, *anchoredItems, *containedItems, *markers;
 @property (copy) void (^onCopy)(void);
 @property BOOL relinkOnCopy, changeLevelOnCopy;
-@property long actualAnchoredLane;
+@property (nonatomic) long actualAnchoredLane;
+@property BOOL throwLane;
 @property (nonatomic) CMTimeRange clippedRange;
 @property BOOL refuseRange;
 @end
 @implementation FFAnchoredClip
+- (long)actualAnchoredLane {
+    if (self.throwLane) [NSException raise:@"Fixture" format:@"unknown connection"];
+    return _actualAnchoredLane;
+}
 - (void)setClippedRange:(CMTimeRange)range { if (!self.refuseRange) _clippedRange = range; }
 - (instancetype)init {
     if ((self = [super init])) self.markers = @[];
@@ -185,7 +190,11 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (void)setAnchoredLane:(long)lane { self.actualAnchoredLane = lane; }
 - (NSArray *)assetRefs { return self.refs ?: (self.mediaIdentifier ? @[self] : @[]); }
 - (NSArray *)assets { return self.sources ?: @[self]; }
-- (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
+- (CMTimeRange)clippedRangeInGlobalSpace {
+    CMTimeRange range = self.clippedRange;
+    if (self.sequence) range.start = CMTimeAdd(range.start, rbs_time(msg0(self.sequence, "startTimeDict")));
+    return range;
+}
 - (id)copyWithZone:(NSZone *)zone {
     if (self.onCopy) self.onCopy();
     if (self.relinkOnCopy) self.fileURL = [NSURL fileURLWithPath:@"/Rushes/recording.wav"];
@@ -234,7 +243,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @synthesize roles = _roles;
 - (NSSet *)roles { if (self.onRoles) self.onRoles(); return _roles; }
 - (BOOL)isPrimaryObjectForSequence { return YES; }
-- (CMTimeRange)clippedRangeInGlobalSpace { return CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1)); }
+- (CMTimeRange)clippedRangeInGlobalSpace { return CMTimeRangeMake(rbs_time(msg0(self.sequence, "startTimeDict")), CMTimeMake(10, 1)); }
 @end
 
 @interface FixtureProject : NSObject
