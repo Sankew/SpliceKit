@@ -4554,10 +4554,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *result = SpliceKit_executePalettePlan(token, actions);
         if (![result[@"status"] isEqual:@"ok"]) {
-            NSString *reason = result[@"lastError"] ?: result[@"error"] ?: @"An action was not confirmed";
-            [self showSimpleAlertWithTitle:@"Action List Stopped" message:[NSString stringWithFormat:
-                @"%@. %lu complete action(s). Inspect the timeline before continuing.", reason,
-                (unsigned long)[result[@"executed"] unsignedIntegerValue]]];
+            [self showSimpleAlertWithTitle:@"Action List Stopped" message:SKActionFailureSummary(result)];
         }
     });
 }
@@ -4716,8 +4713,12 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     // Fetch timeline state to give the LLM context about duration, fps, clip count
     extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
     __block NSDictionary *state = nil;
+    __block double origin = 0, end = 0;
     SpliceKit_executeOnMainThread(^{
         @try {
+            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+            origin = edit.origin;
+            end = [edit.rows.lastObject[@"end"] doubleValue];
             state = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @(5)});
         } @catch (NSException *e) {
             SpliceKit_log(@"Failed to get timeline context: %@", e.reason);
@@ -4731,6 +4732,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     if (dur[@"seconds"] && [dur[@"seconds"] doubleValue] > 0) {
         ctx[@"durationSeconds"] = dur[@"seconds"];
     }
+    if (end > origin) ctx[@"durationSeconds"] = @(end - origin);
+    ctx[@"startSeconds"] = @(origin);
+    ctx[@"endSeconds"] = @(end);
     if (playhead[@"seconds"]) ctx[@"playheadSeconds"] = playhead[@"seconds"];
     if (state[@"itemCount"]) ctx[@"clipCount"] = state[@"itemCount"];
     if (state[@"sequenceName"]) ctx[@"sequenceName"] = state[@"sequenceName"];
@@ -5248,13 +5252,14 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     NSString *timelineInfo = @"No timeline info available.";
     if (ctx) {
         double duration = [ctx[@"durationSeconds"] doubleValue];
-        double playhead = [ctx[@"playheadSeconds"] doubleValue];
+        double origin = [ctx[@"startSeconds"] doubleValue];
+        double playhead = [ctx[@"playheadSeconds"] doubleValue] - origin;
         int fps = [ctx[@"fps"] intValue] ?: 24;
         int clips = [ctx[@"clipCount"] intValue];
         int totalFrames = (int)(duration * fps);
         timelineInfo = [NSString stringWithFormat:
-            @"Current timeline: duration=%.2fs (%d frames), fps=%d, playhead=%.2fs, clips=%d",
-            duration, totalFrames, fps, playhead, clips];
+            @"Current timeline: duration=%.2fs (%d frames), fps=%d, playhead offset=%.2fs, clips=%d, project start=%.2fs",
+            duration, totalFrames, fps, playhead, clips, origin];
     }
     NSString *escapedCtx = [[timelineInfo stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
                              stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
@@ -5296,7 +5301,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         "2. Playback: {\"type\":\"playback\",\"action\":\"NAME\"}\n"
         "   playPause, goToStart, goToEnd, nextFrame, prevFrame, nextFrame10, prevFrame10\n"
         "\n"
-        "3. Seek: {\"type\":\"seek\",\"seconds\":N} — jump to exact timestamp\n"
+        "3. Seek: {\"type\":\"seek\",\"seconds\":N} — seconds from project start. Zero means the first frame. Never add timecode.\n"
         "\n"
         "4. Effect: {\"type\":\"effect\",\"name\":\"NAME\"} — apply a video effect\n"
         "   Gaussian Blur, Sharpen, Keyer, Luma Keyer, Vignette, Noise Reduction,\n"

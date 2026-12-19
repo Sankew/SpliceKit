@@ -50,6 +50,7 @@ NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges);
 
 // Shared entry points for native command palette batches and the bridge.
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params);
+NSString *SKActionFailureSummary(NSDictionary *result);
 NSString *SpliceKit_beginAgentActions(void);
 NSString *SpliceKit_endAgentActions(NSString *token);
 NSString *SpliceKit_capturePalettePlan(void);

@@ -8,7 +8,7 @@
 @property (strong) NSMutableArray *confirmed;
 @property (copy) NSDictionary *failure;
 @property NSTimeInterval deadline;
-@property BOOL busy, positioned, dependent;
+@property BOOL busy, dependent;
 @property (strong) SKTimelineRequest *inFlight;
 @end
 @implementation SKAgentState @end
@@ -56,6 +56,8 @@ static NSDictionary *SKAgentFailure(SKAgentState *state, NSString *reason, NSDic
         prior.count ? [NSString stringWithFormat:@" (%@)", [prior componentsJoinedByString:@", "]] : @""];
     NSMutableDictionary *data = [@{@"confirmedActions":prior, @"confirmedCount":@(prior.count)} mutableCopy];
     if (receipt) data[@"receipt"] = receipt;
+    if (receipt[@"receipts"] && receipt[@"failedIndex"])
+        message = [message stringByAppendingFormat:@" %@", SKActionFailureSummary(receipt)];
     NSDictionary *failure = @{@"error":@{@"code":@(-32000), @"message":message, @"data":data}};
     state.failure = failure;
     state.inFlight.cancelled = YES;
@@ -73,33 +75,14 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
     SKTimelineTarget *target = state.target;
     SpliceKitEditSession *edit = target.edit;
     if (![target matches] || !operation.active) return @{@"error":@"Original project, selection or playhead lost"};
-    if ([method isEqual:@"timeline.batchActions"]) {
-        NSDictionary *batch = SKRunActions(params, target, operation);
-        if ([batch[@"status"] isEqual:@"ok"]) {
-            NSDictionary *last = [params[@"actions"] lastObject];
-            state.positioned = !([last[@"action"] isEqual:@"selectClipAtPlayhead"] ||
-                [last[@"type"] isEqual:@"effect"] || params[@"clipCount"]);
-        }
-        return batch;
-    }
+    if ([method isEqual:@"timeline.batchActions"]) return SKRunActions(params, target, operation);
     if ([method isEqual:@"timeline.action"] || [method isEqual:@"playback.action"] ||
         [method isEqual:@"playback.seekToTime"] || [method isEqual:@"transitions.apply"]) {
         NSMutableDictionary *step = [params mutableCopy];
         step[@"type"] = [method isEqual:@"timeline.action"] ? @"timeline" :
             [method isEqual:@"playback.action"] ? @"playback" :
             [method isEqual:@"playback.seekToTime"] ? @"seek" : @"transition";
-        NSString *action = step[@"action"];
-        if (state.positioned && ([action isEqual:@"delete"] || [action isEqual:@"cut"] ||
-            SKColorAction(action) || [action hasPrefix:@"retime"]))
-            return @{@"error":@"Select the intended clip after moving the playhead"};
-        NSDictionary *r = SKRunActions(@{@"actions":@[step]}, target, operation);
-        if ([r[@"status"] isEqual:@"ok"]) {
-            if ([action isEqual:@"selectClipAtPlayhead"]) state.positioned = NO;
-            if ([step[@"type"] isEqual:@"seek"] || [step[@"type"] isEqual:@"playback"] ||
-                [@[@"nextEdit", @"previousEdit", @"nextMarker", @"previousMarker"] containsObject:action])
-                state.positioned = YES;
-        }
-        return r;
+        return SKRunActions(@{@"actions":@[step]}, target, operation);
     }
     if ([method isEqual:@"timeline.selectClipInLane"]) {
         NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(params);
@@ -109,11 +92,11 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
             CMTimeCompare(target.playhead, SKEditTime(edit.timeline, @"playheadTime")))
             return @{@"error":@"Lane selection was not confirmed"};
         target.items = @[item];
-        state.positioned = NO;
+        target.needsSelection = NO;
         return selection;
     }
     if ([method isEqual:@"effects.apply"] || [method isEqual:@"inspector.set"]) {
-        if (state.positioned || target.items.count != 1 ||
+        if (target.needsSelection || target.items.count != 1 ||
             SpliceKit_getSelectedTimelineItem(edit.timeline) != target.items.firstObject || ![target matches])
             return @{@"error":@"Select one verified timeline clip before editing"};
         if ([method isEqual:@"effects.apply"]) return SpliceKit_applyBoundEffect(params, target, operation);
@@ -125,7 +108,7 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
         if (blade && [r[@"status"] isEqual:@"ok"]) {
             target.playhead = SKEditTime(edit.timeline, @"playheadTime");
             target.items = SKEditSelection(edit.timeline);
-            state.positioned = YES;
+            target.needsSelection = YES;
         }
         return r;
     }

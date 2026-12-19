@@ -75,6 +75,8 @@ static void checkGuardedActions(void) {
     CHECK([partial[@"failedIndex"] isEqual:@0] && [partial[@"failedRepetition"] isEqual:@1]);
     CHECK([partial[@"receipts"][0][@"completed"] isEqual:@1] && [partial[@"receipts"][0][@"attempted"] isEqual:@2]);
     CHECK([partial[@"skippedIndices"] isEqual:@[@1]] && host.deletions.count == 1 && !host.targets.count);
+    CHECK([SKActionFailureSummary(partial) containsString:@"Step 1 stopped at repetition 2"]);
+    CHECK([SKActionFailureSummary(partial) containsString:@"1 repetition(s) confirmed, 2 attempted"]);
     host = editFixture();
     host.ignoreDeleteNumber = 1;
     NSDictionary *ignored = SpliceKit_handleBatchActions(@{@"actions":@[select, remove, color]});
@@ -88,6 +90,7 @@ static void checkGuardedActions(void) {
     CHECK([wire[@"result"][@"receipts"][0][@"uncertain"] boolValue] &&
           [wire[@"result"][@"receipts"][0][@"completed"] isEqual:@1]);
     CHECK([wire[@"result"][@"failedRepetition"] isEqual:@1] && host.markers.count == 2 && !host.deletions.count);
+    CHECK([SKActionFailureSummary(wire[@"result"]) containsString:@"may have changed"]);
     host = editFixture();
     host.selectedItems = @[piece(0, 12, 0)];
     CHECK(SpliceKit_handleBatchActions(@{@"actions":@[color]})[@"error"] && !host.targets.count);
@@ -182,7 +185,54 @@ static NSDictionary *agentCall(BOOL external, NSString *token, NSString *method,
     return SpliceKit_handleSessionRequest(decoded, [SKMixerSession new]);
 }
 
+static FixtureTimeline *twoTargets(void) {
+    FixtureTimeline *host = editFixture();
+    host.clips = @[piece(0, 3, 0), piece(3, 3, 3)];
+    host.selectedItems = @[host.clips.firstObject];
+    host.playhead = (SpliceKit_CMTime){1, 1, 1, 0};
+    return host;
+}
+
+static void checkNavigationBeforeWrite(void) {
+    NSDictionary *seek = @{@"type":@"seek", @"seconds":@4};
+    NSDictionary *select = @{@"action":@"selectClipAtPlayhead"}, *remove = @{@"action":@"delete"};
+    for (NSNumber *transport in @[@NO, @YES]) {
+        BOOL external = transport.boolValue;
+        for (NSString *event in @[@"direct", @"split", @"combined", @"ignored", @"select"]) {
+            FixtureTimeline *host = twoTargets();
+            id a = host.clips.firstObject;
+            host.ignoreSelection = [event isEqual:@"ignored"];
+            NSString *token = SpliceKit_beginAgentActions();
+            BOOL combined = [event isEqual:@"combined"], ok = [event isEqual:@"select"];
+            if (!combined) CHECK(agentCall(external, token, @"playback.seekToTime", @{@"seconds":@4})[@"result"]);
+            NSArray *steps = combined ? @[seek, remove] : (ok || host.ignoreSelection ? @[select, remove] : @[remove]);
+            NSDictionary *response = [event isEqual:@"direct"] ? agentCall(external, token, @"timeline.action", remove) :
+                agentCall(external, token, @"timeline.batchActions", @{@"actions":steps});
+            CHECK((response[@"error"] == nil) == ok && host.clips.firstObject == a);
+            CHECK((SpliceKit_endAgentActions(token) == nil) == ok);
+            if (ok) CHECK([host.deletions isEqual:@[@[@3, @6]]] && host.clips.count == 1);
+            else CHECK(!host.deletions.count && host.clips.count == 2);
+        }
+    }
+    for (NSDictionary *navigation in @[seek, @{@"action":@"nextEdit"},
+            @{@"type":@"playback", @"action":@"nextFrame", @"repeat":@72}]) {
+        for (NSDictionary *write in @[remove, @{@"action":@"addColorBoard"}, @{@"action":@"cut"},
+                                       @{@"action":@"retimeSlow50"}, @{@"action":@"disable"}]) {
+            FixtureTimeline *host = twoTargets();
+            NSDictionary *r = SpliceKit_executePalettePlan(SpliceKit_capturePalettePlan(),
+                @[navigation, @{@"type":@"wait", @"seconds":@0}, write]);
+            CHECK([r[@"failedIndex"] isEqual:@2] && [r[@"lastError"] containsString:@"Select the intended clip"]);
+            CHECK(!host.targets.count && !host.deletions.count && host.clips.count == 2);
+        }
+    }
+    FixtureTimeline *host = twoTargets();
+    CHECK([SpliceKit_handleBatchActions(@{@"actions":@[remove]})[@"status"] isEqual:@"ok"]);
+    CHECK([host.deletions isEqual:@[@[@0, @3]]]);
+    puts("PASS stale selection blocked across agent transports, waits, batches and explicit selection controls");
+}
+
 static void checkAgentActions(void) {
+    checkNavigationBeforeWrite();
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
     NSDictionary *effect = @{@"effectID":@".../Fixture"};
     NSDictionary *menu = @{@"menuPath":@[@"Edit", @"Delete"]};
@@ -235,6 +285,7 @@ static void checkAgentActions(void) {
     host.otherSequence = nil;
     NSDictionary *generated = SpliceKit_handleCommandAI(query);
     CHECK([generated[@"planToken"] length] && [generated[@"count"] isEqual:@1]);
+    CHECK([generated[@"seekTimebase"] isEqual:@"project"]);
     CHECK([SpliceKit_executePalettePlan(generated[@"planToken"], generated[@"actions"])[@"executed"] isEqual:@1]);
     CHECK(host.targets.firstObject == host.clips.firstObject);
     host = editFixture();

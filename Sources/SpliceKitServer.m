@@ -13302,7 +13302,8 @@ static NSDictionary *SpliceKit_handleCommandAI(NSDictionary *params) {
     __block NSString *token;
     SpliceKit_executeOnMainThread(^{ token = SKIssuePlan(plan); });
     if (!token) return @{@"error":@"Cannot verify the original project, selection and playhead. Request a new plan"};
-    return @{@"actions":result[@"actions"], @"count":result[@"count"], @"planToken":token};
+    return @{@"actions":result[@"actions"], @"count":result[@"count"], @"planToken":token,
+             @"seekTimebase":@"project"};
 }
 
 static NSDictionary *SpliceKit_handleCommandAIGemma(NSDictionary *params) {
