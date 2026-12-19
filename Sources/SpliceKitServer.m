@@ -13383,7 +13383,9 @@ static NSDictionary *SpliceKit_handleCommandAI(NSDictionary *params) {
         }];
     if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)))
         return @{@"error": @"AI request timed out"};
-    if (result[@"error"] || ![result[@"actions"] count]) return result;
+    if (result[@"error"]) return result;
+    NSString *invalid = SKValidateStandardPlan(result[@"actions"]);
+    if (invalid) return @{@"error":invalid};
     __block NSString *token;
     SpliceKit_executeOnMainThread(^{ token = SKIssuePlan(plan); });
     if (!token) return @{@"error":@"Cannot verify the original project, selection and playhead. Request a new plan"};

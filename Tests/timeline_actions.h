@@ -231,8 +231,77 @@ static void checkNavigationBeforeWrite(void) {
     puts("PASS stale selection blocked across agent transports, waits, batches and explicit selection controls");
 }
 
+static NSDictionary *inferStandard(NSString *query, NSString *json) {
+    fixtureModelOutput = [json dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *reply = SpliceKit_handleCommandAI(@{@"engine":@"standard", @"query":query});
+    fixtureModelOutput = nil;
+    return reply;
+}
+
+static void checkStandardPlans(void) {
+    FixtureTimeline *host = editFixture();
+    host.clips = @[piece(0, 10, 0), piece(10, 3, 20)];
+    host.selectedItems = @[host.clips.firstObject];
+    NSString *json = @"[{\"type\":\"seek\",\"seconds\":2},{\"type\":\"timeline\",\"action\":\"blade\"},"
+                      "{\"type\":\"seek\",\"seconds\":0},{\"type\":\"timeline\",\"action\":\"selectClipAtPlayhead\"},"
+                      "{\"type\":\"timeline\",\"action\":\"delete\"}]";
+    NSDictionary *plan = inferStandard(@"remove first 2s", json);
+    CHECK([plan[@"count"] isEqual:@5] && [plan[@"seekTimebase"] isEqual:@"project"]);
+    CHECK([SpliceKit_executePalettePlan(plan[@"planToken"], plan[@"actions"])[@"executed"] isEqual:@5]);
+    FixtureAnchoredClip *survivor = host.clips.firstObject;
+    CHECK([host.deletions isEqual:@[@[@0,@2]]] && survivor.length == 8 && survivor.trim == 2);
+    host = twoTargets();
+    for (NSString *bad in @[@"invalid", @"no [{\"action\":\"delete\"}]",
+            @"[{\"action\":\"selectWrong\"},{\"action\":\"delete\"}]",
+            @"[null,{\"action\":\"delete\"}]", @"[{\"type\":\"seek\"},{\"action\":\"delete\"}]",
+            @"[{\"action\":\"delete\",\"seconds\":2}]", @"[{\"action\":\"delete\",\"repeat\":true}]",
+            @"[{\"type\":\"repeat_pattern\",\"count\":2,\"actions\":[{}, {\"action\":\"delete\"}]}]"]) {
+        CHECK(inferStandard(@"remove all the silences", bad)[@"error"]);
+        CHECK(!host.deletions.count && !host.blades);
+    }
+    CHECK(!SKParseStandardPlan(nil, @"remove all the silences", NULL));
+    CHECK(SKParseStandardPlan(nil, @"go to start", NULL).count == 1);
+    CHECK([inferStandard(@"look for cuts", @"[{\"type\":\"scene_detect\"}]")[@"seekTimebase"] isEqual:@"project"]);
+    for (NSNumber *origin in @[@1,@3600]) {
+        host = editFixture();
+        host.clips = @[piece(origin.doubleValue, 6, 0)];
+        host.selectedItems = @[];
+        host.playhead = (SpliceKit_CMTime){origin.longLongValue, 1, 1, 0};
+        plan = inferStandard(@"cut at 3s", @"[{\"type\":\"seek\",\"seconds\":3},{\"type\":\"timeline\",\"action\":\"blade\"}]");
+        CHECK([SpliceKit_executePalettePlan(plan[@"planToken"], plan[@"actions"])[@"status"] isEqual:@"ok"]);
+        CHECK([host.splits isEqual:@[@(origin.doubleValue + 3)]]);
+        CHECK([SpliceKit_handleBatchActions(@{@"actions":@[@{@"type":@"seek", @"seconds":origin}]})[@"status"] isEqual:@"ok"]);
+        CHECK(SpliceKit_secondsFromTime(host.playhead) == origin.doubleValue);
+    }
+    puts("PASS full inference parser, invalid prerequisites, exact trim plan and project-relative cuts");
+}
+
+static void checkIntervalConfirmation(void) {
+    for (NSString *event in @[@"question", @"negative", @"editing", @"hidden", @"switched", @"ok"]) {
+        FixtureTimeline *host = editFixture();
+        host.clips = @[piece(0, 6, 0)];
+        host.selectedItems = @[];
+        NSString *query = [event isEqual:@"question"] ? @"How do I cut every 2 seconds?" :
+                          [event isEqual:@"negative"] ? @"Do not cut every 2 seconds" : @"Cut every 2 seconds";
+        NSDictionary *interval = SKIntervalRequest(query);
+        CHECK(interval && !host.blades);
+        CHECK(!SKConfirmedInterval(nil, interval, YES)[@"applied"] && !host.blades);
+        NSString *token = SpliceKit_capturePalettePlan();
+        if ([event isEqual:@"switched"]) host.otherSequence = [NSObject new];
+        BOOL current = ![event isEqual:@"editing"] && ![event isEqual:@"hidden"];
+        NSDictionary *reply = SKConfirmedInterval(token, interval, current);
+        CHECK(SKConfirmedInterval(token, interval, YES)[@"error"]);
+        if ([event isEqual:@"ok"]) CHECK([reply[@"applied"] isEqual:@2] && [host.splits isEqual:@[@2,@4]]);
+        else CHECK(reply[@"error"] && !host.blades);
+    }
+    CHECK([SKIntervalRequest(@"Add chapter markers every 3s")[@"action"] isEqual:@"addChapterMarker"]);
+    puts("PASS interval confirmation, questions, negation, stale and dismissed requests and single dispatch");
+}
+
 static void checkAgentActions(void) {
     checkNavigationBeforeWrite();
+    checkStandardPlans();
+    checkIntervalConfirmation();
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
     NSDictionary *effect = @{@"effectID":@".../Fixture"};
     NSDictionary *menu = @{@"menuPath":@[@"Edit", @"Delete"]};
