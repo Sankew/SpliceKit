@@ -4488,7 +4488,18 @@ def _verify_export_xml(path, expected):
                 "video": {"asset", "effect"}, "audio": {"asset", "effect"},
                 "title": {"effect"}, "filter-video": {"effect"}, "filter-audio": {"effect"}}
     optional = {"text-style": {"text-style-def"}, "filter-video-mask": {"effect"}}
+    timing = {"start", "offset", "duration", "audioStart", "audioDuration", "tcStart", "posterOffset",
+              "frameDuration", "srcStart", "srcDuration", "startOffset", "endOffset"}
     for node in root.iter():
+        required_times = {"gap": ("duration",), "transition": ("duration",),
+                          "keyframe": ("time",), "timept": ("time", "value")}.get(node.tag, ())
+        for key in (timing & node.attrib.keys()).union(required_times):
+            value = node.get(key, "")
+            match = re.fullmatch(r"(-?[0-9]+)(?:/([1-9][0-9]*))?s", value)
+            if (not match or not -(1 << 63) <= int(match[1]) < (1 << 63) or int(match[2] or 1) >= (1 << 31)
+                    or (key in ("duration", "audioDuration", "srcDuration") and int(match[1]) < 0)
+                    or (key == "frameDuration" and int(match[1]) <= 0)):
+                raise BridgeError(f"Invalid or missing {node.tag} {key}")
         if "format" in node.attrib and resources.get(node.get("format")) != "format":
             raise BridgeError("Unresolved FCPXML format")
         if "ref" in node.attrib or node.tag in required:
@@ -4496,6 +4507,26 @@ def _verify_export_xml(path, expected):
             allowed = required.get(node.tag, optional.get(node.tag))
             if not kind or (allowed is not None and kind not in allowed):
                 raise BridgeError(f"Unresolved or mistyped {node.tag} reference")
+
+    # Only a back edge on the current expansion path is a cycle. Two clips
+    # may independently reference the same compound, even at overlapping times.
+    def media_refs(parent):
+        return {n.get("ref") for n in parent.iter() if resources.get(n.get("ref")) == "media"}
+
+    edges = {m.get("id"): media_refs(m) for m in root.findall("resources/media")}
+    pending = [(ref, False) for child in root if child.tag != "resources" for ref in media_refs(child)]
+    active, done = set(), set()
+    while pending:
+        ref, leaving = pending.pop()
+        if leaving:
+            active.remove(ref)
+            done.add(ref)
+        elif ref in active:
+            raise BridgeError("Cyclic FCPXML media reference")
+        elif ref not in done:
+            active.add(ref)
+            pending.append((ref, True))
+            pending.extend((child, False) for child in edges[ref])
 
 
 def _legacy_audio_seconds(path, fmt):

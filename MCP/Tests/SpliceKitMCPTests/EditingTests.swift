@@ -897,6 +897,49 @@ private let exportedXML = """
     _ = try exchange.publish(receipt(empty.count), staged: stage, to: newFile, project: ["projectName": "Cut", "durationSeconds": 0])
 }
 
+@Test func legacyXMLChecksChildTimesAndFiniteCompoundExpansion() throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let package = folder.appendingPathComponent("Edit.fcpxmld")
+    try files.createDirectory(at: package, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: folder) }
+    let staged = folder.appendingPathComponent("stage.fcpxml")
+    let target = package.appendingPathComponent("Info.fcpxml")
+    let notes = package.appendingPathComponent("notes")
+    try Data("keep".utf8).write(to: notes)
+    let exchange = TimelineExchange(bridge: Bridge())
+    let gap = "<gap duration='2s'/>", ref = "<ref-clip ref='m' duration='2s'/>"
+    func project(_ spine: String, _ media: String = "", _ second: String = "") -> String {
+        func resource(_ name: String, _ child: String) -> String {
+            child.isEmpty ? "" : "<media id='\(name)'><sequence duration='2s'><spine>\(child)</spine></sequence></media>"
+        }
+        let resources = resource("m", media) + resource("n", second)
+        return "<fcpxml><resources>\(resources)</resources><project name='Cut'><sequence duration='2s'><spine>\(spine)</spine></sequence></project></fcpxml>"
+    }
+    let connected = "<gap duration='2s'><ref-clip ref='m' lane='1' offset='0s' duration='2s'/>" +
+                    "<ref-clip ref='m' lane='2' offset='0s' duration='2s'/></gap>"
+    let invalid = [project(ref, ref), project(ref, "<ref-clip ref='n' duration='2s'/>", ref),
+                   project("<gap/>"), project("<transition/>"), project("<gap duration='1/0s'/>"),
+                   project("<gap duration='-1s'/>"), project("<gap duration='2s' offset='1/2147483648s'/>"),
+                   project("<gap duration='2s' frameDuration='0s'/>"), project("<timept time='2s'/>"),
+                   project("<keyframe time='bogus' value='1dB'/>")]
+    for xml in invalid + [project(gap), project(connected, gap)] {
+        let data = Data(xml.utf8)
+        try data.write(to: staged)
+        let result: Value = ["status": "ok", "path": .string(staged.path), "bytes": .int(data.count)]
+        let expected: Value = ["projectName": "Cut", "durationSeconds": 2]
+        if invalid.contains(xml) {
+            #expect(throws: ToolFailure.self) { try exchange.publish(result, staged: staged, to: target, project: expected) }
+            #expect(!files.fileExists(atPath: target.path))
+        } else {
+            _ = try exchange.publish(result, staged: staged, to: target, project: expected)
+            #expect(try Data(contentsOf: target) == data)
+            try files.removeItem(at: target)
+        }
+        #expect(try Data(contentsOf: notes) == Data("keep".utf8))
+    }
+}
+
 @Test func nativeReceiptChecksRationalDurationAndProjectIdentity() throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".xml")
     defer { try? FileManager.default.removeItem(at: url) }

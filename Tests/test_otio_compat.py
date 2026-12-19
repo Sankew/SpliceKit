@@ -538,6 +538,48 @@ class OTIOCompatTests(unittest.TestCase):
             self.module._validate_output(dict(receipt, bytes=output.stat().st_size,
                                               fileIdentity=self.module._destination_stamp(output)), output, {})
 
+    def test_legacy_package_refuses_invalid_child_times_and_reachable_cycles(self):
+        gap = '<gap duration="2s"/>'
+        ref = '<ref-clip ref="m" duration="2s"/>'
+
+        def project(spine, media="", second=""):
+            def resource(name, child):
+                return f'<media id="{name}"><sequence duration="2s"><spine>{child}</spine></sequence></media>' if child else ""
+            return (f'<fcpxml><resources>{resource("m", media)}{resource("n", second)}</resources>'
+                    f'<project name="Cut"><sequence duration="2s"><spine>{spine}</spine></sequence></project></fcpxml>')
+
+        connected = '<gap duration="2s"><ref-clip ref="m" lane="1" offset="0s" duration="2s"/>' \
+                    '<ref-clip ref="m" lane="2" offset="0s" duration="2s"/></gap>'
+        invalid = [project(ref, ref), project(ref, ref.replace('"m"', '"n"'), ref),
+                   project('<gap/>'), project('<transition/>'), project('<gap duration="1/0s"/>'),
+                   project('<gap duration="-1s"/>'), project('<gap duration="2s" offset="1/2147483648s"/>'),
+                   project('<gap duration="2s" frameDuration="0s"/>'), project('<timept time="2s"/>'),
+                   project('<keyframe time="bogus" value="1dB"/>')]
+        with tempfile.TemporaryDirectory() as folder:
+            package = Path(folder) / "Edit.fcpxmld"
+            package.mkdir()
+            sidecar, target = package / "notes", package / "Info.fcpxml"
+            sidecar.write_text("keep")
+            for xml in invalid + [project(gap), project(connected, gap)]:
+                def capture(method, **params):
+                    if method == "system.version":
+                        return {"capabilities": {"fcpxmlVerifiedPublication": True}}
+                    if method == "timeline.getDetailedState":
+                        return {"sequenceName": "Cut", "duration": {"seconds": 2}}
+                    stage = Path(params["path"])
+                    stage.write_text(xml)
+                    return {"status": "ok", "path": str(stage), "bytes": stage.stat().st_size}
+                with self.subTest(xml=xml), patch.object(self.module.bridge, "call", side_effect=capture):
+                    result = self.module.export_xml(str(package))
+                    if xml in invalid:
+                        self.assertIn("Error:", result)
+                        self.assertFalse(target.exists())
+                    else:
+                        self.assertEqual(json.loads(result)["path"], str(target))
+                        self.assertEqual(target.read_text(), xml)
+                        target.unlink()
+                    self.assertEqual(sidecar.read_text(), "keep")
+
     def test_xml_destination_change_during_probe_never_becomes_permission_to_overwrite(self):
         for existing in (False, True):
             with tempfile.TemporaryDirectory() as folder:

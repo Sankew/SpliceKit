@@ -420,8 +420,23 @@ struct TimelineExchange {
             "filter-video": ["effect"], "filter-audio": ["effect"]
         ]
         let optional: [String: Set<String>] = ["text-style": ["text-style-def"], "filter-video-mask": ["effect"]]
+        let timing: Set<String> = ["start", "offset", "duration", "audioStart", "audioDuration", "tcStart",
+                                   "posterOffset", "frameDuration", "srcStart", "srcDuration", "startOffset", "endOffset"]
+        let requiredTimes = ["gap": ["duration"], "transition": ["duration"], "keyframe": ["time"], "timept": ["time", "value"]]
+        let seconds = try NSRegularExpression(pattern: #"\A-?[0-9]+(?:/[1-9][0-9]*)?s\z"#)
         for case let element as XMLElement in try document.nodes(forXPath: "//*") {
             let tag = element.name ?? ""
+            let keys = timing.intersection((element.attributes ?? []).compactMap(\.name)).union(requiredTimes[tag] ?? [])
+            for key in keys {
+                let text = element.attribute(forName: key)?.stringValue ?? ""
+                let parts = text.dropLast().split(separator: "/")
+                guard seconds.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil,
+                      let numerator = Int64(parts[0]), parts.count == 1 || Int32(parts[1]) != nil,
+                      !["duration", "audioDuration", "srcDuration"].contains(key) || numerator >= 0,
+                      key != "frameDuration" || numerator > 0 else {
+                    throw ToolFailure("Invalid or missing \(tag) \(key).")
+                }
+            }
             if let format = element.attribute(forName: "format")?.stringValue, resources[format] != "format" {
                 throw ToolFailure("Unresolved FCPXML format.")
             }
@@ -430,6 +445,29 @@ struct TimelineExchange {
                 guard let ref, let kind = resources[ref], (required[tag] ?? optional[tag])?.contains(kind) != false else {
                     throw ToolFailure("Unresolved or mistyped \(tag) reference.")
                 }
+            }
+        }
+        func mediaRefs(_ nodes: [XMLNode]) -> [String] {
+            nodes.compactMap { ($0 as? XMLElement)?.attribute(forName: "ref")?.stringValue }
+                .filter { resources[$0] == "media" }
+        }
+        var edges: [String: [String]] = [:]
+        for case let media as XMLElement in try document.nodes(forXPath: "/fcpxml/resources/media") {
+            if let id = media.attribute(forName: "id")?.stringValue {
+                edges[id] = mediaRefs(try media.nodes(forXPath: ".//*[@ref]"))
+            }
+        }
+        let roots = mediaRefs(try document.nodes(forXPath: "//*[@ref and not(ancestor::resources)]"))
+        var pending = roots.map { ($0, false) }
+        var active = Set<String>(), done = Set<String>()
+        while let (ref, leaving) = pending.popLast() {
+            if leaving {
+                active.remove(ref)
+                done.insert(ref)
+            } else if !done.contains(ref) {
+                guard active.insert(ref).inserted else { throw ToolFailure("Cyclic FCPXML media reference.") }
+                pending.append((ref, true))
+                pending.append(contentsOf: (edges[ref] ?? []).map { ($0, false) })
             }
         }
     }
