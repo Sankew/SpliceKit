@@ -1,3 +1,4 @@
+import AVFoundation
 import Darwin
 import Foundation
 import MCP
@@ -48,25 +49,28 @@ struct TimelineExchange {
             url = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
         }
         let ext = url.pathExtension.lowercased()
-        let nativeXML = ["fcpxml", "fcpxmld"].contains(ext)
+        let nativeXML = ["fcpxml", "fcpxmld", "xml"].contains(ext)
         let xmlURL = ext == "fcpxmld" ? url.appendingPathComponent("Info.fcpxml") : url
         if name == "export_xml" || name == "export_otio" {
             if nativeXML || name == "export_xml" {
-                let replace = !path.isEmpty && (name == "export_otio" || a["replace_existing"] == true)
+                let replace = !path.isEmpty && a["replace_existing"] == true
                 let files = FileManager.default
-                var created = false
+                var created: stat?
                 if ext == "fcpxmld" {
                     if let type = try outputType(url) {
                         guard type == .typeDirectory else { throw ToolFailure("Expected an FCPXML package directory.") }
                     } else {
                         try files.createDirectory(at: url, withIntermediateDirectories: true)
-                        created = true
+                        created = try fileInfo(url)
                     }
                 }
                 let receipt: Value
-                do { receipt = try await write(xmlURL, replace: replace) }
+                do { receipt = try await write(xmlURL, replace: created == nil && replace) }
                 catch {
-                    if created { _ = url.path.withCString { Darwin.rmdir($0) } }
+                    if let created, let current = try? fileInfo(url),
+                       current.st_dev == created.st_dev, current.st_ino == created.st_ino {
+                        _ = Darwin.rmdir(url.path)
+                    }
                     throw error
                 }
                 if name == "export_xml" { return try receipt.json() }
@@ -76,6 +80,7 @@ struct TimelineExchange {
                 summary["format"] = .string(ext)
                 return try Value.object(summary).json()
             }
+            _ = try parentIdentity(url, xml: false)
             let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("fcpxml")
             defer { try? FileManager.default.removeItem(at: source) }
             _ = try await write(source, replace: false)
@@ -97,8 +102,8 @@ struct TimelineExchange {
             if path.isEmpty { input["otio_json"] = a["otio_json"] }
             // Only the conversion is retriable. Never import a timeline twice after an ambiguous reply.
             let request = BridgeRequest("otio.toFCPXML", input)
-            if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV2"]),
-               converted["status"] == "ok", let xml = converted["fcpxml"].stringValue,
+            if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV3"]),
+               !converted.rejectsEdit, converted["status"] == "ok", let xml = converted["fcpxml"].stringValue,
                let prepared = try? prepareProject(xml) {
                 let reply = try await insert(prepared, requireProject: true)
                 return try report(reply, data: Data(prepared.utf8), format: path.isEmpty ? "otio_json" : ext,
@@ -110,62 +115,11 @@ struct TimelineExchange {
         return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext)
     }
 
-    private func write(_ destination: URL, replace: Bool, audio: [String: Value]? = nil) async throws -> Value {
-        try checkDestination(destination, replace: replace)
-        let files = FileManager.default
-        let publisher: BridgeRequest
-        if var params = audio {
-            guard destination.pathExtension.isEmpty || destination.pathExtension.lowercased() == params["format"]?.text else {
-                throw ToolFailure("Output filename extension must match the audio format.")
-            }
-            // The protected renderer checks the real destination against its source media.
-            params["outputPath"] = .string(destination.path)
-            params["replaceExisting"] = .bool(replace)
-            publisher = BridgeRequest("flexmusic.renderToFile", params)
-        } else {
-            publisher = BridgeRequest("fcpxml.export", ["path": .string(destination.path), "replaceExisting": .bool(replace)])
-        }
-        let capability = audio == nil ? "otioTimelineConversionV2" : "flexMusicSafePublication"
-        if let receipt = try await bridge.exportIfSupported(publisher, requiring: capability) {
-            try verifyOutput(receipt, url: destination, format: audio?["format"])
-            return receipt
-        }
-        if audio != nil, try outputType(destination) != nil {
-            throw ToolFailure("Update the SpliceKit bridge for safe audio replacement or choose a new filename.")
-        }
-        // Legacy XML and FlexMusic may delete or truncate their destination before rendering.
-        let folder = destination.deletingLastPathComponent().appendingPathComponent(".splicekit-" + UUID().uuidString)
-        try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? files.removeItem(at: folder) }
-        let staged = folder.appendingPathComponent(destination.lastPathComponent)
-        let request: BridgeRequest
-        if var params = audio {
-            params["outputPath"] = .string(staged.path)
-            params["replaceExisting"] = false
-            request = BridgeRequest("flexmusic.renderToFile", params)
-        } else {
-            request = BridgeRequest("fcpxml.export", ["path": .string(staged.path), "replaceExisting": false])
-        }
-        let reply = try await bridge.call(request)
-        try Task.checkCancellation()
-        return try publish(reply, staged: staged, to: destination, replace: replace, format: audio?["format"])
-    }
-
-    func publish(_ reply: Value, staged: URL, to destination: URL, replace: Bool, format: Value?) throws -> Value {
-        try verifyOutput(reply, url: staged, format: format)
-        // Only the native music publisher can authorize replacing an existing audio file.
-        let allowReplacement = format == nil && replace
-        try checkDestination(destination, replace: allowReplacement)
-        if allowReplacement {
-            guard Darwin.rename(staged.path, destination.path) == 0 else {
-                throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))")
-            }
-        } else {
-            try FileManager.default.linkItem(at: staged, to: destination)
-        }
-        var result = reply.fields
-        result["path"] = .string(destination.path)
-        return .object(result)
+    private func fileInfo(_ url: URL) throws -> stat? {
+        var info = stat()
+        if lstat(url.path, &info) == 0 { return info }
+        if errno == ENOENT { return nil }
+        throw ToolFailure("Cannot inspect \(url.path): \(String(cString: strerror(errno)))")
     }
 
     private func outputType(_ url: URL) throws -> FileAttributeType? {
@@ -173,29 +127,234 @@ struct TimelineExchange {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return nil }
     }
 
-    private func checkDestination(_ url: URL, replace: Bool) throws {
-        if let type = try outputType(url) {
-            guard type == .typeRegular, replace else {
-                throw ToolFailure("Refusing to replace output at \(url.path). Check the path and replace_existing.")
-            }
+    func destinationStamp(_ url: URL) throws -> Value? {
+        guard let info = try fileInfo(url) else { return nil }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1,
+              let inode = Int(exactly: info.st_ino) else {
+            throw ToolFailure("Expected a regular output file without aliases at \(url.path).")
         }
+        func nanoseconds(_ stamp: timespec) throws -> Value {
+            let (seconds, overflow) = stamp.tv_sec.multipliedReportingOverflow(by: 1_000_000_000)
+            let (total, additionOverflow) = seconds.addingReportingOverflow(stamp.tv_nsec)
+            guard !overflow, !additionOverflow else { throw ToolFailure("Cannot represent the destination timestamp.") }
+            return .int(total)
+        }
+        return ["device": .int(Int(info.st_dev)), "inode": .int(inode), "size": .int(Int(info.st_size)),
+                "mtimeNS": try nanoseconds(info.st_mtimespec), "ctimeNS": try nanoseconds(info.st_ctimespec)]
     }
 
-    private func verifyOutput(_ reply: Value, url: URL, format: Value?) throws {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard reply["status"] == "ok", reply["path"] == .string(url.path),
-              let size = reply[format == nil ? "bytes" : "fileSizeBytes"].intValue, size > 0,
-              attributes[.type] as? FileAttributeType == .typeRegular,
-              (attributes[.size] as? NSNumber)?.intValue == size else {
-            throw ToolFailure("Unconfirmed export to \(url.path): \(try reply.json())")
+    private func parentIdentity(_ url: URL, xml: Bool) throws -> String {
+        let parent = url.deletingLastPathComponent()
+        let resolved = parent.resolvingSymlinksInPath()
+        for folder in [parent, resolved] {
+            var current = folder
+            while current.path != "/" {
+                if current.pathExtension.lowercased() == "fcpxmld" {
+                    guard xml, current.path == folder.path, url.lastPathComponent == "Info.fcpxml",
+                          try outputType(current) == .typeDirectory else {
+                        throw ToolFailure("Only Info.fcpxml may be exported inside an FCPXML package.")
+                    }
+                }
+                let next = current.deletingLastPathComponent()
+                guard next.path != current.path else { break }
+                current = next
+            }
         }
-        if let format {
-            guard reply["format"] == format, reply["durationSeconds"].isFiniteNumber, reply["durationSeconds"].number > 0 else {
-                throw ToolFailure("Unconfirmed audio format or duration.")
+        guard let info = try fileInfo(resolved), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) else {
+            throw ToolFailure("Expected an output directory.")
+        }
+        return "\(info.st_dev):\(info.st_ino)"
+    }
+
+    private func write(_ destination: URL, replace: Bool, audio: [String: Value]? = nil) async throws -> Value {
+        let files = FileManager.default
+        let ext = destination.pathExtension.lowercased()
+        if let audio {
+            guard ext.isEmpty || ext == audio["format"]?.text else {
+                throw ToolFailure("Output filename extension must match the audio format.")
+            }
+        } else if !["fcpxml", "xml"].contains(ext) {
+            throw ToolFailure("Use .fcpxml, .xml or an FCPXML package for project export.")
+        }
+        let parent = try parentIdentity(destination, xml: audio == nil)
+        let before = try destinationStamp(destination)
+        if before != nil {
+            guard replace else { throw ToolFailure("Output already exists. Explicit replacement is required.") }
+            if audio == nil {
+                guard before?["size"].intValue != 0 else { throw ToolFailure("Cannot replace an empty XML file.") }
+                let document = try XMLDocument(data: Data(contentsOf: destination), options: [.nodeLoadExternalEntitiesNever])
+                guard try Self.kind(document) == "project" else { throw ToolFailure("Expected an existing FCPXML project.") }
+            }
+        }
+        func request(_ url: URL, expected: Value?) -> BridgeRequest {
+            var params = audio ?? [:]
+            params[audio == nil ? "path" : "outputPath"] = .string(url.path)
+            params["replaceExisting"] = .bool(expected != nil)
+            params["expectedDestination"] = expected
+            return BridgeRequest(audio == nil ? "fcpxml.export" : "flexmusic.renderToFile", params)
+        }
+        let required = audio == nil ? ["fcpxmlVerifiedPublication"] : ["flexMusicSafePublication", "flexMusicVerifiedDuration"]
+        if let receipt = try await bridge.exportIfSupported(request(destination, expected: before), requiring: required) {
+            let result = try verifyOutput(receipt, url: destination, audio: audio)
+            guard try parentIdentity(destination, xml: audio == nil) == parent,
+                  try destinationStamp(destination) != before else {
+                throw ToolFailure("Unconfirmed publication. Inspect the destination before retrying.")
+            }
+            return result
+        }
+        guard before == nil else { throw ToolFailure("Update the bridge for verified replacement or choose a new filename.") }
+        var project: Value?
+        if audio == nil {
+            let state = try await bridge.call(BridgeRequest("timeline.getDetailedState"))
+            let seconds = state["duration"].fields["seconds"] ?? (state["itemCount"].intValue == 0 ? 0 : .null)
+            guard !state.rejectsEdit, state["sequenceName"].stringValue?.isEmpty == false,
+                  seconds.isFiniteNumber, seconds.number >= 0 else {
+                throw ToolFailure("Cannot verify the source project name and duration.")
+            }
+            project = ["projectName": state["sequenceName"], "durationSeconds": seconds]
+        }
+
+        // A legacy writer receives only a private pathname, even for an explicit
+        // replace request. Its result can only acquire a previously absent name.
+        guard try parentIdentity(destination, xml: audio == nil) == parent, try destinationStamp(destination) == nil else {
+            throw ToolFailure("Destination changed before export.")
+        }
+        let folder = destination.deletingLastPathComponent().appendingPathComponent(".splicekit-" + UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        let staged = folder.appendingPathComponent(destination.lastPathComponent)
+        defer {
+            _ = Darwin.unlink(staged.path)
+            _ = Darwin.rmdir(folder.path)
+        }
+        let receipt = try await bridge.call(request(staged, expected: nil))
+        try Task.checkCancellation()
+        return try publish(receipt, staged: staged, to: destination, audio: audio, project: project, parent: parent)
+    }
+
+    func publish(_ receipt: Value, staged: URL, to destination: URL, audio: [String: Value]? = nil,
+                 project: Value? = nil, parent: String? = nil) throws -> Value {
+        var result = try verifyOutput(receipt, url: staged, audio: audio, legacy: true, project: project).fields
+        let current = try parentIdentity(destination, xml: audio == nil)
+        guard parent == nil || parent == current else { throw ToolFailure("Destination directory changed during export.") }
+        try Task.checkCancellation()
+        guard Darwin.link(staged.path, destination.path) == 0 else {
+            throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))")
+        }
+        result["path"] = .string(destination.path)
+        return .object(result)
+    }
+
+    private func measuredDuration(_ url: URL, format: Value) throws -> Double {
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let header = try file.read(upToCount: 12) ?? Data()
+        let wave = header.starts(with: "RIFF".utf8) && header.dropFirst(8).starts(with: "WAVE".utf8)
+        guard format == "wav" ? wave : header.dropFirst(4).starts(with: "ftyp".utf8) else {
+            throw ToolFailure("Invalid rendered audio container.")
+        }
+        let audio = try AVAudioFile(forReading: url)
+        let rate = audio.processingFormat.sampleRate
+        guard rate.isFinite, rate > 0, audio.length > 0,
+              let buffer = AVAudioPCMBuffer(pcmFormat: audio.processingFormat, frameCapacity: 65536) else {
+            throw ToolFailure("Cannot verify rendered audio.")
+        }
+        var frames: AVAudioFramePosition = 0
+        while frames < audio.length {
+            try audio.read(into: buffer)
+            guard buffer.frameLength > 0 else { throw ToolFailure("Truncated audio.") }
+            frames += AVAudioFramePosition(buffer.frameLength)
+        }
+        return Double(frames) / rate
+    }
+
+    func verifyOutput(_ receipt: Value, url: URL, audio: [String: Value]?, legacy: Bool = false,
+                      project: Value? = nil) throws -> Value {
+        guard !receipt.rejectsEdit, receipt["status"] == "ok", receipt["path"] == .string(url.path),
+              let size = receipt[audio == nil ? "bytes" : "fileSizeBytes"].intValue, size > 0,
+              let stamp = try destinationStamp(url), stamp["size"].intValue == size else {
+            throw ToolFailure("Unconfirmed export to \(url.path): \(try receipt.json())")
+        }
+        var result = receipt.fields
+        if let audio {
+            guard let requested = audio["durationSeconds"], requested.isFiniteNumber, requested.number > 0,
+                  receipt["format"] == audio["format"], receipt["durationSeconds"].isFiniteNumber,
+                  receipt["durationSeconds"].number == requested.number else {
+                throw ToolFailure("Unconfirmed audio format or requested duration.")
+            }
+            if legacy {
+                result["actualDurationSeconds"] = .double(try measuredDuration(url, format: receipt["format"]))
+                result["requestedDurationSeconds"] = result["requestedDurationSeconds"] ?? requested
+            }
+            var keys = ["requestedDurationSeconds", "actualDurationSeconds"]
+            if !legacy || result["fittedDurationSeconds"] != nil { keys.append("fittedDurationSeconds") }
+            let lengths = keys.compactMap { result[$0] }
+            guard lengths.count == keys.count, lengths.allSatisfy({ $0.isFiniteNumber && $0.number > 0 }),
+                  lengths.first?.number == requested.number, legacy || receipt["durationToleranceSeconds"].number == 0.1,
+                  let shortest = lengths.map(\.number).min(), let longest = lengths.map(\.number).max(),
+                  longest - shortest <= 0.1 + 1e-9 else {
+                throw ToolFailure("Unconfirmed audio fit or measured duration: \(try receipt.json())")
             }
         } else {
-            let document = try XMLDocument(data: Data(contentsOf: url), options: [.nodeLoadExternalEntitiesNever])
-            guard try Self.kind(document) == "project" else { throw ToolFailure("Missing project in FCPXML export.") }
+            guard legacy || (receipt["durationValue"].intValue != nil && receipt["durationTimescale"].intValue != nil) else {
+                throw ToolFailure("Missing exact project duration.")
+            }
+            try verifyProject(url, expected: legacy ? project ?? .null : receipt)
+        }
+        guard try destinationStamp(url) == stamp else { throw ToolFailure("Export changed during verification.") }
+        return .object(result)
+    }
+
+    private func verifyProject(_ url: URL, expected: Value) throws {
+        let document = try XMLDocument(data: Data(contentsOf: url), options: [.nodeLoadExternalEntitiesNever])
+        let projects = try document.nodes(forXPath: "//project")
+        guard try Self.kind(document) == "project", projects.count == 1, let project = projects.first as? XMLElement,
+              let name = project.attribute(forName: "name")?.stringValue,
+              !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, name == expected["projectName"].stringValue,
+              !expected["projectUID"].truthy || project.attribute(forName: "uid")?.stringValue == expected["projectUID"].stringValue,
+              let sequence = project.elements(forName: "sequence").first,
+              let duration = sequence.attribute(forName: "duration")?.stringValue, duration.hasSuffix("s") else {
+            throw ToolFailure("Missing or mismatched exported project name, identity or duration.")
+        }
+        let empty = try sequence.nodes(forXPath: "spine/*").isEmpty
+        let parts = duration.dropLast().split(separator: "/", omittingEmptySubsequences: false)
+        guard (1...2).contains(parts.count), parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } }),
+              let value = Int(parts[0]), let scale = (parts.count == 1 ? 1 : Int(parts[1])), scale > 0,
+              expected["durationSeconds"].isFiniteNumber,
+              abs(Double(value) / Double(scale) - expected["durationSeconds"].number) <= 1e-9,
+              (value == 0) == empty else {
+            throw ToolFailure("Exported duration does not match the project.")
+        }
+        if !expected["durationValue"].isNull || !expected["durationTimescale"].isNull {
+            guard let numerator = expected["durationValue"].intValue, let denominator = expected["durationTimescale"].intValue,
+                  denominator > 0, value.multipliedFullWidth(by: denominator) == numerator.multipliedFullWidth(by: scale) else {
+                throw ToolFailure("Exported duration does not match project time.")
+            }
+        }
+        var resources: [String: String] = [:]
+        for case let element as XMLElement in try document.nodes(forXPath: "/fcpxml/resources/* | //text-style-def") {
+            guard let id = element.attribute(forName: "id")?.stringValue,
+                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, resources[id] == nil else {
+                throw ToolFailure("Missing or duplicate FCPXML resource ID.")
+            }
+            resources[id] = element.name
+        }
+        let required: [String: Set<String>] = [
+            "asset-clip": ["asset"], "ref-clip": ["media"], "mc-clip": ["media"],
+            "video": ["asset", "effect"], "audio": ["asset", "effect"], "title": ["effect"],
+            "filter-video": ["effect"], "filter-audio": ["effect"]
+        ]
+        let optional: [String: Set<String>] = ["text-style": ["text-style-def"], "filter-video-mask": ["effect"]]
+        for case let element as XMLElement in try document.nodes(forXPath: "//*") {
+            let tag = element.name ?? ""
+            if let format = element.attribute(forName: "format")?.stringValue, resources[format] != "format" {
+                throw ToolFailure("Unresolved FCPXML format.")
+            }
+            let ref = element.attribute(forName: "ref")?.stringValue
+            if ref != nil || required[tag] != nil {
+                guard let ref, let kind = resources[ref], (required[tag] ?? optional[tag])?.contains(kind) != false else {
+                    throw ToolFailure("Unresolved or mistyped \(tag) reference.")
+                }
+            }
         }
     }
 
@@ -214,8 +373,12 @@ struct TimelineExchange {
                 summary["status"] = "skipped"
             } else {
                 do {
-                    guard let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull else {
+                    guard !doc.rejectsEdit, let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull else {
                         throw ToolFailure(doc["error"].stringValue ?? "Missing FCPXML from adapter.")
+                    }
+                    let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
+                    guard try document.nodes(forXPath: "//project").count == 1 else {
+                        throw ToolFailure("Expected one project per converted timeline.")
                     }
                     summary["converter"] = summary["converter"] ?? "external_adapter"
                     let reply = try await insert(xml, requireProject: true)
@@ -282,18 +445,25 @@ struct TimelineExchange {
     }
 
     private func insert(_ xml: String, internalImport: Bool = true, requireProject: Bool = false) async throws -> Value {
-        let kind = try Self.kind(XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever]))
+        let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
+        let kind = try Self.kind(document)
+        let projectCount = try document.nodes(forXPath: "//project").count
         guard !requireProject || kind == "project" else { throw ToolFailure("Expected a converted project.") }
         let request = BridgeRequest("fcpxml.import", ["xml": .string(xml), "internal": .bool(internalImport),
                                                         "requireProject": .bool(kind == "project")])
         let result: Value
         if internalImport && kind == "project" {
-            result = try await bridge.guardedCall(request, requiring: ["fcpxmlImportAcknowledgement"])
+            result = try await bridge.guardedCall(request, requiring: ["fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified"])
         } else {
             result = try await bridge.call(request)
         }
-        guard result["importOK"] == true, result["importKind"] == .string(kind),
-              result["status"] == "accepted" || (internalImport && result["status"] == "imported") else {
+        let accepted = result["status"] == "accepted" && !result["verifiedProjectCount"].truthy && !result["imported"].truthy
+        let imported = internalImport && result["status"] == "imported" &&
+            (result.fields["imported"] == nil || result["imported"] == true) &&
+            (kind != "project" || result["verifiedProjectCount"].intValue == projectCount)
+        guard !result.rejectsEdit, result["importOK"] == true, result["importKind"] == .string(kind),
+              ["accepted", "parseOK"].allSatisfy({ result.fields[$0] == nil || result[$0] == true }),
+              accepted || imported else {
             throw ToolFailure("Unconfirmed \(kind) import. Check Final Cut Pro before retrying: \(try result.json())")
         }
         return result

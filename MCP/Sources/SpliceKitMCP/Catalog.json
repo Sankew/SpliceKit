@@ -1114,7 +1114,7 @@
     },
     {
       "name": "import_fcpxml",
-      "description": "Import FCPXML into FCP. If internal=True, uses PEAppController's import method\n(imports into the running instance without restart). If internal=False, opens via NSWorkspace.\nProvide valid FCPXML as a string. Internal project imports require capabilities.fcpxmlImportAcknowledgement. An accepted handoff does not prove completion.\n",
+      "description": "Internal project imports require a verified target and receipt. An external file handoff only confirms acceptance. Never replay an uncertain import.\n\nImport FCPXML into FCP. If internal=True, uses PEAppController's import method\n(imports into the running instance without restart). If internal=False, opens via NSWorkspace.\nProvide valid FCPXML as a string. Internal project imports require capabilities.fcpxmlImportAcknowledgement. An accepted handoff does not prove completion.\n",
       "inputSchema": {
         "properties": {
           "xml": {
@@ -1387,7 +1387,7 @@
     },
     {
       "name": "batch_timeline_actions",
-      "description": "Execute multiple timeline/playback actions in sequence.\nMuch more efficient than calling individual tools.\n\nactions: JSON array of action objects. Each action:\n  {\"type\": \"timeline\", \"action\": \"blade\"}\n  {\"type\": \"playback\", \"action\": \"nextFrame\"}\n  {\"type\": \"wait\", \"seconds\": 0.5}\n\nUse blade_at_times() for cuts at specific times and\nadd_markers_at_times() for timed markers.\n",
+      "description": "Submit one guarded native batch of at most 1000 entries, 10000 total repetitions and ten seconds of waits. Check completed and uncertain repetitions after failure. Never replay automatically.\n\nExecute multiple timeline/playback actions in sequence.\nMuch more efficient than calling individual tools.\n\nactions: JSON array of action objects. Each action:\n  {\"type\": \"timeline\", \"action\": \"blade\"}\n  {\"type\": \"playback\", \"action\": \"nextFrame\"}\n  {\"type\": \"wait\", \"seconds\": 0.5}\n\nUse blade_at_times() for cuts at specific times and\nadd_markers_at_times() for timed markers.\n",
       "inputSchema": {
         "properties": {
           "actions": {
@@ -1453,7 +1453,7 @@
     },
     {
       "name": "add_markers_at_times",
-      "description": "Add multiple markers at specific times in a single batch call.\nMuch faster than seeking + adding markers one at a time.\n\nmarkers: JSON array of marker objects. Each marker:\n  {\"time\": 5.0, \"name\": \"Scene 1\", \"kind\": \"standard\"}\n  {\"time\": 15.5, \"name\": \"Chapter 1\", \"kind\": \"chapter\"}\n  {\"time\": 30.0, \"name\": \"Review\", \"kind\": \"todo\"}\n\nkind: \"standard\" (default), \"chapter\", or \"todo\"\n\nReturns count of markers successfully added.\n",
+      "description": "Times are relative to project start. Each timelineTime is absolute.\n\nAdd multiple markers at specific times in a single batch call.\nMuch faster than seeking + adding markers one at a time.\n\nmarkers: JSON array of marker objects. Each marker:\n  {\"time\": 5.0, \"name\": \"Scene 1\", \"kind\": \"standard\"}\n  {\"time\": 15.5, \"name\": \"Chapter 1\", \"kind\": \"chapter\"}\n  {\"time\": 30.0, \"name\": \"Review\", \"kind\": \"todo\"}\n\nkind: \"standard\" (default), \"chapter\", or \"todo\"\n\nReturns count of markers successfully added.\n",
       "inputSchema": {
         "properties": {
           "markers": {
@@ -1490,7 +1490,7 @@
     },
     {
       "name": "blade_at_times",
-      "description": "Blade (cut) the timeline at multiple specific times in a single batch call.\nMuch faster than seeking + blading one at a time.\n\ntimes: JSON array of times in seconds. Example:\n  [3.0, 6.0, 9.0, 12.0, 15.0]\n\nFor regular intervals, compute all times first:\n  To cut every 3 seconds across a 30-second timeline:\n  [3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0]\n\nReturns count of cuts successfully applied.\n",
+      "description": "Times are relative to project start. Each timelineTime is absolute.\n\nBlade (cut) the timeline at multiple specific times in a single batch call.\nMuch faster than seeking + blading one at a time.\n\ntimes: JSON array of times in seconds. Example:\n  [3.0, 6.0, 9.0, 12.0, 15.0]\n\nFor regular intervals, compute all times first:\n  To cut every 3 seconds across a 30-second timeline:\n  [3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0]\n\nReturns count of cuts successfully applied.\n",
       "inputSchema": {
         "properties": {
           "times": {
@@ -2042,7 +2042,7 @@
     },
     {
       "name": "get_transcript",
-      "description": "Get the current transcript state, including all words with timestamps, speakers, and silences.\n\nReturns:\n- status: idle/transcribing/ready/error\n- wordCount: number of transcribed words\n- silenceCount: number of detected pauses/silences\n- text: full transcript text (with segment headers and silence markers)\n- words: array of {index, text, startTime, endTime, duration, confidence, speaker}\n- silences: array of {startTime, endTime, duration, startTimecode, endTimecode}\n- progress: {completed, total} when transcribing\n\nUse this after open_transcript() to check when transcription is complete\nand to get the word list for editing operations.\n",
+      "description": "Pass the returned revision as expected_revision for edits. Read again after each edit.\n\nGet the current transcript state, including all words with timestamps, speakers, and silences.\n\nReturns:\n- status: idle/transcribing/ready/error\n- wordCount: number of transcribed words\n- silenceCount: number of detected pauses/silences\n- text: full transcript text (with segment headers and silence markers)\n- words: array of {index, text, startTime, endTime, duration, confidence, speaker}\n- silences: array of {startTime, endTime, duration, startTimecode, endTimecode}\n- progress: {completed, total} when transcribing\n\nUse this after open_transcript() to check when transcription is complete\nand to get the word list for editing operations.\n",
       "inputSchema": {
         "properties": {},
         "title": "get_transcriptArguments",
@@ -2071,9 +2071,13 @@
     },
     {
       "name": "delete_transcript_words",
-      "description": "Delete words from the transcript, which removes the corresponding video segments.\n\nThis performs a ripple delete on the timeline:\n1. Blades at the start time of the first word\n2. Blades at the end time of the last word\n3. Selects and deletes the segment between the blades\n\nArgs:\n    start_index: Index of the first word to delete (from get_transcript word list)\n    count: Number of consecutive words to delete\n\nThe timeline gap closes automatically (ripple delete).\nUse timeline_action(\"undo\") to reverse.\n",
+      "description": "Delete words from the transcript, which removes the corresponding video segments.\n\nThis performs a ripple delete on the timeline:\n1. Blades at the start time of the first word\n2. Blades at the end time of the last word\n3. Selects and deletes the segment between the blades\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    start_index: Index of the first word to delete (from get_transcript word list)\n    count: Number of consecutive words to delete\n\nThe timeline gap closes automatically (ripple delete).\nUse timeline_action(\"undo\") to reverse.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "start_index": {
             "title": "Start Index",
             "type": "integer"
@@ -2084,6 +2088,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "start_index",
           "count"
         ],
@@ -2113,9 +2118,13 @@
     },
     {
       "name": "move_transcript_words",
-      "description": "Move words in the transcript to a new position, which reorders clips on the timeline.\n\nThis performs a cut-and-paste on the timeline:\n1. Blades at source start/end to isolate the segment\n2. Cuts the segment\n3. Moves playhead to the destination position\n4. Pastes the segment\n\nArgs:\n    start_index: Index of the first word to move\n    count: Number of consecutive words to move\n    dest_index: Target position in the word list (the words will be inserted before this index)\n\nUse timeline_action(\"undo\") to reverse.\n",
+      "description": "Move words in the transcript to a new position, which reorders clips on the timeline.\n\nThis performs a cut-and-paste on the timeline:\n1. Blades at source start/end to isolate the segment\n2. Cuts the segment\n3. Moves playhead to the destination position\n4. Pastes the segment\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    start_index: Index of the first word to move\n    count: Number of consecutive words to move\n    dest_index: Target position in the word list (the words will be inserted before this index)\n\nUse timeline_action(\"undo\") to reverse.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "start_index": {
             "title": "Start Index",
             "type": "integer"
@@ -2130,6 +2139,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "start_index",
           "count",
           "dest_index"
@@ -2189,7 +2199,7 @@
     },
     {
       "name": "search_transcript",
-      "description": "Search the transcript for text or special keywords.\n\nArgs:\n    query: Search text to find in the transcript.\n           Special keywords: \"pauses\" or \"silences\" to find all detected pauses.\n\nReturns matching words or silences with timestamps.\nAlso updates the UI to highlight matches.\n",
+      "description": "Pass the returned revision as expected_revision for edits. Read again after each edit.\n\nSearch the transcript for text or special keywords.\n\nArgs:\n    query: Search text to find in the transcript.\n           Special keywords: \"pauses\" or \"silences\" to find all detected pauses.\n\nReturns matching words or silences with timestamps.\nAlso updates the UI to highlight matches.\n",
       "inputSchema": {
         "properties": {
           "query": {
@@ -2226,15 +2236,22 @@
     },
     {
       "name": "delete_transcript_silences",
-      "description": "Delete all detected silences/pauses from the timeline.\n\nThis performs batch ripple-deletes on all silence gaps, removing dead air\nfrom the video. Silences are deleted from end to start to maintain accuracy.\n\nArgs:\n    min_duration: Minimum silence duration in seconds to delete. Default 0 = all silences.\n                  Use 0.5 to only delete pauses longer than half a second, etc.\n\nUse timeline_action(\"undo\") repeatedly to reverse.\n",
+      "description": "Delete all detected silences/pauses from the timeline.\n\nThis performs batch ripple-deletes on all silence gaps, removing dead air\nfrom the video. Silences are deleted from end to start to maintain accuracy.\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    min_duration: Minimum silence duration in seconds to delete. Default 0 = all silences.\n                  Use 0.5 to only delete pauses longer than half a second, etc.\n\nUse timeline_action(\"undo\") repeatedly to reverse.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "min_duration": {
             "default": 0.0,
             "title": "Min Duration",
             "type": "number"
           }
         },
+        "required": [
+          "expected_revision"
+        ],
         "title": "delete_transcript_silencesArguments",
         "type": "object"
       },
@@ -2261,9 +2278,13 @@
     },
     {
       "name": "set_transcript_speaker",
-      "description": "Assign a speaker name to a range of words in the transcript.\n\nArgs:\n    start_index: Index of the first word to label\n    count: Number of consecutive words to label\n    speaker: Speaker name (e.g., \"Host\", \"Guest\", \"Speaker 1\")\n\nThis updates the speaker labels in the transcript display.\n",
+      "description": "Assign a speaker name to a range of words in the transcript.\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    start_index: Index of the first word to label\n    count: Number of consecutive words to label\n    speaker: Speaker name (e.g., \"Host\", \"Guest\", \"Speaker 1\")\n\nThis updates the speaker labels in the transcript display.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "start_index": {
             "title": "Start Index",
             "type": "integer"
@@ -2278,6 +2299,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "start_index",
           "count",
           "speaker"
@@ -2763,7 +2785,7 @@
     },
     {
       "name": "ai_command",
-      "description": "Use Apple Intelligence (on-device LLM) to interpret a natural language\nediting instruction and execute the appropriate FCP actions.\n\nExamples:\n  \"cut at 3 seconds\"\n  \"slow this clip to half speed\"\n  \"add color correction\"\n  \"go to the beginning and play\"\n  \"add a chapter marker\"\n\nThe LLM translates your description into a sequence of FCP actions and\nexecutes them automatically. Falls back to keyword matching if Apple\nIntelligence is not available on this Mac.\n",
+      "description": "Use the standard engine to execute a single-use plan bound to the original project, selection and playhead. Recheck the current state if the plan expires.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -2800,7 +2822,7 @@
     },
     {
       "name": "ai_command_gemma",
-      "description": "Use Gemma 4 (via MLX on Apple Silicon) for agentic natural language editing.\nUnlike ai_command which uses a fixed action schema, this runs a multi-turn\ntool-calling loop and can access all bridge methods.\nRequires a running local Gemma model server with a compatible chat API at http://localhost:8080.\n\nArgs:\n    query: Natural language editing instruction\n    model: HuggingFace model ID (default: unsloth/gemma-4-E4B-it-UD-MLX-4bit)\n",
+      "description": "This explicitly selects the autonomous Gemma tool loop. It does not use a guarded standard plan. Inspect progress on failure before any further edit.\n\nUse Gemma 4 (via MLX on Apple Silicon) for agentic natural language editing.\nUnlike ai_command which uses a fixed action schema, this runs a multi-turn\ntool-calling loop and can access all bridge methods.\nRequires a running local Gemma model server with a compatible chat API at http://localhost:8080.\n\nArgs:\n    query: Natural language editing instruction\n    model: HuggingFace model ID (default: unsloth/gemma-4-E4B-it-UD-MLX-4bit)\n",
       "inputSchema": {
         "properties": {
           "query": {
@@ -2962,7 +2984,7 @@
     },
     {
       "name": "set_inspector_property",
-      "description": "Set a property on the selected clip's effect parameters.\n\nArgs:\n    property: Property name to set:\n              \"opacity\" - 0.0 to 1.0 (0% to 100%)\n              \"positionX\" - horizontal position in pixels (0 = center)\n              \"positionY\" - vertical position in pixels (0 = center)\n              \"positionZ\" - Z depth\n              \"rotation\" - rotation in degrees\n              \"scaleX\" - horizontal scale (100 = 100%)\n              \"scaleY\" - vertical scale (100 = 100%)\n              \"anchorX\" - anchor point X\n              \"anchorY\" - anchor point Y\n              \"volume\" - audio volume (linear gain, 1.0 = 0dB)\n              \"handle:<handle_id>\" - set any channel directly by handle\n    value: New numeric value to set\n    at_playhead: For volume only, write one keyframe at the playhead using non-negative linear gain. Requires capabilities.volumeAtPlayhead and capabilities.volumeKeyframeVerified. The default is a constant write.\n    clip_handle: Optional selected clip handle to verify for a timed write.\n\nChanges are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.\nRequires a clip to be selected first.\n",
+      "description": "Set a property on the selected clip's effect parameters.\n\nArgs:\n    property: Property name to set:\n              \"opacity\" - 0.0 to 1.0 (0% to 100%)\n              \"positionX\" - horizontal position in pixels (0 = center)\n              \"positionY\" - vertical position in pixels (0 = center)\n              \"positionZ\" - Z depth\n              \"rotation\" - rotation in degrees\n              \"scaleX\" - horizontal scale (100 = 100%)\n              \"scaleY\" - vertical scale (100 = 100%)\n              \"anchorX\" - anchor point X\n              \"anchorY\" - anchor point Y\n              \"volume\" - audio volume (linear gain, 1.0 = 0dB)\n              \"handle:<handle_id>\" - set any channel directly by handle\n    value: New numeric value to set\n    at_playhead: For volume only, write one keyframe at the playhead using non-negative linear gain. Requires volumeAtPlayhead, volumeKeyframeVerified and volumeCurveVerified capabilities. The default is a constant write.\n    clip_handle: Optional selected clip handle to verify for a timed write.\n\nChanges are undoable (Cmd+Z). Creates the transform effect if it doesn't exist yet.\nRequires a clip to be selected first.\n",
       "inputSchema": {
         "properties": {
           "property": {
@@ -4340,11 +4362,11 @@
     },
     {
       "name": "export_xml",
-      "description": "Export the current project/sequence as FCPXML to a file — no save dialog.\n\nProgrammatically serializes the active timeline's sequence to FCPXML format\nand writes it to the specified path. Unlike timeline_action(\"exportXML\")\nwhich opens FCP's save dialog, this writes directly.\n\nArgs:\n    path: Output file path for the FCPXML.\n          Omit for a unique temporary file. Set replace_existing to false to refuse replacement.\n\nThe exported FCPXML contains the full project structure including clips,\neffects, titles, markers, and timing. Useful for:\n- Inspecting the project structure (e.g. finding Custom Speed keyframes)\n- Backing up before destructive edits\n- Transferring projects between systems\n",
+      "description": "Export the current project/sequence as FCPXML to a file — no save dialog.\n\nProgrammatically serializes the active timeline's sequence to FCPXML format\nand writes it to the specified path. Unlike timeline_action(\"exportXML\")\nwhich opens FCP's save dialog, this writes directly.\n\nArgs:\n    path: Output file path for the FCPXML.\n          Omit for a unique temporary file. Set replace_existing=true only to replace an existing FCPXML project on a verified bridge.\n\nThe exported FCPXML contains the full project structure including clips,\neffects, titles, markers, and timing. Useful for:\n- Inspecting the project structure (e.g. finding Custom Speed keyframes)\n- Backing up before destructive edits\n- Transferring projects between systems\n",
       "inputSchema": {
         "properties": {
           "replace_existing": {
-            "default": true,
+            "default": false,
             "title": "Replace Existing",
             "type": "boolean"
           },
@@ -4380,9 +4402,14 @@
     },
     {
       "name": "export_otio",
-      "description": "Export the current timeline to the format selected by its file extension. FCPXML uses Final Cut Pro’s native exporter. Other formats require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported output formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)\n  .otioz  — OpenTimelineIO bundled with media references (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (uses Final Cut Pro’s native exporter)\n  .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path: Output file path. Extension determines format.\n          Omit for a unique temporary .otio file. Named files may be replaced.\n    rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).\n          A value of 0 uses the timeline’s frame rate.\n\nReturns:\n    JSON with status, output path, timeline name, track/clip counts, and duration.\n",
+      "description": "Export the current timeline to the format selected by its file extension. FCPXML uses Final Cut Pro’s native exporter. Other formats require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported output formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (default, most compatible for NLE exchange)\n  .otioz  — OpenTimelineIO bundled with media references (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (uses Final Cut Pro’s native exporter)\n  .fcpxmld — Final Cut Pro XML package (writes native export to `Info.fcpxml`)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid compatible)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path: Output file path. Extension determines format.\n          Omit for a unique temporary .otio file. For XML or a package, set replace_existing=true only to replace an existing project on a verified bridge.\n    rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).\n          A value of 0 uses the timeline’s frame rate.\n\nReturns:\n    JSON with status, output path, timeline name, track/clip counts, and duration.\n",
       "inputSchema": {
         "properties": {
+          "replace_existing": {
+            "default": false,
+            "title": "Replace Existing",
+            "type": "boolean"
+          },
           "path": {
             "default": "",
             "title": "Path",
@@ -4420,7 +4447,7 @@
     },
     {
       "name": "import_otio",
-      "description": "Import a timeline into Final Cut Pro. Project imports require capabilities.fcpxmlImportAcknowledgement. Accepted means handoff only. Single-timeline OTIO JSON uses native conversion only with capabilities.otioTimelineConversionV2. Other formats and OTIO collections require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported input formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)\n  .otioz  — OpenTimelineIO bundle (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (sent directly to FCP's native importer\n            for full fidelity — effects, transitions, titles all preserved)\n  .fcpxmld — Final Cut Pro XML package (loads `Info.fcpxml` for native import)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path:      Path to the file to import. Extension determines format.\n    otio_json: Alternatively, pass raw OTIO JSON string directly.\n               If both path and otio_json are provided, path takes priority.\n    rate:      Frame rate for EDL import (e.g. 23.98, 24, 29.97, 30).\n               Required for .edl files with drop-frame timecodes. If 0, defaults to 24.\n\nReturns:\n    JSON with import status, timeline name, track/clip counts.\n",
+      "description": "Import a timeline into Final Cut Pro. Project imports require both fcpxmlImportAcknowledgement and fcpxmlProjectReceiptVerified. Accepted means handoff only. Single-timeline OTIO JSON uses native conversion only with capabilities.otioTimelineConversionV3. Other formats and OTIO collections require an external OpenTimelineIO adapter configured for SpliceKit.\n\nSupported input formats (determined by file extension):\n  .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)\n  .otioz  — OpenTimelineIO bundle (zipped)\n  .otiod  — OpenTimelineIO directory bundle\n  .fcpxml — Final Cut Pro XML (sent directly to FCP's native importer\n            for full fidelity — effects, transitions, titles all preserved)\n  .fcpxmld — Final Cut Pro XML package (loads `Info.fcpxml` for native import)\n  .edl    — CMX 3600 EDL (Premiere, Resolve, Avid)\n  .aaf    — Advanced Authoring Format (Avid Media Composer)\n\nArgs:\n    path:      Path to the file to import. Extension determines format.\n    otio_json: Alternatively, pass raw OTIO JSON string directly.\n               If both path and otio_json are provided, path takes priority.\n    rate:      Frame rate for EDL import (e.g. 23.98, 24, 29.97, 30).\n               Required for .edl files with drop-frame timecodes. If 0, defaults to 24.\n\nReturns:\n    JSON with import status, timeline name, track/clip counts.\n",
       "inputSchema": {
         "properties": {
           "path": {
@@ -5423,7 +5450,7 @@
     },
     {
       "name": "flexmusic_render_to_file",
-      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file. Set replace_existing to true to replace an existing regular file after successful rendering. Replacement requires capabilities.flexMusicSafePublication. On older bridges choose a new filename.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
+      "description": "Render a FlexMusic song fitted to a specific duration as an audio file.\n\nThe song arrangement is dynamically computed to perfectly fill the duration,\nthen rendered to a standard audio file that can be imported into any project.\n\nArgs:\n    song_uid: The unique identifier of the song.\n    duration_seconds: Target duration in seconds.\n    output_path: Where to save the rendered audio file. Set replace_existing to true to replace an existing regular file after successful rendering. Replacement requires flexMusicSafePublication and flexMusicVerifiedDuration. Older bridges can create new files only.\n    format: Audio format - \"m4a\" (AAC, default) or \"wav\".\n",
       "inputSchema": {
         "properties": {
           "replace_existing": {
@@ -6861,7 +6888,7 @@
     },
     {
       "name": "batch_apply_effect",
-      "description": "Apply the same effect to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the effect, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    name: Display name of the effect (e.g. \"Gaussian Blur\").\n    effectID: The effect ID string (alternative to name).\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n\nSelect the starting clip first, or position the playhead at the first clip.\n",
+      "description": "Uses one guarded traversal of up to 1000 clips with verified selection.\n\nApply the same effect to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the effect, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    name: Display name of the effect (e.g. \"Gaussian Blur\").\n    effectID: The effect ID string (alternative to name).\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n\nSelect the starting clip first, or position the playhead at the first clip.\n",
       "inputSchema": {
         "properties": {
           "name": {
@@ -6906,7 +6933,7 @@
     },
     {
       "name": "batch_color_correct",
-      "description": "Apply the same color correction to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the correction, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    correction: The color correction action. One of:\n        \"addColorBoard\", \"addColorWheels\", \"addColorCurves\",\n        \"addColorAdjustment\", \"addHueSaturation\",\n        \"addEnhanceLightAndColor\", \"balanceColor\", \"matchColor\"\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n",
+      "description": "Uses one guarded traversal of up to 1000 clips with verified selection.\n\nApply the same color correction to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the correction, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    correction: The color correction action. One of:\n        \"addColorBoard\", \"addColorWheels\", \"addColorCurves\",\n        \"addColorAdjustment\", \"addHueSaturation\",\n        \"addEnhanceLightAndColor\", \"balanceColor\", \"matchColor\"\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n",
       "inputSchema": {
         "properties": {
           "correction": {

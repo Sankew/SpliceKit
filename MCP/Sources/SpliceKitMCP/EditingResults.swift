@@ -34,7 +34,12 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
     case "close_transcript": return "Transcript panel closed."
     case "show_command_palette": return "Command palette opened."
     case "hide_command_palette": return "Command palette closed."
-    case "ai_command_gemma": return result["summary"].stringValue ?? "Done."
+    case "ai_command_gemma":
+        guard !result.rejectsEdit, let summary = result["summary"].stringValue,
+              !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolFailure(try result.json())
+        }
+        return summary
     case "mixer_volume_begin": return "Undo transaction opened for volume adjustment"
     case "mixer_volume_end": return "Undo transaction closed"
     case "hide_sections": return "Sections bar hidden"
@@ -47,6 +52,7 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
     case "get_transcript":
         var lines = ["Status: \(result["status"])", "Words: \(result["wordCount"])", "Silences: \(result["silenceCount"])",
                      "Silence threshold: \(result["silenceThreshold"])s"]
+        if let revision = result["revision"].stringValue { lines.append("Revision: \(revision)") }
         for key in ["gapBuckets", "progress", "text"] where result[key].truthy {
             let value = try result[key].stringValue ?? result[key].json()
             lines.append("\(key): \(value)")
@@ -55,7 +61,8 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
         lines.append(summary("Word list:", entries: result["words"].list, fields: ["index", "startTime", "endTime", "confidence", "speaker", "text"]))
         return lines.joined(separator: "\n")
     case "search_transcript":
-        return summary("Query: \(result["query"])\nResults: \(result["resultCount"])", entries: result["results"].list,
+        let revision = result["revision"].stringValue.map { "Revision: \($0)\n" } ?? ""
+        return revision + summary("Query: \(result["query"])\nResults: \(result["resultCount"])", entries: result["results"].list,
                        fields: ["type", "index", "startTime", "endTime", "confidence", "text", "duration"])
     default: return try result.json()
     }

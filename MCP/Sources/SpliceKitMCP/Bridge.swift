@@ -57,19 +57,40 @@ actor Bridge {
     // cannot carry capabilities or a pending mutation over to a new connection.
     func guardedCall(_ request: BridgeRequest, requiring keys: [String]) throws -> Value {
         let version = try call(BridgeRequest("system.version"))
-        guard keys.allSatisfy({ version["capabilities"][$0] == true }) else {
+        guard !version.rejectsEdit, keys.allSatisfy({ version["capabilities"][$0] == true }) else {
             throw ToolFailure("Update the SpliceKit bridge before \(request.method). Requires \(keys.joined(separator: ", ")).")
         }
-        return try call(request)
+        return try exchange(request)
     }
 
-    func exportIfSupported(_ request: BridgeRequest, requiring capability: String) throws -> Value? {
+    func exportIfSupported(_ request: BridgeRequest, requiring keys: [String]) throws -> Value? {
         let version = try call(BridgeRequest("system.version"))
-        guard version["capabilities"][capability] == true else { return nil }
+        guard !version.rejectsEdit else { throw ToolFailure("Cannot verify export support.") }
+        guard keys.allSatisfy({ version["capabilities"][$0] == true }) else { return nil }
         return try call(request)
     }
 
     func call(_ request: BridgeRequest) throws -> Value {
+        if request.method == "scene.detect" {
+            guard let threshold = request.parameters["threshold"], threshold.isFiniteNumber, (0...1).contains(threshold.number),
+                  let sample = request.parameters["sampleInterval"], sample.isFiniteNumber, sample.number > 0 else {
+                throw ToolFailure("Expected threshold between 0 and 1 and a positive sample interval.")
+            }
+        }
+        if request.needsGuardedTimeline {
+            return try guardedCall(request, requiring: ["guardedTimelineActions"])
+        }
+        if request.isTranscriptEdit {
+            guard let revision = request.parameters["expectedRevision"]?.stringValue,
+                  !revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ToolFailure("Pass expected_revision from the transcript or search result you reviewed.")
+            }
+            return try guardedCall(request, requiring: ["transcriptRevision"])
+        }
+        return try exchange(request)
+    }
+
+    private func exchange(_ request: BridgeRequest) throws -> Value {
         // A cancelled workflow may have been queued behind another request.
         try Task.checkCancellation()
         do {
@@ -111,6 +132,13 @@ actor Bridge {
                        }) {
                         throw RPCFailure(message: "\(submitted) submitted and unconfirmed. Check Final Cut Pro before retrying. \(try result.json())")
                     }
+                    if request.isTranscriptEdit || request.method == "timeline.batchActions",
+                       result["status"] != "ok" || result.rejectsEdit || !request.confirms(result) {
+                        throw RPCFailure(message: try result.json())
+                    }
+                    if ["command.ai", "command.aiGemma"].contains(request.method), result.rejectsEdit {
+                        throw RPCFailure(message: try result.json())
+                    }
                     if let error = result.objectValue?["error"], !error.isNull {
                         let detail = result.fields.count == 1 ? error.stringValue : nil
                         throw RPCFailure(message: try detail ?? result.json())
@@ -145,15 +173,60 @@ actor Bridge {
 }
 
 extension Value {
+    var rejectsEdit: Bool {
+        !self["error"].isNull || ["failed", "error", "partial", "cancelled", "canceled"].contains(self["status"].text) ||
+            ["warning", "lastError", "partial", "uncertain", "cancelled", "canceled", "failed"].contains { self[$0].truthy } ||
+            ["ok", "success", "confirmed"].contains { fields[$0] != nil && self[$0] != true } ||
+            !self["failedIndex"].isNull || !self["failedRepetition"].isNull
+    }
+
     var isFiniteNumber: Bool {
         (intValue != nil || doubleValue != nil) && number.isFinite
     }
 }
 
 private extension BridgeRequest {
+    var needsGuardedTimeline: Bool {
+        switch method {
+        case "timeline.batchActions", "timeline.addMarkers", "timeline.bladeAtTimes", "command.ai": return true
+        case "timeline.action": return parameters["action"] == "selectClipAtPlayhead" && parameters["dry_run"] != true
+        case "scene.detect": return parameters["threshold"]?.number == 0 || parameters["expectedPlanToken"] != nil
+        default: return false
+        }
+    }
+
+    var isTranscriptEdit: Bool {
+        ["transcript.deleteWords", "transcript.moveWords", "transcript.setSpeaker", "transcript.deleteSilences"].contains(method)
+    }
+
     /// Validate a native result before any workflow can treat it as a prerequisite.
     func confirms(_ result: Value) -> Bool {
         switch method {
+        case "timeline.batchActions":
+            guard let actions = parameters["actions"]?.arrayValue, !actions.isEmpty, result["guarded"] == true,
+                  let receipts = result["receipts"].arrayValue, let results = result["results"].arrayValue else { return false }
+            let traversal = parameters["clipCount"]?.intValue
+            let count = traversal == nil ? actions.count : result["count"].intValue ?? 0
+            guard (1...1000).contains(count), traversal == nil || traversal == 0 || traversal == count,
+                  receipts.count == count, results.count == count, results.allSatisfy({ $0.stringValue != nil }),
+                  result["executed"].intValue == count, result["skippedIndices"].arrayValue == [],
+                  result["completedIndices"].arrayValue == (0..<count).map(Value.int) else { return false }
+            for (index, receipt) in receipts.enumerated() {
+                let expected = traversal == nil ? actions[index]["repeat"].intValue ?? 1 : 1
+                guard !receipt.rejectsEdit, receipt["index"].intValue == index,
+                      receipt["confirmed"] == true, receipt["uncertain"] == false,
+                      receipt["attempted"].intValue == expected, receipt["completed"].intValue == expected else { return false }
+            }
+            return true
+        case "transcript.deleteSilences":
+            guard let count = result["totalSilences"].intValue, count >= 0 else { return false }
+            return result["deletedCount"].intValue == count
+        case "transcript.deleteWords", "transcript.moveWords", "transcript.setSpeaker":
+            guard let count = parameters["count"]?.intValue, count > 0 else { return false }
+            if method == "transcript.setSpeaker" {
+                return ["speaker", "startIndex", "count"].allSatisfy { result.fields[$0] == parameters[$0] }
+            }
+            return result[method == "transcript.deleteWords" ? "deletedWords" : "movedWords"].intValue == count
         case "playback.seekToTime":
             let live = result["time"]["seconds"]
             let actual = result["actualTime"]
@@ -163,6 +236,7 @@ private extension BridgeRequest {
                 actual.isFiniteNumber && live.isFiniteNumber && abs(actual.number - live.number) <= 0.000001
         case "timeline.action", "playback.action":
             if parameters["dry_run"] == true { return true }
+            if needsGuardedTimeline { return result["status"] == "ok" && !result.rejectsEdit && result["verified"] == true }
             // The bridge can report the dispatched selector (e.g. gotoStart:) for an alias.
             return result["status"] == "ok" && !result["warning"].truthy && result["success"] != false
         case "effects.apply":
@@ -172,9 +246,15 @@ private extension BridgeRequest {
                 result["rangeStartSet"] == true && result["rangeEndSet"] == true &&
                 result["startSeconds"].isFiniteNumber && result["endSeconds"].isFiniteNumber &&
                 result["endSeconds"].number > result["startSeconds"].number
-        case "scene.detect" where parameters["action"] == "blade" || parameters["action"] == "markers":
-            guard result["status"] == "ok", !result["warning"].truthy, result["failedIndex"].isNull,
-                  let changes = result["sceneChanges"].arrayValue,
+        case "scene.detect":
+            guard !result.rejectsEdit, let changes = result["sceneChanges"].arrayValue,
+                  result["count"].intValue == changes.count else { return false }
+            if needsGuardedTimeline {
+                guard result["status"] == "ok", let threshold = parameters["threshold"], result["threshold"].isFiniteNumber,
+                      abs(result["threshold"].number - threshold.number) <= 0.000001 else { return false }
+            }
+            if parameters["action"] == "detect" { return changes.allSatisfy { $0["time"].isFiniteNumber } }
+            guard result["status"] == "ok",
                   let detected = result["detectedCount"].intValue, let excluded = result["excludedCount"].intValue,
                   excluded >= 0, detected >= excluded, detected - excluded == changes.count,
                   result["count"].intValue == changes.count, result["applied"].intValue == changes.count else { return false }
@@ -183,7 +263,7 @@ private extension BridgeRequest {
             let share = method == "timeline.batchExport"
             let marker = method == "timeline.addMarkers"
             let items = result[share ? "clips" : marker ? "markers" : "cuts"].list
-            guard result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
+            guard share || !result.rejectsEdit, result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
                   !result["warning"].truthy, result["skippedIndices"].arrayValue == [],
                   let count = result[share ? "total" : "count"].intValue, count > 0, items.count == count,
                   share || parameters[marker ? "markers" : "times"]?.arrayValue?.count == count,
@@ -192,7 +272,7 @@ private extension BridgeRequest {
                   result["completedIndices"].list.compactMap(\.intValue).sorted() == Array(0..<count) else { return false }
             return items.allSatisfy { item in
                 !item["error"].truthy && !item["warning"].truthy &&
-                    item["success"] == true && (!share || item["status"] == "queued")
+                    item["success"] == true && (share ? item["status"] == "queued" : !item.rejectsEdit && item["timelineTime"].isFiniteNumber)
             }
         case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
             return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&

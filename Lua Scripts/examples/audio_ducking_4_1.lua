@@ -15,4 +15,7 @@ local DUCK_AMOUNT = -15.0  -- dB relative to the normal level
 local NORMAL_VOLUME = 0.0  -- dB (unity)
 local FADE_DURATION = 0.3  -- seconds
 local duck = require("skducking_4_1")
+if type(duck) ~= "table" or duck.snapshotVerified ~= true or duck.seekVerified ~= true then
+    error("Update lib/skducking_4_1.lua together with this example and reopen Final Cut Pro")
+end
 duck(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)

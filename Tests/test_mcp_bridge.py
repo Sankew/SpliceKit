@@ -55,9 +55,9 @@ class BridgeTests(unittest.TestCase):
 
     def test_timed_gain_requires_explicit_support_and_confirmation(self):
         gain = 10 ** (-6 / 20)
-        ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}
+        ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True, "volumeCurveVerified": True}}
         result = {"status": "ok", "property": "volume", "value": gain, "atPlayhead": True,
-                  "clipHandle": "obj_1", "keyframeVerified": True,
+                  "clipHandle": "obj_1", "keyframeVerified": True, "volumeCurveVerified": True,
                   "playheadTime": {"seconds": 5}, "localTime": {"seconds": 2}}
         with patch.object(self.bridge, "call", side_effect=[ready, result]) as call:
             self.assertEqual(json.loads(self.server.set_inspector_property("volume", gain, True, "obj_1")), result)
@@ -67,6 +67,8 @@ class BridgeTests(unittest.TestCase):
                         [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": 1}}],
                         [ready, {"error": "lost"}], [ready, None], [ready, dict(result, warning="Verify key")],
                         [ready, dict(result, property="opacity")], [ready, dict(result, keyframeVerified=1)],
+                        [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}],
+                        [ready, dict(result, volumeCurveVerified=1)], [ready, dict(result, partial=True)],
                         [ready, dict(result, keyframeVerified=False)],
                         [ready, dict(result, localTime=None)], [ready, dict(result, clipHandle="obj_2")],
                         [ready, dict(result, atPlayhead=False)], [ready, dict(result, value=1)]):
@@ -143,7 +145,8 @@ class BridgeTests(unittest.TestCase):
         tool = next(t["func"] for t in self.server.mcp.tools if t["name"] == "set_inspector_property")
         data = {"partial": True, "error": "Inspect the curve"}
         failure = {"error": {"code": -32000, "message": "Gain rejected", "data": data}}
-        ready = {"result": {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}}
+        ready = {"result": {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True,
+                                             "volumeCurveVerified": True}}}
         connect = self._script_replies([ready, failure])
         with self.assertRaises(self.server.BridgeError) as caught:
             tool("volume", 0.25, True, "obj_1")
@@ -226,40 +229,108 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("object", self.server.raw_call("test", "[]"))
         self.sock.sendall.assert_not_called()
 
-    def test_batch_and_ai_repeats_seek_once_using_project_rate(self):
+    def test_transcript_read_revision_and_guarded_edit_receipts(self):
+        ready = {"capabilities": {"transcriptRevision": True}}
+        operations = [
+            ("deleteWords", self.server.delete_transcript_words, (1, 2), {"deletedWords": 2}),
+            ("moveWords", self.server.move_transcript_words, (1, 2, 4), {"movedWords": 2}),
+            ("setSpeaker", self.server.set_transcript_speaker, (1, 2, "A"), {"startIndex": 1, "count": 2, "speaker": "A"}),
+            ("deleteSilences", self.server.delete_transcript_silences, (), {"deletedCount": 0, "totalSilences": 0}),
+        ]
+        frames = [{"result": {"revision": "r1"}}, {"result": {"revision": "r2"}}]
+        for _, _, _, receipt in operations:
+            frames.extend([{"result": ready}, {"result": dict(receipt, status="ok")},
+                           {"result": ready}, {"error": {"message": "stale transcript"}}])
+        self._script_replies(frames)
+        self.assertIn("Revision: r1", self.server.get_transcript())
+        self.assertIn("Revision: r2", self.server.search_transcript("word"))
+        for method, tool, args, receipt in operations:
+            self.assertEqual(json.loads(tool(*args, expected_revision="r2")), dict(receipt, status="ok"))
+            stale = tool(*args, expected_revision="r1")
+            self.assertIsInstance(stale, self.server.FailedResult)
+            self.assertIn("stale transcript", stale)
+            requests = [json.loads(c.args[0]) for c in self.sock.sendall.call_args_list[-4:]]
+            self.assertEqual([r["method"] for r in requests], ["system.version", "transcript." + method] * 2)
+            self.assertEqual([r["params"]["expectedRevision"] for r in requests[1::2]], ["r2", "r1"])
+        self.assertEqual(self.sock.sendall.call_count, len(frames))
+
+    def test_transcript_incomplete_receipts_do_not_hide_prior_splits(self):
+        tool = self.server.delete_transcript_silences
+        with patch.object(self.bridge, "call", return_value={"capabilities": {"transcriptRevision": 1}}) as call:
+            self.assertIn("expected_revision", tool(expected_revision=" "))
+            self.assertIsInstance(tool(expected_revision="r1"), self.server.FailedResult)
+            call.assert_called_once_with("system.version")
+        for reply in ({"status": "partial", "lastError": "selection failed", "splits": 2, "deletedCount": 0},
+                      {"status": "ok", "totalSilences": 2, "deletedCount": 0},
+                      {"status": "ok", "totalSilences": 1, "deletedCount": True},
+                      {"status": "ok", "uncertain": True, "totalSilences": 0, "deletedCount": 0}):
+            with patch.object(self.bridge, "guarded_call", return_value=reply) as call:
+                result = tool(expected_revision="r1")
+                self.assertIsInstance(result, self.server.FailedResult)
+                self.assertEqual({k: json.loads(result)[k] for k in reply}, reply)
+                call.assert_called_once()
+
+    timeline_ready = {"capabilities": {"guardedTimelineActions": True}}
+
+    @staticmethod
+    def guarded_result(*counts):
+        n = len(counts)
+        return {"status": "ok", "guarded": True, "count": n, "executed": n, "results": ["OK"] * n,
+                "completedIndices": list(range(n)), "skippedIndices": [],
+                "receipts": [{"index": i, "attempted": c, "completed": c, "confirmed": True, "uncertain": False}
+                             for i, c in enumerate(counts)]}
+
+    def test_batch_and_standard_ai_submit_repeated_frame_steps_once(self):
         actions = [{"type": "playback", "action": "nextFrame", "repeat": 30},
                    {"type": "playback", "action": "prevFrame10", "repeat": 100}]
-        position = {"frameRate": 30000 / 1001, "seconds": 4, "duration": {"seconds": 20}}
-        for ai in (False, True):
-            with self.subTest(ai=ai):
-                def seek(t):
-                    return {"status": "ok", "verified": True, "actualTime": t, "seconds": t, "time": {"seconds": t}}
-                responses = ([{"actions": actions}] if ai else []) + [position, seek(5.001), position, seek(0)]
-                with patch.object(self.bridge, "call", side_effect=responses) as call:
-                    if ai:
-                        self.server.ai_command("move playhead")
-                    else:
-                        self.server.batch_timeline_actions(json.dumps(actions))
-                self.assertEqual([c.args[0] for c in call.call_args_list[-4:]],
-                                 ["playback.getPosition", "playback.seekToTime"] * 2)
-                self.assertAlmostEqual(call.call_args_list[-3].kwargs["seconds"], 5.001)
-                self.assertEqual(call.call_args_list[-1].kwargs["seconds"], 0)
+        ready = self.timeline_ready
+        plan = {"actions": actions, "planToken": "bound"}
+        success = self.guarded_result(30, 100)
+        self._script_replies([{"result": r} for r in (ready, success, ready, plan, ready, success)])
+        self.assertIn("Executed 2 actions", self.server.batch_timeline_actions(json.dumps(actions)))
+        self.assertIn("AI executed 2 actions", self.server.ai_command("move playhead"))
+        requests = [json.loads(c.args[0]) for c in self.sock.sendall.call_args_list]
+        self.assertEqual([r["method"] for r in requests], ["system.version", "timeline.batchActions",
+                         "system.version", "command.ai", "system.version", "timeline.batchActions"])
+        self.assertEqual(requests[1]["params"], {"actions": actions})
+        self.assertEqual(requests[3]["params"]["engine"], "standard")
+        self.assertEqual(requests[5]["params"], {"actions": actions, "expectedPlanToken": "bound"})
 
-    def test_verified_seek_allows_frame_rounding_and_aliases_return_native_selectors(self):
+    def test_single_selection_requires_native_verification_and_allows_aliases(self):
         seek = {"status": "ok", "seconds": 2.003, "actualTime": 2, "verified": True, "time": {"seconds": 2}}
-        actions = [{"type": "playback", "action": "goToStart"}, {"action": "selectClipAtPlayhead"}]
-        replies = [seek, {"status": "ok", "action": "gotoStart:"},
-                   {"status": "ok", "action": "selectClipAtPlayhead:"}]
-        with patch.object(self.bridge, "call", side_effect=replies) as call:
+        select = {"status": "ok", "action": "selectClipAtPlayhead:"}
+        with patch.object(self.bridge, "call", side_effect=[seek, self.timeline_ready, select,
+                                                          self.timeline_ready, dict(select, verified=True)]) as call:
             self.assertEqual(json.loads(self.server.seek_to_time(2.003)), seek)
-            self.assertIn("Executed 2 actions", self.server.batch_timeline_actions(json.dumps(actions)))
-        self.assertEqual([c.kwargs.get("action") for c in call.call_args_list], [None, "goToStart", "selectClipAtPlayhead"])
+            self.assertIsInstance(self.server.timeline_action("selectClipAtPlayhead"), self.server.FailedResult)
+            self.assertIs(json.loads(self.server.timeline_navigation_action("selectClipAtPlayhead"))["verified"], True)
+            self.assertEqual(call.call_count, 5)
 
-    def test_failed_repeat_is_not_masked_by_later_success(self):
-        with patch.object(self.bridge, "call", side_effect=[{"error": "lost reply"}, {}]) as call:
-            result = self.server.batch_timeline_actions('[{"action":"blade","repeat":2}]')
-        self.assertIn("FAILED: lost reply", result)
-        call.assert_called_once()
+    def test_command_and_raw_aliases_cannot_treat_generic_ok_as_verified(self):
+        with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, {"status": "ok"}] * 3) as call:
+            for result in (self.server.execute_command("selectClipAtPlayhead"),
+                           self.server.raw_call("command.execute", '{"action":"selectClipAtPlayhead"}'),
+                           self.server.raw_call("timeline.batchActions", '{"actions":[{"action":"delete"}]}')):
+                self.assertIsInstance(result, self.server.FailedResult)
+            self.assertEqual([c.args[0] for c in call.call_args_list[1::2]],
+                             ["timeline.action", "timeline.action", "timeline.batchActions"])
+        with patch.object(self.bridge, "call", return_value={"capabilities": {"volumeAtPlayhead": True}}) as call:
+            self.assertIsInstance(self.server.raw_call("inspector.set", '{"property":"volume","value":1,"atPlayhead":true}'),
+                                  self.server.FailedResult)
+            call.assert_called_once_with("system.version")
+
+    def test_failed_repeat_preserves_progress_even_in_first_entry(self):
+        failure = dict(self.guarded_result(2), status="partial", executed=0, failedIndex=0, failedRepetition=1,
+                       lastError="lost reply", completedIndices=[], skippedIndices=[1])
+        failure["receipts"][0].update(completed=1, confirmed=False, uncertain=True)
+        with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, failure]) as call:
+            result = self.server.batch_timeline_actions('[{"action":"blade","repeat":2},{"action":"delete"}]')
+            self.assertIsInstance(result, self.server.FailedResult)
+            report = json.loads(result)
+            self.assertEqual(report["receipts"], failure["receipts"])
+            self.assertEqual(report["failedRepetition"], 1)
+            self.assertEqual(report["skippedIndices"], [1])
+            self.assertEqual(call.call_count, 2)
 
     def test_invalid_tail_is_rejected_before_first_edit(self):
         for tail in (None, {"type": "wait", "seconds": -1}, {"type": "wait", "repeat": "oops"},
@@ -268,27 +339,49 @@ class BridgeTests(unittest.TestCase):
                 self.assertIn("Error:", self.server.batch_timeline_actions(json.dumps([{"action": "blade"}, tail])))
                 call.assert_not_called()
 
-    def test_unconfirmed_prerequisite_never_reaches_delete(self):
-        seek = {"type": "playback", "action": "nextFrame", "repeat": 10}
-        select = {"action": "selectClipAtPlayhead"}
-        position = {"seconds": 0, "frameRate": 25}
-        for actions, replies in (
-            ([select], [{}]), ([select], [{"error": "No selection"}]), ([select], [{"status": "ok", "ok": False}]),
-            ([seek, select], [position, {"status": "ok", "seconds": 2, "verified": True,
-                                         "actualTime": 2, "time": {"seconds": 2}}]),
-            ([seek, select], [position, {"status": "ok", "seconds": 0.4, "time": {"seconds": 0.4}}]),
-            ([seek, select], [position, {"status": "ok", "seconds": 0.4, "verified": True,
-                                         "actualTime": 0.4, "time": {"seconds": 0}}]),
-        ):
-            with patch.object(self.bridge, "call", side_effect=replies) as call:
-                report = self.server.batch_timeline_actions(json.dumps(actions + [{"action": "delete"}]))
-            self.assertIsInstance(report, self.server.FailedResult)
-            self.assertEqual(json.loads(report)["skippedIndices"], list(range(1, len(actions) + 1)))
-            self.assertEqual(call.call_count, len(replies))
-        with patch.object(self.bridge, "call", side_effect=[
-                {"actions": [{"type": "seek", "seconds": 4}, {"action": "delete"}]}, {"status": "ok"}]) as call:
-            self.assertIsInstance(self.server.ai_command("edit"), self.server.FailedResult)
-            self.assertEqual(call.call_count, 2)
+    def test_unconfirmed_prerequisite_never_dispatches_independent_delete(self):
+        plan = '[{"action":"selectClipAtPlayhead"},{"action":"delete"}]'
+        good = self.guarded_result(1, 1)
+        for reply in ({}, {"error": "connection closed"}, dict(good, status="cancelled"),
+                      dict(good, ok=False), dict(good, guarded=1), dict(good, completedIndices=[1, 1]),
+                      dict(good, receipts=[]), dict(good, receipts=[dict(good["receipts"][0], confirmed=False),
+                                                                  good["receipts"][1]])):
+            with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, reply]) as call:
+                self.assertIsInstance(self.server.batch_timeline_actions(plan), self.server.FailedResult)
+                self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "timeline.batchActions"])
+        with patch.object(self.bridge, "call", return_value={"capabilities": {"guardedTimelineActions": 1}}) as call:
+            self.assertIsInstance(self.server.batch_timeline_actions(plan), self.server.FailedResult)
+            call.assert_called_once_with("system.version")
+
+    def test_ai_effect_pattern_rejects_changed_or_consumed_target_and_keeps_gemma_separate(self):
+        effect = {"type": "effect", "name": "Blur"}
+        plan = {"actions": [{"type": "repeat_pattern", "count": 2, "actions": [effect]}], "planToken": "once"}
+        for reply in ({"error": "selection ignored"}, {"error": "project changed"}, {"error": "token consumed"}):
+            with patch.object(self.bridge, "guarded_call", side_effect=[plan, reply]) as call:
+                self.assertIsInstance(self.server.ai_command("blur"), self.server.FailedResult)
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual(call.call_args.kwargs, {"actions": [effect, effect], "expectedPlanToken": "once"})
+        with patch.object(self.bridge, "guarded_call", return_value={"actions": [effect]}) as call:
+            self.assertIn("Error:", self.server.ai_command("blur"))
+            call.assert_called_once()
+        with patch.object(self.bridge, "call", side_effect=[{"summary": "done"}, {"status": "partial", "steps": [1]}]) as call:
+            self.assertEqual(self.server.ai_command_gemma("blur", "model"), "done")
+            self.assertIsInstance(self.server.ai_command_gemma("blur", "model"), self.server.FailedResult)
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["command.aiGemma"] * 2)
+
+    def test_consumed_plan_token_is_never_replayed_after_refusal(self):
+        ready = {"result": self.timeline_ready}
+        plan = {"result": {"actions": [{"type": "effect", "name": "Blur"}], "planToken": "once"}}
+        self._script_replies([ready, plan, ready, {"result": self.guarded_result(1)},
+                              ready, plan, ready, {"error": {"message": "token consumed"}}])
+        self.assertIn("AI executed 1", self.server.ai_command("blur"))
+        refused = self.server.ai_command("blur again")
+        self.assertIsInstance(refused, self.server.FailedResult)
+        self.assertIn("token consumed", refused)
+        requests = [json.loads(c.args[0]) for c in self.sock.sendall.call_args_list]
+        self.assertEqual([r["method"] for r in requests],
+                         ["system.version", "command.ai", "system.version", "timeline.batchActions"] * 2)
+        self.assertEqual([r["params"]["expectedPlanToken"] for r in requests[3::4]], ["once", "once"])
 
     def test_batch_diagnostics_include_unconfirmed_names_failed_cuts_and_partial_queue(self):
         warning = {"status": "partial", "applied": 1, "count": 1, "failedIndex": 0, "completedIndices": [],
@@ -302,7 +395,9 @@ class BridgeTests(unittest.TestCase):
                  (self.server.mixer_set_all_volumes, [{"handle": "h", "volumeDB": -6}],
                   {"ok": True, "results": [{"error": "missing handle"}]})]
         for method, arg, reply in cases:
-            with self.subTest(method=method.__name__), patch.object(self.bridge, "call", return_value=reply) as call:
+            with self.subTest(method=method.__name__), patch.object(
+                    self.bridge, "guarded_call" if method in (self.server.add_markers_at_times,
+                    self.server.import_srt_as_markers, self.server.blade_at_times) else "call", return_value=reply) as call:
                 report = method(arg)
                 self.assertIsInstance(report, self.server.FailedResult)
                 details = json.loads(report)
@@ -348,23 +443,45 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(json.loads(self.server.set_timeline_range(start, start + duration)), verified)
             self.assertIsInstance(self.server.set_timeline_range(start, start + duration), self.server.FailedResult)
 
-    def test_batch_effects_stop_when_selection_fails(self):
-        replies = [{"seconds": 1}, {"status": "ok"}, {"status": "ok", "effect": "Blur"},
-                   {"status": "ok"}, {"seconds": 2}, {"error": "No selection"}]
-        with patch.object(self.bridge, "call", side_effect=replies) as call:
-            report = self.server.batch_apply_effect("Blur", clip_count=3)
-        self.assertIsInstance(report, self.server.FailedResult)
-        self.assertEqual(json.loads(report)["completedIndices"], [0])
-        self.assertEqual(sum(c.args[0] == "effects.apply" for c in call.call_args_list), 1)
+    def test_guarded_clip_traversal_and_relative_edits(self):
+        failure = {"status": "partial", "failedIndex": 1, "lastError": "selection ignored", "completedIndices": [0]}
+        for tool, kwargs, action in ((self.server.batch_apply_effect, {"effectID": "blur"}, {"type": "effect", "effectID": "blur"}),
+                                     (self.server.batch_color_correct, {}, {"type": "timeline", "action": "addColorBoard"})):
+            with patch.object(self.bridge, "guarded_call", side_effect=[failure, self.guarded_result(1, 1)]) as call:
+                report = tool(**kwargs, clip_count=3)
+                self.assertIsInstance(report, self.server.FailedResult)
+                self.assertEqual(json.loads(report)["completedIndices"], [0])
+                self.assertEqual(json.loads(tool(**kwargs))["applied"], 2)
+                self.assertEqual(call.call_count, 2)
+                self.assertEqual(call.call_args.kwargs, {"actions": [action], "clipCount": 0})
+        for tool, arg, key in ((self.server.add_markers_at_times, '[{"time":1}]', "markers"),
+                               (self.server.blade_at_times, "[1]", "cuts")):
+            receipt = {"status": "ok", "count": 1, "applied": 1, "completedIndices": [0], "skippedIndices": [],
+                       key: [{"success": True, "time": 1, "timelineTime": 3601}]}
+            with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, receipt]) as call:
+                self.assertEqual(json.loads(tool(arg)), receipt)
+                self.assertEqual(next(iter(call.call_args.kwargs.values())), json.loads(arg))
+
+    def test_scene_zero_and_single_use_ai_scene_plan(self):
+        empty = {"status": "ok", "count": 0, "detectedCount": 1, "excludedCount": 1, "applied": 0,
+                 "sceneChanges": [], "threshold": 0}
+        plan = {"actions": [{"type": "scene_markers"}], "planToken": "scene"}
+        with patch.object(self.bridge, "guarded_call", side_effect=[empty, dict(empty, threshold=0.35),
+                                                                   plan, dict(empty, threshold=0.35)]) as call:
+            self.assertEqual(json.loads(self.server.blade_scene_changes(threshold=0)), empty)
+            self.assertIn("Error:", self.server.mark_scene_changes(threshold=0))
+            self.assertIn("sceneChanges", self.server.ai_command("scene markers"))
+            self.assertEqual(call.call_args.kwargs["expectedPlanToken"], "scene")
+            self.assertEqual(call.call_args_list[0].kwargs["threshold"], 0)
 
     def test_beat_cuts_use_project_fps_and_respect_range_after_shift(self):
         with patch.object(self.server, "_run_structure_analyzer", return_value={"bars": [1, 2]}), \
-                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50}, {
-                    "status": "ok", "applied": 1, "count": 1, "cuts": [{"success": True}],
+                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50, "sequenceHandle": "P"}, self.timeline_ready, {
+                    "status": "ok", "applied": 1, "count": 1, "cuts": [{"success": True, "timelineTime": 3601.1}],
                     "completedIndices": [0], "skippedIndices": []}]) as call:
             self.assertIn("Applied 1/1", self.server.beat_sync_blade("音楽.wav", offset_frames=5, range_end=2))
         self.assertEqual(call.call_args_list[0].args, ("playback.getPosition",))
-        call.assert_called_with("timeline.bladeAtTimes", times=[1.1])
+        call.assert_called_with("timeline.bladeAtTimes", times=[1.1], expectedSequenceHandle="P", expectedFrameRate=50)
 
     def test_audio_failures_report_helper_json_stderr_or_exit_status(self):
         for stdout, stderr, detail in [('{"error":"No audio tracks"}', "", "No audio tracks"),

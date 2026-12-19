@@ -146,9 +146,20 @@ struct AudioWorkflows {
         }
         guard !beats.isEmpty else { throw ToolFailure("No \(level) timestamps found in audio analysis.") }
         var offset = 0.0
+        var params: [String: Value] = [:]
         if a["offset_frames"].number != 0 {
-            let fps = try await bridge.call(BridgeRequest("playback.getPosition"))["frameRate"].number
-            guard fps > 0 else { throw ToolFailure("Cannot shift cuts without the timeline's frame rate.") }
+            let position = try await bridge.call(BridgeRequest("playback.getPosition"))
+            let fps = position["frameRate"].number
+            guard position["frameRate"].isFiniteNumber, fps > 0 else {
+                throw ToolFailure("Cannot shift cuts without the timeline's frame rate.")
+            }
+            if !a["dry_run"].truthy {
+                guard position["sequenceHandle"].stringValue?.isEmpty == false else {
+                    throw ToolFailure("Cannot shift cuts without a verified project handle.")
+                }
+                params["expectedFrameRate"] = position["frameRate"]
+                params["expectedSequenceHandle"] = position["sequenceHandle"]
+            }
             offset = a["offset_frames"].number / fps
         }
         var times: [Double] = []
@@ -166,7 +177,8 @@ struct AudioWorkflows {
             lines.append("Planned cuts:")
             lines += times.enumerated().map { String(format: "%d. %.2fs", $0.offset + 1, $0.element) }
         } else {
-            let result = try await bridge.call(BridgeRequest("timeline.bladeAtTimes", ["times": .array(times.map(Value.double))]))
+            params["times"] = .array(times.map(Value.double))
+            let result = try await bridge.call(BridgeRequest("timeline.bladeAtTimes", params))
             lines.append("Applied \(result["applied"])/\(times.count) cuts")
             lines += result["cuts"].list.filter { !$0["success"].truthy }.map { "\($0["time"])s: \($0["error"])" }
         }

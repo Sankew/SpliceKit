@@ -24,29 +24,44 @@ local function is_real_clip(clip)
     return not (kind:find("Transition") or kind:find("Gap"))
 end
 
-return function(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
+local function rejected(reply)
+    return type(reply) ~= "table" or reply.error or reply.warning or reply.partial or reply.uncertain
+        or reply.ok == false or reply.success == false or reply.cancelled or reply.canceled
+        or (reply.status and reply.status ~= "ok")
+end
+
+local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
     assert(finite(MUSIC_LANE) and MUSIC_LANE ~= 0 and MUSIC_LANE % 1 == 0, "Choose a connected music lane")
     assert(finite(DUCK_AMOUNT) and finite(NORMAL_VOLUME) and finite(FADE_DURATION) and FADE_DURATION >= 0,
            "Invalid gain or fade settings")
     -- Older bridges ignore unknown arguments and could set a constant gain
     -- across the entire clip. Check support before selecting or seeking.
     local version = sk.rpc("system.version", {})
-    if not version or version.error or not version.capabilities or
+    if rejected(version) or type(version.capabilities) ~= "table" or
+            version.capabilities.duckingSnapshotVerified ~= true or
+            version.capabilities.duckingSeekVerified ~= true or
+            version.capabilities.volumeCurveVerified ~= true or
             version.capabilities.volumeAtPlayhead ~= true or
             version.capabilities.volumeKeyframeVerified ~= true then
         error("Audio ducking needs a SpliceKit bridge that can verify volume keyframes")
     end
 
-    local state = sk.rpc("timeline.getDetailedState", {})
-    if state and state.items and (state.itemCount or 0) > #state.items then
-        state = sk.rpc("timeline.getDetailedState", {limit = state.itemCount})
-    end
-    if not state or state.error or not state.items or (state.itemCount or 0) > #state.items then
+    local state = sk.rpc("timeline.getDetailedState", {duckingLane = MUSIC_LANE})
+    if rejected(state) or type(state.items) ~= "table" or state.itemCount ~= #state.items or
+            type(state.playheadTime) ~= "table" or not finite(state.playheadTime.seconds) or
+            type(state.sequenceHandle) ~= "string" or state.sequenceHandle == "" or
+            type(state.duckingRevision) ~= "string" or state.duckingRevision == "" then
         error("Cannot read the complete primary storyline")
     end
 
-    local music = sk.rpc("timeline.selectClipInLane", {lane = MUSIC_LANE})
-    if not music or music.error or music.status ~= "ok" or type(music.handle) ~= "string" or music.handle == "" or
+    local function matches(reply)
+        return not rejected(reply) and reply.status == "ok" and reply.sequenceHandle == state.sequenceHandle
+            and reply.duckingRevision == state.duckingRevision
+    end
+    local music = sk.rpc("timeline.selectClipInLane", {
+        lane = MUSIC_LANE, expectedSequenceHandle = state.sequenceHandle, expectedDuckingRevision = state.duckingRevision,
+    })
+    if not matches(music) or type(music.handle) ~= "string" or music.handle == "" or
             music.lane ~= MUSIC_LANE or not music.startTime or not music.endTime then
         error("Place the playhead over the music clip on the configured lane")
     end
@@ -82,23 +97,29 @@ return function(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
 
     local normal = db_to_gain(NORMAL_VOLUME)
     local ducked = db_to_gain(NORMAL_VOLUME + DUCK_AMOUNT)
-    local written = 0
+    local function move(time, restoring)
+        local seek = sk.rpc("playback.seekToTime", {
+            seconds = time, expectedSequenceHandle = state.sequenceHandle, expectedDuckingRevision = state.duckingRevision,
+        })
+        if not matches(seek) or seek.seconds ~= time or
+                seek.verified ~= true or not finite(seek.actualTime) or not seek.time or
+                not finite(seek.time.seconds) or math.abs(seek.time.seconds - seek.actualTime) > 0.000001 or
+                (restoring and math.abs(seek.actualTime - time) > 0.000001) then
+            error(restoring and "Original playhead position unconfirmed" or "Could not seek to the next ducking point")
+        end
+        return seek.actualTime
+    end
     local function point(time, gain)
         if time < first or time >= last then return end
-        local seek = sk.seek(time)
-        if not seek or seek.error or seek.status ~= "ok" or seek.seconds ~= time or
-                seek.verified ~= true or not finite(seek.actualTime) or not seek.time or
-                not finite(seek.time.seconds) or math.abs(seek.time.seconds - seek.actualTime) > 0.000001 then
-            error("Could not seek to the next ducking point")
-        end
         -- Use host readback, including any rounding to the sequence timebase.
-        local target = seek.actualTime
+        local target = move(time, false)
         if not (first <= target and target < last) then error("Ducking point is outside the music clip") end
         local result = sk.rpc("inspector.set", {
             property = "volume", value = gain, atPlayhead = true, clipHandle = music.handle,
             expectedPlayheadSeconds = target,
+            expectedSequenceHandle = state.sequenceHandle, expectedDuckingRevision = state.duckingRevision,
         })
-        if not result or result.error or result.warning or result.status ~= "ok" or
+        if not matches(result) or result.volumeCurveVerified ~= true or
                 result.property ~= "volume" or result.atPlayhead ~= true or
                 result.keyframeVerified ~= true or result.clipHandle ~= music.handle or not finite(result.value) or
                 math.abs(result.value - gain) > 0.000001 or
@@ -106,9 +127,11 @@ return function(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
                 math.abs(result.playheadTime.seconds - target) > 0.000001 or
                 not (first <= result.playheadTime.seconds and result.playheadTime.seconds < last) or
                 not result.localTime or not finite(result.localTime.seconds) then
-            error("Timed gain write failed or was not confirmed after " .. written .. " points")
+            local failure = type(result) == "table" and result.error
+            local reason = type(failure) == "table" and failure.message or failure
+            error(type(reason) == "string" and reason or "Timed gain write or curve unconfirmed")
         end
-        written = written + 1
+        progress.written = progress.written + 1
     end
 
     for _, region in ipairs(regions) do
@@ -119,6 +142,20 @@ return function(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
         if FADE_DURATION > 0 then point(region.finish, ducked) end
         point(region.finish + FADE_DURATION, normal)
     end
+    -- After a failed point the original project or gain may no longer be live.
+    -- Only restore after completing the whole envelope, using the same guard.
+    if progress.written > 0 then move(state.playheadTime.seconds, true) end
     print(string.format("Audio ducking applied %d points over %d regions at %+.1f dB",
-                        written, #regions, NORMAL_VOLUME + DUCK_AMOUNT))
+                        progress.written, #regions, NORMAL_VOLUME + DUCK_AMOUNT))
 end
+
+-- Remain callable by installed entry points. New entries reject a cached
+-- version of the helper which predates project-bound writes.
+return setmetatable({snapshotVerified = true, seekVerified = true}, {__call = function(_, ...)
+    local progress = {written = 0}
+    local ok, reason = pcall(apply, progress, ...)
+    if not ok then
+        error(string.format("Ducking stopped after %d confirmed points. Inspect the curve before retrying. %s",
+                            progress.written, tostring(reason)), 0)
+    end
+end})

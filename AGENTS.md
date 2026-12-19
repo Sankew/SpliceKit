@@ -85,6 +85,13 @@ select_clip_in_lane(lane=0)               # same as selectClipAtPlayhead
 - Use `seek_to_time(seconds)` for an exact timeline position.
 - Use `blade_at_times` and `add_markers_at_times` for multiple timed edits.
 
+Blade and marker times are seconds from project start, including SRT and beat cuts.
+The returned `timelineTime`, playhead, seek and range values use absolute project seconds.
+For a sequence such as selection followed by delete, use one `batch_timeline_actions`
+request. This requires `guardedTimelineActions`. Separate tool calls cannot keep the
+same project and selection. Check `completedIndices`, `failedRepetition` and per-entry
+`receipts` after a failure. A lost reply can mean the edit already happened.
+
 ### Undo After Mistakes
 ```
 timeline_action("undo")   # undoes last edit, returns action name
@@ -161,8 +168,9 @@ set_inspector_property("positionX", 100.0)    # move clip position
 
 Inspector volume is linear in both directions. Convert dB to gain with
 `10 ** (dB / 20)`. Use `20 * log10(gain)` for positive gain. Zero is silence.
-Timed writes require both `capabilities.volumeAtPlayhead` and
-`capabilities.volumeKeyframeVerified`, followed by `keyframeVerified=true`.
+Timed writes require `capabilities.volumeAtPlayhead`, `capabilities.volumeKeyframeVerified`
+and `capabilities.volumeCurveVerified`, followed by both `keyframeVerified=true`
+and `volumeCurveVerified=true` on the write.
 Seek inside the selected clip and optionally pass `clip_handle` from
 `select_clip_in_lane()` to verify the target. Never retry an unconfirmed
 timed write as a constant volume change.
@@ -215,15 +223,12 @@ blade_at_times('[3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0]')
 
 ### Add color correction
 ```
-playback_action("goToStart")
-timeline_action("selectClipAtPlayhead")
-timeline_action("addColorBoard")
+batch_timeline_actions('[{"type":"playback","action":"goToStart"},{"action":"selectClipAtPlayhead"},{"action":"addColorBoard"}]')
 ```
 
 ### Change speed
 ```
-timeline_action("selectClipAtPlayhead")
-timeline_action("retimeSlow50")    # 50% speed
+batch_timeline_actions('[{"action":"selectClipAtPlayhead"},{"action":"retimeSlow50"}]')
 # Undo: timeline_action("undo")
 ```
 
@@ -284,16 +289,20 @@ open_transcript()                              # transcribe all clips on timelin
 open_transcript(file_url="/path/to/video.mp4") # transcribe a specific file
 open_transcript(force_retranscribe=True)       # discard cache and re-transcribe
 get_transcript()                               # get words with timestamps + speakers + silences + gap histogram
-delete_transcript_words(start_index=5, count=3) # delete words 5-7 (removes video segment)
-move_transcript_words(start_index=10, count=2, dest_index=3) # reorder clips
+delete_transcript_words(start_index=5, count=3, expected_revision=revision)
+move_transcript_words(start_index=10, count=2, dest_index=3, expected_revision=revision)
 search_transcript("hello")                     # search for text in transcript
 search_transcript("pauses")                    # find all silences/pauses
-delete_transcript_silences()                   # batch-remove all silences from timeline
-delete_transcript_silences(min_duration=1.0)   # remove only silences > 1 second
-set_transcript_speaker(start_index=0, count=50, speaker="Host")  # label speakers
+delete_transcript_silences(expected_revision=revision)
+delete_transcript_silences(min_duration=1.0, expected_revision=revision)
+set_transcript_speaker(start_index=0, count=50, speaker="Host", expected_revision=revision)
 set_silence_threshold(threshold=0.5)           # recompute silences immediately (no re-transcription)
 close_transcript()                             # close the panel
 ```
+
+For each edit above, pass the exact revision from the transcript or search result you reviewed.
+Read again after every edit and reselect the words. An old bridge without transcriptRevision
+can still read text. A failed edit may have already split the clip. Inspect it before continuing.
 
 The transcript panel opens inside FCP as a floating window with an **engine selector dropdown**:
 - **Parakeet v3** (default) — NVIDIA Parakeet TDT 0.6B multilingual (25 languages), on-device via FluidAudio
@@ -366,6 +375,11 @@ ai_command("slow this clip to half speed")     # natural language via Apple Inte
 hide_command_palette()                         # close it
 ```
 
+The MCP tool `ai_command` explicitly uses the standard engine and a one-use plan
+bound to the original selection, playhead and project. The separate `ai_command_gemma`
+tool runs the autonomous loop. It has no standard plan token. Inspect the timeline
+after a failure or timeout and never resubmit an uncertain edit automatically.
+
 The command palette opens as a floating window inside FCP:
 - Fuzzy search across all available actions (editing, playback, color, speed, markers, etc.)
 - Arrow keys to navigate, Return to execute, Escape to close
@@ -412,12 +426,18 @@ set_viewer_zoom(2.0)                 # 200% — any float value accepted
 export_xml()                                       # unique temporary FCPXML file
 export_xml(path="/tmp/my_project.fcpxml")           # export to custom path
 ```
-Programmatic export returns the FCPXML file path. A named regular file may be
-replaced. Pass `replace_existing=False` to `export_xml` to refuse replacement.
-For `flexmusic_render_to_file` the default is to refuse replacement. To update a
-regular audio file, set `replace_existing=True` on a bridge with
-`capabilities.flexMusicSafePublication`. This lets the renderer check for
-conflicts with its source media. On older bridges choose a new filename.
+XML and music exports create a new file by default. Use `.fcpxml`, `.xml` or
+`.fcpxmld` for a project. Only the exact `Info.fcpxml` entry may change in a
+package. To update an existing FCPXML project with `export_xml` or `export_otio`,
+set `replace_existing=True` on a bridge with `fcpxmlVerifiedPublication`.
+The bridge checks the original media, project identity, duration and references.
+
+Audio replacement needs `replace_existing=True`, `flexMusicSafePublication`
+and `flexMusicVerifiedDuration`. Check `requestedDurationSeconds`,
+`fittedDurationSeconds` and `actualDurationSeconds`. They must agree within
+0.1 seconds. Older bridges can publish only a new independently verified file.
+An older renderer may omit the fitted duration. A missing or failed receipt can
+follow a completed write. Inspect the file before submitting another request.
 
 ## OpenTimelineIO Import & Export
 ```
@@ -445,9 +465,12 @@ Supported formats:
 - `.aaf` — Avid AAF (requires Avid-specific metadata on clips)
 - `.otioz` / `.otiod` — OTIO bundles (media files must exist on disk)
 
-Project import requires `capabilities.fcpxmlImportAcknowledgement`. Treat
-`accepted` as handoff only and check Final Cut Pro before retrying a lost reply.
-Native OTIO conversion requires `capabilities.otioTimelineConversionV2`. For other conversions,
+Internal project import requires both `fcpxmlImportAcknowledgement` and
+`fcpxmlProjectReceiptVerified`. A completed import must verify every project in
+the document. Treat `accepted` as handoff only. For older hosts, `import_fcpxml`
+with `internal=False` requests a file handoff and may show a library picker.
+Check Final Cut Pro after any lost reply. Do not replay the request.
+Native OTIO conversion requires `capabilities.otioTimelineConversionV3`. For other conversions,
 the Swift MCP server can call the checkout’s optional `MCP/otio-adapter`. Set
 `SPLICEKIT_OTIO_ADAPTER` to its absolute path in the MCP client, or link it at
 `~/.local/bin/splicekit-otio-adapter` for the installed app and Final Cut Pro’s
@@ -1089,6 +1112,9 @@ Check startup and watched `auto/` folders, menu copies, the REPL, plug-ins and
 indirect script calls before launching the enhanced editor. Preserve custom
 scripts and [migrate the example and helper together](README.md#updating-lua-examples).
 Use `examples/audio_ducking_4_1.lua` with `lib/skducking_4_1.lua`.
+The matched pair requires `duckingSnapshotVerified`, `duckingSeekVerified`
+and `volumeCurveVerified`. It restores the playhead only after all points
+are confirmed and the same project revision is still active.
 
 ## Developer tools
 
