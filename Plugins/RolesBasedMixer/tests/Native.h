@@ -140,6 +140,38 @@ static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
         ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
 }
 static void nativeTests(void) {
+    test("Duplicate keeps the saved mute of a copied unconfirmed anchor without copying the Off action", ^BOOL{
+        FixtureProject *source = project(YES);
+        toggle();
+        rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        source.rejectToggle = YES; source.removalLimit = 0;
+        toggle();
+        NSDictionary *original = file();
+        if (!original[kOffRecovery] || ![original[kVerifyAnchors] containsObject:@"dialogue"] ||
+            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, nil)) return NO;
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = source.URL; lib.projects = @[source];
+        NSMutableDictionary *ticket = [rbdup_capture(source, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        FixtureProject *copy = project(YES); copy.URL = lib.URL; copy.mediaIdentifier = @"copy";
+        lib.projects = @[source, copy];
+        [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:source.persistentID];
+        if (rbdup_completed(ticket)[rbdup_storeFile(source)] != copy) return NO;
+        rbdup_finishTransfer(ticket, 7);
+        if (file()[kOffRecovery] || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
+            !fixtureOnlyMusic(copy, nil) || rbm_controlTarget(rbm_root(), @"dialogue", NULL) ||
+            [doShow() hasPrefix:@"shown:"] || [doHideUser() hasPrefix:@"hidden"]) return NO;
+        // Simulate the host rolling back that one refused anchor. A new
+        // confirmed Show retires only the duplicate's verification entry.
+        id refused = rbm_clipFor(rbm_root(), @"dialogue");
+        if (!refused || !clipOn(refused)) return NO;
+        [copy.primaryObject.anchoredItems removeObjectIdenticalTo:refused]; ++gRBGen;
+        return [doShowUser() hasPrefix:@"shown:"] && !file()[kVerifyAnchors] &&
+            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && fixtureOnlyMusic(copy, nil) &&
+            rbm_controlTarget(rbm_root(), @"dialogue", NULL) &&
+            [original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]];
+    });
     test("the real conversion controller isolates a refused hidden duplicate, restores only its owner and protects partial compounds", ^BOOL{
         for (int stage = 0; stage < 6; ++stage) {
             FixtureProject *other = project(NO), *source = project(YES);

@@ -2337,8 +2337,11 @@ static NSString *doShowCore(void) {
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
     if (!rbs_sync(seqID, seq)) return @"Could not verify project start time. Kept the saved mix.";
     NSDictionary *saved = savedBusses(seqID, seqName);
+    NSDictionary *disk = seqID ? [NSDictionary dictionaryWithContentsOfFile:seqID] : nil;
     if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) ||
-        !rb_cacheMatches(seqID, [NSDictionary dictionaryWithContentsOfFile:seqID])) return @"saved busses unavailable";
+        !rb_cacheMatches(seqID, disk)) return @"saved busses unavailable";
+    if (!rb_verifyRestored(disk, shownNow, saved))
+        return @"An unconfirmed mix differs from its saved settings. Check the project before retrying Show.";
     // one bus per main audio role used in the project, plus any saved bus whose role is no longer used
     NSMutableDictionary *subRoleFor = [NSMutableDictionary dictionary];
     for (id r in [msg0(root, "roles") copy]) {

@@ -70,7 +70,10 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
     d[@"id"] = dst;
     if (![d[@"busses"] isKindOfClass:NSDictionary.class]) return @"source has no mixer settings";
-    if (!move) { [d removeObjectForKey:kOffRecovery]; [d removeObjectForKey:kVerifyAnchors]; }
+    // The Off action belongs to the original project. The host can copy
+    // an unconfirmed live clip too, so its saved mute must still win on
+    // the duplicate until that specific bus is verified or rebuilt.
+    if (!move) [d removeObjectForKey:kOffRecovery];
     NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:dst];
     if (existing) {
         if (existing[kPendingNative] || (existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
