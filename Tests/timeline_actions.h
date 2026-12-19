@@ -656,11 +656,13 @@ static void checkIntervalConfirmation(void) {
 }
 
 #import "timeline_transitions.h"
+#import "timeline_async.h"
 
 static void checkAgentActions(void) {
     checkCommandAlias();
     checkBatchFields();
     checkGemmaEffectList();
+    checkAsyncActions();
     checkBypassActions();
     checkTransitionDecisions();
     checkNavigationBeforeWrite();

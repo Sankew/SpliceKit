@@ -106,6 +106,47 @@ static NSString *SpliceKit_asyncNewCorrelationId(void) {
     return [[NSUUID UUID] UUIDString];
 }
 
+// A completed handler can have stopped after an edit or while waiting
+// for its acknowledgement. Keep the entire receipt, including repetitions.
+static void SpliceKit_completeEvent(NSMutableDictionary *event, NSDictionary *result) {
+    event[@"result"] = result;
+    if (![result isKindOfClass:NSDictionary.class]) {
+        event[@"status"] = @"error";
+        event[@"error"] = @"Command returned no receipt";
+        return;
+    }
+    id error = result[@"error"];
+    id details = [error isKindOfClass:NSDictionary.class] ? error[@"data"] : nil;
+    NSDictionary *receipt = [details isKindOfClass:NSDictionary.class] ? details : result;
+    NSString *status = [receipt[@"status"] isKindOfClass:NSString.class] ? receipt[@"status"] : @"";
+    BOOL uncertain = [receipt[@"uncertain"] isEqual:@YES] ||
+        ([receipt[@"uncertainIndices"] isKindOfClass:NSArray.class] && [receipt[@"uncertainIndices"] count]);
+    BOOL changed = ([receipt[@"completedIndices"] isKindOfClass:NSArray.class] && [receipt[@"completedIndices"] count]) ||
+        ([receipt[@"verifiedChanges"] isKindOfClass:NSArray.class] && [receipt[@"verifiedChanges"] count]);
+    id reason = error ?: receipt[@"lastError"] ?: receipt[@"error"];
+    if ([@[@"partial", @"cancelled", @"canceled", @"uncertain"] containsObject:status]) {
+        event[@"status"] = status;
+    } else if ([receipt[@"cancelled"] isEqual:@YES] || [receipt[@"canceled"] isEqual:@YES]) {
+        event[@"status"] = @"cancelled";
+    } else if (uncertain || [receipt[@"partial"] isEqual:@YES]) {
+        event[@"status"] = @"partial";
+    } else if (reason || receipt[@"failedIndex"] || [receipt[@"success"] isEqual:@NO] ||
+               [status isEqual:@"error"] || [status isEqual:@"failed"]) {
+        event[@"status"] = changed ? @"partial" : @"error";
+    } else if ([@[@"queued", @"pending", @"accepted", @"started", @"dispatched"] containsObject:status]) {
+        event[@"status"] = status;
+    } else {
+        event[@"status"] = @"ok";
+    }
+    if (reason) event[@"error"] = reason;
+    for (NSString *key in @[@"executed", @"count", @"completedIndices", @"attemptedIndices", @"skippedIndices",
+                             @"uncertainIndices", @"failedIndex", @"failedRepetition", @"lastError",
+                             @"verifiedChanges", @"attemptedChange", @"queueConfirmed"]) {
+        if (receipt[key]) event[key] = receipt[key];
+    }
+    if (uncertain || [status isEqual:@"uncertain"]) event[@"uncertain"] = @YES;
+}
+
 NSDictionary *SpliceKit_asyncDispatch(NSString *method,
                                        NSDictionary *params,
                                        NSDictionary *(^handler)(NSDictionary *)) {
@@ -125,7 +166,7 @@ NSDictionary *SpliceKit_asyncDispatch(NSString *method,
         NSDictionary *result = nil;
         NSString *errorMsg = nil;
         @try {
-            result = safeHandler(params) ?: @{};
+            result = safeHandler(params);
         } @catch (NSException *exc) {
             errorMsg = [NSString stringWithFormat:@"%@: %@", exc.name, exc.reason];
         }
@@ -135,15 +176,6 @@ NSDictionary *SpliceKit_asyncDispatch(NSString *method,
             [sInFlight removeObjectForKey:corrId];
         });
 
-        // Normal RPC errors come back in the result dict as {"error": "..."}
-        // — they're not ObjC exceptions. Promote those to status:error too,
-        // otherwise clients consuming command.completed have to poke at the
-        // nested result payload to discover the command failed.
-        id resultError = nil;
-        if (!errorMsg && [result isKindOfClass:[NSDictionary class]]) {
-            resultError = result[@"error"];
-        }
-
         NSMutableDictionary *evt = [NSMutableDictionary dictionary];
         evt[@"type"] = @"command.completed";
         evt[@"correlation_id"] = corrId;
@@ -152,15 +184,8 @@ NSDictionary *SpliceKit_asyncDispatch(NSString *method,
         if (errorMsg) {
             evt[@"status"] = @"error";
             evt[@"error"] = errorMsg;
-        } else if (resultError) {
-            evt[@"status"] = @"error";
-            evt[@"error"] = resultError;
-            // Keep the original result too so clients that want the full payload
-            // (e.g. partial results alongside an error) can still access it.
-            evt[@"result"] = result;
         } else {
-            evt[@"status"] = @"ok";
-            evt[@"result"] = result;
+            SpliceKit_completeEvent(evt, result);
         }
         SpliceKit_broadcastEvent(evt);
     });
