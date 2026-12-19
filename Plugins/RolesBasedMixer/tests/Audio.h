@@ -110,6 +110,44 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
     });
 }
 static void audioTests(void) {
+    test("an unadvertised deep Alice mute cannot fall through to the dry source or a parent-only stem", ^BOOL{
+        project(YES);
+        dialogue().gain = 1;
+        host.primaryObject.anchoredItems[0].localAudioEffects.gain = 1;
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        FixtureRoot *root = host.primaryObject;
+        FFAnchoredCollection *group = [FFAnchoredCollection new];
+        group.roles = [NSSet set]; group.anchoredItems = @[]; group.containedItems = root.containedItems;
+        FixtureRole *music = role(@"music", @"Music", nil);
+        FFAnchoredClip *score = makeClip(@"Score", nil, 1);
+        score.roles = [NSSet setWithObject:music]; score.fileURL = [NSURL fileURLWithPath:@"/Rushes/Score.wav"];
+        root.containedItems = @[group, score];
+        NSSet *partial = [NSSet setWithObjects:host.roleMap[@"dialogue"], music, nil];
+        for (int legacy = 0; legacy < 2; ++legacy) {
+            if (legacy) {
+                NSMutableDictionary *disk = [file() mutableCopy], *buses = [disk[@"busses"] mutableCopy];
+                NSMutableDictionary *sub = [buses[@"alice"] mutableCopy]; [sub removeObjectForKey:@"main"];
+                buses[@"alice"] = sub; disk[@"busses"] = buses;
+                if (![disk writeToFile:storeFile() atomically:YES]) return NO;
+            }
+            if (!fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+                root.roles = partial; ++gRBGen;
+                for (int i = 0; i < 2; ++i) { opts.isForPlayback = i; if (fixtureRequest(src, opts)) return NO; }
+                opts.isForPlayback = NO; opts.playRoles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
+                if (fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+                opts.playRoles = [NSSet setWithObject:music];
+                if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return NO;
+                opts.playRoles = nil; root.roles = [NSSet setWithObjects:host.roleMap[@"alice"], music, nil]; ++gRBGen;
+                fixtureSync = YES;
+                if (!fixtureRequest(src, opts) || fixtureInnerSuccess != 1) return NO;
+                root.containedItems = @[score]; root.roles = [NSSet setWithObject:music]; ++gRBGen;
+                BOOL dry = [fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class];
+                root.containedItems = @[group, score]; ++gRBGen;
+                return dry;
+            })) return NO;
+        }
+        return YES;
+    });
     test("a foreign marker or populated mix cannot change live playback, Share, Duplicate or either file", ^BOOL{
         FixtureProject *foreign = project(YES);
         foreign.mediaIdentifier = @"other-id";
@@ -974,6 +1012,7 @@ static void audioTests(void) {
     });
     test("ordinary children must confirm their role filter and effect stack", ^BOOL{
         project(YES);
+        host.primaryObject.containedItems = @[makeClip(@"Voice", @"dialogue", 1)];
         host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureRefuseRoles = YES;
@@ -1000,6 +1039,7 @@ static void audioTests(void) {
     });
     test("a synchronous master propagates failure and allows an unprocessed input when alone", ^BOOL{
         project(YES);
+        host.primaryObject.containedItems = @[makeClip(@"Voice", @"dialogue", 1)];
         host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureSync = YES; prefs[@"RBMasterBus"] = @YES; fixtureFailAt = 0;

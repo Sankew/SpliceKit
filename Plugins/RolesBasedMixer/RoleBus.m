@@ -734,8 +734,8 @@ static NSDictionary *subRoleMap(id root) {     // cached per (root, generation, 
     }
     return m;
 }
-// The UI and reconciler need proof of real usage. Playback instead uses
-// the requesting root's role table, including hidden and deeply nested roles.
+// Use real assignments to check the advertised role partition. A parent
+// can remain advertised while a connected or nested subrole is missing.
 static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles);
 static NSDictionary *rb_usage(id root) {
     long generation = gRBGen;
@@ -925,6 +925,7 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
     [uids addObjectsFromArray:local.allKeys];
     NSMutableArray *busses = [NSMutableArray array];
     NSDictionary *parents = uids.count ? rb_audioParents(root) : @{};
+    NSDictionary *used = nil;
     NSMutableDictionary *plan = [@{@"shown":@(published.count || local.count)} mutableCopy];
     NSSet *verify = disk[kVerifyAnchors] ? [NSSet setWithArray:disk[kVerifyAnchors]] : nil;
     for (NSString *uid in uids) {
@@ -972,14 +973,16 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
             else plan[@"master"] = stack;
             continue;
         }
-        if (!parents) return nil;
-        NSString *current = parents[uid];
+        if (!used) used = rb_usage(root);
+        if (!parents || !used || (parents[uid] && used[uid] && ![parents[uid] isEqual:used[uid]])) return nil;
+        NSString *current = parents[uid] ?: used[uid];
         BOOL sub = clip ? isSubMixClip(clip) : ([entry[@"subMix"] boolValue] || (current && ![current isEqual:uid]));
         NSString *main = sub ? (clip ? mainUUIDOfClip(clip) : (current ?: entry[@"main"])) : uid;
         if (sub && !current && !main && !clip && !visible && !pending) continue; // dormant legacy role
         if (!main.length || (sub && [main isEqual:uid]) ||
             (current && ![current isEqual:main]) || (entry[@"main"] && ![entry[@"main"] isEqual:main])) return nil;
         NSMutableDictionary *bus = [@{@"main":main} mutableCopy];
+        if (used[uid]) bus[@"assigned"] = @YES;
         if (sub) bus[@"sub"] = uid;
         if (silent) bus[@"silent"] = @YES;
         else bus[@"stack"] = stack;
@@ -1273,6 +1276,25 @@ static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *rol
     return assembleMix(src, _cmd, ctx, opts, plain, cfgs, @"subMixer", NO, epoch);
 }
 static NSUInteger distinctSubs(NSSet *roles) { NSMutableSet *u = [NSMutableSet set]; for (id r in roles) if (isSubRoleObj(r)) { NSString *x = uidOfRole(r); if (x) [u addObject:x]; } return u.count; }
+static BOOL rb_mixCoverage(NSArray *busses, NSSet *roles, BOOL full) {
+    NSMutableDictionary *inputs = [NSMutableDictionary dictionary];
+    NSMutableSet *families = [NSMutableSet set];
+    for (id role in roles) {
+        if (!isAudioRole(role)) continue;
+        NSString *uid = uidOfRole(role), *main = mainUUIDOfRole(role);
+        if (!uid.length || !main.length || (inputs[uid] && ![inputs[uid] isEqual:main])) return NO;
+        inputs[uid] = main; [families addObject:main];
+    }
+    for (NSDictionary *bus in busses) {
+        if (![bus[@"assigned"] boolValue]) continue;
+        NSString *main = bus[@"main"], *sub = bus[@"sub"];
+        if (full && ![families containsObject:main]) return NO;
+        // A request for an unrelated stem may omit this bus. A parent
+        // filter cannot split a missing subrole from the rest of its family.
+        if (sub && (full || inputs[main] || inputs[sub]) && ![inputs[sub] isEqual:main]) return NO;
+    }
+    return YES;
+}
 static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray *busses, BOOL masterSilent, unsigned long epoch, BOOL *required) {
     *required = busses.count || masterSilent;
     id plain = (__bridge id)gOrigAdjust(src, SEL_("_adjustAudioStreamOptions:"), opts);
@@ -1298,6 +1320,7 @@ static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray 
     }
     BOOL fullMix = !incoming.count || bool0(plain, "isForPlayback");
     if (fullMix && masterSilent) { rb_log(@"buildMix '%@': Master Mix disabled -> silent", seqNameOf(rootObj)); return assembleMix(src, _cmd, ctx, opts, plain, @[], @"mixer (master silent)", YES, epoch); }
+    if (!rb_mixCoverage(busses, all, !incoming.count)) return NULL;
     for (NSString *m in mains) {
         NSMutableSet *r = [NSMutableSet set];
         for (id role in all) if (![used containsObject:role] && [mainUUIDOfRole(role) isEqual:m]) [r addObject:role];
@@ -1415,6 +1438,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                             for (id role in [msg0(obj, "roles") copy]) [allRoles addObject:role];
                             masterRoles = allRoles;
                         }
+                        if (master && !rb_mixCoverage(busses, masterRoles, !incoming.count)) return NULL;
                     }
                 }
                 if (gLogAll) rb_log(@"root request seq='%@' id=%@ obj=%p playback=%d busses=%lu master=%d fromClips=%d caller=%s", seqNameOf(obj), seqIDOf(obj), obj,
