@@ -479,6 +479,29 @@ static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSStr
     refuseExportExclusive = NO;
     puts("PASS fresh menu saves preserve late files with either primitive and explain unsupported volumes");
 
+    // Keep even the inode, size and recorded timestamps identical. Only the
+    // digest distinguishes the competing write made after publication.
+    for (NSNumber *linkOnly in @[@NO, @YES]) {
+        NSString *target = [folder stringByAppendingPathComponent:linkOnly.boolValue ? @"Link.otio" : @"Rename.otio"];
+        refuseExportExclusive = linkOnly.boolValue;
+        dispatch_block_t edit = ^{
+            CHECK(!lstat(target.fileSystemRepresentation, &fixedExportStamp));
+            freezeExportClock = YES;
+            CHECK([readExport(target) isEqual:@"converted"]);
+            changeExportBytes(target, [@"late edit" dataUsingEncoding:NSUTF8StringEncoding], existingOutput(target));
+        };
+        if (linkOnly.boolValue) afterExportLink = edit;
+        else afterExportRename = edit;
+        NSDictionary *changed = SpliceKit_publishAdapterExport(capture, target, nil, writer);
+        afterExportRename = afterExportLink = nil;
+        refuseExportExclusive = freezeExportClock = NO;
+        CHECK([changed[@"uncertain"] isEqual:@YES] && changed[@"error"] && !changed[@"fileIdentity"]);
+        CHECK([changed[@"path"] isEqual:target] && [readExport(target) isEqual:@"late edit"]);
+        if (linkOnly.boolValue) CHECK([readExport(changed[@"stagingPath"]) isEqual:@"late edit"]);
+        else CHECK(!changed[@"stagingPath"]);
+    }
+    puts("PASS fresh menu files reject a same-inode edit after exclusive rename or link without removing it");
+
     NSString *bundle = [folder stringByAppendingPathComponent:@"New.otiod"];
     __block NSString *unowned = nil;
     __block BOOL failing = YES;
@@ -504,6 +527,34 @@ static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSStr
     CHECK(SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"error"]);
     CHECK([readExport([bundle stringByAppendingPathComponent:@"content.otio"]) isEqual:@"converted"]);
     puts("PASS menu bundles remain exclusive and a failed adapter cannot erase unowned files");
+    for (NSString *mode in @[@"empty", @"unrelated", @"replaced"]) {
+        NSString *target = [folder stringByAppendingPathComponent:[mode stringByAppendingPathExtension:@"otiod"]];
+        NSString *member = [target stringByAppendingPathComponent:@"content.otio"];
+        NSString *aside = [folder stringByAppendingPathComponent:@"moved.otiod"];
+        NSString *other = [target stringByAppendingPathComponent:@"other"];
+        afterBundleRename = ^{
+            CHECK([readExport(member) isEqual:@"converted"]);
+            if ([mode isEqual:@"replaced"]) {
+                CHECK([files moveItemAtPath:target toPath:aside error:nil]);
+                CHECK([files createDirectoryAtPath:target withIntermediateDirectories:NO attributes:nil error:nil]);
+                CHECK([@"another save" writeToFile:member atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            } else {
+                CHECK([files removeItemAtPath:member error:nil]);
+                if ([mode isEqual:@"unrelated"])
+                    CHECK([@"keep me" writeToFile:other atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            }
+        };
+        NSDictionary *reply = SpliceKit_publishAdapterExport(capture, target, nil, bundleWriter);
+        afterBundleRename = nil;
+        CHECK([reply[@"uncertain"] isEqual:@YES] && [reply[@"path"] isEqual:target] && reply[@"error"]);
+        CHECK([files fileExistsAtPath:target] && !reply[@"stagingPath"]);
+        if ([mode isEqual:@"replaced"]) {
+            CHECK([readExport(member) isEqual:@"another save"]);
+            CHECK([readExport([aside stringByAppendingPathComponent:@"content.otio"]) isEqual:@"converted"]);
+        } else if ([mode isEqual:@"unrelated"]) CHECK([readExport(other) isEqual:@"keep me"]);
+        else CHECK(![files contentsOfDirectoryAtPath:target error:nil].count);
+    }
+    puts("PASS menu bundles must still own the published root and contain the staged members after rename");
 }
 
 static void checkNativeOTIO(void) {

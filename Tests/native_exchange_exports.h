@@ -4,6 +4,7 @@
 // This substitution cannot test kernel atomicity and is never in the dylib.
 static void (^beforeExportRename)(unsigned int flags);
 static dispatch_block_t afterExportRename;
+static dispatch_block_t afterExportLink;
 static BOOL refuseExportSwap, refuseExportExclusive;
 static int refuseExportLink;
 static NSUInteger refusedLinks;
@@ -34,7 +35,9 @@ static int fixtureExportLink(int fromFD, const char *from, int toFD, const char 
         errno = refuseExportLink;
         return -1;
     }
-    return linkat(fromFD, from, toFD, to, flags);
+    int result = linkat(fromFD, from, toFD, to, flags);
+    if (!result && afterExportLink) afterExportLink();
+    return result;
 }
 
 static NSString *testExportFolder(void) {

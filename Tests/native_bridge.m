@@ -297,10 +297,18 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block) {
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
 BOOL SpliceKit_isDualTimelineInstalled(void) { return YES; }
 id SpliceKit_dualTimelineFocusedEditorContainer(void) { return timeline; }
+static dispatch_block_t afterBundleRename;
+static int fixtureBundleRename(const char *from, const char *to, unsigned int flags) {
+    int result = renamex_np(from, to, flags);
+    if (!result && afterBundleRename) afterBundleRename();
+    return result;
+}
 // Observe path ownership without replacing conversion with a JSON echo.
 #define SPLICEKIT_OTIO_CONVERTER_ONLY 1
 #define SpliceKit_otioToFCPXMLWithError TestProductionOTIOToFCPXML
+#define renamex_np fixtureBundleRename
 #import "../Sources/SpliceKit.m"
+#undef renamex_np
 #undef SpliceKit_otioToFCPXMLWithError
 #undef SPLICEKIT_OTIO_CONVERTER_ONLY
 NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {

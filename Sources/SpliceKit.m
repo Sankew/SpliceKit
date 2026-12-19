@@ -1954,8 +1954,9 @@ static NSDictionary *SpliceKit_publishAdapterExport(NSDictionary *capture, NSStr
         NSString *failure = adapter(source, stage);
         if (failure) return SpliceKit_reportRetainedStage(@{@"error": failure}, stage);
         struct stat generated, current;
-        if (lstat(stage.fileSystemRepresentation, &generated) || !S_ISDIR(generated.st_mode) ||
-            ![NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil].count)
+        NSArray *members = !lstat(stage.fileSystemRepresentation, &generated) && S_ISDIR(generated.st_mode) ?
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil] : nil;
+        if (!members.count)
             return SpliceKit_reportRetainedStage(@{@"error": @"The adapter did not produce a complete timeline bundle"}, stage);
         if (![SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ||
             stat(parent.fileSystemRepresentation, &current) || current.st_dev != directory.st_dev || current.st_ino != directory.st_ino ||
@@ -1964,9 +1965,14 @@ static NSDictionary *SpliceKit_publishAdapterExport(NSDictionary *capture, NSStr
         if (renamex_np(stage.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL))
             return SpliceKit_reportRetainedStage(
                 @{@"error": @"Choose a fresh bundle name on a writable volume supporting exclusive rename."}, stage);
-        if (lstat(path.fileSystemRepresentation, &current) || !S_ISDIR(current.st_mode) ||
-            current.st_dev != generated.st_dev || current.st_ino != generated.st_ino)
-            return @{@"error": @"The published bundle changed. Inspect the destination before retrying.", @"uncertain": @YES};
+        // A competing edit can empty the published directory without changing
+        // its inode. Allow additional entries while checking the original names.
+        NSArray *published = !lstat(path.fileSystemRepresentation, &current) && S_ISDIR(current.st_mode) &&
+            current.st_dev == generated.st_dev && current.st_ino == generated.st_ino ?
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:path error:nil] : nil;
+        if (!published.count || ![[NSSet setWithArray:members] isSubsetOfSet:[NSSet setWithArray:published]])
+            return @{@"error": @"The published bundle changed. Inspect the destination before retrying.",
+                     @"path": path, @"uncertain": @YES};
         return @{@"status": @"ok", @"path": path};
     } @finally {
         struct stat current;
