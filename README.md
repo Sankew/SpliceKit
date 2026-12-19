@@ -152,6 +152,12 @@ If the patcher finds startup Lua scripts or can’t check the folder, it opens a
 
 Press **Cmd+Shift+P** in the enhanced editor to open the Command Palette.
 
+### Before applying an edit
+
+- **Command Palette.** Typing searches without running a command. Use **Tab** to preview a request, check the selected clip and project, then press **Return** to run it. **Escape** dismisses the preview.
+- **Transitions.** If a clip lacks handles, decide how to proceed in Final Cut Pro’s prompt. SpliceKit no longer adds a freeze-frame repair or answers the prompt. Final Cut Pro can trim the clips before asking. Check the edit point and project duration before trying another transition.
+- **Transcript, silence and scene edits.** Keep the original media on local APFS and analyze it again if verification fails. SpliceKit declines analysis-based edits when it cannot verify changes to the media, including on HFS+, network storage and APFS files with whole-second change timestamps. You can still review the material and place cuts manually.
+
 ### Apple Command Line Tools
 
 For a **new installation** or **Rebuild**, the release patcher downloads the source for a small setup helper, checks its SHA-256 digest and builds it on your Mac. You need an internet connection and Apple’s free Command Line Tools or a working copy of Xcode. The tools also build optional plug-ins from source.
@@ -180,6 +186,8 @@ If the check can’t create temporary files, check free space and write access t
 On first use, allow time for the mixer to verify its two-hour silent audio file. Keep `BusSilence.m4a` and `BusSilence.m4a.identity` together in `~/Library/Application Support/RoleBus/`.
 
 **Hide Role Mixes** leaves processing active. Turning the mixer off bypasses processing and saves verified mixes as you open each project. If cleanup is incomplete, leave remaining clips in place and check that the library is writable. **Convert to Native Mix** works on a duplicate. Keep the original, read the report and listen to the copy before sharing it. Do not deliver a copy marked **UNVERIFIED**.
+
+Back up the library with its `__RoleBus` folder. Playback or Share can stop if a saved mix becomes unavailable. After a restart, a deleted hidden mix with no recovery record can look like a new project. [Check the saved settings](Plugins/RolesBasedMixer/README.md) and listen to the exported file, especially any roles you muted.
 
 ### Updating or removing SpliceKit
 

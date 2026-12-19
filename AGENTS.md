@@ -98,6 +98,12 @@ batches, transitions, AI commands and live beat cuts require
 one-use layout revision before analysis, even with zero offset. Recheck the
 project after a refusal. A preview with no frame shift works offline.
 
+Transcript, silence and scene edits need original media on local APFS with
+subsecond change timestamps. HFS+, remote media and ambiguous APFS timestamps
+can cause a refusal. Review the media, then analyze it again on a supported
+volume. An explicit manual blade does not rely on the analysis result.
+Inspect `verifiedChanges` and any pending `attemptedChange` before continuing.
+
 ### Undo After Mistakes
 ```
 timeline_action("undo")   # undoes last edit, returns action name
@@ -355,7 +361,9 @@ apply_transition(name="Flow")         # apply Flow transition there
 
 ### Transitions with insufficient media
 
-`freeze_extend` defaults to true. Set it to false to decline freeze frames.
+`freeze_extend` defaults to true for a named transition. Set it to false to
+decline freeze frames. This bridge reports the preference and leaves the
+decision to the editor. It no longer inserts freeze frames automatically.
 In a named transition step in a batch, use the Boolean field `freezeExtend`.
 
 ```
@@ -387,7 +395,8 @@ after a failure or timeout and never resubmit an uncertain edit automatically.
 The command palette opens as a floating window inside FCP:
 - Fuzzy search across all available actions (editing, playback, color, speed, markers, etc.)
 - Arrow keys to navigate, Return to execute, Escape to close
-- Type natural language sentences and press Tab to ask Apple Intelligence
+- Typing only searches. Press Tab to preview a request, then Return to confirm
+  the displayed action or agent request. Escape dismisses the preview.
 - Falls back to keyword matching when Apple Intelligence is unavailable
 - Also accessible via toolbar button or Enhancements menu
 
