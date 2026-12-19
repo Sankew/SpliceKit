@@ -210,7 +210,9 @@ enum PatchConsumers {
             if Int(count) >= pids.count { continue }
 
             var paths = [String]()
-            var buffer = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
+            // PROC_PIDPATHINFO_MAXSIZE is 4 * MAXPATHLEN. Swift cannot import
+            // that expression from the macOS 27.3 SDK.
+            var buffer = [CChar](repeating: 0, count: 4 * Int(PATH_MAX))
             var sawSelf = false
             for pid in pids.prefix(Int(count)) where pid > 0 {
                 let length = buffer.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
