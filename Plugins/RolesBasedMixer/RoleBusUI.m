@@ -4,23 +4,50 @@
 // Stored in the library's __RoleBus/<id>.plist under "ui" (writeStore keeps it). hideClips is reset when the role mixes are turned off.
 static NSMutableDictionary *gUIState;      // seqKey -> mutable dict { hideClips: BOOL, hiddenSubs: NSArray }
 static BOOL rbRowFaderOn(void) { return [[NSUserDefaults standardUserDefaults] boolForKey:@"RBRowFader"]; }      // fader + meter accessory on Roles-index rows: off by default (design 2026-11-20)
-static NSMutableDictionary *rbui_state(NSString *key) {
-    if (!key) return [NSMutableDictionary dictionary];
-    if (!gUIState) gUIState = [NSMutableDictionary dictionary];
-    NSMutableDictionary *d = gUIState[key]; if (d) return d;
-    id f = [NSDictionary dictionaryWithContentsOfFile:storePath(key)]; id u = [f isKindOfClass:[NSDictionary class]] ? f[@"ui"] : nil;
-    d = [u isKindOfClass:[NSDictionary class]] ? [u mutableCopy] : [NSMutableDictionary dictionary]; gUIState[key] = d; return d;
+static char rbUIRevision;
+static NSArray *rbui_revision(NSString *key) {
+    NSArray *owner = rb_storeOwner(key);
+    return owner ? @[owner, rb_fileStamp(key) ?: @[]] : nil;
 }
-static void rbui_save(NSString *key) {
-    if (!key) return; NSString *libDir = [[key stringByDeletingLastPathComponent] stringByDeletingLastPathComponent]; BOOL isDir = NO;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:libDir isDirectory:&isDir] || !isDir) { rb_log(@"ui state not saved: no library folder"); return; }
-    NSMutableDictionary *f = rb_storeForUpdate(key, seqNameOf(rbm_root()));
-    if (!f) return;
-    [[NSFileManager defaultManager] createDirectoryAtPath:[key stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    NSMutableDictionary *s = rbui_state(key); NSMutableDictionary *o = [NSMutableDictionary dictionary];
-    if ([s[@"hideClips"] boolValue]) o[@"hideClips"] = @YES; NSArray *hs = s[@"hiddenSubs"]; if (hs.count) o[@"hiddenSubs"] = hs; if (s[@"subsView"]) o[@"subsView"] = s[@"subsView"]; if ([s[@"bypass"] count]) o[@"bypass"] = s[@"bypass"]; if ([s[@"swShown"] count]) o[@"swShown"] = s[@"swShown"]; if ([s[@"swHidden"] count]) o[@"swHidden"] = s[@"swHidden"];      // sw*: Single Window style
-    if (o.count) f[@"ui"] = o; else [f removeObjectForKey:@"ui"];
-    rb_saveUpdate(key, f);
+static NSMutableDictionary *rbui_state(NSString *key) {
+    if (!key) return nil;
+    if (!gUIState) gUIState = [NSMutableDictionary dictionary];
+    NSMutableDictionary *d = gUIState[key];
+    NSArray *revision = rbui_revision(key);
+    if ([revision isEqual:objc_getAssociatedObject(d, &rbUIRevision)]) return d;
+    [gUIState removeObjectForKey:key];
+    NSDictionary *f = rb_storeForUpdate(key, nil);
+    if (!f || ![revision isEqual:rbui_revision(key)] ||
+        (f[@"ui"] && ![f[@"ui"] isKindOfClass:NSDictionary.class])) return nil;
+    d = [f[@"ui"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    objc_setAssociatedObject(d, &rbUIRevision, revision, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    gUIState[key] = d;
+    return d;
+}
+// Keep a private proposal until the store coordinator accepts this exact revision.
+// Hidden bypass edits pass this same operation to the stack writer.
+static RBStoreEdit rbui_edit(NSString *key, NSDictionary *proposal) {
+    NSMutableDictionary *current = key ? gUIState[key] : nil;
+    NSArray *revision = objc_getAssociatedObject(current, &rbUIRevision);
+    NSString *dir = key.stringByDeletingLastPathComponent;
+    if (!proposal || ![revision isEqual:rbui_revision(key)] ||
+        (![NSFileManager.defaultManager fileExistsAtPath:dir] &&
+         ![NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil])) return nil;
+    NSDictionary *ui = [proposal copy];
+    return ^BOOL(NSMutableDictionary *file) {
+        if (!file || current != gUIState[key] || ![revision isEqual:rbui_revision(key)]) return NO;
+        if (ui.count) file[@"ui"] = ui; else [file removeObjectForKey:@"ui"];
+        return YES;
+    };
+}
+static BOOL rbui_save(NSString *key) {
+    if (!key) return NO;
+    RBStoreEdit edit = rbui_edit(key, gUIState[key]);
+    NSMutableDictionary *file = edit ? rb_storeForUpdate(key, seqNameOf(rbm_root())) : nil;
+    BOOL ok = file && edit(file) && rb_saveUpdate(key, file);
+    [gUIState removeObjectForKey:key];
+    if (!ok) rb_log(@"ui: could not confirm the current project settings, reloading");
+    return ok;
 }
 // v487: reload accounting (probes rb_u_reloadStat / rb_u_reloadReset): our own reloads, every TLKTimelineView reloadData (FCP's too) and the time they take
 static int gRlOurs, gRlAll; static double gRlMs, gRlOursMs; static void (*gRlOrig)(id, SEL);

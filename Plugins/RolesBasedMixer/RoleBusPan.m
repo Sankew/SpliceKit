@@ -33,23 +33,16 @@ static NSArray *rbn_panKeys(id st) {
         [out addObject:@{@"seconds":point[@"seconds"], @"pan":point[@"linear"], @"t":point[@"t"]}];
     return out;
 }
+static NSString *rbn_recordPan(id st, CMTime at, double pan) {
+    if (!msg0(st, "surroundPannerEffect"))
+        ((id(*)(id,SEL,id))objc_msgSend)(st, SEL_("addSurroundPannerEffectWithPanMode:"), @1);
+    return rbm_writePoint(rbn_panCh(st), at, rb_clampPan(pan));
+}
 @implementation RBBusModel (RBPanKeys)
 + (NSString *)setPan:(double)pan0 atSeconds:(double)t forRole:(NSString *)role {
-    if (isnan(pan0) || !isfinite(t)) { rb_log(@"setPan:atSeconds: NaN skipped"); return @"NaN pan skipped"; }      // adds or replaces a pan key at t (absolute timeline seconds)
+    if (!isfinite(pan0) || !isfinite(t)) return @"ERR invalid pan or time";
     return RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Pan Keyframe", @"pan", ^NSString *(id st) {
-        double pan = MAX(-100, MIN(100, pan0));
-        if (!msg0(st, "surroundPannerEffect")) ((id(*)(id,SEL,id))objc_msgSend)(st, SEL_("addSurroundPannerEffectWithPanMode:"), @1);
-        id ch = rbn_panCh(st); if (!ch) return @"no pan channel";
-        NSArray *keys = rbn_panKeys(st);
-        if (!keys) return @"could not read the complete pan curve";
-        CMTime at = CMTimeMakeWithSeconds(t, 24000);
-        for (NSDictionary *k in keys) if (!CMTimeCompare(rbm_pointTime(k), at)) {
-            if (!rbm_deletePoint(ch, at)) return @"could not replace the pan key";
-        }
-        ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), pan, at, 1u);
-        for (NSDictionary *point in rbm_points(ch)) if (!CMTimeCompare(rbm_pointTime(point), at) &&
-            fabs([point[@"linear"] doubleValue] - pan) < 1e-5) return nil;
-        return @"pan key did not stick"; }));
+        return rbn_recordPan(st, rbm_t(t), pan0); }));
 }
 + (NSString *)clearPanKeysForRole:(NSString *)role {      // removes every pan key; the pan keeps the value it had at time 0 as a constant
     return RBM_ON_MAIN(rbm_mutate(role, @"Clear Pan Keyframes", @"pan", ^NSString *(id st) {

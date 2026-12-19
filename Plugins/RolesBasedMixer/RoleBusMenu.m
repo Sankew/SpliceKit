@@ -166,7 +166,9 @@ static void rb_restoreIfFlagged(id root) {
     // Check every currently applicable role and subrole, even on a partial retry.
     NSMutableSet *expected = [NSMutableSet setWithObject:kMasterUID];
     for (NSDictionary *role in rbm_roleList(root)) [expected addObject:role[@"uuid"]];
-    [expected addObjectsFromArray:subRoleMap(root).allKeys];
+    NSDictionary *subs = subRoleMap(root);
+    if (!subs) return;
+    [expected addObjectsFromArray:subs.allKeys];
     if (![msg0(root, "roles") count]) return;
     gSwitchBusy = YES;
     @try {
@@ -209,7 +211,7 @@ static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s wh
 }
 static void rbui_onEnabledChanged(BOOL on); static void rbmn_syncButton(void);
 static void menuEnable(id self, SEL _cmd, id sender) {
-    if (gRBNBusy || gSwitchBusy || gOwnEdit) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
+    if (gRBNBusy || gSwitchBusy || gOwnEdit) { NSBeep(); return; }
     BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
     rb_log(@"menu: Role Bus Enabled=%d", v);
     if (!v) @try { rbx_beforeHide(); rbx_linkClose(@"Role Bus off"); }

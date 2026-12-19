@@ -9,9 +9,16 @@ static BOOL rbrg_isActualMasterRole(id r) {
         return [str(msg0(m, "displayName")) isEqual:kMasterMixName];
     } @catch (id e) { return NO; }
 }
+static BOOL rbrg_reservedSubrole(id r) {
+    if (!rbIsMixSubrole(r)) return NO;
+    id root = rbm_root();
+    NSDictionary *used = rb_usage(root);
+    NSString *uid = uidOfRole(r);
+    return used && uid.length && !used[uid] && root == rbm_root();
+}
 static BOOL rbrg_isMasterRole(id r) {
     if (!r) return NO;
-    @try { if ([r isKindOfClass:[NSString class]]) return NO; if (rbIsMixSubrole(r)) return YES;      // v278: the "<Role> Mix" subroles are protected like the Master Mix role
+    @try { if ([r isKindOfClass:[NSString class]]) return NO; if (rbrg_reservedSubrole(r)) return YES;
         return rbrg_isActualMasterRole(r); } @catch (id e) { return NO; }
 }
 static NSSet *rbrg_masterUIDs(id lib) {      // uids of the Master Mix role + its subroles + every "<Role> Mix" subrole
@@ -19,7 +26,7 @@ static NSSet *rbrg_masterUIDs(id lib) {      // uids of the Master Mix role + it
     @try { for (id r in [msg0(lib, "mainRoles") copy]) { NSString *u = uidOfRole(r); if (!u) continue; BOOL master = rbrg_isMasterRole(r);
             if (master) [s addObject:u];
             id subs = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("orderedSubRoleUIDsForMainRoleUID:"), u);
-            for (NSString *x in subs) { if (master) { [s addObject:x]; continue; } id sr = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), x); if (rbIsMixSubrole(sr)) [s addObject:x]; } } } @catch (id e) {}
+            for (NSString *x in subs) { if (master) { [s addObject:x]; continue; } id sr = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), x); if (rbrg_reservedSubrole(sr)) [s addObject:x]; } } } @catch (id e) {}
     return s;
 }
 static int gRGBlocked; static void rbrg_installEditorButtons(void); static NSString *rbrg_trySub(id s, SEL c, NSString *pid, NSString *main, NSString *name, int shape);
@@ -60,7 +67,16 @@ static void rbsm_afterCreate(id mainRole, id sub);      // RoleBusSubMix.m
 static id rbrg_mixSubrole(id lib, id mainRole, BOOL create) {
     if (!lib || !mainRole) return nil; NSString *want = [nameOfRole(mainRole) stringByAppendingString:@" Mix"];
     @try { id subs = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("orderedSubRoleUIDsForMainRoleUID:"), uidOfRole(mainRole));
-        for (NSString *x in subs) { id sr = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), x); if (sr && [nameOfRole(sr) isEqual:want]) return sr; }
+        if (![subs conformsToProtocol:@protocol(NSFastEnumeration)] || lib != msg0(activeSequence(), "library")) return nil;
+        id match = nil;
+        for (NSString *x in subs) {
+            id sr = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), x);
+            if (!sr || ![x isEqual:uidOfRole(sr)]) return nil;
+            if (![nameOfRole(sr) isEqual:want]) continue;
+            if (match || !rbrg_reservedSubrole(sr)) return nil;
+            match = sr;
+        }
+        if (match) return match;
         if (!create) return nil;
         __block id made = nil;
         rb_quiet(^{ int ty = [[mainRole valueForKey:@"_roleType"] intValue]; id sub = ((id(*)(id,SEL))objc_msgSend)(objc_getClass("FFRole"), SEL_("alloc"));

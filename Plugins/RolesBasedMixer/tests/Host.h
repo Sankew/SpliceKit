@@ -50,9 +50,14 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSString *effectID;
 @property NSNumber *parameter;
 @property (nonatomic) BOOL enabled, reject;
+@property (nonatomic, copy) void (^onChange)(void);
 @end
 @implementation FixtureEffect
-- (void)setEnabled:(BOOL)on { if (!self.reject) _enabled = on; }
+- (void)setEnabled:(BOOL)on {
+    if (self.reject) return;
+    _enabled = on;
+    if (_onChange) _onChange();
+}
 - (id)channelFolder { return self; }
 - (id)channelState { return self.parameter; }
 - (void)configureWithChannelState:(NSNumber *)v { if (!self.reject) self.parameter = v; }
@@ -138,7 +143,13 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (void)setCurveDoubleValue:(double)v atTime:(CMTime)t options:(unsigned)options {
     if (self.throwOnInsert) [NSException raise:@"Fixture" format:@"rejected insertion"];
     if (self.dropInsert == (NSInteger)self.points.count + 1) return;
-    [self.points addObject:@[@(t.value), @(t.timescale), @(v)]];
+    NSUInteger index = self.points.count;
+    while (index) {
+        NSArray *prior = self.points[index - 1];
+        if (CMTimeCompare(CMTimeMake([prior[0] longLongValue], [prior[1] intValue]), t) < 0) break;
+        --index;
+    }
+    [self.points insertObject:@[@(t.value), @(t.timescale), @(v)] atIndex:index];
 }
 - (void)removeAllEffects { self.effects = @[]; }
 - (void)addEffect:(id)effect { self.effects = [self.effects arrayByAddingObject:effect]; }
@@ -158,9 +169,11 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property (copy) void (^onCopy)(void);
 @property BOOL relinkOnCopy, changeLevelOnCopy;
 @property long actualAnchoredLane;
-@property CMTimeRange clippedRange;
+@property (nonatomic) CMTimeRange clippedRange;
+@property BOOL refuseRange;
 @end
 @implementation FFAnchoredClip
+- (void)setClippedRange:(CMTimeRange)range { if (!self.refuseRange) _clippedRange = range; }
 - (instancetype)init {
     if ((self = [super init])) self.markers = @[];
     return self;
@@ -184,6 +197,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     [coder encodeObject:self.mediaIdentifier forKey:@"media"];
     [coder encodeObject:self.localAudioEffects forKey:@"stack"];
     [coder encodeBool:self.isPlaybackEnabled forKey:@"enabled"];
+    [coder encodeBool:self.refuseRange forKey:@"refuseRange"];
 }
 - (instancetype)initWithCoder:(NSCoder *)coder {
     if ((self = [super init])) {
@@ -194,6 +208,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
         self.localAudioEffects = [coder decodeObjectForKey:@"stack"];
         self.isPlaybackEnabled = [coder decodeBoolForKey:@"enabled"];
         self.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1));
+        self.refuseRange = [coder decodeBoolForKey:@"refuseRange"];
     }
     return self;
 }
@@ -209,12 +224,15 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @end
 
 @interface FixtureRoot : NSObject
+@property (copy) void (^onRoles)(void);
 @property (weak) id sequence;
 @property NSArray *containedItems;
 @property NSMutableArray<FFAnchoredClip *> *anchoredItems;
-@property NSSet *roles;
+@property (nonatomic, strong) NSSet *roles;
 @end
 @implementation FixtureRoot
+@synthesize roles = _roles;
+- (NSSet *)roles { if (self.onRoles) self.onRoles(); return _roles; }
 - (BOOL)isPrimaryObjectForSequence { return YES; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1)); }
 @end
@@ -227,7 +245,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSDictionary<NSString *, FixtureRole *> *roleMap;
 @property NSUndoManager *undoManager;
 @property NSArray *selectedItems;
-@property CMTime start;
+@property CMTime start, playheadTime;
 @property BOOL isProject, allAudioLanes, expanded, throwOnRemove, isPlaying;
 @property NSInteger removalLimit, editsWithUndo, selectionDeletes, openEdits, focus, removeCalls;
 @property NSString *rejectAnchor, *rejectRole;
@@ -235,6 +253,12 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL rejectSave, rejectToggle, loseLevelOnSave;
 @property BOOL delayLanes, rejectComponents, rejectFocus, throwFocus;
 @property (copy) void (^afterSave)(void);
+@property (copy) void (^readingFocus)(void);
+@property BOOL missingManager;
+@property BOOL ignoreLaneToggle, throwLaneToggle;
+@property NSInteger laneToggles;
+@property FixtureProject *extraLane;
+@property NSString *laneUID;
 @property BOOL hideDedicatedRole;
 @property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
 @property NSInteger sortCalls, anchorCalls;
@@ -327,24 +351,33 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 // One lane, with actual mutable state for the Show/Hide paths.
 - (id)storyPresentation { return self; }
 - (id)timelineItemAppearanceTable { return self; }
-- (id)laneManager { return self; }
+- (id)laneManager { return self.missingManager ? nil : self; }
 - (id)storylineLaneFolderAudio { return @"folder"; }
-- (NSArray *)childLanesForOrganizedLane:(id)lane { return self.delayLanes || lane == self ? @[] : @[self]; }
-- (NSString *)laneID { return @"dialogue"; }
+- (NSArray *)childLanesForOrganizedLane:(id)lane {
+    if (self.delayLanes || lane == self || lane == self.extraLane) return @[];
+    return self.extraLane ? @[self, self.extraLane] : @[self];
+}
+- (NSString *)laneID { return self.laneUID ?: @"dialogue"; }
 - (void)beginTransaction {}
 - (void)endTransaction {}
 - (void)persistLaneStatesToSequence {}
 - (void)_storyPresentationChanged:(id)note {}
-- (BOOL)arrangedStateForOrganizedLane:(id)lane { return self.allAudioLanes; }
+- (BOOL)arrangedStateForOrganizedLane:(id)lane { return [(FixtureProject *)lane allAudioLanes]; }
 - (void)setArrangedState:(BOOL)v forOrganizedLane:(id)lane { self.allAudioLanes = v; }
 - (BOOL)showsComponentsForOrganizedLane:(id)lane { return self.expanded; }
 - (void)setShowsComponents:(BOOL)v forOrganizedLane:(id)lane { if (!self.rejectComponents) self.expanded = v; }
-- (int)focusedStateForOrganizedLane:(id)lane { return (int)self.focus; }
+- (int)focusedStateForOrganizedLane:(id)lane { if (self.readingFocus) self.readingFocus(); return (int)self.focus; }
 - (void)setFocusedState:(int)v forOrganizedLane:(id)lane {
     if (self.throwFocus) [NSException raise:@"Fixture" format:@"lane unavailable"];
     if (!self.rejectFocus) self.focus = v;
 }
-- (void)toggleAllAudioLanes:(id)sender { self.allAudioLanes = !self.allAudioLanes; }
+- (void)toggleAllAudioLanes:(id)sender {
+    self.laneToggles++;
+    if (self.throwLaneToggle) [NSException raise:@"Fixture" format:@"lane toggle unavailable"];
+    if (self.ignoreLaneToggle) return;
+    self.allAudioLanes = !self.allAudioLanes;
+    self.extraLane.allAudioLanes = self.allAudioLanes;
+}
 @end
 
 static FFAnchoredClip *makeClip(NSString *title, NSString *uid, double gain) {

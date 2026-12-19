@@ -29,23 +29,24 @@ static void rbfm_apply(NSString *uid) {      // "" clears the focus; otherwise l
 static NSString *rbfm_masterLaneUID(void) { id f = rbo_audioFolder(); for (id L in rbo_childLanes(f)) if ([rbfm_laneName(L) isEqual:@"Master Mix"]) return rbo_laneID(L); return nil; }
 // store (plist key "focus" = { before, atHide })
 static NSDictionary *rbfm_read(id root) { NSString *k = root ? seqKeyOf(root) : nil; id f = k ? [NSDictionary dictionaryWithContentsOfFile:storePath(k)] : nil; id d = [f isKindOfClass:[NSDictionary class]] ? f[@"focus"] : nil; return [d isKindOfClass:[NSDictionary class]] ? d : @{}; }
-static BOOL rbfm_write(id root, NSDictionary *d) {
+static BOOL rbfm_write(id root, NSDictionary *before, NSDictionary *d) {
     NSString *key = seqKeyOf(root);
-    if (!key || root != rbm_root()) return NO;
+    if (!key || root != rbm_root() || !d || !before) return NO;
     NSMutableDictionary *file = rb_storeForUpdate(key, seqNameOf(root));
-    if (!file || [file[@"native"] boolValue]) return NO;
+    if (!file || [file[@"native"] boolValue] || ![before isEqual:(file[@"focus"] ?: @{})]) return NO;
     NSString *dir = key.stringByDeletingLastPathComponent;
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:dir] && ![fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
     file[@"focus"] = d;
-    return rb_saveUpdate(key, file);
+    return root == rbm_root() && [key isEqual:seqKeyOf(root)] && rb_saveUpdate(key, file) &&
+        root == rbm_root() && [key isEqual:seqKeyOf(root)] && [d isEqual:rbfm_read(root)];
 }
 // 2026-11-29 (Brian: "true functionality of the focus buttons", FCP's own paradigm): Show no longer focuses Master Mix. The focus of the timeline is FCP's state and stays what it is:
 // none before Show = none after; a focus that was on before Show stays on, and the NEW lanes (Master Mix, "<Role> Mix" subroles) get the mode FCP gives every lane outside / inside that focus
 // (1 = minimized, 2 = focused; -[FFStoryTimelinePresentation setFocusedState:forLanes:extendFocus:]). Several lanes can be focused (FCP's extend-focus click), so every lane's mode is remembered.
 // Hide puts back the focus from before Show, like the lane layout (rbln_restore).
 static BOOL gRBFNoFocus;      // set for an Option-click Show (subrole-mixes view)
-static NSDictionary *gRBFBefore;      // lane uid -> focus mode, read at the start of a user Show
+      // lane uid -> focus mode, read at the start of a user Show
 static int rbfm_mode(id mgr, id L) { return ((int(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("focusedStateForOrganizedLane:"), L); }
 static NSArray *rbfm_kids(id mgr, id L) { id k = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), L); return [k isKindOfClass:[NSArray class]] ? k : @[]; }
 static NSDictionary *rbfm_snap(void) {
@@ -68,10 +69,10 @@ static int rbfm_put(NSDictionary *m) {      // every lane gets its remembered mo
     } @catch (id e) { rb_log(@"focus put exception %@", e); }
     return n; }
 static BOOL rbfm_masterOnly(void) { NSDictionary *s = rbfm_snap(); return rbfm_nFocused(s) && !rbfm_nFocused(rbfm_noMaster(s)); }      // the focus is on Master Mix alone: without its clip that leaves every clip minimized
-static void rbfm_beforeShow(void) { id root = rbm_root(); gRBFBefore = nil; if (!root || findBusClips(root).count) return; gRBFBefore = rbfm_noMaster(rbfm_snap()); }
 static void rbfm_onShow(id root) {
-    NSDictionary *b = gRBFBefore; gRBFBefore = nil; if (!b) return;
-    NSMutableDictionary *n = [rbfm_read(root) mutableCopy] ?: [NSMutableDictionary dictionary]; [n removeObjectForKey:@"before"]; [n removeObjectForKey:@"atHide"]; n[@"focusBefore"] = b; rbfm_write(root, n);
+    if (root != rbm_root()) return;
+    NSDictionary *b = rbfm_read(root)[@"focusBefore"];
+    if (![b isKindOfClass:NSDictionary.class]) return;
     NSString *fresh = @""; { id mgr = rbl2_laneMgr(); for (id L in rbo_childLanes(rbo_audioFolder())) { if (!b[rbo_laneID(L) ?: @""]) fresh = [fresh stringByAppendingFormat:@" %@=%d", rbfm_laneName(L), rbfm_mode(mgr, L)]; for (id k in rbfm_kids(mgr, L)) if (!b[rbo_laneID(k) ?: @""]) fresh = [fresh stringByAppendingFormat:@" %@=%d", rbfm_laneName(k), rbfm_mode(mgr, k)]; } }
     if (rbsw_on()) { int cs = rbsw_focusMaster(); rb_log(@"focus: show (Single Window) focuses Master Mix (%d lane(s) set)", cs); return; }
     int c = rbfm_put(b);
@@ -80,19 +81,49 @@ static void rbfm_onShow(id root) {
 // An empty tree, a partial enumeration or a duplicate ID is not a
 // successful no-op. Reacquire the lanes after the host transaction.
 static NSDictionary *rbfm_lanes(id mgr) {
+    id folder = rbo_audioFolder();
+    if (!mgr || !folder || mgr != rbl2_laneMgr()) return nil;
     NSMutableDictionary *lanes = [NSMutableDictionary dictionary];
-    for (id top in rbo_childLanes(rbo_audioFolder())) {
-        for (id lane in [rbfm_kids(mgr, top) arrayByAddingObject:top]) {
+    for (id top in rbo_childLanes(folder)) {
+        id kids = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), top);
+        if (![kids isKindOfClass:NSArray.class]) return nil;
+        for (id lane in [kids arrayByAddingObject:top]) {
             NSString *uid = rbo_laneID(lane);
             if (!uid.length || lanes[uid]) return nil;
             lanes[uid] = lane;
         }
     }
-    return lanes.count ? lanes : nil;
+    return lanes.count && mgr == rbl2_laneMgr() ? lanes : nil;
+}
+// A missing lane can be late. Retire its saved state only when the project,
+// the complete library role table and the direct UID lookup agree it is gone.
+static BOOL rbfm_removedRole(id root, NSString *uid) {
+    id lib = msg0(activeSequence(), "library"), roles = msg0(root, "roles");
+    NSArray *mains = msg0(lib, "mainRoles");
+    if (!uid.length || !lib || ![roles count] || !mains.count || root != rbm_root() ||
+        ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), uid)) return NO;
+    for (id role in roles) if (!uidOfRole(role) || [uidOfRole(role) isEqual:uid] ||
+        [mainUUIDOfRole(role) isEqual:uid]) return NO;
+    for (id role in mains) {
+        NSString *key = uidOfRole(role);
+        if (!key || [key isEqual:uid]) return NO;
+        NSArray *kids = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("orderedSubRoleUIDsForMainRoleUID:"), key);
+        if (![kids isKindOfClass:NSArray.class] || [kids containsObject:uid]) return NO;
+    }
+    return root == rbm_root() && lib == msg0(activeSequence(), "library");
+}
+static NSDictionary *rbfm_surviving(id root, NSDictionary *map, NSDictionary *lanes) {
+    NSMutableDictionary *kept = [map mutableCopy];
+    for (NSString *uid in map) if (!lanes[uid]) {
+        if (!rbfm_removedRole(root, uid)) return nil;
+        [kept removeObjectForKey:uid];
+    }
+    return kept;
 }
 static BOOL rbfm_onHide(id root) {
     if (!root || root != rbm_root()) return NO;
-    NSMutableDictionary *d = [rbfm_read(root) mutableCopy];
+    NSDictionary *before = rbfm_read(root);
+    NSMutableDictionary *d = [before mutableCopy];
     NSDictionary *focus = d[@"focusBefore"];
     NSString *legacy = d[@"before"];
     id mgr = rbl2_laneMgr();
@@ -102,8 +133,8 @@ static BOOL rbfm_onHide(id root) {
         if (!lanes || !mgr) return NO;
         if (focus) {
             if (![focus isKindOfClass:[NSDictionary class]]) return NO;
-            focus = rbfm_noMaster(focus);
-            for (NSString *uid in focus) if (!lanes[uid]) return NO;
+            focus = rbfm_surviving(root, rbfm_noMaster(focus), lanes);
+            if (!focus) return NO;
             ((void(*)(id,SEL))objc_msgSend)(mgr, SEL_("beginTransaction"));
             @try {
                 for (NSString *uid in focus) {
@@ -115,7 +146,7 @@ static BOOL rbfm_onHide(id root) {
         } else {
             if (![legacy isKindOfClass:[NSString class]] && legacy) return NO;
             if (!legacy || [legacy isEqual:rbfm_masterLaneUID()]) legacy = @"";
-            if (legacy.length && !lanes[legacy]) return NO;
+            if (legacy.length && !lanes[legacy]) { if (!rbfm_removedRole(root, legacy)) return NO; legacy = @""; }
             rbfm_apply(legacy);
         }
         if (root != rbm_root() || mgr != rbl2_laneMgr()) return NO;
@@ -129,7 +160,7 @@ static BOOL rbfm_onHide(id root) {
         if ([p respondsToSelector:SEL_("persistLaneStatesToSequence")]) ((void(*)(id,SEL))objc_msgSend)(p, SEL_("persistLaneStatesToSequence"));
         if (pending.count) d[@"focusBefore"] = pending;
         else { [d removeObjectForKey:@"focusBefore"]; [d removeObjectForKey:@"before"]; [d removeObjectForKey:@"atHide"]; }
-        return rbfm_write(root, d) && !pending.count;
+        return rbfm_write(root, before, d) && !pending.count;
     } @catch (id e) { rb_log(@"focus restore incomplete %@", e); return NO; }
 }
 // selection: exactly what it was before, also after a delete reset it (the visible selection must not flash or change)
@@ -177,13 +208,34 @@ static BOOL rbln_get(id mgr, const char *sel, id L) { return ((BOOL(*)(id,SEL,id
 static void rbln_set(id mgr, const char *sel, BOOL v, id L) { ((void(*)(id,SEL,BOOL,id))objc_msgSend)(mgr, sel_registerName(sel), v, L); }
 static NSArray *rbln_kids(id mgr, id L) { id k = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), L); return [k isKindOfClass:[NSArray class]] ? k : @[]; }
 static int rbln_allLanes(void);
-static void rbln_remember(void) {
-    @try { id root = rbm_root(), mgr = rbl2_laneMgr(), f = rbo_audioFolder(); if (!root || !mgr || !f || findBusClips(root).count) return;      // only when the mixes are really hidden
-        NSMutableDictionary *m = [NSMutableDictionary dictionary]; int on = 0, ex = 0;
-        for (id L in rbo_childLanes(f)) { NSMutableArray *all = [NSMutableArray arrayWithObject:L]; [all addObjectsFromArray:rbln_kids(mgr, L)];
-            for (id x in all) { NSString *i = rbo_laneID(x); if (!i) continue; BOOL a = rbln_get(mgr, "arrangedStateForOrganizedLane:", x), sh = rbln_get(mgr, "showsComponentsForOrganizedLane:", x); m[i] = @(a * 2 + sh); if (x == L) { on += a; ex += sh; } } }
-        NSMutableDictionary *d = [rbfm_read(root) mutableCopy] ?: [NSMutableDictionary dictionary]; [d removeObjectForKey:@"laneRetry"]; d[@"lanesBefore"] = m; d[@"allLanesBefore"] = @(rbln_allLanes()); rbfm_write(root, d); rb_log(@"lanes: remembered before Show (%d role lanes on, %d expanded)", on, ex);
-    } @catch (id e) { rb_log(@"lanes: remember exception %@", e); }
+static BOOL rbfm_beforeShow(void) {
+    @try {
+        id root = rbm_root(), mgr = rbl2_laneMgr();
+        NSString *key = seqKeyOf(root);
+        NSArray *clips = scanBusClips(root);
+        if (!key || !clips) return NO;
+        if (clips.count) return YES; // a repair must preserve the first Show's baseline
+        NSDictionary *before = rbfm_read(root);
+        NSDictionary *lanes = rbfm_lanes(mgr);
+        int all = rbln_allLanes();
+        if (!lanes || all < 0) return NO;
+        for (NSDictionary *role in rbm_roleList(root)) if (!lanes[role[@"uuid"]]) return NO;
+        NSMutableDictionary *flags = [NSMutableDictionary dictionary], *focus = [NSMutableDictionary dictionary];
+        for (NSString *uid in lanes) {
+            id lane = lanes[uid];
+            int mode = rbfm_mode(mgr, lane);
+            if (mode < 0 || mode > 2) return NO;
+            focus[uid] = @(mode);
+            flags[uid] = @(2 * rbln_get(mgr, "arrangedStateForOrganizedLane:", lane) +
+                rbln_get(mgr, "showsComponentsForOrganizedLane:", lane));
+        }
+        NSMutableDictionary *d = [before mutableCopy];
+        [d removeObjectsForKeys:@[@"before", @"atHide", @"laneRetry"]];
+        d[@"focusBefore"] = rbfm_noMaster(focus);
+        d[@"lanesBefore"] = flags; d[@"allLanesBefore"] = @(all);
+        return [lanes isEqual:rbfm_lanes(mgr)] && all == rbln_allLanes() &&
+            [key isEqual:seqKeyOf(root)] && rbfm_write(root, before, d);
+    } @catch (id e) { rb_log(@"lanes: could not capture layout %@", e); return NO; }
 }
 static id rbln_pres(void) { return msg0(activeTimeline(), "storyPresentation"); }
 static id rbln_table(void) { id p = rbln_pres(), t = [p respondsToSelector:SEL_("timelineItemAppearanceTable")] ? msg0(p, "timelineItemAppearanceTable") : nil; return [t respondsToSelector:SEL_("setAllAudioLanes:")] ? t : nil; }
@@ -203,13 +255,15 @@ static BOOL rbln_restore(void) {
         if (v && ![v boolValue]) return YES;
         id root = rbm_root(), mgr = rbl2_laneMgr(), f = rbo_audioFolder();
         if (!root || findBusClips(root).count) return NO;
-        NSMutableDictionary *d = [rbfm_read(root) mutableCopy];
+        NSDictionary *before = rbfm_read(root);
+        NSMutableDictionary *d = [before mutableCopy];
         NSDictionary *m = d[@"lanesBefore"], *retry = d[@"laneRetry"];
         if (!m && !d[@"allLanesBefore"]) return YES;
         if (!mgr || !f || ![m isKindOfClass:[NSDictionary class]]) return NO;
         NSDictionary *lanes = rbfm_lanes(mgr);
         if (!lanes) return NO;
-        for (NSString *uid in m) if (!lanes[uid]) return NO;
+        m = rbfm_surviving(root, m, lanes);
+        if (!m) return NO;
         int n = 0, toggles = 0; gRBGen++;
         // FCP's Hide Audio Lanes does more than the flags (appearance switch allAudioLanes, lane conflicts, storyline clips take their audio back), so lanes that must go OFF go through its own toggle
         NSUInteger goOff = 0, used = 0; NSMutableSet *ur = [NSMutableSet set]; for (NSDictionary *r in rbm_roleList(root)) if (r[@"uuid"]) [ur addObject:r[@"uuid"]];
@@ -237,7 +291,7 @@ static BOOL rbln_restore(void) {
         BOOL done = !left.count && !d[@"allLanesBefore"];
         if (done) { [d removeObjectForKey:@"lanesBefore"]; [d removeObjectForKey:@"laneRetry"]; }
         else { d[@"lanesBefore"] = left; d[@"laneRetry"] = mask; }
-        return rbfm_write(root, d) && done;
+        return rbfm_write(root, before, d) && done;
     } @catch (id e) { rb_log(@"lanes: restore exception %@", e); return NO; }
 }
 // Keep the unmet maps until their setters read back correctly. A previous
@@ -253,9 +307,10 @@ static BOOL rbfm_finishPending(id root, BOOL beforeShow) {
     if (!key || !rbln_restore() || root != rbm_root() || ![key isEqual:seqKeyOf(root)] ||
         !rbfm_onHide(root) || root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return NO;
     if (!pending) return YES;
-    NSMutableDictionary *done = [rbfm_read(root) mutableCopy];
+    NSDictionary *current = rbfm_read(root);
+    NSMutableDictionary *done = [current mutableCopy];
     [done removeObjectForKey:@"restorePending"];
-    return rbfm_write(root, done);
+    return rbfm_write(root, current, done);
 }
 static NSString *const kRBLayoutWaiting = @"Final Cut has not restored the previous lane layout. Try Show again when the lanes are available.";
 // 2026-12-12 (Brian: Show takes 1.5 s on the 13-min timeline): one click ran 3-4 full timeline layouts and as many rebuilds of the Roles index, one per step (minimize lanes, Audio Lanes on, the
@@ -275,32 +330,53 @@ static void rbod_tx(NSString *why, void (^body)(void)) {
 static BOOL rbod_subsTooLow(id root) { @try { for (NSDictionary *d in findBusClips(root)) { id c = d[@"clip"]; if (isSubMixClip(c) && rbg_lane(c) < -1) return YES; } } @catch (id e) {} return NO; }
 static void rbod_txIf(BOOL wrap, NSString *why, void (^body)(void)) { if (wrap) rbod_tx(why, body); else body(); }
 static NSString *rbod_pOn(id s, SEL c, BOOL on) { gODOn = on ? 1 : 0; return on ? @"one redraw on" : @"one redraw off"; }
+static BOOL rbfm_same(id root, NSString *key) {
+    return root && root == rbm_root() && [key isEqual:seqKeyOf(root)];
+}
+static BOOL rbfm_shown(id root, NSString *key, NSString *result) {
+    return [result hasPrefix:@"shown:"] && rbfm_same(root, key) && !rb_showBlocked(root) &&
+        !rb_restorePending(root) && rb_liveByKey(scanBusClips(root)).count && rbfm_same(root, key);
+}
 static NSString *doShowUser(void) {
     if (!gEnabled || rb_idleHere()) return @"no editable project";
     id original = rbm_root();
     if (!original || ![msg0(original, "containedItems") count]) return @"no clips to mix";
-    if (!gRBFNoFocus && !rbfm_finishPending(original, YES)) return kRBLayoutWaiting;
+    NSString *key = seqKeyOf(original);
+    if (!rbfm_finishPending(original, YES)) return kRBLayoutWaiting;
+    if (!rbfm_same(original, key) || !rbfm_beforeShow() || !rbfm_same(original, key))
+        return @"Could not save the current lane layout. Try Show again when the lanes and library are available.";
     gSelFreeze++;
     @try {
-        if (!gRBFNoFocus) rbfm_beforeShow();      /* Option-Show reads it before it expands the lanes */
         return rbsel_keep(^NSString *{
             __block NSString *r = nil; __block BOOL swPre = NO;
             rbod_tx(@"show", ^{
-                if (!gRBFNoFocus) { rbln_remember(); rbui_prepareShow(NO); rbui_collapseSubroles(@"Show Role Mixes"); }
-                swPre = !gRBFNoFocus && rbsw_on() && rbsw_preMinimize(); rbm_ensureAudioLanes();
-                if (rbm_root() != original) return;
+                if (!rbfm_same(original, key)) return;
+                if (!gRBFNoFocus) {
+                    rbui_prepareShow(NO);
+                    if (!rbfm_same(original, key)) return;
+                    rbui_collapseSubroles(@"Show Role Mixes");
+                }
+                if (!rbfm_same(original, key)) return;
+                swPre = !gRBFNoFocus && rbsw_on() && rbsw_preMinimize();
+                if (!rbfm_same(original, key)) return;
+                rbm_ensureAudioLanes();
+                if (!rbfm_same(original, key)) return;
                 r = doShow();
-                if (rbm_root() != original) return;
-                if (swPre && ![r hasPrefix:@"shown"]) rbsw_preMinimizeUndo(); else gSWPreSaved = nil;
+                if (!rbfm_same(original, key)) return;
+                if (swPre && ![r hasPrefix:@"shown:"]) rbsw_preMinimizeUndo(); else gSWPreSaved = nil;
+                if (![r hasPrefix:@"shown:"] || rb_showBlocked(original)) {
+                    if (!findBusClips(original).count) rbfm_finishPending(original, YES);
+                    return;
+                }
                 if (!gRBFNoFocus) rbui_collapseSubroles(@"after the Show edit");      /* the new Master Mix lane can come back expanded */
                 gRBGen++;      /* 2026-11-29: drop the 0.5 s "are the mixes on" caches (primed with NO by the collapse right before), else Hide Clips left the storyline audio strip */
                 /* v522: v521 focus inside the edit made FCP redraw mid-Show (jump back); focus right after the edit (v520) */
-                id root = rbm_root();
-                if (findBusClips(root).count) { @try { rbfm_onShow(root); } @catch (id e) {} }
-                else { gRBFBefore = nil; rbln_restore(); }
+                if (!rbfm_same(original, key)) return;
+                @try { rbfm_onShow(original); } @catch (id e) { rb_log(@"focus: %@", e); }
                 if ([r hasPrefix:@"shown"]) rbRefreshLiveMix();
                 if (gODTx && gODUseFull && swPre && [r hasPrefix:@"shown"]) gODFull = YES;
             });
+            if (!rbfm_same(original, key)) { gODFull = NO; return @"Project changed during Show. Check the original project."; }
             if (swPre && [r hasPrefix:@"shown"] && (!rbod_on() || gODFull)) { gODFull = NO; double t0 = CACurrentMediaTime(); BOOL did = rbui_applyFilter(@"single: show"); rb_log(@"single: timeline reloaded at the end of Show (%d) %.0f ms", did, (CACurrentMediaTime() - t0) * 1000); }      /* 2026-12-07: clips inside connected storylines only take the minimized look on a FULL reload; the filter's first look did it 0.6 s later (Music full, then collapsed) */
             gODFull = NO;
             if ([r hasPrefix:@"shown"] && !rbsw_on() && !rbui_showClipsOnShow()) { gUIForceHC = YES; rbui_setHideClips(YES); gUIForceHC = NO; }      /* v554: menu "Show Clips with Role Mixes" off */
@@ -408,8 +484,14 @@ static NSString *doSwitchMixViewUser(id root) {
     rb_log(@"option-click: %@", r); return r; }
 static NSString *doShowSubsOnlyUser(void) {
     id root = msg0(activeSequence(), "primaryObject"); if (!root) return @"no project"; if (rbsw_on()) return findBusClips(root).count ? rbsw_optSwitch(root) : rbsw_optShow(root); if (findBusClips(root).count) return doSwitchMixViewUser(root);      // 2026-11-22 (Brian): already shown -> Option-click SWITCHES between the subrole-mixes and role-mixes views; only a plain click hides
-    if (!rbfm_finishPending(root, YES)) return kRBLayoutWaiting;
-    rbfm_beforeShow(); rbln_remember(); rbui_prepareShow(YES); rbln_tx(^{ rbui_expandDialogue(); }); gRBFNoFocus = YES; NSString *r = nil; @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; }
+    NSString *key = seqKeyOf(root);
+    gRBFNoFocus = YES; NSString *r = nil;
+    @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; }
+    if (rbfm_shown(root, key, r)) {
+        rbui_prepareShow(YES);
+        if (rbfm_same(root, key)) rbln_tx(^{ if (rbfm_same(root, key)) rbui_expandDialogue(); });
+        if (rbfm_same(root, key)) rbui_applyFilter(@"option show");
+    }
     rb_log(@"subs-only show -> %@", r); return r;
 }
 static NSString *rbui_pShowSubs(id s, SEL c, NSString *pid) { return RBM_ON_MAIN(([str(msg0(activeSequence(), "mediaIdentifier")) isEqual:pid] ? onMain(doShowSubsOnlyUser) : @"REFUSED: wrong project")); }      // v555 probe: the Option-click path of Show Role Mixes

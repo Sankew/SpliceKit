@@ -4,10 +4,12 @@
 // Bypass = FCP's own per-effect on/off (saved with the stack, so playback and export follow). What was on is remembered per bus in the store's
 // "ui" dict (bypass = { uid: { by, fx: [{id, on}] } }), so an effect that was already off stays off when the bypass ends.
 // by = the click that bypassed it (uid, or "g:<uid>" for an Option-click): an Option-click restore only brings back what that Option-click took off.
-static NSMutableDictionary *rbby_mem(NSString *key) {
-    NSMutableDictionary *s = rbui_state(key); id m = s[@"bypass"];
-    if (![m isKindOfClass:[NSMutableDictionary class]]) { m = [m isKindOfClass:[NSDictionary class]] ? [m mutableCopy] : [NSMutableDictionary dictionary]; s[@"bypass"] = m; }
-    return m;
+static BOOL rbby_validMask(NSDictionary *mask) {
+    if (![mask isKindOfClass:NSDictionary.class] || ![mask[@"fx"] isKindOfClass:NSArray.class] ||
+        ![mask[@"by"] isKindOfClass:NSString.class]) return NO;
+    for (NSDictionary *d in mask[@"fx"]) if (![d isKindOfClass:NSDictionary.class] ||
+        ![d[@"id"] isKindOfClass:NSString.class] || !d[@"on"] || !rb_optionalFlag(d[@"on"])) return NO;
+    return YES;
 }
 // 0 = no effects, 1 = at least one on, 2 = all off
 static int rbby_stateOf(id root, NSString *uid) {
@@ -33,38 +35,71 @@ static NSString *rbby_off(id root, NSString *uid, NSString *by, NSMutableDiction
     return rbby_set(uid, ^BOOL(NSUInteger i, NSDictionary *d) { return NO; }, name);
 }
 static NSString *rbby_on(id root, NSString *uid, NSMutableDictionary *mem, NSString *name) {
-    NSMutableArray *old = [mem[uid][@"fx"] isKindOfClass:[NSArray class]] ? [mem[uid][@"fx"] mutableCopy] : [NSMutableArray array];
-    NSMutableArray *w = [NSMutableArray array];      // match by effect ID in order; an effect not remembered comes on, remembered-off stays off
-    for (NSDictionary *d in rbm_effects(rbm_stack(root, uid, NO, NULL))) {
-        NSUInteger hit = NSNotFound; for (NSUInteger j = 0; j < old.count; j++) if ([old[j][@"id"] isEqual:d[@"effectID"]]) { hit = j; break; }
-        BOOL on = YES; if (hit != NSNotFound) { on = [old[hit][@"on"] boolValue]; [old removeObjectAtIndex:hit]; }
-        [w addObject:@(on)];
-    }
-    return rbby_set(uid, ^BOOL(NSUInteger i, NSDictionary *d) { return i < w.count && [w[i] boolValue]; }, name);
+    NSArray *mask = mem[uid][@"fx"];
+    NSArray *fx = rbm_effects(rbm_stack(root, uid, NO, NULL));
+    if (mask && mask.count != fx.count) return @"ERR The effects have changed since bypass.";
+    for (NSUInteger i = 0; i < mask.count; i++) if (![mask[i][@"id"] isEqual:fx[i][@"effectID"]])
+        return @"ERR The effect order has changed since bypass.";
+    // An explicit Turn On on a manually disabled stack has no saved mask.
+    return rbby_set(uid, ^BOOL(NSUInteger i, NSDictionary *d) { return !mask || [mask[i][@"on"] boolValue]; }, name);
 }
 static NSString *rbby_click(NSString *uid, BOOL group) {
     id root = rbm_root(); NSString *k = root ? seqKeyOf(root) : nil; if (!k || !uid) return @"ERR no project";
-    NSArray *set = group ? rbby_family(root, uid) : @[uid]; NSString *by = group ? [@"g:" stringByAppendingString:uid] : uid;
+    if (gEditDepth || (group && !subRoleMap(root))) return @"ERR Cannot verify the group during another edit.";
+    NSArray *set = group ? rbby_family(root, uid) : @[uid];
+    NSString *by = group ? [@"g:" stringByAppendingString:uid] : uid;
     NSMutableArray *on = [NSMutableArray array], *off = [NSMutableArray array];
-    for (NSString *u in set) { int s = rbby_stateOf(root, u); if (s == 1) [on addObject:u]; else if (s == 2) [off addObject:u]; }
-    if (!on.count && !off.count) { NSBeep(); return @"no effects"; }
-    NSMutableDictionary *mem = rbby_mem(k); NSMutableArray *res = [NSMutableArray array]; NSArray *did; NSString *name;
-    if (on.count) {
-        name = @"Bypass Effects"; rbm_begin(name);
-        for (NSString *u in on) [res addObject:rbby_off(root, u, by, mem, name) ?: @"?"];
-        for (NSString *u in off) if (group && [mem[u][@"by"] isEqual:by]) { NSMutableDictionary *d = [mem[u] mutableCopy]; d[@"by"] = @""; mem[u] = d; }      // was off before this click: this group's restore leaves it alone
-        did = on;
-    } else {
-        NSMutableArray *l = [NSMutableArray array]; for (NSString *u in off) if (!group || [mem[u][@"by"] isEqual:by]) [l addObject:u];
-        if (!l.count) [l addObjectsFromArray:off];
-        name = @"Turn On Effects"; rbm_begin(name);
-        for (NSString *u in l) [res addObject:rbby_on(root, u, mem, name) ?: @"?"];
-        did = l;
+    NSDictionary *ui = rbui_state(k);
+    if (!ui || (ui[@"bypass"] && ![ui[@"bypass"] isKindOfClass:NSDictionary.class])) return @"ERR Unreadable bypass settings.";
+    NSMutableDictionary *mem = [ui[@"bypass"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *targets = [NSMutableDictionary dictionary];
+    for (NSString *u in [NSOrderedSet orderedSetWithArray:set]) {
+        id clip = nil;
+        if (!rbm_controlTarget(root, u, &clip) || (mem[u] && !rbby_validMask(mem[u])))
+            return @"ERR Protected mix or unreadable bypass memory. No changes made.";
+        targets[u] = clip ?: NSNull.null;
+        int s = rbby_stateOf(root, u);
+        if (s == 1) [on addObject:u]; else if (s == 2) [off addObject:u];
     }
-    rbui_save(k); NSString *e = rbm_end(); gRBGen++;
+    if (!on.count && !off.count) { NSBeep(); return @"no effects"; }
+    NSMutableArray *did = [on mutableCopy];
+    if (on.count) {
+        for (NSString *u in off) if (group && [mem[u][@"by"] isEqual:by]) {
+            NSMutableDictionary *d = [mem[u] mutableCopy]; d[@"by"] = @""; mem[u] = d;
+        }
+    } else {
+        for (NSString *u in off) if (!group || [mem[u][@"by"] isEqual:by]) [did addObject:u];
+        if (!did.count) [did addObjectsFromArray:off];
+    }
+    NSString *name = on.count ? @"Bypass Effects" : @"Turn On Effects";
+    NSString *e = nil;
+    RBStoreEdit edit = nil;
+    NSMutableDictionary *receipts = [NSMutableDictionary dictionary];
+    rbm_begin(name);
+    @try {
+        BOOL ok = YES;
+        for (NSString *u in did) {
+            id clip = nil;
+            if (!rbm_controlTarget(root, u, &clip) || (clip ?: NSNull.null) != targets[u]) { ok = NO; break; }
+            NSString *r = on.count ? rbby_off(root, u, by, mem, name) : rbby_on(root, u, mem, name);
+            if (![r isEqual:@"edit pending"]) { ok = NO; break; }
+            NSArray *state = rbm_undoImage(root, @[u]);
+            if (!state || !rbm_controlTarget(root, u, &clip) || (clip ?: NSNull.null) != targets[u]) {
+                ok = NO; break;
+            }
+            receipts[u] = state;
+        }
+        if (ok && ui == gUIState[k] && root == rbm_root() && [k isEqual:seqKeyOf(root)]) {
+            NSMutableDictionary *proposal = [ui mutableCopy]; proposal[@"bypass"] = [mem copy];
+            edit = rbui_edit(k, proposal);
+        }
+    } @catch (id error) { rb_log(@"bypass refused: %@", error); }
+    @finally { e = rbm_finish(edit, !edit, receipts); [gUIState removeObjectForKey:k]; }
+    if (![e hasPrefix:@"edit ended:"]) return e ?: @"ERR Bypass could not be confirmed.";
+    gRBGen++;
     NSMutableArray *nm = [NSMutableArray array]; for (NSString *u in did) [nm addObject:rbm_nameOf(root, u) ?: u];
     rb_log(@"bypass: %@ %@%@ -> %@ (%@)", name, rbm_nameOf(root, uid), group ? @" +option" : @"", [nm componentsJoinedByString:@", "], e);
-    for (NSString *r in res) if ([r hasPrefix:@"ERR"]) rb_log(@"bypass: %@", r);
+
     @try { rbmn_syncButton(); } @catch (id x) {}
     return [NSString stringWithFormat:@"%@: %@", name, [nm componentsJoinedByString:@", "]];
 }

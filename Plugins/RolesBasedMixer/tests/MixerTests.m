@@ -19,6 +19,95 @@ static void test(const char *name, BOOL (^body)(void)) {
 }
 
 static void switchTests(void) {
+    test("Show fits the actual two hour source, shorter edits and the automatic in-place repair", ^BOOL{
+        project(YES); doHideUser();
+        FFAnchoredClip *content = host.primaryObject.containedItems.firstObject;
+        content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(7050, 1));
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        for (id clip in host.primaryObject.anchoredItems)
+            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(7050, 1))) return NO;
+        content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(7200, 1));
+        if (!rbg_extendInPlace(rbm_root())) return NO;
+        doHideUser();
+        content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(181, 60));
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        for (id clip in host.primaryObject.anchoredItems)
+            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(181, 60))) return NO;
+        return YES;
+    });
+    test("an overlong project and an ignored range setter never anchor a wrong-length template", ^BOOL{
+        project(YES);
+        for (FFAnchoredClip *clip in host.primaryObject.anchoredItems) clip.refuseRange = YES;
+        doHideUser();
+        NSDictionary *saved = file()[@"busses"];
+        FFAnchoredClip *content = host.primaryObject.containedItems.firstObject;
+        for (NSNumber *length in @[@7201, @5]) {
+            content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(length.intValue, 1));
+            if ([doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || countMixes() ||
+                ![saved isEqual:file()[@"busses"]]) return NO;
+        }
+        return saved.count == 3;
+    });
+    test("actionEnd changing only a mix range blocks confirmation after Show", ^BOOL{
+        project(YES); doHideUser();
+        host.afterSave = ^{
+            host.primaryObject.anchoredItems.lastObject.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(9, 1));
+        };
+        NSString *r = doShowUser(); host.afterSave = nil;
+        return ![r hasPrefix:@"shown:"] && countMixes() == 3 && rb_showBlocked(rbm_root()) &&
+            [file()[@"busses"] count] == 3;
+    });
+    test("Show needs a complete persisted baseline before touching focused expanded lanes", ^BOOL{
+        project(YES); doHideUser();
+        host.focus = 2; host.expanded = YES; host.allAudioLanes = NO;
+        host.missingManager = YES;
+        if ([doShowUser() hasPrefix:@"shown"] || countMixes() || !host.expanded || host.allAudioLanes) return NO;
+        host.missingManager = NO;
+        __block BOOL conflicted = NO;
+        host.readingFocus = ^{
+            if (conflicted) return;
+            NSMutableDictionary *next = [file() mutableCopy];
+            next[@"focus"] = @{@"newer":@YES};
+            conflicted = [next writeToFile:storeFile() atomically:YES];
+        };
+        NSString *r = doShowUser(); host.readingFocus = nil;
+        if (!conflicted || [r hasPrefix:@"shown"] || countMixes() || !host.expanded ||
+            host.focus != 2 || host.allAudioLanes || ![file()[@"focus"][@"newer"] boolValue]) return NO;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        host.focus = 0; host.expanded = NO; doHideUser();
+        return host.expanded && host.focus == 2 && !host.allAudioLanes && !countMixes();
+    });
+    test("a late UID blocks recovery while a confirmed deleted role can retire", ^BOOL{
+        project(NO);
+        NSDictionary *pending = @{@"restorePending":@YES, @"lanesBefore":@{@"alice":@3}, @"focusBefore":@{@"alice":@2}};
+        if (!rbfm_write(rbm_root(), @{}, pending) || rbfm_finishPending(rbm_root(), YES)) return NO;
+        NSDictionary *removed = @{@"restorePending":@YES, @"lanesBefore":@{@"gone":@3}, @"focusBefore":@{@"gone":@2}};
+        if (!rbfm_write(rbm_root(), pending, removed)) return NO;
+        return rbfm_finishPending(rbm_root(), YES) && !file()[@"focus"][@"restorePending"] &&
+               !file()[@"focus"][@"lanesBefore"] && !file()[@"focus"][@"focusBefore"];
+    });
+    test("Single Window Option-Show follows the original project and requires a committed edit", ^BOOL{
+        gSWOn = 1;
+        FixtureProject *other = project(YES);
+        other.expanded = NO; other.focus = 2;
+        rbui_state(storeFile())[@"swHidden"] = @[@"dialogue"];
+        if (!rbui_save(storeFile())) return NO;
+        NSDictionary *otherState = file();
+        FixtureProject *source = project(YES); doHideUser();
+        source.afterSave = ^{ host = other; };
+        NSString *switched = doShowSubsOnlyUser();
+        if (host != other || [switched hasPrefix:@"shown"] || ![otherState isEqual:file()] ||
+            other.expanded || other.focus != 2 || !intact(0.5)) return NO;
+        project(YES); doHideUser();
+        rbui_state(storeFile())[@"swHidden"] = @[@"dialogue"];
+        if (!rbui_save(storeFile())) return NO;
+        NSDictionary *before = file()[@"ui"];
+        host.rejectSave = YES;
+        if ([doShowSubsOnlyUser() hasPrefix:@"shown"] || ![before isEqual:file()[@"ui"]] || host.expanded) return NO;
+        project(YES); doHideUser();
+        return [doShowSubsOnlyUser() hasPrefix:@"shown:"] && intact(0.5) &&
+            [file()[@"ui"][@"swShown"] containsObject:@"alice"];
+    });
     test("the installed plug-in identity and logged version match the release manifest", ^BOOL{
         NSData *data = [NSData dataWithContentsOfFile:@"plugin-release.json"];
         if (!data) return NO;
@@ -325,7 +414,8 @@ static void switchTests(void) {
     });
     test("off restores pre-Show lanes and extended focus, on remembers them again", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        if (!rbfm_beforeShow()) return NO;
+        showFixture(0.5); rbfm_onShow(rbm_root());
         host.focus = 0; host.expanded = NO; host.allAudioLanes = YES;
         toggle();
         if (host.allAudioLanes || !host.expanded || host.focus != 2) return NO;
@@ -336,7 +426,8 @@ static void switchTests(void) {
     });
     test("empty lanes, ignored settings and thrown focus keep only pending fields", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        if (!rbfm_beforeShow()) return NO;
+        showFixture(0.5); rbfm_onShow(rbm_root());
         host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.delayLanes = YES;
         toggle();
         if (!file()[@"focus"][@"focusBefore"] || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return NO;
@@ -378,7 +469,8 @@ static void switchTests(void) {
     });
     test("manual Hide retries only refused fields before Show and the second Hide restores every field", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        if (!rbfm_beforeShow()) return NO;
+        showFixture(0.5); rbfm_onShow(rbm_root());
         host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.rejectComponents = YES;
         doHideUser();
         NSDictionary *d = file()[@"focus"];
@@ -398,7 +490,8 @@ static void switchTests(void) {
     });
     test("a delayed manual Hide survives Option-Show and retries focus without showing clips on reopen", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        if (!rbfm_beforeShow()) return NO;
+        showFixture(0.5); rbfm_onShow(rbm_root());
         rb_restoreOnOpen(); // prime the normal no-work cache
         host.focus = 0; host.expanded = NO; host.delayLanes = YES;
         doHideUser();

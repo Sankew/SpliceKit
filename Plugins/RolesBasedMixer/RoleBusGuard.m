@@ -188,12 +188,12 @@ static BOOL rbg_extendInPlace(id root) {
         for (NSDictionary *e in all) { id x = e[@"item"]; if (isBusClip(x) || x == m) continue; BOOL same = NO; if (isSub) { for (id rr in [msg0(x, "roles") copy]) if ([uidOfRole(rr) isEqual:u]) same = YES; } else same = [mainUUIDOfClip(x) isEqual:u]; if (same && rbg_lane(x) < 0 && rbg_lane(x) >= lm && rbl_overlaps(x, m)) return NO; }
     }
     CMTimeRange rr = ((CMTimeRange(*)(id,SEL))objc_msgSend)(root, SEL_("clippedRangeInGlobalSpace")); CMTime sd = rb_projectEnd(root);
-    if (!CMTIME_IS_NUMERIC(sd) || CMTimeGetSeconds(sd) < 0.1 || CMTimeGetSeconds(sd) >= 7000) return NO;      // v566: never stretch past the 2 h silent media
+    if (!rb_supportedDuration(sd)) return NO;
     NSMutableSet *seen = [NSMutableSet set]; NSMutableArray *fix = [NSMutableArray array];
     for (NSDictionary *d in mixes) { id m = d[@"clip"]; NSString *n = busKeyOfClip(m); if (!n) continue; if ([seen containsObject:n]) return NO; [seen addObject:n];
         CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRangeInGlobalSpace"));
-        if (fabs(CMTimeGetSeconds(r.start) - CMTimeGetSeconds(rr.start)) > 0.02) return NO;
-        if (fabs(CMTimeGetSeconds(r.duration) - CMTimeGetSeconds(sd)) > 0.05) [fix addObject:m]; }
+        if (!CMTIME_IS_NUMERIC(r.start) || CMTimeCompare(r.start, rr.start)) return NO;
+        if (!rb_clipFits(m, root, sd)) [fix addObject:m]; }
     if (!fix.count) return NO;
     id seq = activeSequence(); BOOL ok = NO; BOOL grouped = NO; BOOL completed = NO;
     id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
@@ -204,7 +204,11 @@ static BOOL rbg_extendInPlace(id root) {
     @try {
         grouped = rb_beginAction(seq, @"Fit Role Mixes");
         if (!grouped || root != rbm_root()) return NO;
-        for (id m in fix) { CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRange")); r.duration = sd; ((void(*)(id,SEL,CMTimeRange))objc_msgSend)(m, SEL_("setClippedRange:"), r); }
+        for (id m in fix) {
+            if (root != rbm_root() || !rb_removable(m, seq) || !fitClipToSequence(m, seq) ||
+                !rb_clipFits(m, root, sd)) return NO;
+        }
+        if (root != rbm_root() || CMTimeCompare(sd, rb_projectEnd(root))) return NO;
         completed = YES;
         ok = YES;
     } @catch (id e) { rb_log(@"extend exception %@", e); ok = NO; }
@@ -218,6 +222,11 @@ static BOOL rbg_extendInPlace(id root) {
         }
         gOwnEdit = prevOwn;
         if (dis) [(NSUndoManager *)um enableUndoRegistration];
+    }
+    if (ok) {
+        NSDictionary *live = root == rbm_root() ? rb_liveByKey(scanBusClips(root)) : nil;
+        if (!live || CMTimeCompare(sd, rb_projectEnd(root))) return NO;
+        for (id m in fix) if (live[busKeyOfClip(m) ?: @""] != m || !rb_clipFits(m, root, sd)) return NO;
     }
     rb_log(@"lanes: stretched %lu mix clip(s) to %.3f s in place (ok=%d)", (unsigned long)fix.count, CMTimeGetSeconds(sd), ok);
     return ok;
@@ -311,27 +320,41 @@ static void rbg_installDeleteGuard(void) {
 static NSMutableSet *gArmed;
 static NSString *rbg_armKey(NSString *role) { id root = rbm_root(); NSString *u = root ? rbm_resolve(root, role) : nil; return u ?: role; }
 static BOOL rbg_playing(void) { @try { return bool0(activeTimeline(), "isPlaying"); } @catch (id e) { return NO; } }
-static NSString *rbg_shiftLevel(id st, double deltaDB) {
-    id ch = rbm_levelCh(st); if (!isfinite(deltaDB)) { rb_log(@"shiftLevel: non-finite delta skipped"); return @"non-finite delta skipped"; }
-    double f = pow(10.0, deltaDB / 20.0), maxLin = pow(10.0, 12.0 / 20.0);
-    for (NSDictionary *k in rbm_keys(st)) {
-        CMTime t; [k[@"t"] getValue:&t size:sizeof(CMTime)];
-        double v = MIN(maxLin, MAX(1e-5, [k[@"linear"] doubleValue] * f)); if (!isfinite(v)) continue;
-        if ([k[@"linear"] doubleValue] <= 1e-6 && deltaDB < 0) v = [k[@"linear"] doubleValue];
-        ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), t);
-        ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), v, t, 1u);
+static NSString *rbg_shiftCurve(id ch, double (^map)(double)) {
+    NSArray *before = rbm_points(ch);
+    if (!before.count) return @"could not read the complete automation curve";
+    NSMutableArray *values = [NSMutableArray array];
+    for (NSDictionary *p in before) {
+        double target = map([p[@"linear"] doubleValue]);
+        if (!isfinite(target)) return @"invalid automation gain";
+        [values addObject:@(target)];
     }
+    if (!rbm_clearChannel(ch)) return @"could not remove every automation key";
+    for (NSUInteger i = 0; i < before.count; i++)
+        ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"),
+            [values[i] doubleValue], rbm_pointTime(before[i]), 1u);
+    NSArray *after = rbm_points(ch);
+    if (after.count != before.count) return @"shift lost an automation key";
+    for (NSUInteger i = 0; i < before.count; i++)
+        if (CMTimeCompare(rbm_pointTime(after[i]), rbm_pointTime(before[i])) ||
+            fabs([after[i][@"linear"] doubleValue] - [values[i] doubleValue]) > 1e-6) return @"shift changed automation";
     return nil;
 }
+static NSString *rbg_shiftLevel(id st, double deltaDB) {
+    double factor = pow(10.0, deltaDB / 20.0);
+    if (!isfinite(factor)) return @"invalid gain";
+    return rbg_shiftCurve(rbm_levelCh(st), ^double(double gain) {
+        return gain <= 1e-6 && deltaDB < 0 ? gain : MIN(RB_MAX_LIN, MAX(1e-5, gain * factor));
+    });
+}
 static NSString *rbg_shiftPan(id st, double delta) {
-    id ch = rbn_panCh(st); if (!ch) return nil;
-    for (NSDictionary *k in rbn_panKeys(st)) {
-        CMTime t; [k[@"t"] getValue:&t size:sizeof(CMTime)];
-        double v = rb_clampPan([k[@"pan"] doubleValue] + delta); if (!isfinite(v)) continue;
-        ((BOOL(*)(id,SEL,CMTime))objc_msgSend)(ch, SEL_("removeKeyframeAtTime:"), t);
-        ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), v, t, 1u);
-    }
-    return nil;
+    if (!isfinite(delta)) return @"invalid pan";
+    return rbg_shiftCurve(rbn_panCh(st), ^double(double pan) { return rb_clampPan(pan + delta); });
+}
+static CMTime rbg_recordTime(void) {
+    id tl = activeTimeline();
+    return [tl respondsToSelector:SEL_("playheadTime")] ?
+        ((CMTime(*)(id,SEL))objc_msgSend)(tl, SEL_("playheadTime")) : kCMTimeInvalid;
 }
 // 2026-12-11: while riding an ARMED fader, the keys written into a shown mix clip's stack are drawn by FCP only after the
 // commit (mouse up). Ask just that clip's volume-line layer(s) to re-read the channel, at most 20 times a second.
@@ -380,7 +403,13 @@ static NSString *rbg_lkProbe(id s, SEL c, int mode) { return RBM_ON_MAIN(({ if (
     if (isnan(dB) || isnan(cur)) { rb_log(@"faderSetDB: NaN skipped (dB=%f cur=%f)", dB, cur); return @"NaN level skipped"; }
     dB = rb_clampDB(dB);
     BOOL keyed = b.hasKeyframes, armed = [self isArmedForRole:role];
-    if (armed && rbg_playing()) { NSString *r = [self setLevelDB:dB atSeconds:MAX(0, rbx_now()) forRole:role]; rbg_liveKeysSoon(role); return r; }      // automation record (+ live redraw of the keys)
+    if (armed && rbg_playing()) {
+        CMTime at = rbg_recordTime();
+        NSString *r = RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Keyframe", @"keyframe", ^NSString *(id st) {
+            return rbm_writePoint(rbm_levelCh(st), at, rbm_lin(dB)); }));
+        if (![r hasPrefix:@"ERR"]) rbg_liveKeysSoon(role);
+        return r;
+    }
     if (!keyed) return [self setLevelDB:dB forRole:role];
     double delta = dB - cur; if (fabs(delta) < 1e-6) return nil;
     return RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Level", @"keyframe", ^NSString *(id st) { return rbg_shiftLevel(st, delta); }));   // keyed bus: move the whole curve
@@ -389,7 +418,13 @@ static NSString *rbg_lkProbe(id s, SEL c, int mode) { return RBM_ON_MAIN(({ if (
     if (isnan(pan) || isnan(cur)) { rb_log(@"panDragTo: NaN skipped"); return @"NaN pan skipped"; }
     pan = rb_clampPan(pan);
     BOOL keyed = [self hasPanKeysForRole:role];
-    if ([self isArmedForRole:role] && rbg_playing()) { NSString *r = [self setPan:pan atSeconds:rbx_now() forRole:role]; rbg_liveKeysSoon(role); return r; }
+    if ([self isArmedForRole:role] && rbg_playing()) {
+        CMTime at = rbg_recordTime();
+        NSString *r = RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Pan Keyframe", @"pan", ^NSString *(id st) {
+            return rbn_recordPan(st, at, pan); }));
+        if (![r hasPrefix:@"ERR"]) rbg_liveKeysSoon(role);
+        return r;
+    }
     if (!keyed) return [self setPan:pan forRole:role];
     double delta = pan - cur; if (fabs(delta) < 1e-6) return nil;
     return RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Pan", @"pan", ^NSString *(id st) { return rbg_shiftPan(st, delta); }));
@@ -563,7 +598,7 @@ static BOOL rbg_mixViolation(id root) {
         NSString *bk = busKeyOfClip(m); if (bk) { if ([seen containsObject:bk]) { rb_log(@"backstop: duplicate %@ (%@)", n, bk); return YES; } [seen addObject:bk]; }      // by role: the titles are no longer unique
         CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRangeInGlobalSpace"));
         if (fabs(CMTimeGetSeconds(r.start) - CMTimeGetSeconds(rr.start)) > 0.02) { rb_log(@"backstop: %@ start %.3f != project start %.3f", n, CMTimeGetSeconds(r.start), CMTimeGetSeconds(rr.start)); return YES; }
-        if (CMTIME_IS_NUMERIC(sd) && CMTimeGetSeconds(sd) > 0.1 && CMTimeGetSeconds(sd) < 7000 && fabs(CMTimeGetSeconds(r.duration) - CMTimeGetSeconds(sd)) > 0.05) { rb_log(@"backstop: %@ dur %.3f != project %.3f", n, CMTimeGetSeconds(r.duration), CMTimeGetSeconds(sd)); return YES; }
+        if (rb_supportedDuration(sd) && !rb_clipFits(m, root, sd)) { rb_log(@"backstop: %@ dur %.3f != project %.3f", n, CMTimeGetSeconds(r.duration), CMTimeGetSeconds(sd)); return YES; }
     }
     return NO;
 }

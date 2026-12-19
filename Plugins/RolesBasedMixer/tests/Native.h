@@ -9,11 +9,12 @@ NSString *kFFAudioClipPrimaryComponentsLayoutKey = @"primary";
 @property NSInteger begins, ends;
 @property BOOL invalidFlags;
 @property FixtureLayout *working;
+@property NSArray *extra;
 @end
 @implementation FixtureLayout
 - (id)audioComponentsLayoutMap { return self; }
 - (id)primaryLayout { return self; }
-- (NSArray *)layoutItems { return @[self]; }
+- (NSArray *)layoutItems { return [@[self] arrayByAddingObjectsFromArray:self.extra ?: @[]]; }
 - (NSString *)role { return [@"role._" stringByAppendingString:self.roleUID]; }
 - (id)willChangeAudioComponentsLayout:(id)flags {
     self.begins++;
@@ -73,11 +74,13 @@ static id fixturePrepare(id cls, SEL sel, id move, id to, id options, BOOL copy,
 static NSXMLDocument *fixtureNestedExport(void) {
     NSString *xml = @"<fcpxml version='1.14'><resources>"
         "<format id='v' frameDuration='1/24s' width='1920' height='1080'/>"
-        "<asset id='a' uid='asset' name='Clip'/>"
+        "<asset id='a' uid='asset' name='Clip'><media-rep kind='original-media' src='file:///Tone.wav'/></asset>"
+        "<effect id='p' uid='Compressor'/><effect id='q' uid='Limiter'/>"
         "<media id='m1' name='Roles'><sequence duration='10s' format='v'><spine>"
         "<ref-clip ref='m2' offset='0s' duration='10s'/></spine></sequence></media>"
         "<media id='m2' name='Edit'><sequence duration='10s' format='v'><spine>"
         "<asset-clip ref='a' name='Clip' offset='0s' duration='10s'><adjust-volume amount='-3dB'/>"
+        "<filter-audio ref='p'/><filter-audio ref='q'/>"
         "</asset-clip></spine></sequence></media></resources>"
         "<library><event><project><sequence duration='10s' format='v' audioLayout='stereo' audioRate='48k'>"
         "<spine><ref-clip ref='m1' offset='0s' duration='10s'/></spine>"
@@ -97,6 +100,104 @@ static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
         ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
 }
 static void nativeTests(void) {
+    test("conversion needs a mapped duplicate, a reloaded complete tree and every audio lane off", ^BOOL{
+        FixtureProject *original = project(YES);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = original.URL; lib.projects = @[original];
+        NSMutableDictionary *ticket = [rbdup_capture(original, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        FixtureProject *copy = project(YES); copy.URL = original.URL; copy.mediaIdentifier = @"new";
+        [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:original.persistentID];
+        ticket[@"task"] = task; lib.projects = @[original, copy];
+        gRBNTransfer = ticket; gRBN2Orig = original; gRBNBusy = YES;
+        rbn_beginCopy(copy, storeFile());
+        id root = copy.primaryObject;
+        BOOL (^reload)(NSString *) = ^BOOL(NSString *why) { return YES; };
+        @try {
+            copy.allAudioLanes = YES; copy.focus = 2; copy.ignoreLaneToggle = YES;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.laneToggles != 2 || copy.focus != 2) return NO;
+            NSString *why = nil;
+            if (rb_removeClips(copy, root, [copy.primaryObject.anchoredItems copy]) ||
+                rbn2_compound(copy, root, @"No edit", &why) || ![why containsString:@"Audio Lanes"]) return NO;
+            copy.throwLaneToggle = YES;
+            if (rbn2_prepareLanes(copy, root, reload)) return NO;
+            copy.throwLaneToggle = NO; copy.missingManager = YES;
+            if (rbn2_prepareLanes(copy, root, reload)) return NO;
+            copy.missingManager = NO; copy.allAudioLanes = NO;
+            copy.extraLane = [FixtureProject new]; copy.extraLane.laneUID = @"music";
+            copy.extraLane.allAudioLanes = YES;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls || !intact(0.5)) return NO;
+            copy.ignoreLaneToggle = NO;
+            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { return NO; })) return NO;
+            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { host = original; return YES; })) return NO;
+            host = copy;
+            if (!rbn2_prepareLanes(copy, root, reload) || copy.focus || copy.allAudioLanes ||
+                copy.extraLane.allAudioLanes || !rbn2_editableCopy(copy, root)) return NO;
+            task.isCancelled = YES;
+            return !rbn2_editableCopy(copy, root) && !copy.removeCalls && !original.removeCalls && intact(0.5);
+        } @finally { rbn_finish(@"fixture", NO); }
+    });
+    test("each wrapper must carry audio and video and cannot acquire another edit", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        if (!fixtureExportStatus(doc, YES)) return NO;
+        for (NSXMLElement *ref in [doc nodesForXPath:@"//ref-clip" error:nil]) {
+            for (NSString *mode in @[@"video", @"audio"]) {
+                rbn_set(ref, @"srcEnable", mode);
+                if (!fixtureExportStatus(doc, NO)) return NO;
+            }
+            rbn_set(ref, @"srcEnable", @"all");
+            NSXMLElement *extra = rbn_el(@"asset-clip", @{@"ref":@"a", @"offset":@"2s", @"lane":@"-1"});
+            [ref addChild:extra];
+            if (!fixtureExportStatus(doc, NO)) return NO;
+            [extra detach];
+            if (!fixtureExportStatus(doc, YES)) return NO;
+        }
+        return YES;
+    });
+    test("ordered processing and original media identity survive resource renumbering only", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *asset = [[doc nodesForXPath:@"//asset" error:nil] firstObject];
+        NSXMLElement *clip = [[doc nodesForXPath:@"//asset-clip" error:nil] firstObject];
+        rbn_set(asset, @"id", @"renumbered"); rbn_set(clip, @"ref", @"renumbered");
+        if (!fixtureExportStatus(doc, YES)) return NO;
+        NSXMLElement *source = rbn_child(asset, @"media-rep");
+        rbn_set(source, @"src", @"file:///Replacement.wav");
+        if (!fixtureExportStatus(doc, NO)) return NO;
+        rbn_set(source, @"src", @"file:///Tone.wav");
+        if (!fixtureExportStatus(doc, YES)) return NO;
+        NSXMLElement *first = rbn_child(clip, @"filter-audio"); [first detach]; [clip addChild:first];
+        return fixtureExportStatus(doc, NO);
+    });
+    test("nested source changes and reference cycles invalidate the export", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *res = rbn_child(doc.rootElement, @"resources");
+        NSXMLElement *clip = [[doc nodesForXPath:@"//asset-clip" error:nil] firstObject];
+        NSXMLElement *nested = rbn_el(@"media", @{@"id":@"n", @"uid":@"Nested"});
+        NSXMLElement *sq = rbn_el(@"sequence", @{@"format":@"v", @"duration":@"10s"});
+        NSXMLElement *spine = rbn_el(@"spine", @{});
+        NSXMLElement *source = [clip copy]; [spine addChild:source]; [sq addChild:spine]; [nested addChild:sq]; [res addChild:nested];
+        NSXMLElement *old = [[gRBN2OrigSeq nodesForXPath:@".//asset-clip" error:nil] firstObject];
+        for (NSXMLElement *item in @[clip, old]) {
+            [item setName:@"ref-clip"]; [item setChildren:@[]]; rbn_set(item, @"ref", @"n");
+        }
+        gRBN2OrigSig = rbn_idsig(res);
+        if (!fixtureExportStatus(doc, YES)) return NO;
+        rbn_set(source, @"enabled", @"0");
+        if (!fixtureExportStatus(doc, NO)) return NO;
+        rbn_set(source, @"enabled", nil); rbn_set(source, @"ref", @"n");
+        return fixtureExportStatus(doc, NO);
+    });
+    test("the committed layout must preserve the other channels and any explicit mute", ^BOOL{
+        FixtureLayout *main = layout(@"dialogue"), *music = layout(@"music");
+        main.layoutMode = 2; main.extra = @[music];
+        if (!rbn2_verifyComponents(main, 2, @{})) return NO;
+        music.enabled = NO;
+        NSDictionary *silent = @{@"music":@{@"name":@"Music", @"silent":@YES}};
+        if (rbn2_verifyComponents(main, 2, @{}) || !rbn2_verifyComponents(main, 2, silent)) return NO;
+        NSXMLElement *ref = rbn_el(@"ref-clip", @{});
+        [ref addChild:rbn_el(@"audio-role-source", @{@"role":@"Music", @"active":@"0"})];
+        return !rbn2_wrapper(ref, @{}) && rbn2_wrapper(ref, silent);
+    });
     test("a finished copy fills only its new mapped project and keeps destination settings", ^BOOL{
         FixtureProject *src = project(YES); toggle();
         NSDictionary *saved = file()[@"busses"];
