@@ -44,7 +44,9 @@ static FixtureTimeline *transcriptHost(void) {
 
 static NSDictionary *runPauseEdit(BOOL selected) {
     if (selected) return [fixturePanel deleteSelectedPauses:fixturePanel.silences];
-    return SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":@0.3});
+    NSString *revision = SpliceKit_handleTranscriptSearch(@{@"query":@"pauses"})[@"revision"];
+    CHECK(revision.length);
+    return SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":@0.3, @"expectedRevision":revision});
 }
 
 @interface FixtureLibraryIdentity : NSObject
@@ -153,7 +155,47 @@ static void checkScanScopeAndProgress(void) {
     puts("PASS fixed scan scope, item 501, skipped media, whole clip, split-only and uncertain edits");
 }
 
+static void checkTranscriptRevisions(void) {
+    FixtureTimeline *host = transcriptHost();
+    addSpokenWord(1, 1);
+    addSpokenWord(3, 1);
+    addSpokenWord(5, 1);
+    [fixturePanel detectSilences];
+    NSString *revision = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(revision.length && [revision isEqual:SpliceKit_handleTranscriptSearch(@{@"query":@"pauses"})[@"revision"]]);
+    NSDictionary *params = @{@"startIndex":@0, @"count":@1, @"expectedRevision":revision};
+    CHECK(SpliceKit_handleTranscriptDeleteWords(@{@"startIndex":@0, @"count":@1})[@"error"]);
+    CHECK([SpliceKit_handleTranscriptDeleteWords(params)[@"deletedWords"] isEqual:@1]);
+    CHECK(SpliceKit_handleTranscriptDeleteWords(params)[@"error"] && host.deletions.count == 1);
+    CHECK([fixturePanel.words.firstObject.text isEqual:@"word1"]);
+    CHECK(SpliceKit_handleTranscriptMoveWords(@{@"startIndex":@0, @"count":@1, @"destIndex":@2,
+        @"expectedRevision":revision})[@"error"]);
+    CHECK(SpliceKit_handleTranscriptDeleteSilences(@{@"expectedRevision":revision})[@"error"]);
+    NSString *next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(next.length && ![next isEqual:revision]);
+    NSDictionary *speaker = @{@"startIndex":@0, @"count":@1, @"speaker":@"Host", @"expectedRevision":next};
+    CHECK([SpliceKit_handleTranscriptSetSpeaker(speaker)[@"status"] isEqual:@"ok"]);
+    CHECK(SpliceKit_handleTranscriptSetSpeaker(speaker)[@"error"] && [fixturePanel.words.firstObject.speaker isEqual:@"Host"]);
+    next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(SpliceKit_handleTranscriptSetSilenceThreshold(@{@"threshold":@0.5})[@"status"]);
+    CHECK(SpliceKit_handleTranscriptDeleteSilences(@{@"expectedRevision":next})[@"error"]);
+    next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    host.otherSequence = [NSObject new];
+    CHECK(SpliceKit_handleTranscriptDeleteWords(@{@"startIndex":@0, @"count":@1, @"expectedRevision":next})[@"error"]);
+    CHECK(!SpliceKit_handleTranscriptGetState(@{})[@"revision"] && host.deletions.count == 1);
+    host = transcriptHost();
+    addSpokenWord(1, 1);
+    addSpokenWord(3, 1);
+    addSpokenWord(5, 1);
+    next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK([SpliceKit_handleTranscriptMoveWords(@{@"startIndex":@0, @"count":@1, @"destIndex":@2,
+        @"expectedRevision":next})[@"movedWords"] isEqual:@1]);
+    CHECK(host.deletions.count == 1 && [fixturePanel.words[1].text isEqual:@"word0"]);
+    puts("PASS read generation, search, delete, move, speaker, threshold, retry and project replacement");
+}
+
 static void checkTranscriptPauses(void) {
+    checkTranscriptRevisions();
     checkScanScopeAndProgress();
     for (NSNumber *ui in @[@NO, @YES]) {
         for (NSNumber *final in @[@NO, @YES]) {

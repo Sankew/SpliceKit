@@ -703,6 +703,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
     NSMutableDictionary *result = [@{
         @"splicekit_version": @SPLICEKIT_VERSION,
         @"capabilities": @{
+            @"transcriptRevision": @YES,
             @"volumeAtPlayhead": @YES,
             @"volumeKeyframeVerified": @YES,
             // The protected flexmusic.renderToFile publisher is part of this server.
@@ -6561,16 +6562,34 @@ static NSDictionary *SpliceKit_handleTranscriptClose(NSDictionary *params) {
     return @{@"status": @"ok"};
 }
 
+static NSDictionary *SpliceKit_readTranscript(NSString *query) {
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
+        NSMutableDictionary *snapshot = [(query ? [panel searchTranscript:query] : [panel getState]) mutableCopy];
+        NSString *revision = [panel revisionForRead];
+        if (revision) snapshot[@"revision"] = revision;
+        result = snapshot;
+    });
+    return result ?: @{@"error":@"Transcript read did not complete"};
+}
+
 static NSDictionary *SpliceKit_handleTranscriptGetState(NSDictionary *params) {
-    // Check for project switch before returning state — ensures stale transcript
-    // from a previous project is cleared/replaced with the current project's data.
-    SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
-    if (panel.status != SpliceKitTranscriptStatusTranscribing) {
-        SpliceKit_executeOnMainThread(^{
-            [panel ensurePersistedStateLoaded];
-        });
-    }
-    return [panel getState] ?: @{@"status": @"idle"};
+    return SpliceKit_readTranscript(nil);
+}
+
+static NSDictionary *SpliceKit_editTranscript(NSDictionary *params,
+        NSDictionary *(^operation)(SpliceKitTranscriptPanel *panel)) {
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
+        if (![panel consumeExpectedRevision:params[@"expectedRevision"]]) {
+            result = @{@"error":@"Missing or stale expectedRevision. Read the transcript again before editing"};
+            return;
+        }
+        result = operation(panel);
+    });
+    return result ?: @{@"error":@"Transcript edit unconfirmed. Inspect the timeline and read the transcript again"};
 }
 
 static BOOL SpliceKit_validTranscriptIndex(NSNumber *value) {
@@ -6584,11 +6603,9 @@ static NSDictionary *SpliceKit_handleTranscriptDeleteWords(NSDictionary *params)
     NSUInteger count = [params[@"count"] unsignedIntegerValue];
     if (count == 0) return @{@"error": @"count must be > 0"};
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        result = [[SpliceKitTranscriptPanel sharedPanel] deleteWordsFromIndex:startIndex count:count];
+    return SpliceKit_editTranscript(params, ^NSDictionary *(SpliceKitTranscriptPanel *panel) {
+        return [panel deleteWordsFromIndex:startIndex count:count];
     });
-    return result ?: @{@"error": @"Operation failed"};
 }
 
 static NSDictionary *SpliceKit_handleTranscriptMoveWords(NSDictionary *params) {
@@ -6600,40 +6617,37 @@ static NSDictionary *SpliceKit_handleTranscriptMoveWords(NSDictionary *params) {
     NSUInteger destIndex = [params[@"destIndex"] unsignedIntegerValue];
     if (count == 0) return @{@"error": @"count must be > 0"};
 
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        result = [[SpliceKitTranscriptPanel sharedPanel] moveWordsFromIndex:startIndex count:count toIndex:destIndex];
+    return SpliceKit_editTranscript(params, ^NSDictionary *(SpliceKitTranscriptPanel *panel) {
+        return [panel moveWordsFromIndex:startIndex count:count toIndex:destIndex];
     });
-    return result ?: @{@"error": @"Operation failed"};
 }
 
 static NSDictionary *SpliceKit_handleTranscriptSearch(NSDictionary *params) {
     NSString *query = params[@"query"];
-    if (!query || query.length == 0) return @{@"error": @"query is required"};
-
-    return [[SpliceKitTranscriptPanel sharedPanel] searchTranscript:query] ?: @{@"error": @"Search failed"};
+    if (![query isKindOfClass:NSString.class] || !query.length) return @{@"error":@"query is required"};
+    return SpliceKit_readTranscript(query);
 }
 
 static NSDictionary *SpliceKit_handleTranscriptDeleteSilences(NSDictionary *params) {
     if (params[@"minDuration"] && !SpliceKit_validSeconds(params[@"minDuration"]))
         return @{@"error":@"minDuration must be a nonnegative number"};
     double minDuration = [params[@"minDuration"] doubleValue]; // 0 = delete all
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        result = [[SpliceKitTranscriptPanel sharedPanel] deleteSilencesLongerThan:minDuration];
+    return SpliceKit_editTranscript(params, ^NSDictionary *(SpliceKitTranscriptPanel *panel) {
+        return [panel deleteSilencesLongerThan:minDuration];
     });
-    return result ?: @{@"error": @"Operation failed"};
 }
 
 static NSDictionary *SpliceKit_handleTranscriptSetSilenceThreshold(NSDictionary *params) {
-    double threshold = [params[@"threshold"] doubleValue];
-    if (threshold <= 0) return @{@"error": @"threshold must be > 0"};
-
-    SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
-    panel.silenceThreshold = threshold;
-    [panel redetectSilencesAndRefreshUI];
-
-    return @{@"status": @"ok", @"silenceThreshold": @(threshold), @"silenceCount": @(panel.silences.count)};
+    if (!SpliceKit_validSeconds(params[@"threshold"]) || [params[@"threshold"] doubleValue] <= 0)
+        return @{@"error":@"threshold must be > 0"};
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
+        panel.silenceThreshold = [params[@"threshold"] doubleValue];
+        [panel redetectSilencesAndRefreshUI];
+        result = @{@"status":@"ok", @"silenceThreshold":@(panel.silenceThreshold), @"silenceCount":@(panel.silences.count)};
+    });
+    return result ?: @{@"error":@"Threshold update unconfirmed"};
 }
 
 static NSDictionary *SpliceKit_handleTranscriptSetEngine(NSDictionary *params) {
@@ -6659,13 +6673,17 @@ static NSDictionary *SpliceKit_handleTranscriptSetEngine(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_handleTranscriptSetSpeaker(NSDictionary *params) {
     NSString *speaker = params[@"speaker"];
-    NSUInteger startIndex = [params[@"startIndex"] unsignedIntegerValue];
-    NSUInteger count = [params[@"count"] unsignedIntegerValue];
-    if (!speaker || speaker.length == 0) return @{@"error": @"speaker name is required"};
-    if (count == 0) return @{@"error": @"count must be > 0"};
-
-    [[SpliceKitTranscriptPanel sharedPanel] setSpeaker:speaker forWordsFrom:startIndex count:count];
-    return @{@"status": @"ok", @"speaker": speaker, @"startIndex": @(startIndex), @"count": @(count)};
+    if (![speaker isKindOfClass:NSString.class] || !speaker.length ||
+        !SpliceKit_validTranscriptIndex(params[@"startIndex"]) || !SpliceKit_validTranscriptIndex(params[@"count"]))
+        return @{@"error":@"Expected speaker name, integer startIndex and positive count"};
+    NSUInteger start = [params[@"startIndex"] unsignedIntegerValue], count = [params[@"count"] unsignedIntegerValue];
+    return SpliceKit_editTranscript(params, ^NSDictionary *(SpliceKitTranscriptPanel *panel) {
+        NSUInteger total = panel.words.count;
+        if (!count || start >= total || count > total - start)
+            return @{@"error":@"Speaker range is outside this transcript"};
+        [panel setSpeaker:speaker forWordsFrom:start count:count];
+        return @{@"status":@"ok", @"speaker":speaker, @"startIndex":@(start), @"count":@(count)};
+    });
 }
 
 #pragma mark - Social Media Captions

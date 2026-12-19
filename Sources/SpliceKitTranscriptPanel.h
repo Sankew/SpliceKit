@@ -69,6 +69,9 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 
 // State
 - (NSDictionary *)getState;
+// Main-thread edit leases are ephemeral and never saved with the transcript.
+- (NSString *)revisionForRead;
+- (BOOL)consumeExpectedRevision:(NSString *)revision;
 - (void)restorePersistedStateForCurrentSequenceIfNeeded;
 - (void)ensurePersistedStateLoaded;  // restore if needed, handles project switches
 - (void)clearTranscript;  // clear all words/silences from memory and disk cache

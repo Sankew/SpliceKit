@@ -295,8 +295,10 @@ static NSString *const FCPAttrSegmentEndIndex = @"FCPSegmentEndIndex";
     NSRange wordRange = [self.transcriptPanel selectedWordRange];
     if (wordRange.length == 0) return;
 
-    NSString *data = [NSString stringWithFormat:@"%lu,%lu",
-        (unsigned long)wordRange.location, (unsigned long)wordRange.length];
+    NSString *revision = [self.transcriptPanel revisionForRead];
+    if (!revision) return;
+    NSString *data = [NSString stringWithFormat:@"%lu,%lu,%@",
+        (unsigned long)wordRange.location, (unsigned long)wordRange.length, revision];
     NSPasteboardItem *pbItem = [[NSPasteboardItem alloc] init];
     [pbItem setString:data forType:SpliceKitTranscriptWordDragType];
 
@@ -368,7 +370,8 @@ static NSString *const FCPAttrSegmentEndIndex = @"FCPSegmentEndIndex";
     if (!data) return NO;
 
     NSArray *parts = [data componentsSeparatedByString:@","];
-    if (parts.count != 2) return NO;
+    if (parts.count != 3 || sender.draggingSource != self ||
+        ![self.transcriptPanel consumeExpectedRevision:parts[2]]) return NO;
 
     NSUInteger srcStart = [parts[0] integerValue];
     NSUInteger srcCount = [parts[1] integerValue];
@@ -507,10 +510,36 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 @property (nonatomic, copy) NSString *lastRestoredSequenceKey;
 @property (nonatomic, strong) SpliceKitEditSession *editSession;
 @property (nonatomic, copy) NSArray *editRevision;
+@property (nonatomic, copy) NSString *readRevision;
 - (NSDictionary *)deleteSelectedPauses:(NSArray<SpliceKitTranscriptSilence *> *)pauses;
 @end
 
 @implementation SpliceKitTranscriptPanel
+
+- (void)setStatus:(SpliceKitTranscriptStatus)status {
+    self.readRevision = nil;
+    _status = status;
+}
+
+// An index is meaningful only for the generation the caller actually read.
+// Never synthesize a revision from the current model on a write or retry.
+- (NSString *)revisionForRead {
+    if (!NSThread.isMainThread || self.status != SpliceKitTranscriptStatusReady ||
+        !self.mutableWords.count || (self.editSession && (![self.editSession matches] ||
+        ![self.editRevision isEqual:self.editSession.sourceRevision]))) {
+        self.readRevision = nil;
+        return nil;
+    }
+    if (!self.readRevision) self.readRevision = NSUUID.UUID.UUIDString;
+    return self.readRevision;
+}
+
+- (BOOL)consumeExpectedRevision:(NSString *)revision {
+    if (![revision isKindOfClass:NSString.class] || ![revision isEqual:self.readRevision]) return NO;
+    BOOL valid = [revision isEqual:[self revisionForRead]];
+    self.readRevision = nil;
+    return valid;
+}
 
 #pragma mark - Singleton
 
@@ -940,7 +969,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         // If we have words in memory, check they belong to the current sequence.
         // After restart lastRestoredSequenceKey is nil — always validate in that case.
         if (self.mutableWords.count > 0) {
-            BOOL keyMismatch = NO;
+            BOOL keyMismatch = self.editSession && self.editSession.sequence != sequence;
             if (self.lastRestoredSequenceKey.length == 0) {
                 // After restart: we have words but don't know which sequence they're from.
                 // Trigger a restore which will load the correct data for this sequence.
@@ -1042,9 +1071,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // Check if the sequence changed — if so, clear stale transcript from previous project
     NSString *sequenceKey = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]]
         ? state[@"sequenceIdentity"][@"cacheKey"] : nil;
-    if (sequenceKey.length > 0 &&
-        self.lastRestoredSequenceKey.length > 0 &&
-        ![self.lastRestoredSequenceKey isEqualToString:sequenceKey]) {
+    if ((self.editSession && self.editSession.sequence != sequence) ||
+        (sequenceKey.length && self.lastRestoredSequenceKey.length &&
+         ![self.lastRestoredSequenceKey isEqualToString:sequenceKey])) {
         // Sequence changed — clear old transcript data
         @synchronized (self.mutableWords) {
             [self.mutableWords removeAllObjects];
@@ -1054,6 +1083,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         self.fullText = nil;
         self.status = SpliceKitTranscriptStatusIdle;
         self.lastRestoredSequenceKey = sequenceKey;
+        self.editSession = nil;
+        self.editRevision = nil;
         if (self.panel) {
             [self rebuildTextView];
             self.deleteSilencesButton.enabled = NO;
@@ -1140,7 +1171,6 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         }
     }
     self.untranscribedClips = restoredClips;
-
 
     if ([engineName isEqualToString:@"fcpNative"]) {
         self.engine = SpliceKitTranscriptEngineFCPNative;
@@ -3416,6 +3446,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 #pragma mark - Silence Detection
 
 - (void)detectSilences {
+    self.readRevision = nil;
     [self.mutableSilences removeAllObjects];
     // A long or sustained word is still speech. Only propose gaps between
     // words, carrying the furthest end across overlapping speakers.
@@ -3627,7 +3658,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 }
 
 - (void)setSpeaker:(NSString *)speaker forWordsFrom:(NSUInteger)startIndex count:(NSUInteger)count {
-    [self ensurePersistedStateLoaded];
+    self.readRevision = nil;
 
     @synchronized (self.mutableWords) {
         NSUInteger end = MIN(startIndex + count, self.mutableWords.count);
@@ -4413,6 +4444,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     objc_setAssociatedObject(applyButton, "nameField", nameField, OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(applyButton, "renameAll", renameAllCheckbox, OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(applyButton, "oldName", currentName, OBJC_ASSOCIATION_COPY);
+    objc_setAssociatedObject(applyButton, "revision", [self revisionForRead], OBJC_ASSOCIATION_COPY);
     objc_setAssociatedObject(applyButton, "segStart", @(segStart), OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(applyButton, "segEnd", @(segEnd), OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(applyButton, "popover", popover, OBJC_ASSOCIATION_RETAIN);
@@ -4446,6 +4478,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return;
     }
 
+    if (![self consumeExpectedRevision:objc_getAssociatedObject(sender, "revision")]) {
+        [popover close];
+        [self updateStatusUI:@"Transcript changed. Select the speaker again."];
+        return;
+    }
     BOOL renameAll = (renameAllCheckbox.state == NSControlStateValueOn);
 
     @synchronized (self.mutableWords) {
@@ -4660,6 +4697,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             (destination && word.startTime < dest - 1e-6 && word.endTime > dest + 1e-6))
             return @{@"error":@"Unmapped source or the frame boundary would cut another word"};
     }
+    self.readRevision = nil;
     failure = [self.editSession editFrom:start to:end moveTo:destination ? @(dest) : nil];
     if (failure) {
         self.editRevision = nil;
@@ -4720,7 +4758,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         }
         [ranges addObject:@{@"start":@(silence.startTime), @"end":@(silence.endTime)}];
     }
-    if (!ranges.count) return @{@"status":@"ok", @"deletedCount":@0, @"message":@"No silences to delete"};
+    if (!ranges.count) return @{@"status":@"ok", @"deletedCount":@0, @"totalSilences":@0,
+        @"timeRemoved":@0, @"removed":@[], @"message":@"No silences to delete"};
     for (SpliceKitTranscriptWord *word in self.mutableWords) {
         if (![self wordMatchesSource:word]) return @{@"error":@"Cannot match words to the current primary media"};
     }
@@ -4731,6 +4770,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 [range[@"end"] doubleValue] > [unknown[0] doubleValue])
                 return @{@"error":@"Pause overlaps untranscribed media"};
     }
+    self.readRevision = nil;
     NSMutableDictionary *response = [[self.editSession removePauses:ranges] mutableCopy];
     NSArray *removed = response[@"removed"];
     if (removed.count) {

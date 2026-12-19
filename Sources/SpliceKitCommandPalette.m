@@ -6267,11 +6267,12 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         @{@"type": @"object", @"properties": @{}});
 
     addTool(@"delete_transcript_silences",
-        @"Remove silence gaps from the timeline.",
+        @"Remove silence gaps using the revision returned by get_transcript.",
         @{@"type": @"object",
           @"properties": @{
+              @"expectedRevision": @{@"type": @"string", @"description": @"Revision of the transcript you reviewed"},
               @"min_duration": @{@"type": @"number", @"description": @"Only remove silences longer than this (seconds)"}
-          }});
+          }, @"required": @[@"expectedRevision"]});
 
     // Captions
     addTool(@"generate_captions",
@@ -6464,7 +6465,7 @@ static NSDictionary *SpliceKit_gemmaToolBridgeMap(void) {
             @"execute_menu_command":      @"menu.execute",
             @"open_project":             @"project.open",
             @"open_transcript":          @"transcript.open",
-            @"get_transcript":           @"transcript.get",
+            @"get_transcript":           @"transcript.getState",
             @"delete_transcript_silences": @"transcript.deleteSilences",
             @"generate_captions":        @"captions.generate",
             @"generate_fcpxml":          @"fcpxml.generate",
