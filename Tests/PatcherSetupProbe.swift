@@ -99,7 +99,7 @@ struct PatcherSetupProbe {
                     selectedCopy: inspection.copy, selectedRecovery: inspection.recovery,
                     selectedPending: inspection.pending,
                     run: { program, arguments in
-                        if program == "/bin/bash" && scenario == "missing" { return ("no tools", 1) }
+                        if program == "/bin/bash" && scenario == "missing" { return ("no tools", 10) }
                         let staged = root.appendingPathComponent("Applications/SpliceKit").path + "/.SpliceKit-"
                         precondition(arguments.last!.hasPrefix(staged))
                         if program == payload.appendingPathComponent("tools/insert_dylib").path {

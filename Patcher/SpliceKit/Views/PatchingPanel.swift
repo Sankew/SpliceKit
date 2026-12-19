@@ -17,10 +17,14 @@ struct PatchingPanel: View {
                         if case .missing = issue {
                             Text("Choose Open Installer, then click Install in Apple’s window. Review the license and click Done when installation finishes. Click Retry here to check again.")
                         }
-                        Text("If no window appears, open Terminal and run this command, or follow Apple’s instructions.")
-                            .foregroundStyle(.secondary)
-                        Text("/usr/bin/xcode-select --install")
-                            .font(.body.monospaced())
+                        if case .repair = issue {
+                            Text("After repairing the selection or SDK, click Retry.")
+                        } else {
+                            Text("If no window appears, open Terminal and run this command, or follow Apple’s instructions.")
+                                .foregroundStyle(.secondary)
+                            Text("/usr/bin/xcode-select --install")
+                                .font(.body.monospaced())
+                        }
                         Link("Apple’s installation instructions", destination: URL(string: "https://developer.apple.com/documentation/xcode/installing-the-command-line-tools")!)
                     }
                     .textSelection(.enabled)

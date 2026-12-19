@@ -49,8 +49,15 @@ struct SetupHelper {
         }
         let check = resources.appendingPathComponent("developer-tools.sh")
         let probe = run("/bin/bash", [check.path, "patcher"])
-        if probe.status == 1 { throw DeveloperToolsIssue.missing }
-        guard probe.status == 0 else { throw DeveloperToolsIssue.repair(probe.output) }
+        // Only the explicit missing-selection result offers Apple's installer.
+        // A shell failure (often 1) or a full temporary volume needs a different remedy.
+        switch probe.status {
+        case 0: break
+        case 10: throw DeveloperToolsIssue.missing
+        case 2: throw DeveloperToolsIssue.repair(probe.output)
+        case 3: throw PatchError.msg("Check free space and write access to the temporary folder, then click Retry.\n\n\(probe.output)")
+        default: throw PatchError.msg("The developer tools check couldn’t run. Check the error below and click Retry.\n\n\(probe.output)")
+        }
         try Task.checkCancellation()
 
         // Pin both the upstream revision and the individual source file.

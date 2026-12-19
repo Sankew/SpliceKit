@@ -1319,11 +1319,22 @@ int main(int argc, char **argv) {
         tools = self.root / "tools"
         tools.mkdir()
         shutil.copy2(self.stock, tools / "insert_dylib")
-        self.assertTrue(self.invoke("helper", "1").endswith("/tools/insert_dylib"))
+        self.assertTrue(self.invoke("helper", "10").endswith("/tools/insert_dylib"))
 
     def test_missing_broken_and_retry_after_installation(self):
-        self.assertIn("Command Line Tools", self.invoke("helper", "1", success=False))
+        self.assertIn("Command Line Tools", self.invoke("helper", "10", success=False))
         self.assertIn("Locations", self.invoke("helper", "2", success=False))
+        self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
+
+    def test_temporary_storage_and_shell_errors_never_offer_to_install_tools(self):
+        for status, remedy in [("3", "free space and write access"), ("1", "check couldn’t run")]:
+            with self.subTest(status=status):
+                error = self.invoke("helper", status, success=False)
+                self.assertIn(remedy, error)
+                self.assertIn("fixture probe", error)
+                self.assertIn("Retry", error)
+                self.assertNotIn("Command Line Tools", error)
+                self.assertNotIn("Xcode", error)
         self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
 
     def test_wrong_helper_checksum_never_reaches_compiler(self):
@@ -1340,4 +1351,4 @@ int main(int argc, char **argv) {
     def test_request_is_only_a_request(self):
         self.assertIn("Installation requested", self.invoke("request", "0"))
         self.assertIn("couldn’t start", self.invoke("request", "1"))
-        self.assertIn("Command Line Tools", self.invoke("helper", "1", success=False))
+        self.assertIn("Command Line Tools", self.invoke("helper", "10", success=False))

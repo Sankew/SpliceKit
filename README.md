@@ -164,6 +164,8 @@ For a **new installation** or **Rebuild**, the release patcher downloads the sou
 
 If the installer is already open, finish it first. If no window appears or macOS says the tools are already installed, check **System Settings → General → Software Update**. If you use Xcode, open it to finish setup and check **Xcode → Settings → Locations → Command Line Tools**. See [Apple’s installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools) for other download options and [Apple’s selection guide](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings) for an incorrect or missing developer directory.
 
+If the check can’t create temporary files, check free space and write access to the temporary folder shown in the error. Click **Retry** or rerun the plug-in command once the folder is writable. Reinstalling Command Line Tools won’t fix a storage error.
+
 ### Optional plug-ins
 
 [Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
