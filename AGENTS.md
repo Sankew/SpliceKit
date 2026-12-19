@@ -426,12 +426,18 @@ set_viewer_zoom(2.0)                 # 200% — any float value accepted
 export_xml()                                       # unique temporary FCPXML file
 export_xml(path="/tmp/my_project.fcpxml")           # export to custom path
 ```
-Programmatic export returns the FCPXML file path. A named regular file may be
-replaced. Pass `replace_existing=False` to `export_xml` to refuse replacement.
-For `flexmusic_render_to_file` the default is to refuse replacement. To update a
-regular audio file, set `replace_existing=True` on a bridge with
-`capabilities.flexMusicSafePublication`. This lets the renderer check for
-conflicts with its source media. On older bridges choose a new filename.
+XML and music exports create a new file by default. Use `.fcpxml`, `.xml` or
+`.fcpxmld` for a project. Only the exact `Info.fcpxml` entry may change in a
+package. To update an existing FCPXML project with `export_xml` or `export_otio`,
+set `replace_existing=True` on a bridge with `fcpxmlVerifiedPublication`.
+The bridge checks the original media, project identity, duration and references.
+
+Audio replacement needs `replace_existing=True`, `flexMusicSafePublication`
+and `flexMusicVerifiedDuration`. Check `requestedDurationSeconds`,
+`fittedDurationSeconds` and `actualDurationSeconds`. They must agree within
+0.1 seconds. Older bridges can publish only a new independently verified file.
+An older renderer may omit the fitted duration. A missing or failed receipt can
+follow a completed write. Inspect the file before submitting another request.
 
 ## OpenTimelineIO Import & Export
 ```
@@ -1106,6 +1112,9 @@ Check startup and watched `auto/` folders, menu copies, the REPL, plug-ins and
 indirect script calls before launching the enhanced editor. Preserve custom
 scripts and [migrate the example and helper together](README.md#updating-lua-examples).
 Use `examples/audio_ducking_4_1.lua` with `lib/skducking_4_1.lua`.
+The matched pair requires `duckingSnapshotVerified`, `duckingSeekVerified`
+and `volumeCurveVerified`. It restores the playhead only after all points
+are confirmed and the same project revision is still active.
 
 ## Developer tools
 

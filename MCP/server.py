@@ -20,10 +20,13 @@ import time
 import functools
 import math
 import os
+import re
+import stat
 import tempfile
 import threading
 import uuid
 import xml.etree.ElementTree as ET
+from fractions import Fraction
 from pathlib import Path
 import shlex
 
@@ -2815,6 +2818,28 @@ def raw_call(method: str, params: str = "{}") -> str:
         return f"Invalid JSON params: {e}"
     if not isinstance(p, dict):
         return "Error: params must be a JSON object"
+    if method in ("fcpxml.export", "flexmusic.renderToFile") and "expectedDestination" in p:
+        target = p.get("path" if method == "fcpxml.export" else "outputPath")
+        if not target or p.get("replaceExisting") is not True:
+            return "Error: expectedDestination requires a named output and explicit replacement."
+        try:
+            path = _output_path(target, "")
+            if method == "fcpxml.export" and path.suffix.lower() == ".fcpxmld":
+                path = path / "Info.fcpxml"
+            before = _destination_stamp(path)
+            if not before or before != p["expectedDestination"]:
+                return "Error: Destination changed before export."
+            if method == "fcpxml.export":
+                return _fmt(_native_output(path, True, expected=before))
+            return _fmt(_native_output(path, True, expected=before, songUID=p.get("songUID"),
+                                       durationSeconds=p.get("durationSeconds"), format=p.get("format", "m4a")))
+        except (BridgeError, OSError, ValueError) as exc:
+            return f"Error: export failed: {exc}"
+    if method == "fcpxml.export":
+        return export_xml(p.get("path", ""), p.get("replaceExisting", False))
+    if method == "flexmusic.renderToFile":
+        return flexmusic_render_to_file(p.get("songUID"), p.get("durationSeconds"), p.get("outputPath"),
+                                        p.get("format", "m4a"), p.get("replaceExisting", False))
     if method == "fcpxml.import" and set(p) <= {"xml", "internal", "requireProject"}:
         try:
             return _fmt(_insert_xml(p.get("xml"), p.get("internal", True), require_project=p.get("requireProject", False)))
@@ -4368,93 +4393,235 @@ def _output_path(path, suffix):
     return Path(path).expanduser().absolute()
 
 
-def _check_destination(path, replace):
+def _destination_stamp(path):
+    """Capture exactly the identity that the protected native publisher compares."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Expected a regular output file without aliases: {path}")
+    return {"device": info.st_dev, "inode": info.st_ino, "size": info.st_size,
+            "mtimeNS": info.st_mtime_ns, "ctimeNS": info.st_ctime_ns}
+
+
+def _output_parent(path, *, xml):
+    # Check both spellings, including a parent symlink pointing into a package.
+    parent = path.parent.resolve(strict=True)
+    for directory in (path.parent, parent):
+        for ancestor in (directory, *directory.parents):
+            if ancestor.suffix.lower() == ".fcpxmld" and (
+                    not xml or ancestor != directory or path.name != "Info.fcpxml" or directory.is_symlink()):
+                raise ValueError("Only Info.fcpxml may be exported inside an FCPXML package")
+    info = parent.stat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise ValueError("Expected an output directory")
+    return info.st_dev, info.st_ino
+
+
+def _verify_export_xml(path, expected):
+    xml = path.read_bytes()
+    if _xml_kind(xml) != "project":
+        raise BridgeError("Missing project in FCPXML export")
+    root = ET.fromstring(xml)
+    projects = list(root.iter("project"))
+    if len(projects) != 1:
+        raise BridgeError("Expected a single exported project")
+    project = projects[0]
+    sequence = project.find("sequence")
+    name = project.get("name", "")
+    duration = sequence.get("duration", "")
+    if (not name.strip() or name != expected.get("projectName")
+            or (expected.get("projectUID") and expected["projectUID"] != project.get("uid"))
+            or not re.fullmatch(r"[0-9]+(?:/[0-9]+)?s", duration)):
+        raise BridgeError("Missing or mismatched exported project name, identity or duration")
+    try:
+        exact = Fraction(duration[:-1])
+        seconds = float(exact)
+    except (ValueError, OverflowError, ZeroDivisionError) as exc:
+        raise BridgeError("Invalid sequence duration") from exc
+    if (not _finite(expected.get("durationSeconds")) or abs(seconds - expected["durationSeconds"]) > 1e-9
+            or (seconds == 0) != (len(sequence.find("spine")) == 0)):
+        raise BridgeError("Exported duration does not match the project")
+    if "durationValue" in expected or "durationTimescale" in expected:
+        value, scale = expected.get("durationValue"), expected.get("durationTimescale")
+        if type(value) is not int or type(scale) is not int or scale <= 0 or Fraction(value, scale) != exact:
+            raise BridgeError("Exported duration does not match project time")
+
+    # FCPXML text style definitions may be local to titles, outside resources.
+    resources = {}
+    for node in root.findall("resources/*") + list(root.iter("text-style-def")):
+        identifier = node.get("id", "")
+        if not identifier.strip() or identifier in resources:
+            raise BridgeError("Missing or duplicate FCPXML resource ID")
+        resources[identifier] = node.tag
+    required = {"asset-clip": {"asset"}, "ref-clip": {"media"}, "mc-clip": {"media"},
+                "video": {"asset", "effect"}, "audio": {"asset", "effect"},
+                "title": {"effect"}, "filter-video": {"effect"}, "filter-audio": {"effect"}}
+    optional = {"text-style": {"text-style-def"}, "filter-video-mask": {"effect"}}
+    for node in root.iter():
+        if "format" in node.attrib and resources.get(node.get("format")) != "format":
+            raise BridgeError("Unresolved FCPXML format")
+        if "ref" in node.attrib or node.tag in required:
+            kind = resources.get(node.get("ref"))
+            allowed = required.get(node.tag, optional.get(node.tag))
+            if not kind or (allowed is not None and kind not in allowed):
+                raise BridgeError(f"Unresolved or mistyped {node.tag} reference")
+
+
+def _legacy_audio_seconds(path, fmt):
+    """Decode the old renderer's output before it can acquire a public name."""
+    import wave
+
+    if fmt == "m4a":
+        import subprocess
+        with path.open("rb") as stream:
+            if stream.read(8)[4:] != b"ftyp":
+                raise BridgeError("Invalid M4A container")
+        decoded = path.parent / "decoded.wav"
+        try:
+            subprocess.run(["/usr/bin/afconvert", "-f", "WAVE", "-d", "LEI16", str(path), str(decoded)],
+                           capture_output=True, check=True, timeout=30)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise BridgeError("Cannot verify staged audio. Update the SpliceKit bridge.") from exc
+        path = decoded
+    try:
+        with wave.open(str(path), "rb") as stream:
+            count, rate = stream.getnframes(), stream.getframerate()
+            if count <= 0 or rate <= 0:
+                raise BridgeError("Empty audio")
+            frame_size = stream.getnchannels() * stream.getsampwidth()
+            remaining = count
+            while remaining:
+                n = min(remaining, 65536)
+                if len(stream.readframes(n)) != n * frame_size:
+                    raise BridgeError("Truncated audio")
+                remaining -= n
+            return count / rate
+    except (EOFError, wave.Error) as exc:
+        raise BridgeError("Cannot decode staged audio") from exc
+
+
+def _validate_output(reply, actual, params, *, legacy=False, project=None):
+    audio = "format" in params
+    if _unconfirmed(reply) or reply.get("status") != "ok" or reply.get("path") != str(actual):
+        raise BridgeError(f"Unconfirmed export to {actual}: {_fmt(reply)}")
+    stamp = _destination_stamp(actual)
+    size = reply.get("fileSizeBytes" if audio else "bytes")
+    if type(size) is not int or size <= 0 or not stamp or stamp["size"] != size:
+        raise BridgeError(f"Missing or incomplete export to {actual}")
+    result = dict(reply)
+    if audio:
+        requested = params["durationSeconds"]
+        if (reply.get("format") != params["format"] or not _finite(reply.get("durationSeconds"))
+                or reply["durationSeconds"] != requested):
+            raise BridgeError("Unconfirmed audio format or requested duration")
+        if legacy:
+            result["actualDurationSeconds"] = _legacy_audio_seconds(actual, params["format"])
+            result.setdefault("requestedDurationSeconds", requested)
+        lengths = [result.get(k) for k in ("requestedDurationSeconds", "actualDurationSeconds")]
+        if not legacy or "fittedDurationSeconds" in result:
+            lengths.append(result.get("fittedDurationSeconds"))
+        if (not all(_finite(t) and t > 0 for t in lengths) or lengths[0] != requested
+                or (not legacy and result.get("durationToleranceSeconds") != 0.1)
+                or max(lengths) - min(lengths) > 0.1 + 1e-9):
+            raise BridgeError(f"Unconfirmed audio fit or measured duration: {_fmt(result)}")
+    else:
+        if not legacy and ("durationValue" not in result or "durationTimescale" not in result):
+            raise BridgeError("Missing exact project duration")
+        _verify_export_xml(actual, project if legacy else result)
+    if _destination_stamp(actual) != stamp:
+        raise BridgeError("Export changed during verification")
+    return result
+
+
+def _native_output(destination, replace, *, expected=None, **params):
+    """Only a publisher that knows the original media may replace an existing file."""
+    audio = "format" in params
     if type(replace) is not bool:
         raise ValueError("replace_existing must be a Boolean")
-    if path.is_symlink() or (path.exists() and not path.is_file()):
-        raise ValueError(f"Expected a regular output file: {path}")
-    if path.exists() and not replace:
-        raise FileExistsError(f"Output already exists: {path}")
-
-
-def _validate_output(reply, actual, params):
-    if isinstance(reply, dict) and _err(reply):
-        raise BridgeError(reply["error"])
-    audio = "format" in params
-    size = reply.get("fileSizeBytes" if audio else "bytes") if isinstance(reply, dict) else None
-    if (type(size) is not int or size <= 0 or reply.get("status") != "ok" or reply.get("path") != str(actual)
-            or actual.is_symlink() or not actual.is_file() or actual.stat().st_size != size):
-        raise BridgeError(f"Unconfirmed export to {actual}: {_fmt(reply)}")
     if audio:
-        if (reply.get("format") != params["format"] or not _finite(reply.get("durationSeconds"))
-                or reply["durationSeconds"] <= 0):
-            raise BridgeError(f"Unconfirmed audio format or duration: {_fmt(reply)}")
-    elif _xml_kind(actual.read_bytes()) != "project":
-        raise BridgeError("Exported FCPXML does not contain a project")
-
-
-def _native_output(destination, replace, **params):
-    """Use the protected native publisher on the connection that advertised it."""
-    audio = "format" in params
-    _check_destination(destination, replace)
-    if audio and destination.suffix and destination.suffix.lower() != "." + params["format"]:
-        raise ValueError("Output filename extension must match the audio format")
-    capability = "flexMusicSafePublication" if audio else "otioTimelineConversionV2"
+        if destination.suffix and destination.suffix.lower() != "." + params["format"]:
+            raise ValueError("Output filename extension must match the audio format")
+    elif destination.suffix.lower() not in (".fcpxml", ".xml"):
+        raise ValueError("Use .fcpxml, .xml or an FCPXML package for project export")
+    parent = _output_parent(destination, xml=not audio)
+    before = _destination_stamp(destination)
+    if expected is not None and before != expected:
+        raise BridgeError("Destination changed before export")
+    if before and not replace:
+        raise FileExistsError(f"Output already exists: {destination}")
+    if before and not audio and _xml_kind(destination.read_bytes()) != "project":
+        raise ValueError("Only an existing FCPXML project can be replaced")
+    required = ("flexMusicSafePublication", "flexMusicVerifiedDuration") if audio else ("fcpxmlVerifiedPublication",)
+    method = "flexmusic.renderToFile" if audio else "fcpxml.export"
+    key = "outputPath" if audio else "path"
     with bridge._lock:
         version = bridge.call("system.version")
-        caps = version.get("capabilities") if isinstance(version, dict) and not _err(version) else None
-        if isinstance(caps, dict) and caps.get(capability) is True:
-            # Keep the real destination visible to the renderer's source-media check.
-            if audio:
-                reply = bridge.call("flexmusic.renderToFile", outputPath=str(destination),
-                                    replaceExisting=replace, **params)
-            else:
-                reply = bridge.call("fcpxml.export", path=str(destination), replaceExisting=replace)
-            _validate_output(reply, destination, params)
-            return reply
+        if _unconfirmed(version):
+            raise BridgeError(f"Cannot verify export support: {_fmt(version)}")
+        caps = version.get("capabilities")
+        if (_output_parent(destination, xml=not audio) != parent or _destination_stamp(destination) != before):
+            raise BridgeError("Destination changed before export")
+        if isinstance(caps, dict) and all(caps.get(flag) is True for flag in required):
+            publish = {key: str(destination), "replaceExisting": before is not None}
+            if before:
+                publish["expectedDestination"] = before
+            reply = bridge.call(method, **publish, **params)
+            result = _validate_output(reply, destination, params)
+            if _output_parent(destination, xml=not audio) != parent or before == _destination_stamp(destination):
+                raise BridgeError("Unconfirmed publication. Inspect the destination before retrying.")
+            return result
 
-    if audio:
-        if destination.exists() or destination.is_symlink():
-            raise BridgeError("Update the SpliceKit bridge for safe audio replacement or choose a new filename")
-        replace = False  # An older renderer cannot check aliases of the source assets.
+    if before:
+        raise BridgeError("Update the SpliceKit bridge for safe replacement or choose a new filename")
+    project = None
+    if not audio:
+        state = bridge.call("timeline.getDetailedState")
+        if _unconfirmed(state):
+            raise BridgeError(f"Cannot verify the source project: {_fmt(state)}")
+        duration = state.get("duration")
+        seconds = duration.get("seconds") if isinstance(duration, dict) else None
+        if seconds is None and type(state.get("itemCount")) is int and state["itemCount"] == 0:
+            seconds = 0
+        if not state.get("sequenceName") or not _finite(seconds) or seconds < 0:
+            raise BridgeError("Cannot verify the source project name and duration")
+        project = {"projectName": state["sequenceName"], "durationSeconds": seconds}
     with tempfile.TemporaryDirectory(prefix=".splicekit-", dir=destination.parent) as folder:
         staged = Path(folder) / destination.name
-        if audio:
-            reply = bridge.call("flexmusic.renderToFile", outputPath=str(staged), replaceExisting=replace, **params)
-        else:
-            reply = bridge.call("fcpxml.export", path=str(staged), replaceExisting=False)
-        _validate_output(reply, staged, params)
-        _check_destination(destination, replace)
-        if replace:
-            os.replace(staged, destination)
-        else:
-            os.link(staged, destination)
-        return {**reply, "path": str(destination)}
+        reply = bridge.call(method, **{key: str(staged)}, replaceExisting=False, **params)
+        result = _validate_output(reply, staged, params, legacy=True, project=project)
+        if _output_parent(destination, xml=not audio) != parent:
+            raise BridgeError("Destination directory changed during export")
+        # Exclusive creation also protects an absent Info.fcpxml inside an existing package.
+        os.link(staged, destination, follow_symlinks=False)
+        return {**result, "path": str(destination)}
 
 
 def _export_project(destination, replace):
     package = destination.suffix.lower() == ".fcpxmld"
-    created = False
+    created = None
     if package:
         if destination.is_symlink():
             raise ValueError("The FCPXML package must not be a symbolic link")
         if not destination.exists():
             destination.mkdir(parents=True)
-            created = True
+            created = destination.lstat()
     try:
         target = destination / "Info.fcpxml" if package else destination
-        return _native_output(target, replace)
+        return _native_output(target, False if created else replace)
     except BaseException:
         if created:
             try:
-                destination.rmdir()  # Only remove our new package if still empty.
+                if os.path.samestat(created, destination.lstat()):
+                    destination.rmdir()  # Only remove our new package if still empty.
             except OSError:
                 pass
         raise
 
 
 @mcp.tool(annotations=_tool_annotations("export_xml"))
-def export_xml(path: str = "", replace_existing: StrictBool = True) -> str:
+def export_xml(path: str = "", replace_existing: StrictBool = False) -> str:
     """Export the current project/sequence as FCPXML to a file — no save dialog.
 
     Programmatically serializes the active timeline's sequence to FCPXML format
@@ -4464,7 +4631,7 @@ def export_xml(path: str = "", replace_existing: StrictBool = True) -> str:
     Args:
         path: Output file path for the FCPXML.
               Omit for a unique temporary file.
-        replace_existing: Set false to refuse replacement of a named regular file.
+        replace_existing: Set true only to replace an existing FCPXML project on a verified bridge.
 
     The exported FCPXML contains the full project structure including clips,
     effects, titles, markers, and timing. Useful for:
@@ -4495,7 +4662,7 @@ _adapter_spec.loader.exec_module(otio_adapter)
 
 
 @mcp.tool(annotations=_tool_annotations("export_otio"))
-def export_otio(path: str = "", rate: float = 0) -> str:
+def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = False) -> str:
     """Export the current project/sequence via OpenTimelineIO.
 
     Universal export that handles all OTIO-supported formats including FCPXML.
@@ -4513,7 +4680,8 @@ def export_otio(path: str = "", rate: float = 0) -> str:
 
     Args:
         path: Output file path. Extension determines format.
-              Omit for a unique temporary .otio file. Named files may be replaced.
+              Omit for a unique temporary .otio file.
+        replace_existing: Explicitly replace existing FCPXML on a verified bridge.
         rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).
               A value of 0 uses the timeline's frame rate.
 
@@ -4524,8 +4692,8 @@ def export_otio(path: str = "", rate: float = 0) -> str:
     path = str(_output_path(path, ".otio"))
     ext = Path(path).suffix.lower()
     try:
-        if ext in (".fcpxml", ".fcpxmld"):
-            receipt = _export_project(Path(path), named)
+        if ext in (".fcpxml", ".xml", ".fcpxmld"):
+            receipt = _export_project(Path(path), replace_existing if named else False)
             destination = Path(receipt["path"])
             summary = {}
             try:
@@ -4533,9 +4701,9 @@ def export_otio(path: str = "", rate: float = 0) -> str:
                 summary = otio_adapter._otio_timeline_summary(otio_adapter._otio_first_timeline(result))
             except Exception:
                 pass  # Native exchange works even without the optional metadata reader.
-            return _fmt({**summary, "status": "ok", "path": path, "bytes": destination.stat().st_size,
-                         "format": ext[1:]})
+            return _fmt({**summary, **receipt, "path": path, "format": ext[1:]})
 
+        _output_parent(Path(path), xml=False)
         # Each request owns its intermediate export, including on adapter failure.
         with tempfile.TemporaryDirectory(prefix="splicekit-otio-") as folder:
             source = str(Path(folder) / "timeline.fcpxml")
@@ -5548,7 +5716,7 @@ def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path
         output_path: Where to save the rendered audio file.
         format: Audio format - "m4a" (AAC, default) or "wav".
         replace_existing: Set true to replace an existing regular file after successful rendering.
-            Requires capabilities.flexMusicSafePublication. On older bridges choose a new filename.
+            Requires flexMusicSafePublication and flexMusicVerifiedDuration. Older bridges can create new files only.
     """
     if not output_path or format not in ("m4a", "wav") or not _finite(duration_seconds) or duration_seconds <= 0:
         return "Error: provide an output file, m4a or wav format and a positive duration"

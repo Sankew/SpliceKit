@@ -63,9 +63,10 @@ actor Bridge {
         return try exchange(request)
     }
 
-    func exportIfSupported(_ request: BridgeRequest, requiring capability: String) throws -> Value? {
+    func exportIfSupported(_ request: BridgeRequest, requiring keys: [String]) throws -> Value? {
         let version = try call(BridgeRequest("system.version"))
-        guard version["capabilities"][capability] == true else { return nil }
+        guard !version.rejectsEdit else { throw ToolFailure("Cannot verify export support.") }
+        guard keys.allSatisfy({ version["capabilities"][$0] == true }) else { return nil }
         return try call(request)
     }
 

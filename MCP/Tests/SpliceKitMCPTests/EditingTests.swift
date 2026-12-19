@@ -15,7 +15,8 @@ private func reply(_ id: Int, _ result: Value) -> Value {
 }
 
 /// Supply a finite stream of replies and record every request without touching Final Cut Pro.
-private func recordedRequests(replies: [Value], operation: (Bridge) async throws -> Void) async throws -> [Value] {
+private func recordedRequests(replies: [Value], inspectWire: ((Data) throws -> Void)? = nil,
+                              operation: (Bridge) async throws -> Void) async throws -> [Value] {
     var sockets = [Int32](repeating: -1, count: 2)
     guard socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw POSIXError(.ENOTCONN) }
     let client = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: true)
@@ -34,6 +35,7 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     try await operation(bridge)
     shutdown(client.fileDescriptor, SHUT_WR)
     let recorded = try peer.readToEnd() ?? Data()
+    try inspectWire?(recorded)
     return try recorded.split(separator: 10).map { try JSONDecoder().decode(Value.self, from: $0) }
 }
 
@@ -716,53 +718,209 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     #expect(try document.nodes(forXPath: "//transition").count == 2)
 }
 
-@Test func stagedOutputsPublishOnlyCompleteFilesAndAvoidClobbering() throws {
-    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("京都 " + UUID().uuidString)
-    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
-    defer { try? FileManager.default.removeItem(at: folder) }
+private func waveData(seconds: Int) -> Data {
+    let bytes = 16000 * seconds
+    var data = Data("RIFF".utf8)
+    func append(_ number: Int, bytes: Int) {
+        for i in 0..<bytes { data.append(UInt8(truncatingIfNeeded: number >> (8 * i))) }
+    }
+    append(36 + bytes, bytes: 4)
+    data.append(Data("WAVEfmt ".utf8))
+    append(16, bytes: 4)
+    append(1, bytes: 2)
+    append(1, bytes: 2)
+    append(8000, bytes: 4)
+    append(16000, bytes: 4)
+    append(2, bytes: 2)
+    append(16, bytes: 2)
+    data.append(Data("data".utf8))
+    append(bytes, bytes: 4)
+    data.append(Data(repeating: 0, count: bytes))
+    return data
+}
+
+private let exportedXML = """
+<fcpxml><resources><format id="f"/><asset id="a" format="f"/></resources>
+<project name="Cut"><sequence duration="25/25s" format="f"><spine>
+<asset-clip ref="a"/></spine></sequence></project></fcpxml>
+"""
+
+@Test func legacyXMLValidatesResourcesAndOnlyAcquiresANewName() throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent("京都 " + UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
     let exchange = TimelineExchange(bridge: Bridge())
-    let destination = folder.appendingPathComponent("Saved cut.fcpxml")
     let stage = folder.appendingPathComponent("Stage.fcpxml")
-    let prior = Data("saved".utf8)
-    try prior.write(to: destination)
+    let package = folder.appendingPathComponent("Review.fcpxmld")
+    try files.createDirectory(at: package, withIntermediateDirectories: false)
+    let sidecar = package.appendingPathComponent("notes.xml")
+    let prior = Data("concurrent edit".utf8)
+    try prior.write(to: sidecar)
+    let expected: Value = ["projectName": "Cut", "durationSeconds": 1]
     func receipt(_ bytes: Int) -> Value {
         ["status": "ok", "path": .string(stage.path), "bytes": .int(bytes)]
     }
-    let clipOnly = Data("<fcpxml><clip/></fcpxml>".utf8)
-    try clipOnly.write(to: stage)
-    #expect(throws: ToolFailure.self) {
-        try exchange.publish(receipt(clipOnly.count), staged: stage, to: destination, replace: true, format: nil)
+    let data = Data(exportedXML.utf8)
+    let changes = [(#"ref="a""#, #"ref="missing""#), (#"ref="a""#, #"ref="f""#), (#"ref="a""#, ""),
+                   (#"id="a""#, #"id="f""#), (#"format="f""#, #"format="a""#), ("Cut", "Other"),
+                   ("25/25s", "26/25s"), ("25/25s", "0s"), ("25/25s", "1/0s")]
+    let newFile = folder.appendingPathComponent("New.fcpxml")
+    for (from, to) in changes {
+        let invalid = Data(exportedXML.replacingOccurrences(of: from, with: to).utf8)
+        try invalid.write(to: stage)
+        #expect(throws: ToolFailure.self) {
+            try exchange.publish(receipt(invalid.count), staged: stage, to: newFile, project: expected)
+        }
+        #expect(!files.fileExists(atPath: newFile.path))
     }
-    let project = Data(projectXML.text.utf8)
-    try project.write(to: stage)
-    #expect(throws: ToolFailure.self) {
-        try exchange.publish(receipt(0), staged: stage, to: destination, replace: true, format: nil)
+    try data.write(to: stage)
+    #expect(throws: ToolFailure.self) { try exchange.publish(receipt(0), staged: stage, to: newFile, project: expected) }
+    for destination in [newFile, package.appendingPathComponent("Info.fcpxml")] {
+        // The public name was absent at preflight. Another writer has won it.
+        try prior.write(to: destination)
+        #expect(throws: ToolFailure.self) {
+            try exchange.publish(receipt(data.count), staged: stage, to: destination, project: expected)
+        }
+        #expect(try Data(contentsOf: destination) == prior)
+        try files.removeItem(at: destination)
+        let result = try exchange.publish(receipt(data.count), staged: stage, to: destination, project: expected)
+        #expect(result["path"].text == destination.path)
+        #expect(try Data(contentsOf: destination) == data)
+        #expect(try Data(contentsOf: sidecar) == prior)
+        try files.removeItem(at: destination)
     }
-    #expect(throws: ToolFailure.self) {
-        try exchange.publish(receipt(project.count), staged: stage, to: destination, replace: false, format: nil)
-    }
-    #expect(try Data(contentsOf: destination) == prior)
-    let result = try exchange.publish(receipt(project.count), staged: stage, to: destination, replace: true, format: nil)
-    #expect(result["path"].text == destination.path)
-    #expect(try Data(contentsOf: destination) == project)
+    let empty = Data(#"<fcpxml><project name="Cut"><sequence duration="0s"><spine/></sequence></project></fcpxml>"#.utf8)
+    try empty.write(to: stage)
+    _ = try exchange.publish(receipt(empty.count), staged: stage, to: newFile, project: ["projectName": "Cut", "durationSeconds": 0])
+}
 
-    let audio = folder.appendingPathComponent("新 音.wav")
-    let bytes = Data("new audio".utf8)
-    try prior.write(to: audio)
-    try bytes.write(to: stage)
-    let reply: Value = ["status": "ok", "path": .string(stage.path), "format": "wav", "durationSeconds": 2,
-                        "fileSizeBytes": .int(bytes.count)]
-    #expect(throws: ToolFailure.self) {
-        try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "m4a")
+@Test func nativeReceiptChecksRationalDurationAndProjectIdentity() throws {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".xml")
+    defer { try? FileManager.default.removeItem(at: url) }
+    let data = Data(exportedXML.utf8)
+    try data.write(to: url)
+    let receipt: Value = ["status": "ok", "path": .string(url.path), "bytes": .int(data.count),
+                          "projectName": "Cut", "durationValue": 24, "durationTimescale": 24, "durationSeconds": 1]
+    let exchange = TimelineExchange(bridge: Bridge())
+    #expect(try exchange.verifyOutput(receipt, url: url, audio: nil) == receipt)
+    let incorrect: [[String: Value]] = [["projectName": "Other"], ["projectUID": "wrong"], ["durationValue": 25],
+                                        ["durationTimescale": 0], ["durationSeconds": 0], ["status": "cancelled"]]
+    for update in incorrect {
+        let bad = Value.object(receipt.fields.merging(update) { _, new in new })
+        #expect(throws: ToolFailure.self) { try exchange.verifyOutput(bad, url: url, audio: nil) }
     }
-    #expect(try Data(contentsOf: audio) == prior)
-    #expect(throws: ToolFailure.self) {
-        try exchange.publish(reply, staged: stage, to: audio, replace: true, format: "wav")
+}
+
+@Test func existingProjectAndPackageNeedARealPublicationCapability() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let package = folder.appendingPathComponent("Cut.fcpxmld")
+    try files.createDirectory(at: package, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: folder) }
+    let original = Data(exportedXML.utf8)
+    for target in [folder.appendingPathComponent("interview.mov"), package.appendingPathComponent("other.fcpxml"),
+                   folder.appendingPathComponent("blank.xml")] {
+        try (target.pathExtension == "xml" ? Data() : original).write(to: target)
+        let args = try arguments("export_xml", ["path": .string(target.path), "replace_existing": true])
+        let requests = try await recordedRequests(replies: []) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("export_xml", args) }
+        }
+        #expect(requests.isEmpty)
     }
-    #expect(try Data(contentsOf: audio) == prior)
-    let newFile = folder.appendingPathComponent("新規.wav")
-    _ = try exchange.publish(reply, staged: stage, to: newFile, replace: false, format: "wav")
-    #expect(try Data(contentsOf: newFile) == bytes)
+    for path in [folder.appendingPathComponent("Cut.fcpxml"), package] {
+        let target = path == package ? path.appendingPathComponent("Info.fcpxml") : path
+        try original.write(to: target)
+        for flag: Value in [.null, false, 1, "true"] {
+            let version: Value = flag.isNull ? [:] : ["capabilities": ["fcpxmlVerifiedPublication": flag]]
+            let requests = try await recordedRequests(replies: [reply(1, version)]) { bridge in
+                let flow = EditingWorkflows(bridge: bridge)
+                let input: [String: Value] = ["path": .string(path.path)]
+                await #expect(throws: ToolFailure.self) { try await flow.call("export_xml", arguments("export_xml", input)) }
+                await #expect(throws: ToolFailure.self) { try await flow.call("export_otio", arguments("export_otio", input)) }
+                let explicit = try arguments("export_otio", ["path": .string(path.path), "replace_existing": true])
+                await #expect(throws: ToolFailure.self) { try await flow.call("export_otio", explicit) }
+            }
+            #expect(requests.map { $0["method"].text } == ["system.version"])
+            #expect(try Data(contentsOf: target) == original)
+        }
+    }
+}
+
+@Test func packageReplacementSendsExactNanosecondsOnTheRealWire() async throws {
+    let files = FileManager.default
+    let package = files.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fcpxmld")
+    try files.createDirectory(at: package, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: package) }
+    let target = package.appendingPathComponent("Info.fcpxml")
+    let sidecar = package.appendingPathComponent("notes")
+    let original = Data(exportedXML.utf8)
+    try original.write(to: target)
+    try Data("keep".utf8).write(to: sidecar)
+    let time = timeval(tv_sec: 1_700_000_000, tv_usec: 123457)
+    let status = [time, time].withUnsafeBufferPointer { utimes(target.path, $0.baseAddress) }
+    try #require(status == 0)
+    var info = stat()
+    let inspected = lstat(target.path, &info)
+    try #require(inspected == 0)
+    let ns = 1_700_000_000_123_457_000
+    #expect(Int(Double(ns)) != ns)
+    let expected: [String: Int] = ["device": Int(info.st_dev), "inode": Int(info.st_ino), "size": Int(info.st_size),
+                                   "mtimeNS": ns, "ctimeNS": info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec]
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    struct Envelope: Decodable {
+        struct Params: Decodable { let expectedDestination: [String: Int] }
+        let params: Params
+    }
+    let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
+                                               inspectWire: { data in
+        let line = try #require(data.split(separator: 10).last)
+        let request = try JSONDecoder().decode(Envelope.self, from: Data(line))
+        #expect(request.params.expectedDestination == expected)
+    }) { bridge in
+        let args = try arguments("export_xml", ["path": .string(package.path), "replace_existing": true])
+        await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("export_xml", args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.export"])
+    #expect(requests.last?["params"]["path"].text == target.path)
+    #expect(requests.last?["params"]["replaceExisting"] == true)
+    #expect(try Data(contentsOf: target) == original)
+    #expect(try Data(contentsOf: sidecar) == Data("keep".utf8))
+    try files.removeItem(at: target)
+    let absent = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination occupied"])]) { bridge in
+        let args = try arguments("export_xml", ["path": .string(package.path), "replace_existing": true])
+        await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("export_xml", args) }
+    }
+    #expect(absent.last?["params"]["replaceExisting"] == false)
+    #expect(absent.last?["params"]["expectedDestination"].isNull == true)
+    #expect(try Data(contentsOf: sidecar) == Data("keep".utf8))
+}
+
+@Test func legacyMusicRequiresAnIndependentDecodeBeforeExclusivePublication() throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let stage = folder.appendingPathComponent("stage.wav")
+    let destination = folder.appendingPathComponent("music.wav")
+    let exchange = TimelineExchange(bridge: Bridge())
+    let params: [String: Value] = ["format": "wav", "durationSeconds": 2]
+    func receipt(_ bytes: Int) -> Value {
+        ["status": "ok", "path": .string(stage.path), "format": "wav", "durationSeconds": 2, "fileSizeBytes": .int(bytes)]
+    }
+    let short = waveData(seconds: 1)
+    try short.write(to: stage)
+    #expect(throws: ToolFailure.self) { try exchange.publish(receipt(short.count), staged: stage, to: destination, audio: params) }
+    #expect(!files.fileExists(atPath: destination.path))
+    let full = waveData(seconds: 2)
+    try full.write(to: stage)
+    try short.write(to: destination)
+    #expect(throws: ToolFailure.self) { try exchange.publish(receipt(full.count), staged: stage, to: destination, audio: params) }
+    #expect(try Data(contentsOf: destination) == short)
+    try files.removeItem(at: destination)
+    let result = try exchange.publish(receipt(full.count), staged: stage, to: destination, audio: params)
+    #expect(result["actualDurationSeconds"].number == 2)
+    #expect(try Data(contentsOf: destination) == full)
 }
 
 @Test func flexMusicRequiresItsOwnPublisherBeforeReplacingAudio() async throws {
@@ -777,8 +935,8 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     options["replace_existing"] = true
     let explicit = try arguments(name, options)
     for flag: Value in [.null, false, 1, "true"] {
-        var capabilities: [String: Value] = ["otioTimelineConversionV2": true]
-        if !flag.isNull { capabilities["flexMusicSafePublication"] = flag }
+        var capabilities: [String: Value] = ["flexMusicSafePublication": true]
+        if !flag.isNull { capabilities["flexMusicVerifiedDuration"] = flag }
         let requests = try await recordedRequests(replies: [reply(1, ["capabilities": .object(capabilities)])]) { bridge in
             let flow = EditingWorkflows(bridge: bridge)
             await #expect(throws: ToolFailure.self) { try await flow.call(name, defaults) }
@@ -786,7 +944,7 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
         }
         #expect(requests.map { $0["method"].text } == ["system.version"])
     }
-    let protected: Value = ["capabilities": ["flexMusicSafePublication": true]]
+    let protected: Value = ["capabilities": ["flexMusicSafePublication": true, "flexMusicVerifiedDuration": true]]
     let rejected: Value = ["error": "Cannot render over source media"]
     let outcomes: [[Value]] = [[reply(2, rejected)], []]
     for tail in outcomes {
@@ -799,12 +957,26 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
         #expect(try Data(contentsOf: output) == audio)
     }
     let receipt: Value = ["status": "ok", "path": .string(output.path), "format": "wav", "durationSeconds": 2,
-                          "fileSizeBytes": .int(audio.count)]
+                          "requestedDurationSeconds": 2, "fittedDurationSeconds": 2, "actualDurationSeconds": 2.05,
+                          "durationToleranceSeconds": 0.1, "fileSizeBytes": .int(audio.count)]
+    let exchange = TimelineExchange(bridge: Bridge())
+    let params: [String: Value] = ["format": "wav", "durationSeconds": 2]
+    #expect(try exchange.verifyOutput(receipt, url: output, audio: params) == receipt)
+    let invalid: [[String: Value]] = [["requestedDurationSeconds": 1], ["fittedDurationSeconds": 1],
+                                     ["actualDurationSeconds": 1], ["actualDurationSeconds": true],
+                                     ["actualDurationSeconds": .null], ["fittedDurationSeconds": 1.92, "actualDurationSeconds": 2.08],
+                                     ["status": "cancelled"], ["durationToleranceSeconds": 10]]
+    for changes in invalid {
+        let wrong = Value.object(receipt.fields.merging(changes) { _, new in new })
+        #expect(throws: ToolFailure.self) { try exchange.verifyOutput(wrong, url: output, audio: params) }
+    }
+    // A syntactically valid receipt cannot confirm a publisher that left the old file untouched.
     let requests = try await recordedRequests(replies: [reply(1, protected), reply(2, receipt)]) { bridge in
-        let result = try await EditingWorkflows(bridge: bridge).call(name, explicit)
-        #expect(try Value.string(result).decodedJSON() == receipt)
+        await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, explicit) }
     }
     #expect(requests.last?["params"]["outputPath"].text == output.path)
+    let stamp = try exchange.destinationStamp(output)
+    #expect(requests.last?["params"]["expectedDestination"] == stamp)
 }
 
 @Test func legacyMusicRendererSeesOnlyANewPrivateFile() async throws {
