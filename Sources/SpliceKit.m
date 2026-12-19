@@ -9,6 +9,10 @@
 //
 
 #import <AVFoundation/AVFoundation.h>
+#include <errno.h>
+#include <sys/stat.h>
+#include <stdio.h>
+#include <unistd.h>
 
 // The standalone bridge fixture includes only the production converter. It
 // must never load the menu controller or run the dylib's launch constructor.
@@ -1669,20 +1673,76 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
         else if (![@[@"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext])
             return @{@"error": @"Unsupported timeline format"};
         if (!xml) {
-            NSString *stage = [NSTemporaryDirectory() stringByAppendingPathComponent:
-                [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
+            NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+            if (mkdir(folder.fileSystemRepresentation, 0700)) return @{@"error": @"Cannot stage the import"};
+            NSString *stage = [folder stringByAppendingPathComponent:@"timeline.fcpxml"];
             @try {
                 NSString *failure = adapter(path, stage);
                 if (failure) return @{@"error": reason ? [NSString stringWithFormat:@"%@. %@", reason, failure] : failure};
                 xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
                 if (!xml.length) return @{@"error": @"The adapter produced no FCPXML"};
             } @finally {
-                [NSFileManager.defaultManager removeItemAtPath:stage error:nil];
+                unlink(stage.fileSystemRepresentation);
+                rmdir(folder.fileSystemRepresentation);
             }
         }
     }
     return SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @(direct || otio),
                                          @"requireProject": @(!direct)});
+}
+
+// Preserve the save panel's decision across conversion, including when the
+// configured executable implements the old three-argument overwrite protocol.
+static NSString *SpliceKit_publishAdapterExport(NSDictionary *capture, NSString *path, NSDictionary *approval,
+    NSString *(^adapter)(NSString *source, NSString *destination)) {
+    NSString *source = capture[@"path"], *ext = path.pathExtension.lowercaseString;
+    if (![@[@"otio", @"edl", @"aaf", @"otioz", @"otiod"] containsObject:ext]) return @"Unsupported timeline format";
+    if (![SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ||
+        [approval isEqual:capture[@"fileIdentity"]]) return @"Invalid or changed conversion source";
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    for (NSString *directory in @[parent, parent.stringByResolvingSymlinksInPath])
+        for (NSString *part in directory.pathComponents)
+            if ([part.pathExtension.lowercaseString isEqual:@"fcpxmld"]) return @"Choose a path outside the FCPXML package";
+    struct stat directory, original;
+    if (stat(parent.fileSystemRepresentation, &directory) || !S_ISDIR(directory.st_mode)) return @"Invalid output directory";
+    BOOL exists = !lstat(path.fileSystemRepresentation, &original);
+    if ((!exists && (errno != ENOENT || approval)) ||
+        (exists && (!approval || !S_ISREG(original.st_mode) || original.st_nlink != 1 ||
+                    [ext isEqual:@"otiod"] || [ext isEqual:@"otioz"] ||
+                    ![SpliceKit_XMLApprovedDestination(path) isEqual:approval])))
+        return @"Destination changed or cannot be replaced. Choose a new filename.";
+
+    NSString *folder = [parent stringByAppendingPathComponent:[@".splicekit-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+    NSString *stage = [folder stringByAppendingPathComponent:path.lastPathComponent];
+    struct stat privateDirectory;
+    if (mkdir(folder.fileSystemRepresentation, 0700) || lstat(folder.fileSystemRepresentation, &privateDirectory))
+        return @"Cannot stage the conversion";
+    @try {
+        NSString *failure = adapter(source, stage);
+        if (failure) return failure;
+        struct stat generated, current;
+        BOOL bundle = [ext isEqual:@"otiod"];
+        if (lstat(stage.fileSystemRepresentation, &generated) ||
+            (bundle ? (!S_ISDIR(generated.st_mode) || ![NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil].count)
+                    : (!S_ISREG(generated.st_mode) || generated.st_nlink != 1 || generated.st_size <= 0)))
+            return @"The adapter did not produce a complete timeline";
+        if (![SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ||
+            stat(parent.fileSystemRepresentation, &current) || current.st_dev != directory.st_dev || current.st_ino != directory.st_ino ||
+            lstat(folder.fileSystemRepresentation, &current) || current.st_dev != privateDirectory.st_dev || current.st_ino != privateDirectory.st_ino)
+            return @"Source or directory changed during conversion";
+        if (exists && (![SpliceKit_XMLApprovedDestination(path) isEqual:approval] ||
+                       lstat(path.fileSystemRepresentation, &current) || !S_ISREG(current.st_mode) || current.st_nlink != 1))
+            return @"Destination changed during conversion";
+        int result = exists ? rename(stage.fileSystemRepresentation, path.fileSystemRepresentation) :
+            bundle ? renamex_np(stage.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL) :
+                     link(stage.fileSystemRepresentation, path.fileSystemRepresentation);
+        return result ? @"Cannot publish the converted timeline. Check the destination." : nil;
+    } @finally {
+        struct stat current;
+        if (!lstat(folder.fileSystemRepresentation, &current) &&
+            current.st_dev == privateDirectory.st_dev && current.st_ino == privateDirectory.st_ino)
+            [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+    }
 }
 
 #ifndef SPLICEKIT_OTIO_CONVERTER_ONLY
@@ -1763,7 +1823,7 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
             NSString *outPath = panel.URL.path;
             NSString *ext = outPath.pathExtension.lowercaseString;
             BOOL xml = [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
-            NSDictionary *approval = xml ? SpliceKit_XMLApprovedDestination(outPath) : nil;
+            NSDictionary *approval = SpliceKit_XMLApprovedDestination(outPath);
 
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 if (xml) {
@@ -1777,8 +1837,10 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
                     return;
                 }
 
-                NSString *error = [@[@"otio", @"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext] ?
-                    SpliceKit_convertTimelineFile(@"export", tmpFcpxml, outPath) : @"Unsupported timeline format";
+                NSString *error = SpliceKit_publishAdapterExport(exportResult, outPath, approval,
+                    ^NSString *(NSString *source, NSString *stage) {
+                        return SpliceKit_convertTimelineFile(@"export", source, stage);
+                    });
                 SpliceKit_removeXMLCapture(exportResult);
                 if (error) {
                     SpliceKit_showTimelineConversionError(@"Export Failed", error);

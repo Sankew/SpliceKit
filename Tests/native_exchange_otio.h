@@ -321,4 +321,37 @@ static void checkNativeOTIO(void) {
     acceptImport = YES;
     CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
     puts("PASS unsupported conversions fail without mutation and fallback is available only before import");
+
+    NSString *saveFolder = testExportFolder();
+    NSString *captured = [saveFolder stringByAppendingPathComponent:@"Source.fcpxml"];
+    NSString *output = [saveFolder stringByAppendingPathComponent:@"Edit.otio"];
+    CHECK([projectXML writeToFile:captured atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NSDictionary *capture = @{@"path": captured, @"fileIdentity": SpliceKit_XMLApprovedDestination(captured)};
+    __block BOOL competing = YES;
+    __block NSUInteger conversions = 0;
+    __block NSDictionary *winner = nil;
+    NSString *(^writer)(NSString *, NSString *) = ^NSString *(NSString *source, NSString *stage) {
+        CHECK([source isEqual:captured] && ![stage isEqual:output] && ![NSFileManager.defaultManager fileExistsAtPath:stage]);
+        conversions++;
+        CHECK([@"converted" writeToFile:stage atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        if (competing) {
+            CHECK([@"new edit" writeToFile:output atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            winner = SpliceKit_XMLApprovedDestination(output);
+        }
+        return nil;
+    };
+    CHECK(SpliceKit_publishAdapterExport(capture, output, nil, writer));
+    CHECK([readExport(output) isEqual:@"new edit"] && [winner isEqual:SpliceKit_XMLApprovedDestination(output)]);
+    CHECK(SpliceKit_publishAdapterExport(capture, output, nil, writer) && conversions == 1);
+    CHECK(SpliceKit_publishAdapterExport(capture, output, winner, writer) && conversions == 2);
+    CHECK([readExport(output) isEqual:@"new edit"] && [winner isEqual:SpliceKit_XMLApprovedDestination(output)]);
+    competing = NO;
+    CHECK(!SpliceKit_publishAdapterExport(capture, output, winner, writer));
+    CHECK([readExport(output) isEqual:@"converted"] && [readExport(captured) isEqual:projectXML]);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:output error:nil]);
+    CHECK(!SpliceKit_publishAdapterExport(capture, output, nil, writer));
+    CHECK([readExport(output) isEqual:@"converted"] && conversions == 4);
+    CHECK([NSFileManager.defaultManager contentsOfDirectoryAtPath:saveFolder error:nil].count == 2);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:saveFolder error:nil]);
+    puts("PASS adapter save panel protects competing edits and publishes fresh and approved files");
 }
