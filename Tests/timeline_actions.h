@@ -1,5 +1,7 @@
 // Drive the production action runner, including its final command dispatch.
 // A fake registry keeps this test independent of FCP and NSApplication.
+#import "../Sources/SpliceKitBridgeMetadata.m"
+
 @interface FFEffect : NSObject @end
 @implementation FFEffect
 + (NSArray *)userVisibleEffectIDs { return @[@".../Fixture", @".../FixtureTransition"]; }
@@ -211,6 +213,51 @@ static FixtureTimeline *twoTargets(void) {
     host.selectedItems = @[host.clips.firstObject];
     host.playhead = (SpliceKit_CMTime){1, 1, 1, 0};
     return host;
+}
+
+static void checkCommandAlias(void) {
+    for (NSNumber *typed in @[@NO, @YES]) {
+        FixtureTimeline *host = twoTargets();
+        host.clips = @[piece(0, 10, 0), piece(10, 3, 10)];
+        id selected = host.clips.firstObject;
+        host.selectedItems = @[selected];
+        NSMutableDictionary *params = [@{@"action":@"delete"} mutableCopy];
+        if (typed.boolValue) params[@"type"] = @"timeline";
+        NSDictionary *request = @{@"method":@"command.execute", @"params":params};
+        // Even the routine main-thread dialog dismissal must be unreachable.
+        timeoutMain = YES;
+        for (NSDictionary *extra in @[@{@"start":@2, @"end":@4}, @{@"start":@2, @"end":@4, @"dry_run":@YES},
+                                     @{@"start":@2, @"async":@YES}, @{@"range":@{@"end":@4}},
+                                     @{@"repeat":@2}, @{@"dry_run":@1}, @{@"freezeExtend":@NO}]) {
+            NSMutableDictionary *bad = [params mutableCopy];
+            [bad addEntriesFromDictionary:extra];
+            CHECK([SpliceKit_handleRequest(@{@"method":@"command.execute", @"params":bad})[@"error"][@"code"]
+                isEqual:@(-32602)]);
+        }
+        CHECK(SpliceKit_handleRequest(@{@"method":@"command.execute", @"params":params, @"end":@4})[@"error"]);
+        CHECK(!deferredMain && !host.deletions.count);
+        timeoutMain = NO;
+        params[@"dry_run"] = @YES;
+        params[@"repeat"] = @1;
+        NSDictionary *preview = SpliceKit_handleRequest(request)[@"result"];
+        CHECK([preview[@"dry_run"] isEqual:@YES] && [preview[@"would_fire"] isEqual:@YES]);
+        CHECK([preview[@"requires_selection"] isEqual:@YES] && host.selectedItems.firstObject == selected);
+        host.selectedItems = @[];
+        CHECK([SpliceKit_handleRequest(request)[@"result"][@"would_fire"] isEqual:@NO]);
+        host.selectedItems = @[selected];
+        CHECK(!host.deletions.count && host.clips.count == 2);
+        params[@"dry_run"] = @NO;
+        CHECK([SpliceKit_handleRequest(request)[@"result"][@"status"] isEqual:@"ok"]);
+        CHECK([host.deletions isEqual:@[@[@0, @10]]] && host.clips.count == 1);
+    }
+    FILE *stream = tmpfile();
+    CHECK(stream && fputs("{\"method\":\"command.execute\",\"params\":{\"action\":\"delete\","
+                          "\"dry_run\":true,\"dry_\\u0072un\":false}}\n", stream) >= 0);
+    rewind(stream);
+    NSDictionary *error = nil;
+    CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32600)]);
+    fclose(stream);
+    puts("PASS command alias preserves previews and rejects delete bounds, duplicate fields and invalid options");
 }
 
 static void checkBatchFields(void) {
@@ -571,6 +618,7 @@ static void checkIntervalConfirmation(void) {
 #import "timeline_transitions.h"
 
 static void checkAgentActions(void) {
+    checkCommandAlias();
     checkBatchFields();
     checkBypassActions();
     checkTransitionDecisions();
