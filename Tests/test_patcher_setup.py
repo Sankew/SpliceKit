@@ -10,8 +10,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import unittest
+
+if __package__:
+    from . import publisher_witness
+else:
+    import publisher_witness
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,8 +104,7 @@ int main(int argc, char **argv) {
     def setUp(self):
         # Move just the disposable home between filesystems. Keep the compiled
         # probe, fixture binaries and module cache under the original TMPDIR.
-        temp = tempfile.TemporaryDirectory(prefix="Editor's setup ",
-                                           dir=os.environ.get("SPLICEKIT_TEST_SETUP_PARENT") or None)
+        temp = publisher_witness.fixture_directory(publisher_witness.SETUP, "Editor's setup ")
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).absolute()
 
@@ -122,15 +127,27 @@ int main(int argc, char **argv) {
         return result.stdout.strip()
 
     @contextmanager
-    def paused(self, command, error=None):
+    def paused(self, command, error=None, *, witness=None):
         # Both probes signal only when the requested production boundary is reached.
         messages = []
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               env={**os.environ, "HOME": str(self.root)}, text=True) as child:
             try:
-                ready, _, _ = select.select([child.stdout], [], [], 20)
-                self.assertTrue(ready, f"No readiness signal from {command}")
-                self.assertEqual(child.stdout.readline(), "ready\n", command)
+                deadline = time.monotonic() + 20
+                while True:
+                    ready, _, _ = select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))
+                    self.assertTrue(ready, f"No readiness signal from {command}")
+                    line = child.stdout.readline()
+                    if witness is None:
+                        self.assertEqual(line, "ready\n", command)
+                        break
+                    # Each syscall waits for a reply. Stop on the actual
+                    # promotion, with the original still in recovery.
+                    self.assertTrue(line.startswith("["), f"No native promotion observed for {command}: {line}")
+                    if witness.record(*json.loads(line)):
+                        break
+                    child.stdin.write("resume\n")
+                    child.stdin.flush()
                 yield messages
             finally:
                 try:
@@ -215,7 +232,14 @@ int main(int argc, char **argv) {
         other.mkdir()
         (self.payload / "tools/insert_dylib").unlink()
         self.original.rename(self.root / "Moved.app")
-        self.invoke("update", "ok")
+        if publisher_witness.FILESYSTEM in os.environ:
+            (tools / "beat-detector").write_bytes(publisher_witness.PRIOR)
+            witness = publisher_witness.PublisherWitness(self, "patcher", self.root, self.stock.read_bytes())
+            with self.paused([self.probe, "update", self.root, "hold-native-publisher"], witness=witness):
+                witness.report()
+            witness.check_result()
+        else:
+            self.invoke("update", "ok")
         self.assertTrue(other.is_dir())
         self.assertEqual((scripts / "example.lua").read_text(), "custom")
         for relative, contents in preserved.items():
@@ -1164,7 +1188,7 @@ int main(int argc, char **argv) {
 
     @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
     def test_open_lua_writer_retained_on_script_volume_when_app_is_elsewhere(self):
-        with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
+        with publisher_witness.fixture_directory(publisher_witness.SECOND) as other:
             self.assertNotEqual(self.root.stat().st_dev, Path(other).stat().st_dev)
             (self.root / "Applications").symlink_to(other, target_is_directory=True)
             self.check_late_script_writer()
@@ -1195,10 +1219,13 @@ int main(int argc, char **argv) {
             self.assertEqual(changed, tool)
             self.assertEqual((recovery / tool.name).read_bytes(), incoming)
         if phase == "hold-swap-change":
-            used_swap = changed == recovery / tool.name
-            print(f"Substitution exercised a successful RENAME_SWAP = {used_swap}", file=sys.stderr, flush=True)
+            self.assertIn(changed, (tool, recovery / tool.name))
+            in_staging = changed == recovery / tool.name
+            # This case checks a competing save. Only the separate native
+            # publisher receipt witnesses an actual syscall and fallback.
+            print(f"Substitution retained at the staged path = {in_staging}", file=sys.stderr, flush=True)
             if os.environ.get("SPLICEKIT_TEST_EXPECT_SWAP") == "1":
-                self.assertTrue(used_swap, "Expected native swap support on the selected test filesystem")
+                self.assertTrue(in_staging, "Expected the competing save at the staged path")
         if phase == "hold-fallback-change":
             self.assertEqual(changed, recovery / tool.name)
         self.invoke("update", "ok")
@@ -1434,7 +1461,7 @@ int main(int argc, char **argv) {
 
     @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
     def test_split_home_on_two_volumes(self):
-        with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
+        with publisher_witness.fixture_directory(publisher_witness.SECOND) as other:
             home_device, app_device = self.root.stat().st_dev, Path(other).stat().st_dev
             print(f"Fixture home {self.root} on device {home_device}, Applications {other} on device {app_device}",
                   file=sys.stderr, flush=True)
