@@ -886,7 +886,12 @@ static BOOL otio_isTitleGenerator(NSDictionary *ref) {
     }
 
     NSDictionary *params = otio_generatorParams(ref);
-    return params[@"text_xml"] != nil || params[@"text_style_def_xml"] != nil;
+    for (NSString *key in @[@"text_xml", @"text_style_def_xml"]) {
+        id value = params[key];
+        if (([value isKindOfClass:NSArray.class] && [value count]) ||
+            ([value isKindOfClass:NSString.class] && [value length])) return YES;
+    }
+    return NO;
 }
 
 // ---- Main converter ----
@@ -1161,6 +1166,21 @@ static BOOL otio_hasContainerMarkers(NSDictionary *container) {
     return markers && markers != NSNull.null && (!otio_array(markers) || [markers count]);
 }
 
+// Check the whole input before an earlier unsupported track can send a later
+// marked generator to an older adapter that substitutes an unmarked gap.
+static BOOL otio_wouldLoseGeneratorMarker(NSDictionary *node) {
+    if ([node[@"OTIO_SCHEMA"] hasPrefix:@"Clip."] && otio_hasContainerMarkers(node)) {
+        NSDictionary *reference = otio_mediaRef(node);
+        if ([reference[@"OTIO_SCHEMA"] hasPrefix:@"GeneratorReference."] && !otio_isTitleGenerator(reference))
+            return YES;
+    }
+    NSDictionary *stack = otio_dict(node[@"tracks"]);
+    if (stack && otio_wouldLoseGeneratorMarker(stack)) return YES;
+    for (id child in otio_array(node[@"children"]))
+        if (otio_dict(child) && otio_wouldLoseGeneratorMarker(child)) return YES;
+    return NO;
+}
+
 // Normalize each track before producing any XML. Transitions straddle a cut
 // and consume no additional storyline time. Every other item, gaps included,
 // advances this track's own cursor exactly once.
@@ -1253,13 +1273,16 @@ static NSArray *otio_timedChildren(NSDictionary *track, BOOL primary, CMTime *to
 
 /// Parse a .otio JSON file and convert to FCPXML 1.14 string.
 /// Handles multi-track, transitions, titles, markers, source trimming, connected clips.
-static NSString *otio_convert(NSString *otioPath, NSString **error) {
+static NSString *otio_convert(NSString *otioPath, NSString **error, BOOL *allowAdapter) {
     NSData *data = [NSData dataWithContentsOfFile:otioPath];
     if (!data) return otio_reject(error, @"Could not read OTIO input");
 
     NSError *jsonErr = nil;
     NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
     if (!otio_dict(root) || jsonErr) return otio_reject(error, @"Invalid OTIO JSON");
+    if (otio_wouldLoseGeneratorMarker(root))
+        return otio_reject(error, @"Cannot preserve a marker on a non-title generator. Move the marker before importing.");
+    if (allowAdapter) *allowAdapter = YES;
     if (![root[@"OTIO_SCHEMA"] hasPrefix:@"Timeline."]) return otio_reject(error, @"Expected a single OTIO Timeline");
 
     NSString *projectName = root[@"name"] ?: @"";
@@ -1685,13 +1708,18 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
     return xml;
 }
 
-NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
+static NSString *otio_convertSafely(NSString *path, NSString **error, BOOL *allowAdapter) {
+    if (allowAdapter) *allowAdapter = NO;
     @try {
-        return otio_convert(path, error);
+        return otio_convert(path, error, allowAdapter);
     } @catch (NSException *exception) {
         SpliceKit_log(@"[OTIO] Cannot convert input: %@", exception.reason);
         return otio_reject(error, @"Malformed or unsupported OTIO timeline");
     }
+}
+
+NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
+    return otio_convertSafely(path, error, NULL);
 }
 
 NSString *SpliceKit_otioToFCPXML(NSString *path) {
@@ -1730,8 +1758,11 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path, NSDictionary *
         if (!xml) return @{@"error": readError.localizedDescription ?: @"Cannot read FCPXML"};
     } else {
         NSString *reason = nil;
-        if (otio) xml = SpliceKit_otioToFCPXMLWithError(path, &reason);
-        else if (![@[@"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext])
+        if (otio) {
+            BOOL allowAdapter = NO;
+            xml = otio_convertSafely(path, &reason, &allowAdapter);
+            if (!xml && !allowAdapter) return @{@"error": reason ?: @"Cannot verify OTIO input before conversion"};
+        } else if (![@[@"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext])
             return @{@"error": @"Unsupported timeline format"};
         if (!xml) {
             NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];

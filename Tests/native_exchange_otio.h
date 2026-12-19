@@ -277,12 +277,64 @@ static void checkConnectedMarkers(void) {
     puts("PASS connected markers keep their source occurrence, type, time, duration and text");
 }
 
+static void checkMenuGenerators(void) {
+    NSString *folder = testExportFolder();
+    NSString *path = [folder stringByAppendingPathComponent:@"Generators.otio"];
+    NSDictionary *capture = SpliceKit_captureTimelineImport(path);
+    NSDictionary *video = testClip(@"/camera.mov", 0, 24, 24);
+    NSDictionary *reference = @{@"OTIO_SCHEMA": @"GeneratorReference.1", @"generator_kind": @"fcpx.generator",
+                                @"parameters": @{@"text_xml": @[]}};
+    NSMutableDictionary *generator = [@{@"OTIO_SCHEMA": @"Clip.1", @"name": @"Intro",
+        @"source_range": testRange(0, 24, 24), @"media_reference": reference,
+        @"markers": @[@{@"OTIO_SCHEMA": @"Marker.2", @"name": @"Keep me", @"marked_range": testRange(6, 1, 24)}]} mutableCopy];
+    NSUInteger submitted = imports, clips = clipImports;
+    __block NSUInteger fallbacks = 0;
+    // Model a legacy adapter which silently replaces the generator by a gap.
+    // Use the real converter to produce a valid project that would be accepted.
+    NSString *(^adapter)(NSString *, NSString *, NSString **) = ^NSString *(NSString *source, NSString *stage, NSString **xml) {
+        fallbacks++;
+        *xml = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": testTimelineJSON(@[
+            testTrack(@"Video", @[video, testGap(24, 24)])])})[@"fcpxml"];
+        CHECK([*xml length]);
+        return nil;
+    };
+    for (NSNumber *nested in @[@NO, @YES]) {
+        if (nested.boolValue) {
+            generator[@"OTIO_SCHEMA"] = @"Clip.2";
+            generator[@"media_references"] = @{@"A": reference, @"B": @{@"OTIO_SCHEMA": @"ExternalReference.1"}};
+            generator[@"active_media_reference_key"] = @"A";
+            [generator removeObjectForKey:@"media_reference"];
+        }
+        NSDictionary *track = testTrack(@"Video", @[video, generator]);
+        NSArray *tracks = nested.boolValue ? @[testTrack(@"Video", @[track])] : @[track];
+        CHECK([testTimelineJSON(tracks) writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        NSDictionary *reply = SpliceKit_importTimelineFile(path, capture, adapter);
+        CHECK([reply[@"error"] containsString:@"marker"] && !fallbacks && imports == submitted && clipImports == clips);
+    }
+    generator[@"markers"] = @[];
+    NSArray *tracks = @[testTrack(@"Video", @[video, generator])];
+    CHECK([testTimelineJSON(tracks) writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([SpliceKit_importTimelineFile(path, capture, adapter)[@"status"] isEqual:@"accepted"]);
+    NSXMLDocument *gap = [[NSXMLDocument alloc] initWithXMLString:importedXML options:0 error:nil];
+    checkXMLTime(onlyElement(gap, @"//spine/gap"), @"duration", 1, 1);
+    CHECK(fallbacks == 1 && imports == ++submitted);
+    generator[@"media_references"] = @{@"A": @{@"OTIO_SCHEMA": @"GeneratorReference.1", @"generator_kind": @"fcpx.title"}};
+    CHECK([testTimelineJSON(tracks) writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([SpliceKit_importTimelineFile(path, capture, adapter)[@"status"] isEqual:@"accepted"]);
+    NSXMLDocument *title = [[NSXMLDocument alloc] initWithXMLString:importedXML options:0 error:nil];
+    checkXMLTime(onlyElement(title, @"//spine/title[@name='Intro']"), @"offset", 1, 1);
+    CHECK(fallbacks == 1 && imports == ++submitted && clipImports == clips && !lastImportURL);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
+    puts("PASS a marked generator cannot reach a lossy menu adapter while an unmarked gap and a native title import once");
+}
+
 static void checkNativeOTIO(void) {
     checkTimeMaps();
     checkReferencedMedia();
     checkEffectOccurrences();
     checkContainerMarkers();
     checkConnectedMarkers();
+    checkMenuGenerators();
     convertedDocument = nil;
     NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[testGap(24,24), testGap(30,30)])]);
     checkXMLTime(sequence, @"duration", 2, 1);
