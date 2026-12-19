@@ -72,6 +72,12 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create) {
         return made;
     } @catch (id e) { rb_log(@"mixSubrole exception %@", e); return nil; }
 }
+// A recognized bus may be playing while a marker, duplicate or pending
+// host save protects it. Revalidate just before a migration writes.
+static BOOL rbrg_canUpdate(id root, id clip) {
+    id target = nil;
+    return clip && rbm_controlTarget(root, busKeyOfClip(clip), &target) && target == clip;
+}
 // self-heal: recreate the role if missing, give it back to the Master Mix clip(s) of the project
 static NSString *rbrg_healMaster(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !gEnabled) return @"nothing to do";
@@ -80,11 +86,12 @@ static NSString *rbrg_healMaster(void) {
     id lib = msg0(seq, "library"); BOOL had = NO; for (id r in [msg0(lib, "mainRoles") copy]) if (rbrg_isActualMasterRole(r)) had = YES;
     BOOL wrong = YES; for (id r in [msg0(mc, "roles") copy]) if (rbrg_isActualMasterRole(r)) wrong = NO;
     if (had && !wrong) return @"ok";
+    if (!rbrg_canUpdate(root, mc)) return @"Master Mix is protected";
     BOOL was = gOwnEdit; gOwnEdit = YES; id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
     BOOL dis = [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
     NSString *res = @"?";
     @try { id role = rb_masterRole(seq);       // recreates the main role (purple) when missing
-        if (!role) res = @"could not create the role";
+        if (!role || seq != activeSequence() || !rbrg_canUpdate(root, mc)) res = @"could not verify the Master Mix role";
         else { NSError *err = nil; BOOL ok = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), role, @[mc], &err);
             res = [NSString stringWithFormat:@"role %@ created=%d reassigned=%d err=%@", nameOfRole(role), !had, ok, err]; } } @catch (id e) { res = [NSString stringWithFormat:@"exception %@", e]; }
     if (dis) [(NSUndoManager *)um enableUndoRegistration]; gOwnEdit = was;
@@ -101,10 +108,15 @@ static NSString *rbrg_healRoleMixes(void) {
     for (NSDictionary *d in findBusClips(root)) { id c = d[@"clip"]; if (!rb_busRoleMatchesTitle(c) || isMasterClip(c) || isSubMixClip(c)) continue; NSString *u = mainUUIDOfClip(c); if (!u) continue;
         id mr = nil; for (id r in [msg0(lib, "mainRoles") copy]) if ([uidOfRole(r) isEqual:u]) mr = r; if (!mr) continue;
         id ms = rbrg_mixSubrole(lib, mr, NO); BOOL onIt = NO; if (ms) for (id r in [msg0(c, "roles") copy]) if ([uidOfRole(r) isEqual:uidOfRole(ms)]) onIt = YES;
-        if (!onIt) [todo addObject:@{ @"clip": c, @"main": mr }]; }
+        if (!onIt && rbrg_canUpdate(root, c)) [todo addObject:@{ @"clip": c, @"main": mr }]; }
     if (!todo.count) return @"";
     __block NSString *res = @"";
-    rb_quiet(^{ for (NSDictionary *t in todo) { id ms = rbrg_mixSubrole(lib, t[@"main"], YES); if (!ms) continue; NSError *err = nil;
+    rb_quiet(^{ for (NSDictionary *t in todo) {
+        if (seq != activeSequence() || !rbrg_canUpdate(root, t[@"clip"])) continue;
+        id ms = rbrg_mixSubrole(lib, t[@"main"], YES);
+        if (!rbIsMixSubrole(ms) || ![mainUUIDOfRole(ms) isEqual:uidOfRole(t[@"main"])] ||
+            seq != activeSequence() || !rbrg_canUpdate(root, t[@"clip"])) continue;
+        NSError *err = nil;
         BOOL ok = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), ms, @[t[@"clip"]], &err); res = [res stringByAppendingFormat:@"%@->%@ ok=%d; ", msg0(t[@"clip"], "displayName"), nameOfRole(ms), ok]; } });
     rb_log(@"heal: role mixes migrated: %@", res); return res;
 }
@@ -113,10 +125,15 @@ static NSString *rbrg_healNames(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !gEnabled) return @"";
     NSMutableArray *todo = [NSMutableArray array];
     for (NSDictionary *d in findBusClips(root)) { id c = d[@"clip"]; if (!rb_busRoleMatchesTitle(c)) continue; NSString *cur = str(msg0(c, "displayName")), *exp = nil; id r = rbFirstRole(c);
-        if (isMasterClip(c)) exp = kMasterMixClipName; else if (!r) continue; else if (isSubMixClip(c)) exp = kSubMixName; else exp = kRoleMixName;
+        if (isMasterClip(c)) exp = kMasterMixClipName; else if (!r) continue; else if (isSubMixClip(c)) exp = kSubMixName;
+        else if (rbIsMixSubrole(r)) exp = kRoleMixName; // preserve the verified legacy title until role migration succeeds
         if (exp && ![exp isEqual:cur]) [todo addObject:@[c, exp]]; }
     if (!todo.count) return @"";
-    rb_quiet(^{ for (NSArray *t in todo) ((void(*)(id,SEL,id))objc_msgSend)(t[0], SEL_("setDisplayName:"), t[1]); });
+    rb_quiet(^{ for (NSArray *t in todo) {
+        if (seq != activeSequence() || !rbrg_canUpdate(root, t[0])) continue;
+        if ([t[1] isEqual:kRoleMixName] && !rbIsMixSubrole(rbFirstRole(t[0]))) continue;
+        ((void(*)(id,SEL,id))objc_msgSend)(t[0], SEL_("setDisplayName:"), t[1]);
+    } });
     rb_log(@"heal: renamed %lu mix clip(s)", (unsigned long)todo.count); return [NSString stringWithFormat:@"renamed %lu", (unsigned long)todo.count];
 }
 static NSString *rbrg_heal(void) { NSString *a = rbrg_healMaster(); NSString *b = rbrg_healRoleMixes(); NSString *n = rbrg_healNames(); NSString *o = a; if (b.length) o = [o stringByAppendingFormat:@" | %@", b]; if (n.length) o = [o stringByAppendingFormat:@" | %@", n]; return o; }

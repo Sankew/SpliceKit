@@ -118,7 +118,10 @@ static NSUInteger rbl_moveInPlace(id root, NSArray *moves) {
             for (NSDictionary *record in scanBusClips(root)) if (record[@"clip"] == clip) parent = record[@"parent"];
             if (!parent) return 0;
             ((void(*)(id,SEL,long))objc_msgSend)(clip, SEL_("setAnchoredLane:"), lane);
-            if (root != rbm_root() || rbg_lane(clip) != lane || ![uid isEqual:busKeyOfClip(clip)]) return 0;
+            // actualAnchoredLane may settle only after conflict resolution.
+            // Verify the owner now, then the resulting lane before saving.
+            if (root != rbm_root() || activeSequence() != seq || ![uid isEqual:busKeyOfClip(clip)] ||
+                ![before[uid][1] isEqual:uidOfRole(rbFirstRole(clip))]) return 0;
             if (gRBLBatch && parent == root) [batch addObject:clip];
             else if (!rbl_resolve(seq, parent, @[clip])) return 0;
         }

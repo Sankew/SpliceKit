@@ -439,6 +439,22 @@ static void switchTests(void) {
         component.actualAnchoredLane = 0; rb_sweepWhileOff();
         return host.removeCalls == 1 && !host.primaryObject.anchoredItems.count && host.sawSnapshot;
     });
+    test("legacy migration waits for an editable clip and a confirmed dedicated role", ^BOOL{
+        project(NO);
+        NSString *name = [kBusPrefix stringByAppendingString:@"Dialogue"];
+        FFAnchoredClip *clip = makeClip(name, @"alice", 0.73);
+        [host.primaryObject.anchoredItems addObject:clip];
+        clip.markers = @[@"keep"];
+        rbrg_heal();
+        if (![clip.displayName isEqual:name] || rbFirstRole(clip) != host.roleMap[@"alice"]) return NO;
+        clip.markers = @[]; host.rejectRole = @"mix";
+        rbrg_heal();
+        if (![clip.displayName isEqual:name] || !rb_busRoleMatchesTitle(clip)) return NO;
+        host.rejectRole = nil;
+        rbrg_heal();
+        return [clip.displayName isEqual:kRoleMixName] && rbFirstRole(clip) == host.roleMap[@"mix"] &&
+            clip.localAudioEffects.gain == 0.73 && !host.removeCalls && !host.editsWithUndo;
+    });
     test("role healing cannot turn an ambiguous edit into a removable bus", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
