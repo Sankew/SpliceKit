@@ -92,6 +92,12 @@ request. This requires `guardedTimelineActions`. Separate tool calls cannot keep
 same project and selection. Check `completedIndices`, `failedRepetition` and per-entry
 `receipts` after a failure. A lost reply can mean the edit already happened.
 
+For navigation followed by an edit, select the intended clip again. Dependent
+batches, transitions, AI commands and live beat cuts require
+`guardedTimelineActionsV2`. A beat edit captures the project, frame rate and
+one-use layout revision before analysis, even with zero offset. Recheck the
+project after a refusal. A preview with no frame shift works offline.
+
 ### Undo After Mistakes
 ```
 timeline_action("undo")   # undoes last edit, returns action name
@@ -274,6 +280,9 @@ Choose a file-based share destination in Final Cut Pro first. `exported` counts
 submissions. A missing or false `queueConfirmed` means Final Cut Pro has not
 confirmed queueing. Check Background Tasks and the destination folder before
 retrying. Even a confirmed queue does not prove a finished file.
+For a pending split or share, check `attemptedIndices`, `uncertainIndices` and
+`attemptedChange`, including any output paths. The current bridge excludes
+attempts from `skippedIndices`. Inspect the editor before making another change.
 
 ### Set in/out range programmatically
 ```
@@ -344,27 +353,20 @@ timeline_action("nextEdit")           # go to next edit point
 apply_transition(name="Flow")         # apply Flow transition there
 ```
 
-### Freeze Extend (not enough media handles)
-When clips don't have enough extra media beyond their edges for a transition, FCP normally
-shows a dialog offering to ripple trim. SpliceKit adds a third option: **"Use Freeze Frames"**.
+### Transitions with insufficient media
 
-**FCP 13:** FCP 13.0 no longer asks first. It inserts the transition, ripple-trims, and
-then shows "Clips were trimmed to create the transition." (Keep Transition / Remove
-Transition), so the "Use Freeze Frames" button only appears on FCP 12.x. On FCP 13,
-`apply_transition()` (default `freeze_extend=True`) answers that alert with Keep Transition
-and returns `"rippleTrimmed": true`; with `freeze_extend=False` the native alert is left for
-the user.
+`freeze_extend` defaults to true. Set it to false to decline freeze frames.
+In a named transition step in a batch, use the Boolean field `freezeExtend`.
 
-- **UI button**: Whenever the "not enough extra media" dialog appears (including manual use),
-  a "Use Freeze Frames" button is added. It extends clip edges with freeze frames and
-  re-applies the transition without shortening the project.
-- **API parameter**: Use `freeze_extend=True` to automatically extend with freeze frames:
 ```
-apply_transition(name="Cross Dissolve", freeze_extend=True)  # auto freeze-extend if needed
+apply_transition(name="Cross Dissolve", freeze_extend=False)
 ```
 
-This creates freeze frames at the outgoing clip's last frame and the incoming clip's first
-frame, providing the media handles needed for the transition overlap.
+The bridge leaves insufficient-media and trim prompts for the editor to resolve.
+Check `freezeExtendRequested` and `freezeExtended` separately. A prompt or a change
+in timing yields a partial result. Check `rippleTrimmed`, `timingChanged`,
+`durationBefore` and `durationAfter` when available. Final Cut Pro may have
+already shortened the project. Do not automatically undo or replay the edit.
 
 ## Command Palette
 ```
@@ -376,7 +378,9 @@ hide_command_palette()                         # close it
 ```
 
 The MCP tool `ai_command` explicitly uses the standard engine and a one-use plan
-bound to the original selection, playhead and project. The separate `ai_command_gemma`
+bound to the original selection, playhead and project. Its seek steps use offsets
+from project start. The bridge adds the origin once. User-authored absolute seeks
+keep their original timeline coordinates. The separate `ai_command_gemma`
 tool runs the autonomous loop. It has no standard plan token. Inspect the timeline
 after a failure or timeout and never resubmit an uncertain edit automatically.
 
@@ -429,11 +433,14 @@ export_xml(path="/tmp/my_project.fcpxml")           # export to custom path
 XML and music exports create a new file by default. Use `.fcpxml`, `.xml` or
 `.fcpxmld` for a project. Only the exact `Info.fcpxml` entry may change in a
 package. To update an existing FCPXML project with `export_xml` or `export_otio`,
-set `replace_existing=True` on a bridge with `fcpxmlVerifiedPublication`.
-The bridge checks the original media, project identity, duration and references.
+set `replace_existing=True` on a bridge with `fcpxmlVerifiedPublication`,
+`fcpxmlStructureVerified` and `fileRevisionVerified`. The bridge checks the
+original media, project identity, child times and reachable media references.
 
-Audio replacement needs `replace_existing=True`, `flexMusicSafePublication`
-and `flexMusicVerifiedDuration`. Check `requestedDurationSeconds`,
+Audio replacement needs `replace_existing=True`, `flexMusicSafePublication`,
+`flexMusicVerifiedDuration` and `fileRevisionVerified`. Both clients check the
+published XML or audio against the bridge's exact file metadata and SHA-256
+digest. Check `requestedDurationSeconds`,
 `fittedDurationSeconds` and `actualDurationSeconds`. They must agree within
 0.1 seconds. Older bridges can publish only a new independently verified file.
 An older renderer may omit the fitted duration. A missing or failed receipt can
@@ -465,12 +472,22 @@ Supported formats:
 - `.aaf` — Avid AAF (requires Avid-specific metadata on clips)
 - `.otioz` / `.otiod` — OTIO bundles (media files must exist on disk)
 
+Export creates a new file by default. To replace an existing `.otio`, `.edl` or
+`.aaf` file, use `replace_existing=True`. OTIO bundles always need a new name.
+The checkout adapter accepts `replaceExisting` in a JSON export or a trailing
+`--replace-existing` on positional import and export. The clients give external
+converters a private destination and verify the original approval before publishing.
+
 Internal project import requires both `fcpxmlImportAcknowledgement` and
-`fcpxmlProjectReceiptVerified`. A completed import must verify every project in
-the document. Treat `accepted` as handoff only. For older hosts, `import_fcpxml`
+`fcpxmlProjectReceiptVerified`. Confirmed completion and collections also need
+`fcpxmlImportDestinationVerified`. Later documents must use the first destination.
+After a failure or cancellation check `details`, `timelines_imported` and
+`timelines_accepted`. Treat `accepted` as handoff only. For older hosts, `import_fcpxml`
 with `internal=False` requests a file handoff and may show a library picker.
 Check Final Cut Pro after any lost reply. Do not replay the request.
-Native OTIO conversion requires `capabilities.otioTimelineConversionV3`. For other conversions,
+Native OTIO conversion requires `capabilities.otioTimelineConversionV4`. Move
+Track or Stack notes to clips before conversion to avoid losing those markers.
+For other conversions,
 the Swift MCP server can call the checkout’s optional `MCP/otio-adapter`. Set
 `SPLICEKIT_OTIO_ADAPTER` to its absolute path in the MCP client, or link it at
 `~/.local/bin/splicekit-otio-adapter` for the installed app and Final Cut Pro’s

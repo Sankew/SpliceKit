@@ -1400,7 +1400,8 @@ def set_timeline_range(start_seconds: float, end_seconds: float) -> str:
 def batch_export(scope: str = "all", folder: str = "") -> str:
     """Batch export every clip from the active timeline as individual files.
     A folder picker appears once. exported counts submissions only. Verify output in
-    Final Cut Pro. Missing or false queueConfirmed means submission was unconfirmed. Do not retry automatically.
+    Final Cut Pro. Missing or false queueConfirmed means submission was unconfirmed.
+    Check attemptedIndices, uncertainIndices and attemptedChange. Do not retry automatically.
 
     Args:
         scope: "all" exports every clip, "selected" exports only selected clips
@@ -1671,6 +1672,7 @@ def import_fcpxml(xml: str, internal: bool = True) -> str:
     """Import FCPXML into FCP. If internal=True, uses PEAppController's import method
     (imports into the running instance without restart). If internal=False, opens via NSWorkspace.
     Provide valid FCPXML as a string. An accepted handoff does not prove completion.
+    Confirmed internal imports and collections require fcpxmlImportDestinationVerified.
     """
     try:
         return _fmt(_insert_xml(xml, internal))
@@ -2129,6 +2131,8 @@ def batch_timeline_actions(actions: str) -> str:
     """Execute multiple timeline/playback actions in sequence.
     Submit one guarded batch. Use up to 1000 entries, 10000 repetitions and ten seconds of waits.
     Check completed and uncertain repetitions before continuing after a partial result.
+    Use guardedTimelineActionsV2 for dependent edits after navigation. Select the intended clip again.
+    Set freezeExtend to a Boolean for a transition and inspect any trim or timing changes.
 
     actions: JSON array of action objects. Each action:
       {"type": "timeline", "action": "blade"}
@@ -3384,7 +3388,7 @@ def list_transitions(filter: str = "") -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("apply_transition"))
-def apply_transition(name: str = "", effectID: str = "", freeze_extend: bool = True) -> str:
+def apply_transition(name: str = "", effectID: str = "", freeze_extend: StrictBool = True) -> str:
     """Apply a specific transition at the current edit point.
 
     You can specify the transition by display name or effectID.
@@ -3541,6 +3545,7 @@ def ai_command(query: str) -> str:
 
     Uses the standard engine and a single-use plan bound to the current project,
     selection and playhead. A rejected or uncertain plan is never replayed.
+    Requires guardedTimelineActionsV2. Seek offsets in a standard plan are relative to project start.
     """
     r = _guarded_timeline("command.ai", engine="standard", query=query)
     if _unconfirmed(r) or not isinstance(r.get("actions"), list):
@@ -3569,9 +3574,9 @@ def ai_command(query: str) -> str:
 @mcp.tool(annotations=_tool_annotations("ai_command_gemma"))
 def ai_command_gemma(query: str, model: str = "unsloth/gemma-4-E4B-it-UD-MLX-4bit") -> str:
     """Use Gemma 4 (via MLX on Apple Silicon) for agentic natural language editing.
-    Unlike ai_command which uses a fixed action schema, this runs a multi-turn
-    tool-calling loop and can access all bridge methods. It does not use a guarded
-    standard plan. Inspect progress in Final Cut Pro before any further edits on failure.
+    This tool runs a separate multi-turn loop with native target checks and
+    requires guardedTimelineActionsV2. It has no standard plan token.
+    Inspect progress in Final Cut Pro before any further edits on failure.
     Requires a running local Gemma model server with a compatible chat API at http://localhost:8080.
 
     Args:
@@ -4791,7 +4796,8 @@ def export_xml(path: str = "", replace_existing: StrictBool = False) -> str:
     Args:
         path: Output file path for the FCPXML.
               Omit for a unique temporary file.
-        replace_existing: Set true only to replace an existing FCPXML project on a verified bridge.
+        replace_existing: Set true only to replace an existing FCPXML project.
+            Requires fcpxmlVerifiedPublication, fcpxmlStructureVerified and fileRevisionVerified.
 
     The exported FCPXML contains the full project structure including clips,
     effects, titles, markers, and timing. Useful for:
@@ -4895,6 +4901,10 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     Universal import that handles all OTIO-supported formats including FCPXML.
     Enables importing timelines from DaVinci Resolve, Premiere Pro, Avid Media
     Composer, and any NLE that exports OTIO or FCPXML.
+
+    Native conversion requires otioTimelineConversionV4. Collections require
+    fcpxmlImportDestinationVerified and keep one destination. Check details for
+    completed or accepted projects after a failure. Never replay the collection.
 
     Supported input formats (determined by file extension):
       .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)
@@ -5483,6 +5493,8 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
     Combines beat/structure analysis with blade_at_times in a single call.
     Detects beats in the audio file, then cuts the FCP timeline at the
     selected musical level (every beat, bar, section, etc.).
+    A live edit requires guardedTimelineActionsV2 and binds the original project
+    before analysis. A preview without a frame shift can run offline.
 
     Args:
         file_path: Path to audio file to analyze for beat timing.
@@ -5894,7 +5906,8 @@ def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path
         output_path: Where to save the rendered audio file.
         format: Audio format - "m4a" (AAC, default) or "wav".
         replace_existing: Set true to replace an existing regular file after successful rendering.
-            Requires flexMusicSafePublication and flexMusicVerifiedDuration. Older bridges can create new files only.
+            Requires flexMusicSafePublication, flexMusicVerifiedDuration and fileRevisionVerified.
+            Older bridges can create new files only.
     """
     if not output_path or format not in ("m4a", "wav") or not _finite(duration_seconds) or duration_seconds <= 0:
         return "Error: provide an output file, m4a or wav format and a positive duration"
