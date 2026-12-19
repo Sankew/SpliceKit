@@ -1852,7 +1852,8 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     NSMutableDictionary *params = [fv.state.gainGesture mutableCopy];
     params[@"volumeLinear"] = @(linear);
     NSDictionary *result = timed ? SpliceKit_mixerRecordGain(params) : SpliceKit_handleMixerSetVolume(params);
-    if ([result[@"ok"] boolValue] && (!timed || [result[@"keyframeVerified"] boolValue])) return YES;
+    if ([result[@"ok"] boolValue] && (!timed || ([result[@"keyframeVerified"] boolValue] &&
+                                                 [result[@"volumeCurveVerified"] boolValue]))) return YES;
     // Stop the entire pass. A later sample must not become the first point
     // of a new curve, nor turn into a static write when playback stops.
     SpliceKit_log(@"[Mixer] Gain write stopped: %@", result[@"error"]);

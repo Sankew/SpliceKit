@@ -463,7 +463,7 @@ static void checkGain(void) {
     NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"});
     // This combined fixture links the real conversion and import paths. An
     // absent feature marker must fail even if the server's gate defaults to NO.
-    for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified",
+    for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified", @"volumeCurveVerified",
                              @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"flexMusicSafePublication"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);
     }
@@ -485,6 +485,7 @@ static void checkGain(void) {
     CHECK([write[@"status"] isEqual:@"ok"] && [write[@"property"] isEqual:@"volume"] &&
           [write[@"value"] isEqual:@0.25] && [write[@"clipHandle"] isEqual:handle]);
     CHECK(write[@"atPlayhead"] == (__bridge id)kCFBooleanTrue && write[@"keyframeVerified"] == (__bridge id)kCFBooleanTrue);
+    CHECK(write[@"volumeCurveVerified"] == (__bridge id)kCFBooleanTrue);
     CHECK([write[@"localTime"] isEqual:@{@"value":@5, @"timescale":@1, @"seconds":@5}]);
     CHECK([write[@"playheadTime"] isEqual:@{@"value":@3603, @"timescale":@1, @"seconds":@3603}]);
     timeline.playhead = (SpliceKit_CMTime){3604, 1, 1, 0};

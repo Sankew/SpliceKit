@@ -47,6 +47,7 @@
 @property (copy) NSString *timedFault;
 @property NSUInteger timedWrites;
 @property BOOL failNextSample;
+@property NSUInteger failingEnds;
 @end
 @implementation GainClip
 - (id)audioEffectsForIdentifier:(unsigned long long)identifier { return self.audio; }
@@ -101,6 +102,13 @@
     if (self.rejectRemoval) return NO;
     [self.points removeObjectForKey:@(CMTimeGetSeconds(time))];
     return YES;
+}
+- (void)operationEnd {
+    [super operationEnd];
+    if (self.failingEnds) {
+        self.failingEnds--;
+        [NSException raise:@"fixture" format:@"operation close refused"];
+    }
 }
 - (BOOL)getKeyframeAfterTime:(CMTime)after time:(CMTime *)time curveDoubleValue:(double *)value {
     for (NSNumber *seconds in [self.points.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
@@ -203,10 +211,18 @@ static void checkGainPreservation(void) {
     CHECK(SpliceKit_handleInspectorSet(params)[@"error"] && clip.timedWrites == 5);
     clip.missingState = NO;
     clip.timedFault = nil;
+    for (NSNumber *failures in @[@1, @2]) {
+        clip.failingEnds = failures.unsignedIntegerValue;
+        NSDictionary *failure = SpliceKit_handleRequest(request)[@"error"][@"data"];
+        CHECK(failure[@"partial"] == (failures.integerValue == 2 ? (__bridge id)kCFBooleanTrue : (__bridge id)kCFBooleanFalse));
+        CHECK(!failure[@"volumeCurveVerified"] && [clip.channelState isEqual:original]);
+        CHECK(!clip.staticWrites && !clip.failingEnds && !clip.operationDepth);
+    }
+    puts("PASS failed close rolls back, a second failed close leaves recovery unconfirmed");
     CHECK([SpliceKit_handleInspectorSet(params)[@"keyframeVerified"] boolValue]);
     CHECK([clip.points isEqual:@{@5:@1, @6:@0.125, @7:@0.5}]);
     project.playhead = (SpliceKit_CMTime){2, 1, 1, 0};
-    CHECK([SpliceKit_handleInspectorSet(params)[@"keyframeVerified"] boolValue]);
+    CHECK(SpliceKit_handleInspectorSet(params)[@"volumeCurveVerified"] == (__bridge id)kCFBooleanTrue);
     CHECK([clip.points isEqual:@{@5:@1, @6:@0.125, @7:@0.125}]);
     puts("PASS timed insert and update preserve neighbors and recover lost, changed, extra and late-failure keys");
 

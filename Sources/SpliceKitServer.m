@@ -705,6 +705,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
         @"capabilities": @{
             @"volumeAtPlayhead": @YES,
             @"volumeKeyframeVerified": @YES,
+            @"volumeCurveVerified": @YES,
             // The protected flexmusic.renderToFile publisher is part of this server.
             @"flexMusicSafePublication": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
@@ -15493,14 +15494,14 @@ static BOOL SpliceKit_restoreGain(id channel, NSDictionary *before) {
     if (!before) return NO;
     // A refused removal may have left keys intact. configureWithChannelState:
     // merges keys, so remove residual *new* keys before restoring a saved curve.
-    SpliceKit_gainOperation(channel, ^BOOL{
+    BOOL finished = SpliceKit_gainOperation(channel, ^BOOL{
         if (!SpliceKit_removeChannelKeyframes(channel)) return NO;
         id state = before[@"state"];
         if (!state) return SpliceKit_setChannelValue(channel, [before[@"gain"] doubleValue]);
         ((void (*)(id, SEL, id))objc_msgSend)(channel, NSSelectorFromString(@"configureWithChannelState:"), state);
         return YES;
     });
-    return SpliceKit_gainMatchesSnapshot(channel, before);
+    return finished && SpliceKit_gainMatchesSnapshot(channel, before);
 }
 
 // A failed insertion can leave both old and new keys. Remove only unexpected
@@ -15508,7 +15509,7 @@ static BOOL SpliceKit_restoreGain(id channel, NSDictionary *before) {
 // Never issue a constant setter in response to a failed timed request.
 static BOOL SpliceKit_restoreTimedGain(id channel, NSDictionary *before) {
     if (SpliceKit_gainMatchesSnapshot(channel, before)) return YES;
-    SpliceKit_gainOperation(channel, ^BOOL{
+    BOOL finished = SpliceKit_gainOperation(channel, ^BOOL{
         NSArray *keys = SpliceKit_gainKeys(channel);
         if (!keys) return NO;
         NSArray *original = before[@"keys"];
@@ -15535,7 +15536,7 @@ static BOOL SpliceKit_restoreTimedGain(id channel, NSDictionary *before) {
                                                   before[@"state"]);
         return YES;
     });
-    return SpliceKit_gainMatchesSnapshot(channel, before);
+    return finished && SpliceKit_gainMatchesSnapshot(channel, before);
 }
 
 // Use the audio stack for a single fader and the shared sequence for a
@@ -15702,7 +15703,7 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
                  @"playheadTime": SpliceKit_serializeCMTime(playhead), @"localTime": SpliceKit_serializeCMTime(local)};
     }
     return @{@"status": @"ok", @"property": @"volume", @"value": @(actual), @"atPlayhead": @YES,
-             @"keyframeVerified": @YES,
+             @"keyframeVerified": @YES, @"volumeCurveVerified": @YES,
              @"clipHandle": SpliceKit_storeHandle(clip), @"playheadTime": SpliceKit_serializeCMTime(playhead),
              @"localTime": SpliceKit_serializeCMTime(local)};
 }
@@ -18298,7 +18299,10 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
     if (batch) return @{@"ok": @YES, @"status": @"ok", @"results": results,
                         @"completedIndices": completed, @"skippedIndices": @[]};
     NSMutableDictionary *result = [results.firstObject mutableCopy];
-    if (timed) result[@"keyframeVerified"] = @YES;
+    if (timed) {
+        result[@"keyframeVerified"] = @YES;
+        result[@"volumeCurveVerified"] = @YES;
+    }
     if (gesture.identifier) result[@"gestureID"] = gesture.identifier;
     return result;
 }
