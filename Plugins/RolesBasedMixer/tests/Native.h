@@ -1,5 +1,7 @@
 // Resolve the same public-by-name constant as the production dlsym call.
 NSString *kFFAudioClipPrimaryComponentsLayoutKey = @"primary";
+static FixtureStack *dialogue(void);
+static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy);
 
 @interface FixtureLayout : NSObject
 @property (nonatomic) long long layoutMode;
@@ -65,6 +67,44 @@ static BOOL apply(FixtureLayout *map, long long mode, NSString *uid, BOOL mute) 
 @end
 @implementation FixtureCopyTask
 @end
+@interface FixtureEditor : NSObject
+@property (copy) void (^opened)(FixtureProject *);
+@end
+@implementation FixtureEditor
+- (void)loadEditorForSequence:(FixtureProject *)project {
+    host = project; ++gRBGen;
+    if (self.opened) self.opened(project);
+}
+@end
+@interface FFAnchoredSequence : NSObject
+@end
+@implementation FFAnchoredSequence
+- (id)videoProps { return @"HD"; }
+@end
+@interface FixtureCompound : FFAnchoredClip
+@property FFAnchoredSequence *media;
+@property FixtureLayout *audioComponentsLayoutMap;
+@end
+@implementation FixtureCompound
+@end
+@interface FixtureProject (Compound)
+@end
+@implementation FixtureProject (Compound)
+- (id)timelineEditor { return self; }
+- (id)story { return self; }
+- (id)videoProps { return @"HD"; }
+- (void)writeAndWaitUsingBlock:(void (^)(void))operation { operation(); }
+- (id)makeCompoundClipWithName:(NSString *)name clips:(NSArray *)clips targetEvent:(id)event
+                 playheadTime:(CMTime)time error:(NSError **)error {
+    FixtureCompound *compound = [FixtureCompound new];
+    compound.displayName = name; compound.sequence = self; compound.isPlaybackEnabled = YES;
+    compound.media = [FFAnchoredSequence new]; compound.audioComponentsLayoutMap = layout(@"dialogue");
+    compound.roles = self.primaryObject.roles; compound.anchoredItems = @[]; compound.containedItems = @[];
+    compound.localAudioEffects = [FixtureStack new]; compound.localAudioEffects.gain = 1;
+    self.primaryObject.containedItems = @[compound];
+    return compound;
+}
+@end
 static FixtureCopyTask *fixtureTask;
 static id fixturePrepare(id cls, SEL sel, id move, id to, id options, BOOL copy, BOOL snap, BOOL ml, id *err) {
     return fixtureTask;
@@ -100,6 +140,74 @@ static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
         ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
 }
 static void nativeTests(void) {
+    test("the real conversion controller isolates a refused hidden duplicate, restores only its owner and protects partial compounds", ^BOOL{
+        for (int stage = 0; stage < 6; ++stage) {
+            FixtureProject *other = project(NO), *source = project(YES);
+            source.primaryObject.anchoredItems[0].localAudioEffects.gain = 1;
+            source.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
+            source.primaryObject.anchoredItems[2].isPlaybackEnabled = YES;
+            source.primaryObject.anchoredItems[2].localAudioEffects.gain = 1;
+            if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+            NSDictionary *original = file();
+            NSString *why = nil;
+            NSDictionary *plan = rbn2_plan(rbm_root(), &why);
+            if (![plan[@"roles"][@"dialogue"][@"silent"] boolValue] || [plan[@"subs"] count]) return NO;
+            FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = source.URL; lib.projects = @[source];
+            NSMutableDictionary *ticket = [rbdup_capture(source, lib, YES) mutableCopy];
+            FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
+            task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+            FixtureProject *copy = project(NO); copy.URL = source.URL; copy.mediaIdentifier = @"mapped";
+            [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:source.persistentID];
+            lib.projects = @[source, copy]; host = source;
+            gRBNTransfer = ticket; gRBNPlan = plan; gRBN2Orig = source; gRBNBusy = YES;
+            FixtureEditor *editor = [FixtureEditor new];
+            editor.opened = ^(FixtureProject *p) {
+                if (p != copy) return;
+                if (stage == 0) { p.allAudioLanes = YES; p.ignoreLaneToggle = YES; }
+                if (stage == 1) p.primaryObject.containedItems = @[];
+                if (stage == 2) task.isCancelled = YES;
+                if (stage == 3) host = other;
+            };
+            NSString *path = rbdup_storeFile(copy);
+            __block BOOL changed = NO;
+            if (stage == 4) copy.afterSave = ^{
+                NSMutableDictionary *newer = [file() mutableCopy];
+                newer[kPendingNative] = @"outside change";
+                changed = [newer writeToFile:path atomically:YES];
+            };
+            @try {
+                if (!rbn2_reserveCopy(copy, editor) || rbPlaybackPlan(copy.primaryObject)) return NO;
+                if (stage == 5) {
+                    // A verified completion can replace only this reservation.
+                    if (!rbn2_markCopy(copy, @"Native") || !rbIsNative(path) ||
+                        ![rbPlaybackPlan(copy.primaryObject) isEqual:@{}]) return NO;
+                    gRBNCopy = nil; rbn_finish(@"complete", NO); continue;
+                }
+                rbn2_convertCopy(copy, lib, @"Original", @"Native", plan[@"roles"], plan[@"subs"], nil, NO, NO,
+                    ^BOOL(NSString *step) { return YES; });
+                NSDictionary *pending = [NSDictionary dictionaryWithContentsOfFile:path];
+                if (gRBNBusy || gRBNCopy || gRBNTransfer || rb_converting(copy) || !pending[kPendingNative] ||
+                    ![gRBNLast containsString:@"UNVERIFIED"] || ![gRBNLast containsString:path.lastPathComponent] ||
+                    host != (stage == 3 ? other : source) || copy.removeCalls ||
+                    ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]] ||
+                    rbPlaybackPlan(copy.primaryObject) || rbPlanForRequest(copy.primaryObject, YES)) return NO;
+                if (stage == 0 && copy.laneToggles != 2) return NO;
+                if (stage == 4 && (!changed || ![pending[kPendingNative] isEqual:@"outside change"] ||
+                    ![copy.primaryObject.containedItems.firstObject isKindOfClass:FixtureCompound.class] ||
+                    ![gRBNLast containsString:@"marker"])) return NO;
+                FixtureProject *reopened = project(NO); reopened.URL = source.URL; reopened.mediaIdentifier = @"mapped";
+                [gStore removeAllObjects];
+                if (rbPlaybackPlan(reopened.primaryObject) || rbPlanForRequest(reopened.primaryObject, YES)) return NO;
+                host = source; ++gRBGen;
+                if (!fixtureOnlyMusic(source, nil) || ![doShowUser() hasPrefix:@"shown:"] ||
+                    clipOn(rbm_clipFor(rbm_root(), @"dialogue"))) return NO;
+            } @finally {
+                copy.afterSave = nil; editor.opened = nil;
+                if (gRBNBusy) rbn_finish(@"fixture stopped", NO);
+            }
+        }
+        return YES;
+    });
     test("neither compound may acquire gain or a filter, and neutral components must stay neutral", ^BOOL{
         project(YES);
         FFAnchoredClip *layer = makeClip(@"Compound", nil, 1);

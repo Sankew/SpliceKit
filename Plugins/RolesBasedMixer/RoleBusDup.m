@@ -73,7 +73,7 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
     if (!move) { [d removeObjectForKey:kOffRecovery]; [d removeObjectForKey:kVerifyAnchors]; }
     NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:dst];
     if (existing) {
-        if ((existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
+        if (existing[kPendingNative] || (existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
             [existing[@"busses"] count] || existing[kOffRecovery] || [existing[@"native"] boolValue]) return @"target occupied, kept";
         // Keep the copy's own view preferences. The stack timebase must
         // travel with the stacks, even when the destination has been opened.

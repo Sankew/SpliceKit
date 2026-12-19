@@ -508,8 +508,9 @@ static BOOL rb_optionalFlag(id value) {
     return !value || ([value isKindOfClass:NSNumber.class] && ([value isEqual:@YES] || [value isEqual:@NO]));
 }
 static NSString *const kVerifyAnchors = @"verifyAnchors";
+static NSString *const kPendingNative = @"pendingNativeConversion";
 static BOOL rb_validStore(NSDictionary *file, NSString *key) {
-    if (!rb_storeIdentity(file, key) || ![file[@"busses"] isKindOfClass:NSDictionary.class] ||
+    if (!rb_storeIdentity(file, key) || file[kPendingNative] || ![file[@"busses"] isKindOfClass:NSDictionary.class] ||
         !rb_optionalFlag(file[@"native"]) || ([file[@"native"] boolValue] && [file[@"busses"] count])) return NO;
     id verify = file[kVerifyAnchors];
     if (verify && ![verify isKindOfClass:NSArray.class]) return NO;

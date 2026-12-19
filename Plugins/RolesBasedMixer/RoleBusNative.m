@@ -388,12 +388,20 @@ static _Thread_local BOOL tRBNCommand;
 static _Thread_local int tRBNTaskCount;
 static NSDictionary *gRBNTransfer, *gRBNPlan;
 static NSDictionary *rbdup_completed(NSDictionary *ticket);
+static NSDictionary *rbdup_projects(id lib);
+static NSDictionary *gRBNCopy;
+static NSString *rbn2_closeCopy(NSString *text);
 static void rbn_beginCopy(id seq, NSString *key) {
     gRBNConvertingSequence = seq;
     gRBNConvertingFile = key;
     objc_setAssociatedObject(seq, &rbConversion, key, OBJC_ASSOCIATION_COPY);
 }
 static void rbn_finish(NSString *text, BOOL alert) {
+    if (gRBNCopy) {
+        @try { text = rbn2_closeCopy(text); }
+        @catch (id e) { text = [text stringByAppendingString:@"\nCould not check the duplicate. Open the original before continuing."]; }
+        gRBNCopy = nil;
+    }
     if (gRBNConvertingFile) {
         objc_setAssociatedObject(gRBNConvertingSequence, &rbConversion, nil, OBJC_ASSOCIATION_COPY);
         gRBNConvertingSequence = nil;
@@ -809,7 +817,8 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
     NSDictionary *anchors = rbn2_liveState(live);
     NSDictionary *saved = savedBusses(key, nil);
     NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:key];
-    if (([[NSFileManager defaultManager] fileExistsAtPath:key] && ![disk[@"busses"] isKindOfClass:NSDictionary.class]) ||
+    if (([[NSFileManager defaultManager] fileExistsAtPath:key] && !rb_validStore(disk, key)) ||
+        [disk[kVerifyAnchors] count] ||
         [disk[@"busses"] count] != saved.count) {
         *failure = @"The saved mix is unavailable or changed"; return nil;
     }
@@ -1190,6 +1199,64 @@ static BOOL rbn2_fullReload(NSString *why) {
         return tv == rbl2_tv();
     } @catch (id e) { rb_log(@"native2: reload (%@) threw %@", why, e); return NO; }
 }
+// Duplicate suppresses the ordinary mix transfer. Reserve its proven,
+// previously absent store before opening it. Until the final marker wins
+// this exact preimage, a cold read must refuse playback and Share too.
+static BOOL rbn2_reserved(id seq) {
+    NSDictionary *pending = gRBNCopy[@"pending"];
+    NSString *key = pending[@"id"];
+    return seq && seq == gRBNCopy[@"sequence"] && [key isEqual:rbdup_storeFile(seq)] &&
+        [pending isEqual:[NSDictionary dictionaryWithContentsOfFile:key]];
+}
+static BOOL rbn2_reserveCopy(id project, id editor) {
+    NSString *src = rbdup_storeFile(gRBN2Orig);
+    id seq = msg0(project, "sequence");
+    NSString *key = rbdup_storeFile(seq);
+    if (!gRBNBusy || gRBNCopy || !src || !key || !gRBN2Orig || seq == gRBN2Orig ||
+        gRBNTransfer[@"sources"][src] != gRBN2Orig || rbdup_completed(gRBNTransfer)[src] != project ||
+        [src isEqual:key] || ![libPathOfSeq(seq) isEqual:libPathOfSeq(gRBN2Orig)]) return NO;
+    NSDictionary *pending = @{@"id":key, kPendingNative:NSUUID.UUID.UUIDString, @"busses":@{},
+        @"project":str(msg0(project, "displayName")) ?: @"Duplicate", @"copiedFrom":src};
+    gRBNCopy = @{@"pending":pending, @"sequence":seq, @"project":project, @"editor":editor ?: NSNull.null};
+    if (!rb_verifiedAbsent(key)) return NO;
+    rb_expectedStore(key, YES);
+    NSString *dir = key.stringByDeletingLastPathComponent;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:dir] && ![fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:pending format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+    return rbdup_completed(gRBNTransfer)[src] == project && [key isEqual:rbdup_storeFile(seq)] &&
+        [data writeToFile:key options:NSDataWritingWithoutOverwriting error:nil] && rbn2_reserved(seq);
+}
+static BOOL rbn2_returnOriginal(void) {
+    id seq = gRBNCopy[@"sequence"], lib = gRBNTransfer[@"lib"], editor = gRBNCopy[@"editor"];
+    if (activeSequence() != seq) return YES; // respect a subsequent navigation
+    NSString *src = gRBNCopy[@"pending"][@"copiedFrom"], *dst = gRBNCopy[@"pending"][@"id"];
+    NSDictionary *projects = rbdup_projects(lib);
+    if (!gRBN2Orig || ![src isEqual:rbdup_storeFile(gRBN2Orig)] || ![dst isEqual:rbdup_storeFile(seq)] ||
+        gRBNTransfer[@"sources"][src] != gRBN2Orig || projects[src] != gRBNTransfer[@"before"][src] ||
+        msg0(projects[src], "sequence") != gRBN2Orig || projects[dst] != gRBNCopy[@"project"] ||
+        msg0(projects[dst], "sequence") != seq || ![editor respondsToSelector:SEL_("loadEditorForSequence:")] ||
+        activeSequence() != seq) return NO;
+    ((void(*)(id,SEL,id))objc_msgSend)(editor, SEL_("loadEditorForSequence:"), gRBN2Orig);
+    return activeSequence() == gRBN2Orig;
+}
+static NSString *rbn2_closeCopy(NSString *text) {
+    NSDictionary *pending = gRBNCopy[@"pending"];
+    id seq = gRBNCopy[@"sequence"];
+    BOOL returned = rbn2_returnOriginal();
+    NSString *name = str(msg0(gRBNCopy[@"project"], "displayName")) ?: pending[@"project"];
+    NSString *detail = rbn2_reserved(seq) ? @"The mixer has blocked this incomplete conversion." :
+        @"Its mixer settings could not be confirmed.";
+    return [NSString stringWithFormat:@"%@\nUNVERIFIED copy “%@” (%@). %@ Do not use it for delivery.%@", text, name,
+        [pending[@"id"] lastPathComponent], detail, returned ? @"" : @" Reopen the original before continuing."];
+}
+static BOOL rbn2_markCopy(id seq, NSString *name) {
+    NSString *key = rbdup_storeFile(seq), *src = rbdup_storeFile(gRBN2Orig);
+    if (!src || !rbn2_reserved(seq) || rbdup_completed(gRBNTransfer)[src] != gRBNCopy[@"project"]) return NO;
+    NSDictionary *marker = @{@"id":key, @"project":name, @"native":@YES, @"busses":@{}};
+    return rb_publishStore(key, marker, gRBNCopy[@"pending"]) &&
+        [marker isEqual:[NSDictionary dictionaryWithContentsOfFile:key]];
+}
 static BOOL rbn2_copyActive(id seq, id root) {
     NSString *src = rbdup_storeFile(gRBN2Orig);
     if (!gRBNBusy || !src || !seq || seq == gRBN2Orig || seq != gRBNConvertingSequence ||
@@ -1197,7 +1264,8 @@ static BOOL rbn2_copyActive(id seq, id root) {
         ![gRBNConvertingFile isEqual:rbdup_storeFile(seq)] || [src isEqual:gRBNConvertingFile] ||
         ![libPathOfSeq(seq) isEqual:libPathOfSeq(gRBN2Orig)]) return NO;
     id pr = rbdup_completed(gRBNTransfer)[src];
-    return msg0(pr, "sequence") == seq && msg0(seq, "primaryObject") == root && activeSequence() == seq;
+    return (!gRBNCopy || rbn2_reserved(seq)) && msg0(pr, "sequence") == seq &&
+        msg0(seq, "primaryObject") == root && activeSequence() == seq;
 }
 // -1 is unknown, 0 is a complete off state, 1 requires a toggle. A single
 // unarranged lane says nothing about another role or an expanded child.
@@ -1239,7 +1307,7 @@ static BOOL rbn2_prepareLanes(id seq, id root, BOOL (^reload)(NSString *)) {
     } @catch (id e) { rb_log(@"native2: cannot confirm Audio Lanes %@", e); }
     return NO;
 }
-static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newName, NSDictionary *roleB, NSDictionary *subB, id masterStack, BOOL masterSilent, BOOL alert);
+static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newName, NSDictionary *roleB, NSDictionary *subB, id masterStack, BOOL masterSilent, BOOL alert, BOOL (^reload)(NSString *));
 static void rbn2_waitCopy(id lib, NSSet *before, NSString *origName, NSString *newName, NSDictionary *roleB, NSDictionary *subB, id masterStack, BOOL masterSilent, BOOL alert, int tries) {
     @try {
         id found = rbn2_copyCandidate(lib, before, gRBN2Orig);
@@ -1255,25 +1323,29 @@ static void rbn2_waitCopy(id lib, NSSet *before, NSString *origName, NSString *n
         }
         id mapped = msg0(found, "sequence");
         NSString *key = rbdup_storeFile(mapped);
+        if (!rbn2_reserveCopy(found, rbn2_editorContainer())) {
+            rbn_finish(@"Could not reserve the duplicate's separate mix file. Nothing was converted.", alert); return;
+        }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
             @try {
                 id copy = rbn2_copyCandidate(lib, before, gRBN2Orig);
                 if (copy != found || msg0(copy, "sequence") != mapped || ![key isEqual:rbdup_storeFile(mapped)]) {
                     rbn_finish(@"The duplicate changed. Nothing was converted.", alert); return;
                 }
-                rbn2_convertCopy(copy, lib, origName, newName, roleB, subB, masterStack, masterSilent, alert);
+                rbn2_convertCopy(copy, lib, origName, newName, roleB, subB, masterStack, masterSilent, alert,
+                    ^BOOL(NSString *stage) { return rbn2_fullReload(stage); });
             } @catch (NSException *e) { rbn_finish([NSString stringWithFormat:@"Conversion stopped (%@). Check the copy.", e.reason], alert); }
         });
     } @catch (NSException *e) { rbn_finish([NSString stringWithFormat:@"Could not verify the duplicate (%@).", e.reason], alert); }
 }
-static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newName, NSDictionary *roleB, NSDictionary *subB, id masterStack, BOOL masterSilent, BOOL alert) {
+static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newName, NSDictionary *roleB, NSDictionary *subB, id masterStack, BOOL masterSilent, BOOL alert, BOOL (^reload)(NSString *)) {
     id seq = msg0(pr, "sequence"), root = msg0(seq, "primaryObject");
     if (!seq || !root) { rbn_finish(@"The copy has no sequence. Nothing was converted.", alert); return; }
     NSMutableArray *notes = [gRBNPlan[@"notes"] mutableCopy];
     rb_log(@"native2: copy '%@' %@", str(msg0(seq, "displayName")), str(msg0(seq, "mediaIdentifier")));
-    // 0. guard the copy's store path in memory while converting so RoleBusDup won't populate it; persist native=YES only after conversion succeeds
+    // The mapped project must still own its exact on-disk reservation.
     NSString *sf = rbdup_storeFile(seq);
-    if (!sf || [[NSFileManager defaultManager] fileExistsAtPath:sf] ||
+    if (!sf || !rbn2_reserved(seq) || gRBNCopy[@"project"] != pr ||
         seq == gRBN2Orig || [sf isEqual:rbdup_storeFile(gRBN2Orig)] ||
         ![libPathOfSeq(seq) isEqual:libPathOfSeq(gRBN2Orig)] ||
         (activeSequence() != gRBN2Orig && activeSequence() != seq)) {
@@ -1294,7 +1366,12 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     rb_log(@"native2: target event %@ (%@)", str(msg0(gRBN2Event, "displayName")), NSStringFromClass([gRBN2Event class]));
     NSString *why = nil; id outer = nil, inner = nil; NSString *innerName = nil;
     NSString *begun = nil;
-    if (activeSequence() != seq) { id ec0 = rbn2_editorContainer(); if ([ec0 respondsToSelector:SEL_("loadEditorForSequence:")]) ((void(*)(id,SEL,id))objc_msgSend)(ec0, SEL_("loadEditorForSequence:"), seq); }
+    if (activeSequence() == gRBN2Orig && rbn2_reserved(seq) &&
+        rbdup_completed(gRBNTransfer)[rbdup_storeFile(gRBN2Orig)] == pr) {
+        id ec0 = gRBNCopy[@"editor"];
+        if ([ec0 respondsToSelector:SEL_("loadEditorForSequence:")])
+            ((void(*)(id,SEL,id))objc_msgSend)(ec0, SEL_("loadEditorForSequence:"), seq);
+    }
     if (activeSequence() != seq || msg0(seq, "primaryObject") != root ||
         rbdup_completed(gRBNTransfer)[rbdup_storeFile(gRBN2Orig)] != pr || msg0(pr, "sequence") != seq ||
         ![sf isEqual:rbdup_storeFile(seq)]) {
@@ -1306,7 +1383,7 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
         ![gRBNPlan[@"anchors"] isEqual:rbn2_liveState(rb_liveByKey(scanBusClips(root)))]) {
         rbn_finish(@"The duplicate's roles or mix changed. Nothing was converted.", alert); return;
     }
-    if (!rbn2_prepareLanes(seq, root, ^BOOL(NSString *stage) { return rbn2_fullReload(stage); })) {
+    if (!rbn2_prepareLanes(seq, root, reload)) {
         rbn_finish(@"Could not confirm the duplicate with Audio Lanes off. No mix clips were removed. Check the copy and retry from the original.", alert);
         return;
     }
@@ -1321,7 +1398,7 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
             BOOL removed = rb_removeClips(seq, root, mix);
             NSArray *left = scanBusClips(root);
             if (!removed || !left || left.count) why = @"the mix clips could not be taken out of the copy";
-            if (!why && (!rbn2_fullReload(@"mix clips removed") || !rbn2_editableCopy(seq, root)))
+            if (!why && (!reload(@"mix clips removed") || !rbn2_editableCopy(seq, root)))
                 why = @"could not recheck the duplicate and its Audio Lanes after removal";
         }
         // 2. inner compound (subrole busses) and outer compound (role busses + Master)
@@ -1388,24 +1465,16 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     if (!why && [seq respondsToSelector:SEL_("actionRenameBinObject:error:")]) { NSError *re = nil; BOOL rok = ((BOOL(*)(id,SEL,id,NSError **))objc_msgSend)(seq, SEL_("actionRenameBinObject:error:"), newName, &re); if (!rok) rb_log(@"native2: rename failed %@", re); }
     rb_log(@"native2: names now project '%@' sequence '%@' (%@)", str(msg0(pr, "displayName")), str(msg0(seq, "displayName")), NSStringFromClass([pr class]));
     { NSString *real = str(msg0(pr, "displayName")); if (real.length) newName = real; }      // Final Cut makes the name unique (e.g. adds " 1")
-    id ec = rbn2_editorContainer();
-    if (gRBN2Orig && activeSequence() == seq && [ec respondsToSelector:SEL_("loadEditorForSequence:")]) ((void(*)(id,SEL,id))objc_msgSend)(ec, SEL_("loadEditorForSequence:"), gRBN2Orig);
     if (why) {
         rbn_finish([NSString stringWithFormat:@"Stopped: %@.\nThe copy \"%@\" was left as it is (you can delete it); the original was not changed.", why, newName], alert); return;
     }
-    if (sf) {
-        NSData *marker = [NSPropertyListSerialization dataWithPropertyList:@{@"id":sf, @"project":newName, @"native":@YES, @"busses":@{}}
-            format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
-        if (![sf isEqual:rbdup_storeFile(seq)] || ![[NSFileManager defaultManager] fileExistsAtPath:libPathOfSeq(seq)] ||
-            (![[NSFileManager defaultManager] fileExistsAtPath:sf.stringByDeletingLastPathComponent] &&
-             ![[NSFileManager defaultManager] createDirectoryAtPath:sf.stringByDeletingLastPathComponent withIntermediateDirectories:NO attributes:nil error:nil]) ||
-            ![marker writeToFile:sf options:NSDataWritingWithoutOverwriting error:nil]) {
-            rbn_finish(@"Could not save the Native Mix marker. The copy may play the bus effects twice. Do not use it for delivery.", alert);
-            return;
-        }
-        @synchronized (gStore) { [gStore removeObjectForKey:sf]; }
-        rbNativeForget(sf); gRBGen++;
+    if (!rbn2_markCopy(seq, newName)) {
+        rbn_finish(@"Could not confirm the Native Mix marker after the compound edit.", alert); return;
     }
+    @synchronized (gStore) { [gStore removeObjectForKey:sf]; }
+    rbNativeForget(sf); gRBGen++;
+    if (!rbn2_returnOriginal()) [notes addObject:@"Reopen the original project before continuing."];
+    gRBNCopy = nil; // never navigate again during delayed verification
     NSString *summary = [notes componentsJoinedByString:@"\n"];
     // 2026-12-05: export the copy for the check 2 s later. Exported right away (a long test project), 12 clips showed disabled video effects as enabled / missing;
     // the same copy exported afterwards matched the original exactly (a transient state while Final Cut settles the compound edit).
