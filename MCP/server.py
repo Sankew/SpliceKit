@@ -60,6 +60,18 @@ class FailedResult(str):
 
 
 class SpliceKitMCP(FastMCP):
+    async def call_tool(self, name, arguments, **kwargs):
+        # Check before the SDK projects arguments onto the function signature.
+        # An ignored sibling such as "start" could turn a range into a delete
+        # of the entire selection. Only these edit entry points are closed.
+        if name in _EDIT_INPUTS and isinstance(arguments, dict):
+            if set(arguments) - _EDIT_INPUTS[name]:
+                raise BridgeError(f"Unsupported fields for {name}. No action submitted.")
+            for field in ("dry_run", "freeze_extend"):
+                if field in arguments and type(arguments[field]) is not bool:
+                    raise BridgeError(f"{field} must be a Boolean")
+        return await super().call_tool(name, arguments, **kwargs)
+
     def tool(self, *args, **kwargs):
         """Preserve Python callers' text results and signal failures to MCP clients."""
         register = super().tool(*args, **kwargs)
@@ -80,6 +92,18 @@ class SpliceKitMCP(FastMCP):
             return fn
 
         return decorator
+
+
+_EDIT_INPUTS = {
+    "timeline_action": {"action", "dry_run", "freeze_extend"},
+    "timeline_navigation_action": {"action"},
+    "timeline_edit_action": {"action"},
+    "timeline_destructive_action": {"action", "dry_run"},
+    "history_action": {"action"},
+    "execute_command": {"type", "action", "dry_run", "freeze_extend"},
+    "batch_timeline_actions": {"actions"},
+    "raw_call": {"method", "params"},
+}
 
 
 mcp = SpliceKitMCP(
@@ -854,10 +878,8 @@ def _call_or_error(method: str, /, **params) -> str:
     check for errors, format the result. Having it in one place means
     we don't repeat the same 4 lines in every tool function.
     """
-    if method == "timeline.action" and params.get("action") == "selectClipAtPlayhead" and not params.get("dry_run"):
-        return _selection(**params)
-    if method == "timeline.action" and params.get("action") in _DEFAULT_TRANSITIONS and not params.get("dry_run"):
-        return _apply_transition(method, **params)
+    if method == "timeline.action":
+        return _single_action(method, params)
     r = bridge.call(method, **params)
     if _err(r):
         return f"Error: {r.get('error', r)}"
@@ -1040,7 +1062,7 @@ def background_render_control(action: str, seconds: float) -> str:
 # Most require a clip to be selected first (selectClipAtPlayhead).
 
 @mcp.tool(annotations=_tool_annotations("timeline_action"))
-def timeline_action(action: str, dry_run: bool = False) -> str:
+def timeline_action(action: str, dry_run: StrictBool = False, freeze_extend: StrictBool | None = None) -> str:
     """Use this legacy catch-all tool when a timeline action does not fit the narrower action tools.
 
     Actions:
@@ -1116,9 +1138,13 @@ def timeline_action(action: str, dry_run: bool = False) -> str:
 
     Pass dry_run=True to see what would fire without firing it — useful when
     you want to verify a project is loaded and a clip is selected before a
-    destructive action.
+    destructive action. Delete acts on the selection and accepts no range.
+    Only addTransition and addTransitionToAll accept freeze_extend.
     """
-    return _call_or_error("timeline.action", action=action, dry_run=dry_run)
+    params = {"action": action, "dry_run": dry_run}
+    if freeze_extend is not None:
+        params["freezeExtend"] = freeze_extend
+    return _single_action("timeline.action", params)
 
 
 @mcp.tool(annotations=_tool_annotations("timeline_navigation_action"))
@@ -1144,14 +1170,17 @@ def timeline_edit_action(action: str) -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("timeline_destructive_action"))
-def timeline_destructive_action(action: str) -> str:
-    """Use this tool for destructive timeline edits such as delete, cut, blade, replace, trim, and retime."""
+def timeline_destructive_action(action: str, dry_run: StrictBool = False) -> str:
+    """Edit the current selection. Use dry_run to preview. Delete accepts no range."""
     if action not in TIMELINE_DESTRUCTIVE_ACTIONS:
         return (
             f"Error: '{action}' is not a supported destructive action. "
             "Use timeline_navigation_action(), timeline_edit_action(), history_action(), or legacy timeline_action()."
         )
-    return _call_or_error("timeline.action", action=action)
+    params = {"action": action}
+    if dry_run is not False:
+        params["dry_run"] = dry_run
+    return _single_action("timeline.action", params)
 
 
 @mcp.tool(annotations=_tool_annotations("history_action"))
@@ -1940,6 +1969,50 @@ def _seek(seconds):
 
 
 _DEFAULT_TRANSITIONS = ("addTransition", "addTransitionToAll")
+
+
+def _single_action(method, params):
+    """Validate the whole request before even probing the editor."""
+    action = params.get("action")
+    kind = params.get("type", "timeline")
+    if not isinstance(action, str) or not action.strip() or not isinstance(kind, str) or not kind.strip():
+        return "Error: Expected a nonempty action and command type"
+    allowed = {"action", "type", "async"}
+    if kind == "timeline":
+        # Older command palettes forward only the action, even on a preview.
+        method = "timeline.action"
+        allowed.update(("dry_run", "repeat"))
+        if action in _DEFAULT_TRANSITIONS:
+            allowed.add("freezeExtend")
+    elif method != "command.execute":
+        return "Error: Expected a timeline action"
+    repeat = params.get("repeat", 1)
+    if (set(params) - allowed or type(repeat) not in (int, float) or repeat != 1
+            or any(key in params and type(params[key]) is not bool for key in ("async", "dry_run", "freezeExtend"))):
+        return "Error: Unsupported action fields. No action submitted."
+
+    preview = params.get("dry_run", False)
+    deferred = params.get("async", False)
+    guarded = kind == "timeline" and not preview and (action == "selectClipAtPlayhead" or action in _DEFAULT_TRANSITIONS)
+    if guarded and not deferred:
+        if action == "selectClipAtPlayhead":
+            return _selection(**params)
+        return _apply_transition(method, **params)
+    reply = _guarded_timeline(method, **params) if guarded else bridge.call(method, **params)
+    if _unconfirmed(reply):
+        return _edit_failure(reply)
+    if deferred:
+        # This acknowledges submission only. The actual result arrives later.
+        if (reply.get("status") != "dispatched" or reply.get("method") != method
+                or not isinstance(reply.get("correlation_id"), str) or not reply["correlation_id"].strip()):
+            return _edit_failure(reply)
+    elif preview:
+        if reply.get("status") == "dispatched" or reply.get("dry_run") is not True or type(reply.get("would_fire")) is not bool:
+            return _edit_failure(reply)
+    elif (reply.get("status") == "dispatched" or reply.get("dry_run")
+          or (kind == "timeline" and reply.get("status") != "ok" and reply.get("ok") is not True)):
+        return _edit_failure(reply)
+    return _fmt(reply)
 
 
 def _guarded_timeline(method, **params):
@@ -2980,12 +3053,14 @@ def call_method(class_name: str, selector: str, class_method: bool = True) -> st
 def raw_call(method: str, params: str = "{}") -> str:
     """Send a raw JSON-RPC call to SpliceKit. Last resort when no other tool fits."""
     try:
-        strict = method in ("timeline.batchActions", "fcpxml.import")
+        strict = method in ("timeline.action", "command.execute", "timeline.batchActions", "fcpxml.import")
         p = json.loads(params, object_pairs_hook=_unique_members if strict else None)
     except (ValueError, RecursionError) as e:
         return f"Invalid JSON params: {e}"
     if not isinstance(p, dict):
         return "Error: params must be a JSON object"
+    if method in ("timeline.action", "command.execute"):
+        return _single_action(method, p)
     if method in ("fcpxml.export", "flexmusic.renderToFile") and "expectedDestination" in p:
         target = p.get("path" if method == "fcpxml.export" else "outputPath")
         if not target or p.get("replaceExisting") is not True:
@@ -3023,21 +3098,14 @@ def raw_call(method: str, params: str = "{}") -> str:
             return f"Error: {exc}"
     if method in _TRANSCRIPT_EDITS:
         return _transcript_edit(method, **p)
-    if method == "command.execute" and p.get("type", "timeline") == "timeline" and p.get("action") == "selectClipAtPlayhead":
-        return _selection(action=p["action"])
     if method == "inspector.set" and p.get("atPlayhead"):
         r = bridge.guarded_call(method, ["volumeAtPlayhead", "volumeKeyframeVerified", "volumeCurveVerified"], **p)
         if (_unconfirmed(r) or r.get("status") != "ok" or r.get("keyframeVerified") is not True
                 or r.get("volumeCurveVerified") is not True or r.get("atPlayhead") is not True):
             return FailedResult(_fmt(r))
         return _fmt(r)
-    if method == "timeline.action" and p.get("action") == "selectClipAtPlayhead" and not p.get("dry_run"):
-        return _selection(**p)
     if method == "transitions.apply":
         return _apply_transition(**p)
-    if (method in ("timeline.action", "command.execute") and p.get("type", "timeline") == "timeline"
-            and p.get("action") in _DEFAULT_TRANSITIONS and not p.get("dry_run")):
-        return _apply_transition("timeline.action", **p)
     if method in ("command.ai", "command.aiGemma", "timeline.captureBladeTarget") or (
             method == "scene.detect" and "expectedPlanToken" in p):
         reply = _guarded_timeline(method, **p)
@@ -3568,23 +3636,24 @@ def search_commands(query: str, limit: int = 20) -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("execute_command"))
-def execute_command(action: str, type: str = "timeline") -> str:
+def execute_command(action: str, type: str = "timeline", dry_run: StrictBool = False,
+                    freeze_extend: StrictBool | None = None) -> str:
     """Execute a command from the palette by action name.
 
     Args:
         action: The action ID (e.g. "blade", "addColorBoard", "retimeSlow50")
         type: "timeline", "playback", or "transcript"
+        dry_run: Preview a timeline action without dispatching the edit.
+        freeze_extend: Only for addTransition and addTransitionToAll.
 
     This is equivalent to selecting a command in the palette and pressing Enter.
     """
-    if type == "timeline" and action == "selectClipAtPlayhead":
-        return _selection(action=action)
-    if type == "timeline" and action in _DEFAULT_TRANSITIONS:
-        return _apply_transition("timeline.action", action=action)
-    r = bridge.call("command.execute", action=action, type=type)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    params = {"action": action, "type": type}
+    if dry_run is not False:
+        params["dry_run"] = dry_run
+    if freeze_extend is not None:
+        params["freezeExtend"] = freeze_extend
+    return _single_action("command.execute", params)
 
 
 @mcp.tool(annotations=_tool_annotations("ai_command"))

@@ -343,11 +343,16 @@
             "default": false,
             "title": "Dry Run",
             "type": "boolean"
+          },
+          "freeze_extend": {
+            "description": "Only for addTransition and addTransitionToAll.",
+            "type": "boolean"
           }
         },
         "required": [
           "action"
         ],
+        "additionalProperties": false,
         "title": "timeline_actionArguments",
         "type": "object"
       },
@@ -385,6 +390,7 @@
         "required": [
           "action"
         ],
+        "additionalProperties": false,
         "title": "timeline_navigation_actionArguments",
         "type": "object"
       },
@@ -422,6 +428,7 @@
         "required": [
           "action"
         ],
+        "additionalProperties": false,
         "title": "timeline_edit_actionArguments",
         "type": "object"
       },
@@ -448,17 +455,21 @@
     },
     {
       "name": "timeline_destructive_action",
-      "description": "Use this tool for destructive timeline edits such as delete, cut, blade, replace, trim, and retime.",
+      "description": "Edit the current selection. Use dry_run to preview. Delete accepts no range.",
       "inputSchema": {
         "properties": {
           "action": {
             "title": "Action",
             "type": "string"
+          },
+          "dry_run": {
+            "type": "boolean"
           }
         },
         "required": [
           "action"
         ],
+        "additionalProperties": false,
         "title": "timeline_destructive_actionArguments",
         "type": "object"
       },
@@ -496,6 +507,7 @@
         "required": [
           "action"
         ],
+        "additionalProperties": false,
         "title": "history_actionArguments",
         "type": "object"
       },
@@ -2754,11 +2766,20 @@
             "default": "timeline",
             "title": "Type",
             "type": "string"
+          },
+          "dry_run": {
+            "description": "Preview a timeline action without editing.",
+            "type": "boolean"
+          },
+          "freeze_extend": {
+            "description": "Only for timeline addTransition and addTransitionToAll.",
+            "type": "boolean"
           }
         },
         "required": [
           "action"
         ],
+        "additionalProperties": false,
         "title": "execute_commandArguments",
         "type": "object"
       },

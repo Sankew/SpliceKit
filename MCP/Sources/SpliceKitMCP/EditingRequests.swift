@@ -58,6 +58,27 @@ private let timelineDestructiveActions: Set<String> = [
 
 /// Translate the public MCP arguments into the corresponding editing RPC.
 func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequest? {
+    func singleAction() throws -> BridgeRequest {
+        let action = arguments["action"]
+        let kind = name == "execute_command" ? arguments["type"] : "timeline"
+        let timeline = kind == "timeline"
+        var allowed: Set<String> = ["action"]
+        if name == "execute_command" { allowed.insert("type") }
+        if timeline && ["timeline_action", "timeline_destructive_action", "execute_command"].contains(name) {
+            allowed.insert("dry_run")
+            if action.isDefaultTransition { allowed.insert("freeze_extend") }
+        }
+        guard allowed.isSuperset(of: arguments.values.keys),
+              !kind.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !action.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              ["dry_run", "freeze_extend"].allSatisfy({ arguments.values[$0] == nil || arguments[$0].boolValue != nil }) else {
+            throw ToolFailure("Unsupported action fields. No action submitted.")
+        }
+        // Older palettes drop dry_run and all options except type and action.
+        var params = arguments.values
+        params["freezeExtend"] = params.removeValue(forKey: "freeze_extend")
+        return BridgeRequest(timeline ? "timeline.action" : "command.execute", params)
+    }
     switch name {
     case "bridge_status":
         return BridgeRequest("system.version")
@@ -93,28 +114,28 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
             throw ToolFailure("seconds must be > 0.")
         }
         return BridgeRequest("backgroundRender.control", ["action": normalized, "seconds": arguments["seconds"]])
-    case "timeline_action":
-        return BridgeRequest("timeline.action", ["action": arguments["action"], "dry_run": arguments["dry_run"]])
+    case "timeline_action", "execute_command":
+        return try singleAction()
     case "timeline_navigation_action":
         if !timelineNavigationActions.contains(arguments["action"].text) {
             throw ToolFailure("'" + arguments["action"].text + "' is not a supported navigation action. Use timeline_edit_action(), timeline_destructive_action(), history_action(), or legacy timeline_action().")
         }
-        return BridgeRequest("timeline.action", ["action": arguments["action"]])
+        return try singleAction()
     case "timeline_edit_action":
         if !timelineEditingActions.contains(arguments["action"].text) {
             throw ToolFailure("'" + arguments["action"].text + "' is not a supported non-destructive edit action. Use timeline_navigation_action(), timeline_destructive_action(), history_action(), or legacy timeline_action().")
         }
-        return BridgeRequest("timeline.action", ["action": arguments["action"]])
+        return try singleAction()
     case "timeline_destructive_action":
         if !timelineDestructiveActions.contains(arguments["action"].text) {
             throw ToolFailure("'" + arguments["action"].text + "' is not a supported destructive action. Use timeline_navigation_action(), timeline_edit_action(), history_action(), or legacy timeline_action().")
         }
-        return BridgeRequest("timeline.action", ["action": arguments["action"]])
+        return try singleAction()
     case "history_action":
         if !["redo", "undo"].contains(arguments["action"].text) {
             throw ToolFailure("'" + arguments["action"].text + "' is not a supported history action. Valid actions are: undo, redo.")
         }
-        return BridgeRequest("timeline.action", ["action": arguments["action"]])
+        return try singleAction()
     case "playback_action":
         return BridgeRequest("playback.action", ["action": arguments["action"]])
     case "detect_scene_changes":
@@ -255,11 +276,6 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
         return BridgeRequest("liveCam.status")
     case "search_commands":
         return BridgeRequest("command.search", ["query": arguments["query"], "limit": arguments["limit"]])
-    case "execute_command":
-        if arguments["type"] == "timeline", arguments["action"] == "selectClipAtPlayhead" || arguments["action"].isDefaultTransition {
-            return BridgeRequest("timeline.action", ["action": arguments["action"]])
-        }
-        return BridgeRequest("command.execute", ["action": arguments["action"], "type": arguments["type"]])
     case "ai_command_gemma":
         return BridgeRequest("command.aiGemma", ["query": arguments["query"], "model": arguments["model"]])
     case "execute_menu_command":

@@ -57,7 +57,25 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                     for tail in ('{"action":"delete","start":2,"end":4}', '{"action":"copy","action":"delete"}'):
                         result = await session.call_tool("batch_timeline_actions", {"actions": '[{"action":"blade"},' + tail + ']'})
                         self.assertIs(result.isError, True)
+                    # The SDK would otherwise drop these siblings and submit a whole-selection delete.
+                    for name, args in (
+                            ("timeline_destructive_action", {"action": "delete", "start": 2, "end": 4}),
+                            ("timeline_action", {"action": "delete", "start": 2, "dry_run": True}),
+                            ("timeline_action", {"action": "delete", "dry_run": "true"}),
+                            ("execute_command", {"action": "delete", "end": 4}),
+                            ("execute_command", {"action": "addTransition", "freezeExtend": False}),
+                            ("history_action", {"action": "undo", "dry_run": True}),
+                            ("raw_call", {"method": "command.execute", "params": '{"action":"delete","start":2}'}),
+                            ("raw_call", {"method": "timeline.action", "params": '{"action":"copy","\\u0061ction":"delete"}'})):
+                        with self.subTest(name=name, args=args):
+                            result = await session.call_tool(name, args)
+                            self.assertIs(result.isError, True)
                     call.assert_not_called()
+                preview = {"dry_run": True, "would_fire": True, "selector": "delete:"}
+                with patch.object(server.bridge, "call", return_value=preview) as call:
+                    result = await session.call_tool("execute_command", {"action": "delete", "dry_run": True})
+                    self.assertFalse(result.isError)
+                    call.assert_called_once_with("timeline.action", action="delete", type="timeline", dry_run=True)
                 ready = {"capabilities": {"guardedTimelineActions": True, "guardedTimelineActionsV2": True}}
                 trim = {"status": "partial", "freezeExtendRequested": False, "freezeExtended": False, "rippleTrimmed": True,
                         "timingChanged": True, "durationBefore": 10, "durationAfter": 9, "lastError": "Trim prompt"}

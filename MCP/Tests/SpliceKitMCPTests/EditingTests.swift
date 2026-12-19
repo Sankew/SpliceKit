@@ -447,6 +447,64 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     #expect(requests[7]["params"]["expectedPlanToken"] == "once")
 }
 
+@Test func commandToolsCheckSiblingFieldsBeforeProjectionAndKeepPreviews() async throws {
+    let rejected: [(String, [String: Value])] = [
+        ("timeline_destructive_action", ["action": "delete", "start": 2, "end": 4]),
+        ("timeline_action", ["action": "delete", "start": 2, "dry_run": true]),
+        ("execute_command", ["action": "delete", "end": 4]),
+        ("execute_command", ["action": "delete", "type": "timeline", "freeze_extend": false]),
+        ("execute_command", ["action": "addTransition", "freezeExtend": false]),
+        ("execute_command", ["action": "playPause", "type": "playback", "dry_run": true]),
+        ("timeline_navigation_action", ["action": "nextEdit", "dry_run": true]),
+        ("history_action", ["action": "undo", "start": 2]),
+        ("execute_command", ["action": " "])
+    ]
+    let refused = try await recordedRequests(replies: []) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        for (name, values) in rejected {
+            let args = try arguments(name, values)
+            #expect(throws: ToolFailure.self) { try editingRequest(name, args) }
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, args) }
+        }
+    }
+    #expect(refused.isEmpty)
+    #expect(throws: ToolFailure.self) { try arguments("timeline_action", ["action": "delete", "dry_run": "true"]) }
+
+    let preview: Value = ["dry_run": true, "would_fire": true, "selector": "delete:"]
+    let edit: Value = ["status": "ok", "action": "delete:"]
+    let transition: Value = ["status": "ok", "freezeExtendRequested": false, "freezeExtended": false, "rippleTrimmed": false,
+                             "timingChanged": false, "durationBefore": 10, "durationAfter": 10]
+    var extended = transition.fields
+    extended["freezeExtendRequested"] = true
+    let replies = [reply(1, preview), reply(2, preview), reply(3, edit), reply(4, edit), reply(5, ["status": "ok"]),
+                   reply(6, timelineReady), reply(7, transition), reply(8, timelineReady), reply(9, .object(extended))]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        _ = try await flow.call("execute_command", arguments("execute_command", ["action": "delete", "dry_run": true]))
+        _ = try await flow.call("timeline_destructive_action",
+                                arguments("timeline_destructive_action", ["action": "delete", "dry_run": true]))
+        // An ordinary edit reply never confirms a preview.
+        let check = try arguments("timeline_action", ["action": "delete", "dry_run": true])
+        await #expect(throws: ToolFailure.self) { try await flow.call("timeline_action", check) }
+        _ = try await flow.call("execute_command", arguments("execute_command", ["action": "delete"]))
+        _ = try await flow.call("execute_command", arguments("execute_command", ["action": "playPause", "type": "playback"]))
+        _ = try await flow.call("execute_command",
+                                arguments("execute_command", ["action": "addTransition", "freeze_extend": false]))
+        let all = try arguments("timeline_action", ["action": "addTransitionToAll", "freeze_extend": false])
+        await #expect(throws: ToolFailure.self) { try await flow.call("timeline_action", all) }
+    }
+    #expect(requests.map { $0["method"].text } == ["timeline.action", "timeline.action", "timeline.action", "timeline.action",
+                                                   "command.execute", "system.version", "timeline.action",
+                                                   "system.version", "timeline.action"])
+    #expect(requests[0]["params"] == ["action": "delete", "type": "timeline", "dry_run": true])
+    #expect(requests[1]["params"] == ["action": "delete", "dry_run": true])
+    #expect(requests[2]["params"] == ["action": "delete", "dry_run": true])
+    #expect(requests[3]["params"] == ["action": "delete", "type": "timeline"])
+    #expect(requests[4]["params"] == ["action": "playPause", "type": "playback"])
+    #expect(requests[6]["params"] == ["action": "addTransition", "type": "timeline", "freezeExtend": false])
+    #expect(requests[8]["params"] == ["action": "addTransitionToAll", "dry_run": false, "freezeExtend": false])
+}
+
 @Test func clipTraversalRequiresOneConfirmedReceiptPerClip() async throws {
     let cases: [(String, [String: Value], Value)] = [
         ("batch_apply_effect", ["effectID": "blur"], ["type": "effect", "effectID": "blur"]),
