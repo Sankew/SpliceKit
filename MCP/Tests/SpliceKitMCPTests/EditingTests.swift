@@ -1429,6 +1429,22 @@ private let exportedXML = """
         reply.merge(fields) { _, new in new }
         let receipt = Value.object(reply)
         #expect(try exchange.verifyOutput(receipt, url: url, audio: params) == receipt)
+        let recovery = url.appendingPathExtension("saved")
+        try other.write(to: recovery)
+        let approved = try #require(try exchange.destinationStamp(recovery))
+        var fieldsWithSwap = receipt.fields
+        fieldsWithSwap["fileExchangeVerified"] = true
+        fieldsWithSwap["recoveryPath"] = .string(recovery.path)
+        let swapped = Value.object(fieldsWithSwap)
+        #expect(try exchange.verifyOutput(swapped, url: url, audio: params, approved: approved) == swapped)
+        for flag: Value in [.null, false, 1, "true"] {
+            fieldsWithSwap["fileExchangeVerified"] = flag.isNull ? nil : flag
+            #expect(throws: ToolFailure.self) {
+                try exchange.verifyOutput(.object(fieldsWithSwap), url: url, audio: params, approved: approved)
+            }
+        }
+        try original.write(to: recovery)
+        #expect(throws: ToolFailure.self) { try exchange.verifyOutput(swapped, url: url, audio: params, approved: approved) }
         var changed = stamp.fields
         changed["ctimeNS"] = .int(1_700_000_000_000_000_001)
         for bad: Value in [.null, .object(changed)] {
@@ -1483,6 +1499,53 @@ private let exportedXML = """
     }
 }
 
+@Test func nativeReplacementRequiresExchangeSupportAndPreservesRPCConflicts() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    for audio in [false, true] {
+        let target = folder.appendingPathComponent(audio ? "Edit.wav" : "Edit.fcpxml")
+        let recovery = target.appendingPathExtension("saved")
+        try Data(exportedXML.utf8).write(to: target)
+        try Data("winner".utf8).write(to: recovery)
+        let name = audio ? "flexmusic_render_to_file" : "export_xml"
+        let input: [String: Value] = audio
+            ? ["song_uid": "song", "duration_seconds": 2, "format": "wav", "output_path": .string(target.path), "replace_existing": true]
+            : ["path": .string(target.path), "replace_existing": true]
+        let args = try arguments(name, input)
+        var flags: [String: Value] = ["fileRevisionVerified": true, "fcpxmlVerifiedPublication": true,
+                                      "fcpxmlStructureVerified": true, "flexMusicSafePublication": true,
+                                      "flexMusicVerifiedDuration": true]
+        for flag: Value in [.null, false, 1, "true"] {
+            flags["fileExchangeVerified"] = flag.isNull ? nil : flag
+            let requests = try await recordedRequests(replies: [reply(1, ["capabilities": .object(flags)])]) { bridge in
+                await #expect(throws: ToolFailure.self) { try await TimelineExchange(bridge: bridge).run(name, args) }
+            }
+            #expect(requests.map { $0["method"].text } == ["system.version"])
+        }
+        flags["fileExchangeVerified"] = true
+        let details: Value = ["status": "error", "uncertain": true, "fileExchangeVerified": false,
+                              "path": .string(target.path), "recoveryPath": .string(recovery.path)]
+        let conflict: Value = ["jsonrpc": "2.0", "id": 2,
+                               "error": ["code": -32000, "message": "Save conflict", "data": details]]
+        let requests = try await recordedRequests(replies: [reply(1, ["capabilities": .object(flags)]), conflict]) { bridge in
+            do {
+                _ = try await TimelineExchange(bridge: bridge).run(name, args)
+                Issue.record("Unconfirmed exchange was reported as successful")
+            } catch let error as ToolFailure {
+                let fields = error.message.split(separator: "\n", maxSplits: 1)
+                #expect(fields.first == "Save conflict")
+                let data = try #require(fields.last)
+                #expect(try Value.string(String(data)).decodedJSON() == details)
+            }
+        }
+        let method = audio ? "flexmusic.renderToFile" : "fcpxml.export"
+        #expect(requests.map { $0["method"].text } == ["system.version", method])
+        #expect(try Data(contentsOf: recovery) == Data("winner".utf8))
+    }
+}
+
 private struct WireDestination: Decodable {
     let device, inode, size, mtimeNS, ctimeNS: Int
     let sha256: String
@@ -1514,7 +1577,7 @@ private func destinationOnWire(_ data: Data) throws -> WireDestination {
                     "mtimeNS": info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec,
                     "ctimeNS": info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec]
     let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true, "fcpxmlStructureVerified": true,
-                                          "fileRevisionVerified": true]]
+                                          "fileRevisionVerified": true, "fileExchangeVerified": true]]
     let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
                                                inspectWire: { data in
         let stamp = try destinationOnWire(data)
@@ -1552,7 +1615,7 @@ private func destinationOnWire(_ data: Data) throws -> WireDestination {
     #expect(Int(Double(mtimeNS)) != mtimeNS)
     #expect(Int(Double(ctimeNS)) != ctimeNS)
     let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true, "fcpxmlStructureVerified": true,
-                                          "fileRevisionVerified": true]]
+                                          "fileRevisionVerified": true, "fileExchangeVerified": true]]
     let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
                                                inspectWire: { data in
         let stamp = try destinationOnWire(data)
@@ -1623,7 +1686,7 @@ private func destinationOnWire(_ data: Data) throws -> WireDestination {
         #expect(requests.map { $0["method"].text } == ["system.version"])
     }
     let protected: Value = ["capabilities": ["flexMusicSafePublication": true, "flexMusicVerifiedDuration": true,
-                                              "fileRevisionVerified": true]]
+                                              "fileRevisionVerified": true, "fileExchangeVerified": true]]
     let rejected: Value = ["error": "Cannot render over source media"]
     let outcomes: [[Value]] = [[reply(2, rejected)], []]
     for tail in outcomes {

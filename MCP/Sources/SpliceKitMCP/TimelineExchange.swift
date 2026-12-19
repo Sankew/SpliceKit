@@ -336,10 +336,11 @@ struct TimelineExchange {
             params["expectedDestination"] = expected
             return BridgeRequest(audio == nil ? "fcpxml.export" : "flexmusic.renderToFile", params)
         }
-        let required = audio == nil ? ["fcpxmlVerifiedPublication", "fcpxmlStructureVerified", "fileRevisionVerified"]
+        var required = audio == nil ? ["fcpxmlVerifiedPublication", "fcpxmlStructureVerified", "fileRevisionVerified"]
                                     : ["flexMusicSafePublication", "flexMusicVerifiedDuration", "fileRevisionVerified"]
+        if before != nil { required.append("fileExchangeVerified") }
         if let receipt = try await bridge.exportIfSupported(request(destination, expected: before), requiring: required) {
-            let result = try verifyOutput(receipt, url: destination, audio: audio)
+            let result = try verifyOutput(receipt, url: destination, audio: audio, approved: before)
             guard try parentIdentity(destination, xml: audio == nil) == parent,
                   receipt["fileIdentity"] != before, try destinationStamp(destination) == receipt["fileIdentity"] else {
                 throw ToolFailure("Unconfirmed publication. Inspect the destination before retrying.")
@@ -417,11 +418,18 @@ struct TimelineExchange {
     }
 
     func verifyOutput(_ receipt: Value, url: URL, audio: [String: Value]?, legacy: Bool = false,
-                      project: Value? = nil) throws -> Value {
+                      project: Value? = nil, approved: Value? = nil) throws -> Value {
         guard !receipt.rejectsEdit, receipt["status"] == "ok", receipt["path"] == .string(url.path),
               let size = receipt[audio == nil ? "bytes" : "fileSizeBytes"].intValue, size > 0,
               let stamp = try destinationStamp(url), stamp["size"].intValue == size else {
             throw ToolFailure("Unconfirmed export to \(url.path): \(try receipt.json())")
+        }
+        if let approved {
+            guard receipt["fileExchangeVerified"] == true, let path = receipt["recoveryPath"].stringValue,
+                  (path as NSString).isAbsolutePath, path != url.path,
+                  matchesExchangedFile(URL(fileURLWithPath: path), approved) else {
+                throw ToolFailure("Unconfirmed replacement. Inspect both paths before continuing: \(try receipt.json())")
+            }
         }
         if !legacy || receipt.fields["fileIdentity"] != nil {
             let identity = receipt["fileIdentity"]

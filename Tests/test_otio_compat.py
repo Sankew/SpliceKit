@@ -23,9 +23,11 @@ PROJECT = '<fcpxml><event><project name="京都"><sequence duration="0s"><spine/
 READY = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
                           "fcpxmlImportDestinationVerified": True, "otioTimelineConversionV4": True,
                           "otioTimelineConversionV3": True, "otioTimelineConversionV2": True,
-                          "fcpxmlVerifiedPublication": True, "fcpxmlStructureVerified": True, "fileRevisionVerified": True}}
+                          "fcpxmlVerifiedPublication": True, "fcpxmlStructureVerified": True, "fileRevisionVerified": True,
+                          "fileExchangeVerified": True}}
 XML_RECEIPT = {"status": "ok", "projectName": "京都", "durationSeconds": 0, "durationValue": 0, "durationTimescale": 24}
-MUSIC_READY = {"capabilities": {"flexMusicSafePublication": True, "flexMusicVerifiedDuration": True, "fileRevisionVerified": True}}
+MUSIC_READY = {"capabilities": {"flexMusicSafePublication": True, "flexMusicVerifiedDuration": True,
+                                "fileRevisionVerified": True, "fileExchangeVerified": True}}
 IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1,
             "destinationToken": "Event-A"}
 ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted", "destinationToken": "Event-A"}
@@ -856,6 +858,18 @@ class OTIOCompatTests(unittest.TestCase):
                               actualDurationSeconds=2, durationToleranceSeconds=0.1) if audio else dict(XML_RECEIPT, bytes=len(original))
                 receipt = dict(fields, status="ok", path=str(target), fileIdentity=stamp)
                 self.assertEqual(self.module._validate_output(receipt, target, params), receipt)
+                recovery = target.with_suffix(".saved")
+                recovery.write_bytes(other)
+                approved = self.module._destination_stamp(recovery)
+                exchanged = dict(receipt, fileExchangeVerified=True, recoveryPath=str(recovery))
+                self.assertEqual(self.module._validate_output(exchanged, target, params, approved=approved), exchanged)
+                for bad in (receipt, dict(exchanged, fileExchangeVerified=1), dict(exchanged, fileExchangeVerified=False),
+                            dict(exchanged, recoveryPath=""), dict(exchanged, recoveryPath=str(target))):
+                    with self.assertRaises(self.module.BridgeError):
+                        self.module._validate_output(bad, target, params, approved=approved)
+                recovery.write_bytes(original)
+                with self.assertRaises(self.module.BridgeError):
+                    self.module._validate_output(exchanged, target, params, approved=approved)
                 for bad in (None, dict(stamp, mtimeNS=stamp["mtimeNS"] + 1), dict(stamp, sha256="0" * 64)):
                     with self.subTest(audio=audio, bad=bad), self.assertRaises(self.module.BridgeError):
                         self.module._validate_output(dict(receipt, fileIdentity=bad), target, params)
@@ -865,6 +879,44 @@ class OTIOCompatTests(unittest.TestCase):
                 with self.assertRaises(self.module.BridgeError):
                     self.module._validate_output(receipt, target, params)
                 self.assertEqual(target.read_bytes(), other)
+
+    def test_native_exchange_needs_capability_and_preserves_rpc_conflict_without_retry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for method, ready in (("fcpxml.export", READY), ("flexmusic.renderToFile", MUSIC_READY)):
+                audio = method.startswith("flexmusic")
+                target = Path(folder) / ("Cut.wav" if audio else "Cut.fcpxml")
+                target.write_text("old" if audio else PROJECT)
+                recovery = target.with_suffix(".saved")
+                recovery.write_bytes(b"winner")
+                module = load_server_module()
+
+                def export():
+                    if audio:
+                        return module.flexmusic_render_to_file("song", 2, str(target), "wav", True)
+                    return module.export_xml(str(target), True)
+
+                for flag in (None, False, 1, "true"):
+                    caps = dict(ready["capabilities"])
+                    if flag is None:
+                        del caps["fileExchangeVerified"]
+                    else:
+                        caps["fileExchangeVerified"] = flag
+                    with patch.object(module.bridge, "call", return_value={"capabilities": caps}) as call:
+                        self.assertIn("Update", export())
+                        call.assert_called_once_with("system.version")
+                data = {"status": "error", "uncertain": True, "fileExchangeVerified": False,
+                        "path": str(target), "recoveryPath": str(recovery)}
+                error = {"code": -32000, "message": "Save conflict", "data": data}
+                sock = Mock()
+                sock.recv.side_effect = [json.dumps({"jsonrpc": "2.0", "id": 1, "result": ready}).encode() + b"\n",
+                                         json.dumps({"jsonrpc": "2.0", "id": 2, "error": error}).encode() + b"\n"]
+                with patch("socket.create_connection", return_value=sock):
+                    result = export()
+                self.assertIn("Error:", result)
+                self.assertEqual(json.loads(result[result.index("{"):])["error"], error)
+                self.assertEqual([json.loads(c.args[0])["method"] for c in sock.sendall.call_args_list],
+                                 ["system.version", method])
+                self.assertEqual(recovery.read_bytes(), b"winner")
 
     def test_verified_package_publication_sends_recorded_file_identity(self):
         module = load_server_module()
@@ -886,8 +938,11 @@ class OTIOCompatTests(unittest.TestCase):
                 else:
                     replacement = package / ".replacement"
                     replacement.write_text(PROJECT)
-                    os.replace(replacement, target)
+                    recovery = Path(folder) / "recovered.fcpxml"
+                    target.rename(recovery)
+                    replacement.rename(target)
                     response = dict(XML_RECEIPT, path=str(target), bytes=target.stat().st_size,
+                                    fileExchangeVerified=True, recoveryPath=str(recovery),
                                     fileIdentity=module._destination_stamp(target))
                 return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": response}).encode() + b"\n"
             sock.recv.side_effect = recv
@@ -989,8 +1044,11 @@ class OTIOCompatTests(unittest.TestCase):
                     return {"error": "Cannot render over source media"}
                 if outcome == "lost":
                     return {"error": "lost reply"}
+                recovery = Path(folder) / "recovered.wav"
+                target.rename(recovery)
                 target.write_bytes(b"new audio")
                 return {"status": "ok", "path": str(target), "format": "wav", "fileIdentity": self.module._destination_stamp(target),
+                        "fileExchangeVerified": True, "recoveryPath": str(recovery),
                         "durationSeconds": 2, "requestedDurationSeconds": 2, "fittedDurationSeconds": 2,
                         "actualDurationSeconds": 2.05, "durationToleranceSeconds": 0.1, "fileSizeBytes": target.stat().st_size}
             for outcome in ("rejected", "lost", "ok"):

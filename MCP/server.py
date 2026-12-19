@@ -4663,10 +4663,16 @@ def _legacy_audio_seconds(path, fmt):
         raise BridgeError("Cannot decode staged audio") from exc
 
 
-def _validate_output(reply, actual, params, *, legacy=False, project=None):
+def _validate_output(reply, actual, params, *, legacy=False, project=None, approved=None):
     audio = "format" in params
     if _unconfirmed(reply) or reply.get("status") != "ok" or reply.get("path") != str(actual):
         raise BridgeError(f"Unconfirmed export to {actual}: {_fmt(reply)}")
+    if approved is not None:
+        recovery = reply.get("recoveryPath")
+        if (reply.get("fileExchangeVerified") is not True or not isinstance(recovery, str)
+                or not Path(recovery).is_absolute() or Path(recovery) == actual
+                or not otio_adapter.matches_exchanged_file(Path(recovery), approved)):
+            raise BridgeError(f"Unconfirmed replacement. Inspect both paths before continuing: {_fmt(reply)}")
     stamp = _destination_stamp(actual)
     size = reply.get("fileSizeBytes" if audio else "bytes")
     if type(size) is not int or size <= 0 or not stamp or stamp["size"] != size:
@@ -4723,6 +4729,8 @@ def _native_output(destination, replace, *, expected=None, **params):
         raise ValueError("Only an existing FCPXML project can be replaced")
     required = (("flexMusicSafePublication", "flexMusicVerifiedDuration", "fileRevisionVerified") if audio else
                 ("fcpxmlVerifiedPublication", "fcpxmlStructureVerified", "fileRevisionVerified"))
+    if before:
+        required += ("fileExchangeVerified",)
     method = "flexmusic.renderToFile" if audio else "fcpxml.export"
     key = "outputPath" if audio else "path"
     with bridge._lock:
@@ -4737,7 +4745,7 @@ def _native_output(destination, replace, *, expected=None, **params):
             if before:
                 publish["expectedDestination"] = before
             reply = bridge.call(method, **publish, **params)
-            result = _validate_output(reply, destination, params)
+            result = _validate_output(reply, destination, params, approved=before)
             if (_output_parent(destination, xml=not audio) != parent or before == reply["fileIdentity"]
                     or not _same_revision(reply["fileIdentity"], _destination_stamp(destination))):
                 raise BridgeError("Unconfirmed publication. Inspect the destination before retrying.")
