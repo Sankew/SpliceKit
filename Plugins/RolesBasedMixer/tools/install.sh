@@ -1,12 +1,16 @@
 #!/bin/bash
 # Build the RoleBus release dylib and install it as a SpliceKit plugin.
-#   tools/install.sh          build + install (refuses to REPLACE an installed dylib while Final Cut Pro is running; a first install is fine)
+#   tools/install.sh          build + install or update after quitting every copy of Final Cut Pro
 #   tools/install.sh build    build only (safe any time) -> build/release/RoleBus.dylib
 #   tools/install.sh --check-tools    check the compiler, SDK and nm without installing
 set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 check="$ROOT/../../Scripts/developer-tools.sh"
-[ -f "$check" ] || { echo "Open the full SpliceKit source folder so Scripts/developer-tools.sh is available." >&2; exit 1; }
+[ -f "$check" ] || {
+  echo "Missing ../../Scripts/developer-tools.sh. Expand the complete SpliceKit 4.1.0-build-3 source ZIP and run tools/install.sh from Plugins/RolesBasedMixer." >&2
+  echo "https://github.com/latenitefilms/SpliceKit/archive/refs/tags/4.1.0-build-3.zip" >&2
+  exit 1
+}
 if [ "${1:-}" = --check-tools ]; then exec /bin/bash "$check" mixer; fi
 /bin/bash "$check" mixer install
 DEST="$HOME/Library/Application Support/SpliceKit/plugins/com.innerparakeet.rolebus"
@@ -21,7 +25,8 @@ codesign -s - -f build/release/RoleBus.dylib
 echo "built build/release/RoleBus.dylib"
 [ "$1" = "build" ] && exit 0
 if pgrep -x "Final Cut Pro" >/dev/null && [ -e "$DEST/RoleBus.dylib" ]; then
-  echo "REFUSED: Final Cut Pro is running and RoleBus.dylib is already installed (it may be mapped). Quit FCP, then run tools/install.sh again (replacing a loaded dylib crashes FCP)."; exit 2
+  echo "Final Cut Pro is running and RoleBus.dylib is already installed. Quit every copy of Final Cut Pro before running tools/install.sh again." >&2
+  exit 2
 fi
 mkdir -p "$DEST"
 # Atomic replacement with a fresh inode: avoids keeping the kernel's cached code signature ("Code Signature Invalid") and never leaves a missing or half-written dylib if interrupted.
@@ -34,7 +39,8 @@ cp plugin-release.json "$DEST/plugin.json"
 cp README.md "$DEST/README.md"
 rm -rf "$DEST/manual"; [ -d manual ] && cp -R manual "$DEST/manual"
 echo "installed in $DEST"
+echo "Open the SpliceKit copy of Final Cut Pro. Check Splices > Roles Based Mixer and the latest Role Bus 1.1 entry in ~/Library/Logs/RolesBasedMixer/rb.log."
 echo
 echo "Switch off:   Splices > Roles Based Mixer > untick 'Roles Based Mixer Enabled' (persists)"
-echo "              or quit FCP and move the folder to ~/Library/Application Support/SpliceKit/plugins-disabled/"
-echo "Uninstall:    quit Final Cut Pro, then: rm -rf \"$DEST\""
+echo "              or quit all copies of Final Cut Pro and move the folder to ~/Library/Application Support/SpliceKit/plugins-disabled/"
+echo "Uninstall:    quit all copies of Final Cut Pro and remove the installed plug-in folder. Keep the library settings."

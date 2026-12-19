@@ -82,6 +82,7 @@
 #define RBPassView RBPassView_sk
 #endif
 
+static NSString *const kRBPluginVersion = @"1.1"; // plugin-release.json
 static NSString *const kBusPrefix = @"BUS · ";
 static NSString *const kMasterUID = @"__master__";
 static NSString *const kRoleMixSuffix = @" Role Mix";      // v188: "<Role> Role Mix" clips (the old "BUS · " prefix is still recognised)
@@ -2780,5 +2781,5 @@ static void rb_boot(void) {
     method_setImplementation(mn, (IMP)rb_newStream);
     dispatch_async(dispatch_get_main_queue(), ^{ installMenu(); installWaveObserver(); rb_startWantPoll(); rb_restoreMixerSoon(); });
     booted = YES;
-    rb_log(@"RoleBus loaded: hooks installed, mix class %@", gMixClass);
+    rb_log(@"RoleBus loaded: hooks installed, mix class %@, Role Bus %@ (SpliceKit 4.1.0-build-3)", gMixClass, kRBPluginVersion);
 }

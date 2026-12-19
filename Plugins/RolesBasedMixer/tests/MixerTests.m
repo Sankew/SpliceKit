@@ -19,6 +19,13 @@ static void test(const char *name, BOOL (^body)(void)) {
 }
 
 static void switchTests(void) {
+    test("the installed plug-in identity and logged version match the release manifest", ^BOOL{
+        NSData *data = [NSData dataWithContentsOfFile:@"plugin-release.json"];
+        if (!data) return NO;
+        NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        return [manifest[@"version"] isEqual:kRBPluginVersion] && [manifest[@"id"] isEqual:@"com.innerparakeet.rolebus"] &&
+            [manifest[@"apiVersion"] isEqual:@1] && [manifest[@"entry"][@"native"] isEqual:@"RoleBus.dylib"];
+    });
     test("toolbar/menu off persists every bus before removal and restores without undo", ^BOOL{
         project(YES);
         toggle();

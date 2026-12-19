@@ -114,9 +114,10 @@ BODY = f"""
 
 <h2 id="start">Getting started</h2>
 <ol>
-<li>Install SpliceKit on an Apple silicon Mac running macOS 14 or later. Quit Final Cut Pro.</li>
-<li>Roles Based Mixer is an optional plugin. Download and unzip the full SpliceKit source. In Terminal, go to <code>Plugins/RolesBasedMixer</code> and run <code>tools/install.sh</code>. See the <a href="../README.md">installation instructions</a> if you need Apple’s developer tools.</li>
-<li>Once the script reports that the plugin is installed, open the SpliceKit copy of Final Cut Pro. Try the mixer on a disposable project first.</li>
+<li>Roles Based Mixer is an optional plug-in for the SpliceKit copy of Final Cut Pro. It runs natively on Apple silicon with macOS 14 or later. Intel and Rosetta cannot load it. The bundled standalone SpliceKit Mixer is a separate app.</li>
+<li>For a first install or an update, quit every copy of Final Cut Pro. Expand the <a href="https://github.com/latenitefilms/SpliceKit/archive/refs/tags/4.1.0-build-3.zip">complete SpliceKit 4.1.0-build-3 source ZIP</a>. Keep the source folders together so the installer can find <code>../../Scripts/developer-tools.sh</code>.</li>
+<li>In Terminal, go to <code>Plugins/RolesBasedMixer</code> in that source folder and run <code>tools/install.sh</code>. The running-editor check only blocks replacement when it sees a process named Final Cut Pro. See the <a href="../README.md">installation instructions</a> for developer tools and troubleshooting.</li>
+<li>When the script reports installation, launch the SpliceKit copy of Final Cut Pro. Check <b>Splices &gt; Roles Based Mixer</b> and look for <code>Role Bus 1.1 (SpliceKit 4.1.0-build-3)</code> in the latest launch in <code>~/Library/Logs/RolesBasedMixer/rb.log</code>. Your preferences and saved mixes carry over. Try a disposable project first.</li>
 <li>Check the toolbar button is lit. Click it to turn the plugin on or off.</li>
 <li>Open <b>Timeline Index &gt; Roles</b> (Shift-Command-2, then Roles) and click <b>Show Role Mixes</b>.</li>
 <li>Press <b>Command-8</b> to open the Role Mixer.</li>
@@ -270,8 +271,8 @@ BODY = f"""
 <li>Automatic cleanup and restore do not add an undo step. The mixer waits for the saved lanes and checks the layout and focus changes as Final Cut applies them.</li>
 <li>If the project is still loading, the library cannot be written or Final Cut only completes part of a change, the plugin retries while the project is open. Leave any remaining mix components in place and check that the library is writable.</li>
 <li>Switch on to restore the mixes as you open each affected project. Existing components keep your edits. Projects where you already chose <b>Hide Role Mixes</b> stay hidden. With the switch on, hidden mixes still affect playback and export.</li>
-<li>To stop it loading at all: quit Final Cut Pro and move the plugin folder to <code>~/Library/Application Support/SpliceKit/plugins-disabled/</code>.</li>
-<li>To uninstall: quit Final Cut Pro and delete the plugin folder. Settings stored in libraries are harmless.</li>
+<li>To stop loading the plug-in, quit all copies of Final Cut Pro and move the plug-in folder to <code>~/Library/Application Support/SpliceKit/plugins-disabled/</code>.</li>
+<li>To uninstall, quit all copies of Final Cut Pro and remove the installed plug-in folder. Keep the library settings and silent media.</li>
 </ul>
 
 <h2 id="keys">Shortcuts</h2>
