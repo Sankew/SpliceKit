@@ -79,6 +79,57 @@ class AudioCLITests(unittest.TestCase):
         self.assertEqual(info["silentRanges"], [])
         self.assertAlmostEqual(info["analysisRange"]["start"], 0.25)
 
+    def adaptive_ranges(self, length, channels, sample):
+        data = array("h")
+        for i in range(length):
+            data.extend(sample(i))
+        path = self.folder / "adaptive.wav"
+        with wave.open(str(path), "wb") as stream:
+            stream.setnchannels(channels)
+            stream.setsampwidth(2)
+            stream.setframerate(44100)
+            stream.writeframes(data.tobytes())
+        result = self.invoke("silence-detector", path, "--threshold", "auto",
+                             "--min-duration", "0.2", "--padding", "0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["channelAnalysisVersion"], 2)
+        return payload["silentRanges"]
+
+    def test_auto_protects_constant_energy_and_accepts_digital_silence(self):
+        for length in (7 * 4096, 8 * 4096, 9 * 4096, 2 * 44100):
+            with self.subTest(samples=length):
+                self.assertEqual(self.adaptive_ranges(length, 1, lambda i: (
+                    16384 if i % 50 < 25 else -16384,)), [])
+                self.assertEqual(self.adaptive_ranges(length, 1, lambda i: (
+                    8192 if i % 2 else -8192,)), [])
+                gaps = self.adaptive_ranges(length, 1, lambda i: (0,))
+                self.assertEqual(len(gaps), 1)
+                self.assertEqual(gaps[0]["start"], 0)
+                self.assertAlmostEqual(gaps[0]["end"], length / 44100, places=5)
+
+    def test_auto_checks_every_channel_before_removing_a_gap(self):
+        def stereo(i):
+            return (16384 if i % 2 else -16384, int(1800 * math.sin(i * 0.15) * (1 + i % 7)))
+        for reverse in (True, False):
+            with self.subTest(reverse=reverse):
+                self.assertEqual(self.adaptive_ranges(88200, 2, lambda i: (
+                    stereo(i)[::-1] if reverse else stereo(i))), [])
+        # One quiet channel alone cannot authorize a cut. Both channels
+        # have a genuine low room-tone floor only between seconds 1 and 3.
+        gaps = self.adaptive_ranges(4 * 44100, 2, lambda i: (
+            8 if 44100 <= i < 3 * 44100 else 14000,
+            12 if 44100 <= i < 3 * 44100 else 2400))
+        self.assertEqual(len(gaps), 1)
+        self.assertGreaterEqual(gaps[0]["start"], 1)
+        self.assertLessEqual(gaps[0]["end"], 3)
+        self.assertGreater(gaps[0]["duration"], 1)
+        trailing = self.adaptive_ranges(88200, 2, lambda i: (
+            0, int(1200 * math.sin(i * 0.15)) if i < 44100 else 0))
+        self.assertEqual(len(trailing), 1)
+        self.assertGreaterEqual(trailing[0]["start"], 1)
+        self.assertAlmostEqual(trailing[0]["end"], 2)
+
     def test_short_voiced_interval_is_not_wholly_silent(self):
         result = self.invoke("silence-detector", self.music, "--start", "0", "--end", "0.65", "--padding", "0")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -6,7 +6,8 @@
 @end
 
 @interface FixtureShareSource : NSObject <NSMutableCopying>
-@property (strong) id sequence;
+@property (strong) id sequence, library, sourceSequence;
+@property (copy) NSString *mediaIdentifier;
 @property (strong) NSValue *inPoint, *outPoint;
 @property BOOL ignoreRange;
 @end
@@ -14,6 +15,8 @@
 - (id)mutableCopyWithZone:(NSZone *)zone {
     FixtureShareSource *copy = [FixtureShareSource new];
     copy.sequence = self.sequence;
+    copy.library = self.library;
+    copy.mediaIdentifier = self.mediaIdentifier;
     copy.ignoreRange = self.ignoreRange;
     return copy;
 }
@@ -39,6 +42,18 @@
 
 static NSString *shareMode;
 static NSUInteger queueCalls;
+static SKTimelineRequest *requestDuringShare;
+
+@interface FixtureShareRequest : SKTimelineRequest
+@property (copy) NSURL *chosen;
+@end
+@implementation FixtureShareRequest
+- (NSURL *)chooseFolder {
+    if ([shareMode isEqual:@"cancel"]) return nil;
+    if ([shareMode isEqual:@"late"]) self.deadline = 0;
+    return self.chosen;
+}
+@end
 static id fixtureDestination;
 
 @interface FFShareDestination : NSObject
@@ -63,6 +78,7 @@ static id fixtureDestination;
     target.wrongOutput = [shareMode isEqual:@"wrongOutput"];
     panel.targets = [shareMode isEqual:@"missing"] ? @[[FixtureShareTarget new], target] : @[target];
     if ([shareMode isEqual:@"switch"]) [(FixtureTimeline *)timeline setOtherSequence:[NSObject new]];
+    if ([shareMode isEqual:@"expiredPanel"]) requestDuringShare.deadline = 0;
     return panel;
 }
 - (NSArray *)batches { return @[self]; }
@@ -80,6 +96,12 @@ static id fixtureDestination;
     if ([shareMode isEqual:@"ignoredShare"]) return;
     FixtureShareSource *source = [FixtureShareSource new];
     source.sequence = [shareMode isEqual:@"wrongProject"] ? [NSObject new] : timeline;
+    if ([shareMode isEqual:@"detached"]) {
+        source.sequence = nil;
+        source.mediaIdentifier = @"same";
+    }
+    if ([shareMode isEqual:@"otherLibrary"]) source.library = [NSObject new];
+    if ([shareMode isEqual:@"conflict"]) source.sourceSequence = [NSObject new];
     source.ignoreRange = [shareMode isEqual:@"ignoredRange"];
     [self showSharePanelWithSources:@[source] destination:dest destinationURL:nil parentWindow:nil];
 }
@@ -89,6 +111,8 @@ static id fixtureDestination;
     CHECK(CMTimeGetSeconds(panel.source.inPoint.CMTimeValue) == (queueCalls == 0 ? 0 : 12));
     CHECK(CMTimeGetSeconds(panel.source.outPoint.CMTimeValue) == (queueCalls == 0 ? 12 : 15));
     queueCalls++;
+    if ([shareMode isEqual:@"expireAfterFirst"]) requestDuringShare.deadline = 0;
+    if ([shareMode isEqual:@"lostReceipt"]) [NSException raise:@"fixture" format:@"receipt lost"];
 }
 @end
 
@@ -150,6 +174,7 @@ static void checkExportCleanup(void) {
     host.selectedItems = @[host.clips.lastObject];
     host.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
     host.shareHelper = [FFSequenceExporter new];
+    host.mediaIdentifier = @"same";
     host.ignoreMark = YES;
     CHECK(SpliceKit_handleSetRange(mark)[@"error"] && !host.marked);
     host.ignoreMark = NO;
@@ -167,7 +192,7 @@ static void checkExportCleanup(void) {
     NSString *existing = [folder stringByAppendingPathComponent:@"Untitled.mp4"];
     CHECK([@"protected" writeToFile:existing atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     for (NSString *mode in @[@"throw", @"ignoredShare", @"missing", @"ignored", @"wrongOutput", @"switch",
-                             @"wrongProject", @"ignoredRange", @"partial", @"ok"]) {
+                             @"wrongProject", @"detached", @"otherLibrary", @"conflict", @"ignoredRange", @"partial", @"ok"]) {
         shareMode = mode;
         host.otherSequence = nil;
         queueCalls = 0;
@@ -181,6 +206,30 @@ static void checkExportCleanup(void) {
         CHECK(!sBatchShare && [destination.action isEqual:@"original"] && [host.shareHelper methodForSelector:panel] == original);
         CHECK(host.marked == range && host.selectedItems.firstObject == host.clips.lastObject && !host.seeks);
     }
+    for (NSString *mode in @[@"cancel", @"late", @"expiredPanel", @"expireAfterFirst", @"lostReceipt", @"ok"]) {
+        shareMode = mode;
+        queueCalls = 0;
+        FixtureShareRequest *request = [FixtureShareRequest new];
+        request.chosen = [NSURL fileURLWithPath:folder isDirectory:YES];
+        requestDuringShare = request;
+        NSDictionary *report = SpliceKit_batchShare([FixtureEdit capture], @"all", nil, request);
+        if ([mode isEqual:@"expireAfterFirst"]) {
+            CHECK(queueCalls == 1 && [report[@"status"] isEqual:@"partial"]);
+            CHECK([report[@"exported"] isEqual:@1] && [report[@"failedIndex"] isEqual:@1]);
+        } else if ([mode isEqual:@"lostReceipt"]) {
+            CHECK(queueCalls == 1 && [report[@"status"] isEqual:@"partial"] && [report[@"clips"][0][@"uncertain"] boolValue]);
+        } else if ([mode isEqual:@"ok"]) CHECK(queueCalls == 2 && [report[@"status"] isEqual:@"queued"]);
+        else CHECK(!queueCalls && (report[@"error"] || [report[@"status"] isEqual:@"cancelled"] ||
+                                   [report[@"status"] isEqual:@"error"]));
+        requestDuringShare = nil;
+    }
+    queueCalls = 0;
+    timeoutMain = YES;
+    CHECK(SpliceKit_handleBatchExport(@{@"folder":folder})[@"error"]);
+    timeoutMain = NO;
+    deferredMain();
+    deferredMain = nil;
+    CHECK(!queueCalls && !sBatchShare && host.marked == range);
     CHECK([[NSString stringWithContentsOfFile:existing encoding:NSUTF8StringEncoding error:nil] isEqual:@"protected"]);
     CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
     puts("PASS verified ranges, mixed-rate ends, selection, all target URLs, MP4 collision and partial submission");

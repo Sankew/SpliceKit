@@ -969,6 +969,8 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 @property (nonatomic, strong) NSString *aiQuery;
 @property (nonatomic, strong) NSString *aiCompletedQuery; // query that already has results
 @property (nonatomic, strong) NSArray<NSDictionary *> *aiResults;
+@property (nonatomic, copy) NSString *aiPlanToken;
+@property (atomic, copy) NSString *activeAgentToken;
 @property (nonatomic, strong) NSString *aiError;
 @property (nonatomic, assign) BOOL inBrowseMode;
 @property (nonatomic, strong) NSTimer *aiDebounceTimer;
@@ -981,11 +983,9 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 
 // Gemma 4 (MLX) AI engine
 @property (nonatomic, strong) NSPopUpButton *aiEnginePopup;
-@property (nonatomic, strong) NSMutableArray *gemmaMessages;
-@property (nonatomic, assign) NSInteger gemmaIterationCount;
 @property (nonatomic, assign) NSInteger gemmaMaxIterations;
 @property (nonatomic, strong) NSArray *gemmaToolSchema;
-@property (nonatomic, assign) BOOL gemmaCancelled;
+@property (atomic, assign) BOOL gemmaCancelled;
 @property (nonatomic, strong) NSString *gemmaCurrentTask;
 
 // Live voice dictation
@@ -2388,6 +2388,8 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
                     if (weakSelf.aiLoading && (weakSelf.aiEngine == SpliceKitAIEngineGemma4 ||
                                                 weakSelf.aiEngine == SpliceKitAIEngineAppleAgentic)) {
                         weakSelf.gemmaCancelled = YES;
+                        NSString *token = weakSelf.activeAgentToken;
+                        if (token) SpliceKit_endAgentActions(token);
                         return nil;
                     }
                     if (weakSelf.dictationActive) {
@@ -2951,14 +2953,24 @@ static NSString *FCPStripStopWords(NSString *query) {
     // If AI result row is selected
     if ((self.aiLoading || self.aiResults.count > 0) && row == 0) {
         if (self.aiResults.count > 0) {
+            NSArray *actions = self.aiResults;
+            NSString *token = self.aiPlanToken;
             [self hidePalette];
-            [self executeAIResults:self.aiResults];
+            if (![actions.firstObject[@"type"] isEqual:@"gemma_summary"])
+                [self executeAIResults:actions plan:token];
         }
         return;
     }
 
     SpliceKitCommand *cmd = [self commandForDisplayRow:row];
     if (!cmd || cmd.isSeparatorRow) return;
+    if ([cmd.type isEqual:@"plannedEffect"] || [cmd.type isEqual:@"plannedTransition"]) {
+        NSString *token = objc_getAssociatedObject(cmd, @selector(showMatchingEffects:type:));
+        NSString *type = [cmd.type isEqual:@"plannedEffect"] ? @"effect" : @"transition";
+        [self hidePalette];
+        [self executeAIResults:@[@{@"type":type, @"effectID":cmd.action}] plan:token];
+        return;
+    }
 
     // Don't hide palette for browse commands — they repopulate it
     if ([cmd.type isEqualToString:@"transition_browse"]) {
@@ -3737,6 +3749,7 @@ static NSString *FCPStripStopWords(NSString *query) {
 
 - (void)performRemoveSilencesWithThreshold:(NSString *)threshold minDuration:(double)minDuration padding:(double)padding {
     SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+    NSArray *inventory = edit.rows;
     NSArray *revision = edit.sourceRevision;
     NSPanel *hud = [self showProcessingHUD:@"Analyzing audio for silences..."];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -3758,7 +3771,7 @@ static NSString *FCPStripStopWords(NSString *query) {
             NSString *padStr = [NSString stringWithFormat:@"%.2f", padding];
             NSMutableArray *proposals = [NSMutableArray array];
             NSUInteger analyzed = 0, skipped = 0;
-            for (NSDictionary *row in edit.rows) {
+            for (NSDictionary *row in inventory) {
                 @autoreleasepool {
                     NSDictionary *source = row[@"source"];
                     NSString *path = source[@"path"];
@@ -3793,11 +3806,8 @@ static NSString *FCPStripStopWords(NSString *query) {
             }
             __block NSDictionary *outcome = nil;
             SpliceKit_executeOnMainThread(^{
-                if (![edit matches] || ![revision isEqual:edit.sourceRevision]) {
-                    outcome = @{@"error":@"Cannot verify the original project, media and complete timeline. No cuts made."};
-                } else {
-                    outcome = [edit removePauses:proposals];
-                }
+                outcome = [edit applySilenceScan:proposals inventory:inventory revision:revision
+                                         analyzed:analyzed skipped:skipped];
             });
             [self dismissProcessingHUD:hud];
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -3810,7 +3820,7 @@ static NSString *FCPStripStopWords(NSString *query) {
                 alert.informativeText = [NSString stringWithFormat:
                     @"Analyzed %lu of %lu items. Skipped %lu offline, unsupported or unreadable items.\n"
                      "Confirmed %lu removals (%.2fs). Threshold %@, minimum %@s, padding %@s.%@",
-                    (unsigned long)analyzed, (unsigned long)edit.rows.count, (unsigned long)skipped,
+                    (unsigned long)analyzed, (unsigned long)inventory.count, (unsigned long)skipped,
                     (unsigned long)done, [outcome[@"timeRemoved"] doubleValue], threshold, minDurStr, padStr,
                     error ? [@"\n" stringByAppendingString:error] : @""];
                 [alert runModal];
@@ -3932,28 +3942,20 @@ static NSString *FCPStripStopWords(NSString *query) {
         [self dismissProcessingHUD:hud];
         dispatch_async(dispatch_get_main_queue(), ^{
             NSAlert *a = [[NSAlert alloc] init];
-            if (r[@"error"] || r[@"lastError"]) {
-                a.messageText = @"Scene Detection Incomplete";
-                a.informativeText = r[@"error"] ?: [NSString stringWithFormat:@"Confirmed %@ of %@ edits. %@",
-                    r[@"applied"], r[@"count"], r[@"lastError"]];
-                a.alertStyle = NSAlertStyleWarning;
-            } else {
-                NSUInteger count = [r[@"count"] unsignedIntegerValue];
-                double dur = [r[@"duration"] doubleValue];
-                NSString *actionDesc = @"detected";
-                if ([action isEqualToString:@"markers"]) actionDesc = @"marked";
-                else if ([action isEqualToString:@"blade"]) actionDesc = @"bladed";
-                a.messageText = count > 0
-                    ? [NSString stringWithFormat:@"Scene Changes %@", [actionDesc capitalizedString]]
-                    : @"No Scene Changes Found";
-                a.informativeText = [NSString stringWithFormat:
-                    @"%lu scene change%@ %@ in %.1fs of media.\n\nSensitivity: %.2f, Interval: %.2fs",
-                    (unsigned long)count, count == 1 ? @"" : @"s", actionDesc, dur, threshold, interval];
-                if (count == 0) {
-                    a.informativeText = [a.informativeText stringByAppendingString:
-                        @"\n\nTry lowering the sensitivity value to detect more subtle changes."];
-                }
-            }
+            NSUInteger detected = [r[@"detectedCount"] unsignedIntegerValue];
+            BOOL failed = !r || r[@"error"] || r[@"lastError"];
+            a.messageText = failed ? @"Scene Detection Incomplete" :
+                (!detected ? @"No Scene Changes Found" :
+                 ([r[@"excludedCount"] unsignedIntegerValue] == detected ? @"All Changes Outside the Edit" :
+                  @"Scene Changes Detected"));
+            if (failed) a.alertStyle = NSAlertStyleWarning;
+            NSString *counts = [NSString stringWithFormat:@"Detected %lu changes in %.1fs of media.",
+                (unsigned long)detected, [r[@"duration"] doubleValue]];
+            if (r[@"applied"]) counts = [counts stringByAppendingFormat:@" Excluded %@. Confirmed %@ of %@ edits.",
+                r[@"excludedCount"], r[@"applied"], r[@"count"]];
+            a.informativeText = r[@"error"] ?: [counts stringByAppendingFormat:@"\n\n%@",
+                r[@"lastError"] ?: (r ? [NSString stringWithFormat:@"Sensitivity %.2f, interval %.2fs", threshold, interval]
+                                     : @"No response. Inspect the timeline before retrying.")];
             [a runModal];
         });
     });
@@ -4485,6 +4487,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 }
 
 - (void)showMatchingEffects:(NSString *)keyword type:(NSString *)effectType {
+    NSString *plan = self.aiPlanToken;
     // Search installed effects/transitions matching the keyword and show as selectable rows
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
@@ -4493,11 +4496,11 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             if ([effectType isEqualToString:@"transition"]) {
                 extern NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params);
                 r = SpliceKit_handleTransitionsList(@{@"filter": keyword});
-                applyType = @"transition_apply";
+                applyType = @"plannedTransition";
             } else {
                 extern NSDictionary *SpliceKit_handleEffectsListAvailable(NSDictionary *params);
                 r = SpliceKit_handleEffectsListAvailable(@{@"type": effectType, @"filter": keyword});
-                applyType = @"effect_apply";
+                applyType = @"plannedEffect";
             }
 
             NSArray *items = r[@"effects"] ?: r[@"transitions"] ?: @[];
@@ -4517,6 +4520,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                     cmd.name = item[@"name"] ?: @"Unknown";
                     cmd.action = item[@"effectID"] ?: @"";
                     cmd.type = applyType;
+                    objc_setAssociatedObject(cmd, @selector(showMatchingEffects:type:), plan, OBJC_ASSOCIATION_COPY);
                     cmd.category = SpliceKitCommandCategoryEffects;
                     cmd.categoryName = item[@"category"] ?: effectType;
                     cmd.shortcut = @"";
@@ -4546,96 +4550,16 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     });
 }
 
-- (void)executeAIResults:(NSArray<NSDictionary *> *)actions {
+- (void)executeAIResults:(NSArray<NSDictionary *> *)actions plan:(NSString *)token {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (![self executeActionList:actions]) {
-            [self showSimpleAlertWithTitle:@"Action List Stopped"
-                                  message:@"An action was not confirmed. Inspect the timeline before continuing."];
+        NSDictionary *result = SpliceKit_executePalettePlan(token, actions);
+        if (![result[@"status"] isEqual:@"ok"]) {
+            NSString *reason = result[@"lastError"] ?: result[@"error"] ?: @"An action was not confirmed";
+            [self showSimpleAlertWithTitle:@"Action List Stopped" message:[NSString stringWithFormat:
+                @"%@. %lu complete action(s). Inspect the timeline before continuing.", reason,
+                (unsigned long)[result[@"executed"] unsignedIntegerValue]]];
         }
     });
-}
-
-- (BOOL)executeActionList:(NSArray<NSDictionary *> *)actions {
-    // Keep a seek and its dependent edit together on the main thread.
-    NSArray *batchTypes = @[@"seek", @"timeline", @"playback", @"wait"];
-    for (NSUInteger index = 0; index < actions.count; ++index) {
-        NSDictionary *action = actions[index];
-        if ([batchTypes containsObject:action[@"type"] ?: @"timeline"]) {
-            NSUInteger first = index;
-            while (index + 1 < actions.count && [batchTypes containsObject:actions[index + 1][@"type"] ?: @"timeline"])
-                ++index;
-            NSArray *batch = [actions subarrayWithRange:NSMakeRange(first, index + 1 - first)];
-            NSDictionary *result = SpliceKit_handleBatchActions(@{@"actions":batch});
-            if (![result[@"status"] isEqual:@"ok"]) return NO;
-            continue;
-        }
-        NSString *type = action[@"type"] ?: @"timeline";
-        NSString *name = action[@"action"];
-        NSNumber *repeatCount = action[@"repeat"];
-
-        // Handle repeat_pattern: loop through inner actions N times
-        if ([type isEqualToString:@"repeat_pattern"]) {
-            int patternCount = [action[@"count"] intValue];
-            NSArray *innerActions = action[@"actions"];
-            if (patternCount > 0 && [innerActions isKindOfClass:[NSArray class]]) {
-                SpliceKit_log(@"Executing repeat_pattern x%d (%lu inner actions)",
-                              patternCount, (unsigned long)innerActions.count);
-                for (int p = 0; p < patternCount; p++) {
-                    if (![self executeActionList:innerActions]) return NO;
-                }
-            }
-            continue;
-        }
-
-        // Handle effect apply: {"type":"effect","name":"Keyer"}
-        if ([type isEqualToString:@"effect"]) {
-            NSString *effectName = action[@"name"];
-            if (effectName) {
-                __block BOOL applied = NO;
-                SpliceKit_executeOnMainThread(^{
-                    NSDictionary *selected = SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":@"selectClipAtPlayhead"}]});
-                    if (![selected[@"status"] isEqual:@"ok"]) return;
-                    NSDictionary *step = [self executeCommand:effectName type:@"effect_apply_by_name"];
-                    applied = step && !step[@"error"];
-                });
-                if (!applied) return NO;
-            }
-            continue;
-        }
-
-        // Handle transition apply: {"type":"transition","name":"Flow"}
-        if ([type isEqualToString:@"transition"]) {
-            NSString *transitionName = action[@"name"];
-            if (transitionName) {
-                extern NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params);
-                if (SpliceKit_handleTransitionsApply(@{@"name": transitionName})[@"error"]) return NO;
-                SpliceKit_log(@"AI applied transition: %@", transitionName);
-            }
-            continue;
-        }
-
-        // Handle menu command: {"type":"menu","path":["File","New","Project..."]}
-        if ([type isEqualToString:@"menu"]) {
-            NSArray *menuPath = action[@"path"];
-            if ([menuPath isKindOfClass:[NSArray class]] && menuPath.count > 0) {
-                extern NSDictionary *SpliceKit_handleMenuExecute(NSDictionary *params);
-                NSDictionary *result = SpliceKit_handleMenuExecute(@{@"menuPath": menuPath});
-                if (!result || result[@"error"]) return NO;
-                SpliceKit_log(@"AI executed menu: %@ -> %@", [menuPath componentsJoinedByString:@" > "], result);
-            }
-            continue;
-        }
-
-        int repeats = repeatCount ? repeatCount.intValue : 1;
-        for (int i = 0; i < repeats; i++) {
-            NSDictionary *step = [self executeCommand:name type:type];
-            if (!step || step[@"error"] || step[@"lastError"]) return NO;
-            if (repeats > 1 && i < repeats - 1) {
-                [NSThread sleepForTimeInterval:0.03];
-            }
-        }
-    }
-    return YES;
 }
 
 #pragma mark - Apple Intelligence (FoundationModels)
@@ -4749,7 +4673,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         return;
     }
 
+    NSString *planToken = SpliceKit_capturePalettePlan();
     [self executeNaturalLanguage:query completion:^(NSArray<NSDictionary *> *actions, NSString *error) {
+        self.aiPlanToken = planToken;
         self.aiLoading = NO;
 
         if (error) {
@@ -6269,11 +6195,12 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         @{@"type": @"object", @"properties": @{}});
 
     addTool(@"delete_transcript_silences",
-        @"Remove silence gaps from the timeline.",
+        @"Remove silence gaps using the revision returned by get_transcript.",
         @{@"type": @"object",
           @"properties": @{
+              @"expectedRevision": @{@"type": @"string", @"description": @"Revision of the transcript you reviewed"},
               @"min_duration": @{@"type": @"number", @"description": @"Only remove silences longer than this (seconds)"}
-          }});
+          }, @"required": @[@"expectedRevision"]});
 
     // Captions
     addTool(@"generate_captions",
@@ -6466,7 +6393,7 @@ static NSDictionary *SpliceKit_gemmaToolBridgeMap(void) {
             @"execute_menu_command":      @"menu.execute",
             @"open_project":             @"project.open",
             @"open_transcript":          @"transcript.open",
-            @"get_transcript":           @"transcript.get",
+            @"get_transcript":           @"transcript.getState",
             @"delete_transcript_silences": @"transcript.deleteSilences",
             @"generate_captions":        @"captions.generate",
             @"generate_fcpxml":          @"fcpxml.generate",
@@ -6565,7 +6492,7 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
     return mapped;
 }
 
-- (NSDictionary *)gemmaExecuteTool:(NSString *)toolName arguments:(NSDictionary *)args {
+- (NSDictionary *)gemmaExecuteTool:(NSString *)toolName arguments:(NSDictionary *)args agentToken:(NSString *)token {
     NSDictionary *bridgeMap = SpliceKit_gemmaToolBridgeMap();
     NSString *bridgeMethod = bridgeMap[toolName];
     if (!bridgeMethod) {
@@ -6573,7 +6500,7 @@ static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *ar
     }
 
     NSDictionary *mappedArgs = SpliceKit_gemmaMapArgs(toolName, args);
-    NSDictionary *request = @{@"method": bridgeMethod, @"params": mappedArgs};
+    NSDictionary *request = @{@"method": bridgeMethod, @"params": mappedArgs, @"agentToken": token};
     NSDictionary *result = SpliceKit_handleRequest(request);
     return result ?: @{@"error": @"No response from bridge"};
 }
@@ -6635,6 +6562,9 @@ static NSString * const kGemmaSystemPrompt =
     // Check for repeat pattern first (faster than multi-turn LLM loop)
     if ([self handleRepeatPatternIfNeeded:query completion:completion]) return;
 
+    NSString *agentToken = SpliceKit_beginAgentActions();
+    self.activeAgentToken = agentToken;
+    self.gemmaCancelled = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *totalStart = [NSDate date];
         SpliceKit_log(@"[Gemma] ═══ Starting query: \"%@\" ═══", query);
@@ -6643,6 +6573,7 @@ static NSString * const kGemmaSystemPrompt =
         [self updateGemmaStatus:@"Connecting to MLX server..."];
         NSDate *phaseStart = [NSDate date];
         if (![self isMLXServerAvailable]) {
+            SpliceKit_endAgentActions(agentToken);
             dispatch_async(dispatch_get_main_queue(), ^{
                 completion(nil, @"Start a local Gemma server with a compatible chat API at http://localhost:8080, then try again.");
             });
@@ -6672,12 +6603,11 @@ static NSString * const kGemmaSystemPrompt =
         }
 
         // 4. Init conversation
-        self.gemmaMessages = [NSMutableArray arrayWithArray:@[
+        NSMutableArray *messages = [NSMutableArray arrayWithArray:@[
             @{@"role": @"system", @"content": systemMsg},
             @{@"role": @"user", @"content": query}
         ]];
-        self.gemmaIterationCount = 0;
-        self.gemmaCancelled = NO;
+        NSInteger iteration = 0;
 
         // 5. Build tool schema
         NSArray *tools = [self buildGemmaToolSchema];
@@ -6690,20 +6620,20 @@ static NSString * const kGemmaSystemPrompt =
         NSTimeInterval totalLLMTime = 0;
         NSTimeInterval totalToolTime = 0;
 
-        while (self.gemmaIterationCount < self.gemmaMaxIterations && !self.gemmaCancelled) {
-            self.gemmaIterationCount++;
-            [self updateGemmaStatus:[NSString stringWithFormat:@"Thinking... (step %ld) — Esc to stop", (long)self.gemmaIterationCount]];
+        while (!finalError && iteration < self.gemmaMaxIterations && !self.gemmaCancelled) {
+            iteration++;
+            [self updateGemmaStatus:[NSString stringWithFormat:@"Thinking... (step %ld) — Esc to stop", (long)iteration]];
 
             SpliceKit_log(@"[Gemma] ─── Step %ld: calling LLM (%lu messages) ───",
-                          (long)self.gemmaIterationCount, (unsigned long)self.gemmaMessages.count);
+                          (long)iteration, (unsigned long)messages.count);
             NSDate *llmStart = [NSDate date];
-            NSDictionary *response = [self gemmaCallMLX:self.gemmaMessages tools:tools];
+            NSDictionary *response = [self gemmaCallMLX:messages tools:tools];
             NSTimeInterval llmElapsed = -[llmStart timeIntervalSinceNow];
             totalLLMTime += llmElapsed;
 
             if (response[@"error"]) {
                 SpliceKit_log(@"[Gemma] Step %ld: LLM error after %.1fs: %@",
-                              (long)self.gemmaIterationCount, llmElapsed, response[@"error"]);
+                              (long)iteration, llmElapsed, response[@"error"]);
                 finalError = response[@"error"];
                 break;
             }
@@ -6712,7 +6642,7 @@ static NSString * const kGemmaSystemPrompt =
             NSArray *choices = response[@"choices"];
             if (!choices || choices.count == 0) {
                 finalError = @"Empty response from model";
-                SpliceKit_log(@"[Gemma] Step %ld: empty choices array", (long)self.gemmaIterationCount);
+                SpliceKit_log(@"[Gemma] Step %ld: empty choices array", (long)iteration);
                 break;
             }
             NSDictionary *message = choices[0][@"message"];
@@ -6728,16 +6658,16 @@ static NSString * const kGemmaSystemPrompt =
             if (!toolCalls || toolCalls.count == 0) {
                 finalSummary = message[@"content"] ?: @"Done.";
                 SpliceKit_log(@"[Gemma] Step %ld: text response (finish=%@): %@",
-                              (long)self.gemmaIterationCount, finishReason,
+                              (long)iteration, finishReason,
                               finalSummary.length > 200 ? [finalSummary substringToIndex:200] : finalSummary);
                 break;
             }
 
             SpliceKit_log(@"[Gemma] Step %ld: %lu tool call(s) (finish=%@, LLM=%.1fs)",
-                          (long)self.gemmaIterationCount, (unsigned long)toolCalls.count, finishReason, llmElapsed);
+                          (long)iteration, (unsigned long)toolCalls.count, finishReason, llmElapsed);
 
             // Append assistant message (with tool_calls) to conversation
-            [self.gemmaMessages addObject:message];
+            [messages addObject:message];
 
             // Execute each tool call
             for (NSDictionary *toolCall in toolCalls) {
@@ -6763,7 +6693,7 @@ static NSString * const kGemmaSystemPrompt =
                 totalToolCalls++;
 
                 NSDate *toolStart = [NSDate date];
-                NSDictionary *toolResult = [self gemmaExecuteTool:toolName arguments:args];
+                NSDictionary *toolResult = [self gemmaExecuteTool:toolName arguments:args agentToken:agentToken];
                 NSTimeInterval toolElapsed = -[toolStart timeIntervalSinceNow];
                 totalToolTime += toolElapsed;
 
@@ -6771,6 +6701,13 @@ static NSString * const kGemmaSystemPrompt =
                 SpliceKit_log(@"[Gemma]   tool[%ld] %@(%@) → %.3fs %@",
                               (long)totalToolCalls, toolName, args ?: @{}, toolElapsed,
                               toolHadError ? [NSString stringWithFormat:@"ERROR: %@", toolResult[@"error"]] : @"ok");
+
+                if (toolHadError) {
+                    id error = toolResult[@"error"];
+                    finalError = [error isKindOfClass:NSDictionary.class] ? error[@"message"] : [error description];
+                    if (!finalError) finalError = @"A tool returned an unconfirmed result";
+                    break;
+                }
 
                 // Serialize result for the model
                 NSString *resultStr = nil;
@@ -6788,7 +6725,7 @@ static NSString * const kGemmaSystemPrompt =
                 }
 
                 // Append tool result message
-                [self.gemmaMessages addObject:@{
+                [messages addObject:@{
                     @"role": @"tool",
                     @"tool_call_id": toolCallId,
                     @"content": resultStr
@@ -6796,16 +6733,18 @@ static NSString * const kGemmaSystemPrompt =
             }
         }
 
-        if (self.gemmaCancelled) {
+        NSString *stopped = SpliceKit_endAgentActions(agentToken);
+        if (stopped) finalError = stopped;
+        if (!finalError && self.gemmaCancelled) {
             finalError = @"Cancelled";
         } else if (!finalSummary && !finalError) {
             finalSummary = [NSString stringWithFormat:@"Completed %ld steps (max iterations reached)",
-                           (long)self.gemmaIterationCount];
+                           (long)iteration];
         }
 
         NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
         SpliceKit_log(@"[Gemma] ═══ Done: %.1fs total | %ld steps | %ld tool calls | LLM=%.1fs Tool=%.1fs | %@ ═══",
-                      totalElapsed, (long)self.gemmaIterationCount, (long)totalToolCalls,
+                      totalElapsed, (long)iteration, (long)totalToolCalls,
                       totalLLMTime, totalToolTime,
                       finalError ? [NSString stringWithFormat:@"ERROR: %@", finalError] : @"OK");
 
@@ -6817,7 +6756,8 @@ static NSString * const kGemmaSystemPrompt =
 
 #pragma mark - Apple Intelligence+ (Agentic with FoundationModels Tools)
 
-- (NSString *)buildAgenticSwiftScript:(NSString *)query timelineContext:(NSDictionary *)ctx {
+- (NSString *)buildAgenticSwiftScript:(NSString *)query timelineContext:(NSDictionary *)ctx
+                           agentToken:(NSString *)token {
     NSString *escaped = [[query stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
                           stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
 
@@ -6841,12 +6781,16 @@ static NSString * const kGemmaSystemPrompt =
         "import Foundation\n"
         "import FoundationModels\n"
         "\n"
+        "func stopBridge() -> Never {\n"
+        "    FileHandle.standardError.write(Data(\"Unconfirmed tool reply. Inspect the timeline before retrying.\".utf8))\n"
+        "    exit(1)\n"
+        "}\n"
         "func bridge(_ method: String, _ params: [String: Any] = [:]) -> String {\n"
-        "    let req: [String: Any] = [\"jsonrpc\":\"2.0\",\"id\":1,\"method\":method,\"params\":params]\n"
-        "    guard let d = try? JSONSerialization.data(withJSONObject: req) else { return \"error\" }\n"
+        "    let req: [String: Any] = [\"jsonrpc\":\"2.0\",\"id\":1,\"method\":method,\"params\":params,\"agentToken\":\"%@\"]\n"
+        "    guard let d = try? JSONSerialization.data(withJSONObject: req) else { stopBridge() }\n"
         "    var m = d; m.append(0x0a)\n"
         "    let fd = socket(AF_INET, SOCK_STREAM, 0)\n"
-        "    guard fd >= 0 else { return \"error\" }\n"
+        "    guard fd >= 0 else { stopBridge() }\n"
         "    var a = sockaddr_in()\n"
         "    a.sin_family = sa_family_t(AF_INET)\n"
         "    a.sin_port = UInt16(9876).bigEndian\n"
@@ -6854,15 +6798,16 @@ static NSString * const kGemmaSystemPrompt =
         "    let ok = withUnsafePointer(to: &a) { p in\n"
         "        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }\n"
         "    }\n"
-        "    guard ok == 0 else { close(fd); return \"error\" }\n"
-        "    m.withUnsafeBytes { _ = write(fd, $0.baseAddress!, m.count) }\n"
+        "    guard ok == 0 else { close(fd); stopBridge() }\n"
+        "    let sent = m.withUnsafeBytes { write(fd, $0.baseAddress!, m.count) }\n"
+        "    guard sent == m.count else { close(fd); stopBridge() }\n"
         "    var b = [UInt8](repeating: 0, count: 65536)\n"
         "    var r = Data()\n"
         "    while true { let n = read(fd, &b, b.count); if n <= 0 { break }; r.append(contentsOf: b[0..<n]); if r.contains(0x0a) { break } }\n"
         "    close(fd)\n"
         "    guard let j = try? JSONSerialization.jsonObject(with: r) as? [String:Any], let res = j[\"result\"] else {\n"
         "        if let j = try? JSONSerialization.jsonObject(with: r) as? [String:Any], let e = j[\"error\"] as? [String:Any] { return \"error: \\(e[\"message\"] ?? \"\")\" }\n"
-        "        return \"error\"\n"
+        "        stopBridge()\n"
         "    }\n"
         "    guard let rd = try? JSONSerialization.data(withJSONObject: res) else { return \"{}\" }\n"
         "    var s = String(data: rd, encoding: .utf8) ?? \"{}\"\n"
@@ -7008,7 +6953,7 @@ static NSString * const kGemmaSystemPrompt =
         "    exit(0)\n"
         "}\n"
         "dispatchMain()\n",
-        escapedCtx, escaped];
+        token, escapedCtx, escaped];
 }
 
 // Shared repeat pattern handler — returns YES if the pattern was detected and handled
@@ -7030,7 +6975,11 @@ static NSString * const kGemmaSystemPrompt =
 
     SpliceKit_log(@"[AI] Intercepted repeat pattern: %@ every %.1fs", action, interval);
     __block SpliceKitEditSession *edit;
-    SpliceKit_executeOnMainThread(^{ edit = [SpliceKitEditSession capture]; });
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 19.5;
+    SpliceKit_executeOnMainThread(^{
+        edit = [SpliceKitEditSession capture];
+        edit.mayEdit = ^BOOL{ return NSProcessInfo.processInfo.systemUptime < deadline; };
+    });
     dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *result = SpliceKit_repeatOnTimeline(edit, action, interval);
         if (![result[@"status"] isEqual:@"ok"]) {
@@ -7049,6 +6998,8 @@ static NSString * const kGemmaSystemPrompt =
     // Check for repeat pattern first (model can't reliably loop)
     if ([self handleRepeatPatternIfNeeded:query completion:completion]) return;
 
+    NSString *agentToken = SpliceKit_beginAgentActions();
+    self.activeAgentToken = agentToken;
     NSDate *totalStart = [NSDate date];
     SpliceKit_log(@"[AppleAI+] ═══ Starting query: \"%@\" ═══", query);
 
@@ -7062,7 +7013,7 @@ static NSString * const kGemmaSystemPrompt =
 
     // Build script
     phaseStart = [NSDate date];
-    NSString *swiftScript = [self buildAgenticSwiftScript:query timelineContext:timelineCtx];
+    NSString *swiftScript = [self buildAgenticSwiftScript:query timelineContext:timelineCtx agentToken:agentToken];
     SpliceKit_log(@"[AppleAI+] Script built: %.3fs (%lu bytes)", -[phaseStart timeIntervalSinceNow], (unsigned long)swiftScript.length);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -7073,6 +7024,11 @@ static NSString * const kGemmaSystemPrompt =
         NSError *runError = nil;
         NSData *errorData = nil;
         NSData *outputData = SpliceKit_runPaletteScript(task, swiftScript, &errorData, &runError);
+        NSString *stopped = SpliceKit_endAgentActions(agentToken);
+        if (stopped) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, stopped); });
+            return;
+        }
         if (!outputData) {
             NSString *message = runError.localizedDescription ?: @"Apple Intelligence+ could not run the script.";
             SpliceKit_log(@"[AppleAI+] %@", message);

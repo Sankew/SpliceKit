@@ -1,0 +1,250 @@
+#import "../Sources/SpliceKitTranscriptDiagnostics.m"
+#import "../Sources/SpliceKitTranscriptPanel.m"
+
+static NSDictionary *transcriptCache;
+NSDictionary *SpliceKit_sequenceIdentity(id sequence) {
+    return @{@"cacheKey":@"timeline", @"mediaIdentifier":@"project"};
+}
+NSDictionary *SpliceKit_loadSequenceState(id sequence) { return transcriptCache; }
+BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **error) {
+    transcriptCache = state;
+    return YES;
+}
+
+static FixtureTranscriptPanel *fixturePanel;
+@implementation FixtureTranscriptPanel
++ (instancetype)sharedPanel { return fixturePanel; }
+- (void)rebuildTextView {}
+- (void)updateStatusUI:(NSString *)message { self.notice = message; }
+@end
+
+static SpliceKitTranscriptWord *addSpokenWord(double start, double duration) {
+    SpliceKitTranscriptWord *word = [SpliceKitTranscriptWord new];
+    word.startTime = start;
+    word.duration = duration;
+    word.sourceMediaTime = start + 100;
+    word.sourceMediaPath = fixturePanel.editSession.rows.firstObject[@"source"][@"path"];
+    word.wordIndex = fixturePanel.mutableWords.count;
+    word.text = [NSString stringWithFormat:@"word%lu", (unsigned long)word.wordIndex];
+    [fixturePanel.mutableWords addObject:word];
+    return word;
+}
+
+static FixtureTimeline *transcriptHost(void) {
+    FixtureTimeline *host = editFixture();
+    host.fps = 25;
+    transcriptCache = nil;
+    fixturePanel = [FixtureTranscriptPanel new];
+    fixturePanel.status = SpliceKitTranscriptStatusReady;
+    fixturePanel.lastRestoredSequenceKey = @"timeline";
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    return host;
+}
+
+static NSDictionary *runPauseEdit(BOOL selected) {
+    if (selected) return [fixturePanel deleteSelectedPauses:fixturePanel.silences];
+    NSString *revision = SpliceKit_handleTranscriptSearch(@{@"query":@"pauses"})[@"revision"];
+    CHECK(revision.length);
+    return SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":@0.3, @"expectedRevision":revision});
+}
+
+@interface FixtureLibraryIdentity : NSObject
+@property (copy) NSURL *URL;
+@end
+@implementation FixtureLibraryIdentity @end
+
+static void checkOriginalMedia(void) {
+    struct stat original = {0};
+    original.st_size = 7;
+    original.st_mtimespec.tv_sec = 12345;
+    struct stat restored = original;
+    restored.st_ctimespec.tv_nsec = 1;
+    CHECK(![SKEditStatStamp(original) isEqual:SKEditStatStamp(restored)]);
+    restored = original;
+    restored.st_dev = 1;
+    CHECK(![SKEditStatStamp(original) isEqual:SKEditStatStamp(restored)]);
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSURL *alias = [timelineMedia URLByAppendingPathExtension:@"link"];
+    NSURL *second = [timelineMedia URLByAppendingPathExtension:@"copy"];
+    CHECK([files copyItemAtURL:timelineMedia toURL:second error:nil]);
+    CHECK([files createSymbolicLinkAtURL:alias withDestinationURL:timelineMedia error:nil]);
+    FixtureTimeline *host = editFixture();
+    FixtureAnchoredClip *clip = host.clips.firstObject;
+    clip.originalMediaURL = alias;
+    FixtureEdit *session = [FixtureEdit capture];
+    CHECK([session matches] && session.sourceRevision && [session.rows.firstObject[@"source"][@"path"] isEqual:timelineMedia.path]);
+    CHECK([files removeItemAtURL:alias error:nil]);
+    CHECK([files createSymbolicLinkAtURL:alias withDestinationURL:second error:nil]);
+    CHECK(![session matches] && ![FixtureEdit capture].sourceRevision);
+    clip.originalMediaURL = nil;
+    clip.fileURL = alias;
+    session = [FixtureEdit capture];
+    CHECK([files removeItemAtURL:alias error:nil]);
+    CHECK(![session matches] && ![FixtureEdit capture].sourceRevision);
+    CHECK([files removeItemAtURL:second error:nil]);
+
+    host = editFixture();
+    host.replaceOnSelect = YES;
+    NSDictionary *receipt = [[FixtureEdit capture] removePauses:@[@{@"start":@2, @"end":@3}]];
+    CHECK([receipt[@"status"] isEqual:@"partial"] && host.blades == 2 && !host.deletions.count);
+    host = editFixture();
+    FixtureLibraryIdentity *lib = [FixtureLibraryIdentity new];
+    lib.URL = timelineMedia.URLByDeletingLastPathComponent;
+    host.library = lib;
+    session = [FixtureEdit capture];
+    CHECK(session.libraryIdentity && [session matches]);
+    host.library = [FixtureLibraryIdentity new];
+    CHECK(![session matches] && [session bladeAt:2] && !host.blades);
+    puts("PASS conflicting URLs, relink, missing file, replacement during selection and library switch");
+}
+
+static void checkScanScopeAndProgress(void) {
+    for (NSNumber *count in @[@1, @2, @501]) {
+        FixtureTimeline *host = editFixture();
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSUInteger i = 0; i < count.unsignedIntegerValue; ++i) [items addObject:piece(4*i, 4, 0)];
+        host.clips = items;
+        host.selectedItems = @[];
+        if (items.count == 2) [items.lastObject setFileURL:nil];
+        FixtureEdit *edit = [FixtureEdit capture];
+        double start = items.count == 501 ? 2001 : 1;
+        NSArray *ranges = @[@{@"start":@(start), @"end":@(start + 1)}];
+        BOOL skipped = items.count == 2;
+        NSDictionary *report = [edit applySilenceScan:ranges inventory:edit.rows revision:edit.sourceRevision
+                                             analyzed:items.count - skipped skipped:skipped];
+        CHECK([report[@"originalCount"] isEqual:count] && [report[@"skippedCount"] boolValue] == skipped);
+        if (skipped) CHECK(report[@"lastError"] && !host.blades && !host.deletions.count);
+        else CHECK([report[@"deletedCount"] isEqual:@1] && edit.rows.count == items.count + 1 &&
+                   [host.deletions.firstObject[0] isEqual:@(start)]);
+    }
+    FixtureTimeline *host = editFixture();
+    host.clips = @[piece(0, 4, 0)];
+    host.selectedItems = @[];
+    FixtureEdit *edit = [FixtureEdit capture];
+    NSDictionary *whole = [edit applySilenceScan:@[@{@"start":@0, @"end":@4}] inventory:edit.rows
+                                      revision:edit.sourceRevision analyzed:1 skipped:0];
+    CHECK([whole[@"originalCount"] isEqual:@1] && [whole[@"deletedCount"] isEqual:@1] && !edit.rows.count);
+
+    for (NSString *mode in @[@"ignoreSelection", @"ignoreBlade", @"ignoreDeleteNumber", @"ignoreRestore"]) {
+        host = transcriptHost();
+        [host setValue:@YES forKey:mode];
+        addSpokenWord(0, 2);
+        addSpokenWord(3, 1);
+        [fixturePanel detectSilences];
+        NSDictionary *failure = runPauseEdit(NO);
+        CHECK([failure[@"status"] isEqual:@"partial"] && [failure[@"deletedCount"] isEqual:@0]);
+        CHECK([failure[@"failedRange"] isEqual:@{@"start":@2, @"end":@3}]);
+        CHECK(!fixturePanel.editRevision && [fixturePanel.notice isEqual:failure[@"lastError"]]);
+        if (host.ignoreSelection) {
+            CHECK(![failure[@"uncertain"] boolValue] && [failure[@"lastVerifiedStage"] isEqual:@"split"]);
+            CHECK([failure[@"verifiedChanges"] count] == 2 && !host.deletions.count);
+        } else if (host.ignoreRestore) {
+            CHECK(failure[@"selectionWarning"] && [failure[@"verifiedChanges"] count] == 1);
+        } else {
+            CHECK([failure[@"uncertain"] boolValue] &&
+                  [failure[@"attemptedChange"][@"stage"] isEqual:(host.ignoreBlade ? @"split" : @"delete")]);
+        }
+    }
+    host = transcriptHost();
+    host.ignoreSelection = YES;
+    addSpokenWord(2, 1);
+    NSDictionary *word = [fixturePanel deleteWordsFromIndex:0 count:1];
+    CHECK([word[@"status"] isEqual:@"partial"] && [word[@"verifiedChanges"] count] == 2);
+    CHECK([fixturePanel.notice isEqual:word[@"lastError"]] && !host.deletions.count);
+    puts("PASS fixed scan scope, item 501, skipped media, whole clip, split-only and uncertain edits");
+}
+
+static void checkTranscriptRevisions(void) {
+    FixtureTimeline *host = transcriptHost();
+    addSpokenWord(1, 1);
+    addSpokenWord(3, 1);
+    addSpokenWord(5, 1);
+    [fixturePanel detectSilences];
+    NSString *revision = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(revision.length && [revision isEqual:SpliceKit_handleTranscriptSearch(@{@"query":@"pauses"})[@"revision"]]);
+    SKTimelineRequest *expired = [SKTimelineRequest new];
+    expired.parent = [SKTimelineRequest new];
+    expired.parent.cancelled = YES;
+    CHECK(SKDeleteTranscriptSilences(@{@"expectedRevision":revision}, expired)[@"error"] && !host.blades);
+    NSDictionary *params = @{@"startIndex":@0, @"count":@1, @"expectedRevision":revision};
+    CHECK(SpliceKit_handleTranscriptDeleteWords(@{@"startIndex":@0, @"count":@1})[@"error"]);
+    CHECK([SpliceKit_handleTranscriptDeleteWords(params)[@"deletedWords"] isEqual:@1]);
+    CHECK(SpliceKit_handleTranscriptDeleteWords(params)[@"error"] && host.deletions.count == 1);
+    CHECK([fixturePanel.words.firstObject.text isEqual:@"word1"]);
+    CHECK(SpliceKit_handleTranscriptMoveWords(@{@"startIndex":@0, @"count":@1, @"destIndex":@2,
+        @"expectedRevision":revision})[@"error"]);
+    CHECK(SpliceKit_handleTranscriptDeleteSilences(@{@"expectedRevision":revision})[@"error"]);
+    NSString *next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(next.length && ![next isEqual:revision]);
+    NSDictionary *speaker = @{@"startIndex":@0, @"count":@1, @"speaker":@"Host", @"expectedRevision":next};
+    CHECK([SpliceKit_handleTranscriptSetSpeaker(speaker)[@"status"] isEqual:@"ok"]);
+    CHECK(SpliceKit_handleTranscriptSetSpeaker(speaker)[@"error"] && [fixturePanel.words.firstObject.speaker isEqual:@"Host"]);
+    next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(SpliceKit_handleTranscriptSetSilenceThreshold(@{@"threshold":@0.5})[@"status"]);
+    CHECK(SpliceKit_handleTranscriptDeleteSilences(@{@"expectedRevision":next})[@"error"]);
+    next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    host.otherSequence = [NSObject new];
+    CHECK(SpliceKit_handleTranscriptDeleteWords(@{@"startIndex":@0, @"count":@1, @"expectedRevision":next})[@"error"]);
+    CHECK(!SpliceKit_handleTranscriptGetState(@{})[@"revision"] && host.deletions.count == 1);
+    host = transcriptHost();
+    addSpokenWord(1, 1);
+    addSpokenWord(3, 1);
+    addSpokenWord(5, 1);
+    next = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK([SpliceKit_handleTranscriptMoveWords(@{@"startIndex":@0, @"count":@1, @"destIndex":@2,
+        @"expectedRevision":next})[@"movedWords"] isEqual:@1]);
+    CHECK(host.deletions.count == 1 && [fixturePanel.words[1].text isEqual:@"word0"]);
+    puts("PASS read generation, search, delete, move, speaker, threshold, retry and project replacement");
+}
+
+static void checkTranscriptPauses(void) {
+    checkTranscriptRevisions();
+    checkScanScopeAndProgress();
+    for (NSNumber *ui in @[@NO, @YES]) {
+        for (NSNumber *final in @[@NO, @YES]) {
+            FixtureTimeline *host = transcriptHost();
+            for (NSUInteger i = 0; i < 7; ++i) addSpokenWord(i / 5.0, 0.2);
+            SpliceKitTranscriptWord *sustained = addSpokenWord(1.4, 1.2);
+            if (!final.boolValue) addSpokenWord(2.6, 0.2);
+            [fixturePanel detectSilences];
+            CHECK(!fixturePanel.silences.count && [runPauseEdit(ui.boolValue)[@"deletedCount"] isEqual:@0]);
+            // Even a stale proposal with the former originating-word exemption must fail.
+            SpliceKitTranscriptSilence *tail = [SpliceKitTranscriptSilence new];
+            tail.startTime = 1.6;
+            tail.endTime = 2.6;
+            tail.duration = 1;
+            tail.afterWordIndex = 7;
+            [fixturePanel.mutableSilences addObject:tail];
+            CHECK(runPauseEdit(ui.boolValue)[@"error"] && sustained.duration == 1.2);
+            CHECK(!host.blades && !host.deletions.count);
+        }
+        FixtureTimeline *host = transcriptHost();
+        host.fps = 24;
+        fixturePanel.editSession = [FixtureEdit capture];
+        fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+        fixturePanel.silenceThreshold = 0.5;
+        for (NSUInteger i = 0; i < 8; ++i) addSpokenWord(i / 4.0, 0.25);
+        SpliceKitTranscriptWord *sentinel = addSpokenWord(2, 1.5);
+        [fixturePanel detectSilences];
+        CHECK(!fixturePanel.silences.count && [runPauseEdit(ui.boolValue)[@"deletedCount"] isEqual:@0]);
+        CHECK(sentinel.duration == 1.5 && !host.blades && !host.deletions.count);
+        host = transcriptHost();
+        addSpokenWord(0, 2);
+        addSpokenWord(3, 5);
+        SpliceKitTranscriptWord *last = addSpokenWord(10, 1.2);
+        [fixturePanel detectSilences];
+        CHECK(fixturePanel.silences.count == 2);
+        CHECK([runPauseEdit(ui.boolValue)[@"deletedCount"] isEqual:@2]);
+        CHECK([host.deletions isEqual:@[@[@8,@10],@[@2,@3]]] && last.startTime == 7);
+        CHECK(fabs(last.duration - 1.2) < 1e-6 && fixturePanel.words.firstObject.duration == 2);
+        host = transcriptHost();
+        addSpokenWord(0, 2);
+        addSpokenWord(0.5, 0.2);
+        addSpokenWord(1.5, 0.2);
+        [fixturePanel detectSilences];
+        CHECK(!fixturePanel.silences.count && [runPauseEdit(ui.boolValue)[@"deletedCount"] isEqual:@0]);
+        CHECK(!host.blades);
+    }
+    puts("PASS actual gap proposals and both pause paths protect sustained, overlapping and final words");
+}

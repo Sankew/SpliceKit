@@ -1,11 +1,12 @@
 // Included by the standalone native bridge harness. Model effective ranges,
 // object identity and selection independently of action dispatch.
+static NSURL *timelineMedia;
 @interface FixtureAnchoredClip : TestClip
 @property double left, length, trim;
 @property BOOL retimed, reversed;
 @property (copy) NSString *missingMetadata;
 @property (copy) NSArray *anchoredItems;
-@property (copy) NSURL *fileURL;
+@property (copy) NSURL *fileURL, *originalMediaURL;
 @end
 @implementation FixtureAnchoredClip
 - (BOOL)respondsToSelector:(SEL)selector {
@@ -28,7 +29,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     clip.length = length;
     clip.trim = trim;
     clip.anchoredItems = @[];
-    clip.fileURL = [NSURL fileURLWithPath:@"/Test/Dialogue.wav"];
+    clip.fileURL = timelineMedia;
     return clip;
 }
 
@@ -40,9 +41,12 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 
 @interface FixtureTimeline : TestTimeline
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
-@property NSUInteger reads, ignoreDeleteNumber, audioTracks;
+@property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall;
+@property int32_t fps;
 @property NSInteger changeCount;
-@property BOOL ignoreCopy, ignorePaste, ignoreRestore;
+@property BOOL ignoreCopy, ignorePaste, ignoreRestore, replaceOnSelect;
+@property (strong) id library;
+@property (copy) NSString *mediaIdentifier;
 @property (strong) FixtureAnchoredClip *copied;
 @property (strong) NSMutableArray *deletions;
 @property (copy) NSString *missing;
@@ -90,7 +94,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     self.clips = clips;
     self.selectedItems = @[];
 }
-- (SpliceKit_CMTime)frameDuration { return (SpliceKit_CMTime){1, 24, 1, 0}; }
+- (SpliceKit_CMTime)frameDuration { return (SpliceKit_CMTime){1, self.fps ?: 24, 1, 0}; }
 - (void)setPlayheadTime:(SpliceKit_CMTime)time {
     if (self.ignoreSeek) return;
     if (self.clamp) time.value--;
@@ -99,7 +103,8 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 }
 - (SpliceKit_CMTimeRange)effectiveRangeOfObject:(TestClip *)item {
     FixtureAnchoredClip *c = (id)item;
-    return (SpliceKit_CMTimeRange){{llround(c.left * 24), 24, 1, 0}, {llround(c.length * 24000), 24000, 1, 0}};
+    int32_t rate = self.fps ?: 24;
+    return (SpliceKit_CMTimeRange){{llround(c.left * rate), rate, 1, 0}, {llround(c.length * 24000), 24000, 1, 0}};
 }
 - (void)blade:(id)sender {
     self.blades++;
@@ -116,6 +121,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 }
 - (void)selectClipAtPlayhead:(id)sender {
     if (self.ignoreSelection) return;
+    if (self.replaceOnSelect) CHECK([@"changed" writeToURL:timelineMedia atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     double t = SpliceKit_secondsFromTime(self.playhead);
     for (FixtureAnchoredClip *c in self.clips)
         if (t >= c.left && t < c.left + c.length) self.selectedItems = @[c];
@@ -126,6 +132,8 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     FixtureMarker *m = [FixtureMarker new];
     m.anchoredObject = target;
     if (!self.delayMarker) [self.markers insertObject:m atIndex:0];
+    if (self.loseMarkerReceiptOnCall == self.targets.count)
+        [NSException raise:@"fixture" format:@"marker acknowledgement lost"];
     self.lastRange = range;
     return YES;
 }
@@ -240,6 +248,11 @@ static void checkTranscriptEdits(void) {
 }
 
 static void checkSceneEdits(void) {
+    CHECK(0.20 > SpliceKit_sceneThreshold(@{@"threshold":@0}));
+    CHECK(0.20 < SpliceKit_sceneThreshold(@{}) && SpliceKit_sceneThreshold(@{@"threshold":@1}) == 1);
+    for (id invalid in @[@YES, @(-0.1), @1.01, @(NAN), @"0"]) {
+        CHECK(SpliceKit_detectScenes(@{@"threshold":invalid}, nil)[@"error"]);
+    }
     FixtureTimeline *host = editFixture();
     FixtureAnchoredClip *title = piece(0, 5, 0);
     title.fileURL = nil;
@@ -248,7 +261,7 @@ static void checkSceneEdits(void) {
     FixtureEdit *edit = [FixtureEdit capture];
     NSDictionary *row = SpliceKit_sceneTarget(edit, nil);
     CHECK(!SpliceKit_sceneTarget(edit, @"/Test/Other.mov"));
-    CHECK(row == SpliceKit_sceneTarget(edit, @"/Test/Dialogue.wav"));
+    CHECK(row == SpliceKit_sceneTarget(edit, timelineMedia.path));
     NSArray *changes = @[@{@"time":@9, @"score":@1}, @{@"time":@12, @"score":@1}, @{@"time":@20, @"score":@1}];
     NSArray *revision = edit.sourceRevision;
     host.otherSequence = [NSObject new];
@@ -257,13 +270,41 @@ static void checkSceneEdits(void) {
     [(FixtureAnchoredClip *)host.clips.lastObject setTrim:11];
     CHECK(SpliceKit_applyScenes(edit, revision, row, changes, @"markers")[@"error"] && !host.targets.count);
     [(FixtureAnchoredClip *)host.clips.lastObject setTrim:10];
+    NSDictionary *excluded = SpliceKit_applyScenes(edit, revision, row, @[changes[0], changes[2]], @"markers");
+    CHECK([excluded[@"detectedCount"] isEqual:@2] && [excluded[@"excludedCount"] isEqual:@2] &&
+          [excluded[@"applied"] isEqual:@0] && !host.targets.count);
     NSDictionary *marked = SpliceKit_applyScenes(edit, revision, row, changes, @"markers");
     CHECK([marked[@"applied"] isEqual:@1] && host.targets.firstObject == host.clips.lastObject);
     CHECK(SpliceKit_secondsFromTime(host.lastRange.start) == 7);
     NSDictionary *cut = SpliceKit_applyScenes(edit, revision, row, changes, @"blade");
     CHECK([cut[@"applied"] isEqual:@1] && [cut[@"excludedCount"] isEqual:@2] && [host.splits isEqual:@[@7]]);
-    CHECK(!SpliceKit_sceneTarget(edit, @"/Test/Dialogue.wav"));
-    puts("PASS bound scene source, trim, project switch, unrelated file and excluded out-of-range scenes");
+    CHECK(!SpliceKit_sceneTarget(edit, timelineMedia.path));
+    host = editFixture();
+    host.clips = @[piece(3600, 6, 0)];
+    host.playhead = (SpliceKit_CMTime){3601, 1, 1, 0};
+    host.selectedItems = @[];
+    NSDictionary *position = SpliceKit_handlePlaybackGetPosition(@{});
+    CHECK([position[@"startSeconds"] isEqual:@3600] && [position[@"endSeconds"] isEqual:@3606]);
+    NSString *handle = position[@"sequenceHandle"];
+    CHECK(handle && [position[@"frameRate"] isEqual:@24]);
+    CHECK(SpliceKit_handleBladeAtTimes(@{@"times":@[@2], @"expectedSequenceHandle":handle,
+                                         @"expectedFrameRate":@25})[@"error"] && !host.blades);
+    NSDictionary *markers = SpliceKit_handleBatchAddMarkers(@{@"markers":@[@{@"time":@2}]});
+    NSDictionary *relative = SpliceKit_handleBladeAtTimes(@{@"times":@[@2], @"expectedSequenceHandle":handle,
+                                                           @"expectedFrameRate":@24});
+    CHECK([markers[@"markers"][0][@"timelineTime"] isEqual:@3602] && [host.splits isEqual:@[@3602]]);
+    CHECK([relative[@"cuts"][0][@"time"] isEqual:@2] && [relative[@"cuts"][0][@"timelineTime"] isEqual:@3602]);
+    CHECK([SpliceKit_repeatOnTimeline([FixtureEdit capture], @"blade", 4)[@"status"] isEqual:@"ok"]);
+    CHECK([host.splits isEqual:@[@3602, @3604]]);
+    host = editFixture();
+    host.clips = @[piece(3600, 6, 0)];
+    host.selectedItems = @[];
+    CHECK(SpliceKit_handleBladeAtTimes(@{@"times":@[@2], @"expectedSequenceHandle":handle,
+                                         @"expectedFrameRate":@24})[@"error"] && !host.blades);
+    edit = [FixtureEdit capture];
+    CHECK([SpliceKit_applyScenes(edit, edit.sourceRevision, edit.rows.firstObject, @[@{@"time":@2, @"score":@1}],
+                                @"blade")[@"applied"] isEqual:@1] && [host.splits isEqual:@[@3602]]);
+    puts("PASS source, trim, threshold zero, excluded scenes, nonzero origin and guarded offsets");
 }
 
 static void checkTimedEdits(void) {
@@ -314,7 +355,8 @@ static void checkTimedEdits(void) {
         CHECK(host.blades == (host.ignoreBlade ? 1 : 0));
         host = editFixture();
         [host setValue:@YES forKey:mode];
-        CHECK(SpliceKit_handleBatchActions(@{@"actions":batch})[@"error"] && host.clips.count == 2);
+        NSDictionary *stopped = SpliceKit_handleBatchActions(@{@"actions":batch});
+        CHECK(stopped[@"lastError"] && !stopped[@"error"] && ![stopped[@"status"] isEqual:@"ok"] && host.clips.count == 2);
     }
     host = editFixture();
     CHECK([SpliceKit_handleBatchActions(@{@"actions":batch})[@"executed"] isEqual:@2]);

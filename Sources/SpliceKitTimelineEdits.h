@@ -14,21 +14,32 @@ BOOL SKEditSeek(id timeline, id sequence, CMTime target, CMTime *actual);
 NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *successStatus);
 
 @interface SpliceKitEditSession : NSObject
-@property (nonatomic, readonly, strong) id timeline, sequence, primary;
+@property (nonatomic, readonly, strong) id timeline, sequence, primary, library;
+@property (nonatomic, readonly, copy) NSArray *libraryIdentity;
 @property (nonatomic, readonly) CMTime frame;
 @property (nonatomic, readonly, copy) NSArray<NSDictionary *> *rows;
 @property (nonatomic, readonly) double origin;
 @property (nonatomic, readonly, copy) NSString *selectionWarning;
 + (instancetype)capture;
 - (BOOL)matches;
+- (BOOL)active;
+// Optional operation lifetime, checked again at the native write boundary.
+@property (nonatomic, copy) BOOL (^mayEdit)(void);
+- (BOOL)seek:(double)time;
+- (BOOL)selectionIsItems:(NSArray *)items;
+- (void)restoreItems:(NSArray *)previous affected:(id)affected;
 - (double)align:(double)seconds direction:(NSInteger)direction;
 - (NSDictionary *)rowAt:(double)time;
 - (NSString *)bladeAt:(double)time;
 - (NSString *)selectAt:(double)time;
+- (NSString *)deleteItems:(NSArray *)selected attempted:(BOOL *)attempted;
 - (NSArray *)sourceRevision;
 - (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
 - (BOOL)hasSingleAudioSource:(NSDictionary *)row;
+- (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
+                         revision:(NSArray *)revision analyzed:(NSUInteger)analyzed skipped:(NSUInteger)skipped;
 - (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges;
+- (NSDictionary *)mutationFailure:(NSString *)failure;
 - (NSString *)editFrom:(double)start to:(double)end moveTo:(NSNumber *)destination;
 @end
 
@@ -38,4 +49,8 @@ NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges);
 
 // Shared entry points for native command palette batches and the bridge.
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params);
+NSString *SpliceKit_beginAgentActions(void);
+NSString *SpliceKit_endAgentActions(NSString *token);
+NSString *SpliceKit_capturePalettePlan(void);
+NSDictionary *SpliceKit_executePalettePlan(NSString *token, NSArray *actions);
 NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *action, double interval);

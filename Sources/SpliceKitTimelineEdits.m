@@ -5,6 +5,7 @@
 #import <AppKit/AppKit.h>
 #include <math.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #if defined(__x86_64__)
 #define SK_EDIT_STRET objc_msgSend_stret
@@ -102,7 +103,7 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
     for (NSDictionary *entry in entries) {
         NSNumber *index = entry[@"index"];
         [pending removeIndex:index.unsignedIntegerValue];
-        if ([entry[@"success"] boolValue]) changed = YES;
+        if ([entry[@"success"] boolValue] || [entry[@"uncertain"] boolValue]) changed = YES;
         if (entry[@"warning"] || entry[@"error"] || ![entry[@"success"] boolValue]) {
             if (!failure) failure = entry;
         } else [done addObject:index];
@@ -135,7 +136,7 @@ static BOOL SKEditPiece(NSDictionary *piece, NSDictionary *whole, double start, 
         return NO;
     NSDictionary *a = piece[@"source"], *b = whole[@"source"];
     if (![a[@"class"] isEqual:b[@"class"]] || ![a[@"lane"] isEqual:b[@"lane"]]) return NO;
-    if (b[@"path"] && ![a[@"path"] isEqual:b[@"path"]]) return NO;
+    if (b[@"path"] && (![a[@"path"] isEqual:b[@"path"]] || ![a[@"file"] isEqual:b[@"file"]])) return NO;
     if (![b[@"linear"] boolValue]) return YES; // Ordinary blade, no source-time translation.
     return [a[@"linear"] boolValue] &&
            SKEditClose([a[@"trim"] doubleValue], [b[@"trim"] doubleValue] + (start - [whole[@"start"] doubleValue]));
@@ -163,25 +164,69 @@ static BOOL SKEditNormalSpeed(id item) {
     return YES;
 }
 
-// Some FFAnchoredClip versions expose a single FFAsset through clipRef.
-// Never pick the first of multiple assets or media representatives.
-static NSURL *SKEditMediaURL(id item, id media) {
+// Compare the resolved originals reported by all available accessors. A
+// relink can leave a stale representative alongside a new clip asset.
+static NSURL *SKEditMediaURL(id item, id media, BOOL *ambiguous) {
     id rep = SKEditObject(media, @"originalMediaRep");
-    NSArray *urls = SKEditArray(SKEditObject(rep, @"fileURLs"));
-    NSArray *assets = SKEditArray(SKEditObject(SKEditObject(item, @"clipRef"), @"assets"));
-    if (urls.count > 1 || assets.count > 1) return nil;
-    id url = SKEditObject(media, @"originalMediaURL") ?: SKEditObject(rep, @"fileURL") ?:
-        urls.firstObject ?: SKEditObject(rep, @"URL") ?: SKEditObject(assets.firstObject, @"originalMediaURL");
-    return [url isKindOfClass:NSURL.class] && [url isFileURL] ? url : nil;
+    id paths = SKEditObject(rep, @"fileURLs");
+    id references = SKEditObject(SKEditObject(item, @"clipRef"), @"assets");
+    NSArray *urls = SKEditArray(paths), *assets = SKEditArray(references);
+    *ambiguous = YES;
+    if ((paths && !urls) || (references && !assets) || urls.count > 1 || assets.count > 1) return nil;
+    NSURL *original = nil;
+    for (id candidate in @[SKEditObject(item, @"originalMediaURL") ?: NSNull.null,
+                            SKEditObject(media, @"originalMediaURL") ?: NSNull.null,
+                            SKEditObject(rep, @"originalMediaURL") ?: NSNull.null,
+                            SKEditObject(rep, @"fileURL") ?: NSNull.null, urls.firstObject ?: NSNull.null,
+                            SKEditObject(rep, @"URL") ?: NSNull.null,
+                            SKEditObject(assets.firstObject, @"originalMediaURL") ?: NSNull.null]) {
+        if (candidate == NSNull.null) continue;
+        if (![candidate isKindOfClass:NSURL.class] || ![candidate isFileURL]) return nil;
+        NSURL *resolved = [candidate URLByResolvingSymlinksInPath];
+        if (!resolved.path.length || (original && ![original.path isEqual:resolved.path])) return nil;
+        original = resolved;
+    }
+    *ambiguous = NO;
+    return original;
 }
 
-static NSDictionary *SKEditSource(id item, id media, CMTime duration) {
+static NSArray *SKEditStatStamp(struct stat st) {
+    return @[@(st.st_dev), @(st.st_ino), @(st.st_size),
+             @(st.st_mtimespec.tv_sec), @(st.st_mtimespec.tv_nsec),
+             @(st.st_ctimespec.tv_sec), @(st.st_ctimespec.tv_nsec)];
+}
+
+static NSArray *SKEditFileStamp(NSURL *url) {
+    struct stat st;
+    if (!url.isFileURL || stat(url.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) return nil;
+    return SKEditStatStamp(st);
+}
+
+static NSArray *SKEditLibraryIdentity(id library) {
+    NSURL *url = SKEditObject(library, @"URL");
+    if (![url isKindOfClass:NSURL.class] || !url.isFileURL) return nil;
+    url = url.URLByResolvingSymlinksInPath;
+    struct stat st;
+    // The bundle's timestamps change with normal editing. Its inode and
+    // device distinguish a copied library with the same project identifiers.
+    if (!url.path.length || stat(url.fileSystemRepresentation, &st) || !S_ISDIR(st.st_mode)) return nil;
+    return @[url.path, @(st.st_dev), @(st.st_ino)];
+}
+
+static NSDictionary *SKEditSource(id item, id media, CMTime duration, NSMutableDictionary *stamps) {
     NSString *cls = NSStringFromClass([item class]);
     NSMutableDictionary *source = [@{@"class":cls} mutableCopy];
     if ([item respondsToSelector:@selector(anchoredLane)])
         source[@"lane"] = @(((NSInteger (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane)));
-    NSURL *url = SKEditMediaURL(item, media);
-    if (url.path.length) source[@"path"] = url.path;
+    BOOL ambiguous = NO;
+    NSURL *url = SKEditMediaURL(item, media, &ambiguous);
+    if (ambiguous) source[@"unavailable"] = @YES;
+    if (url.path.length) {
+        source[@"path"] = url.path;
+        NSArray *stamp = stamps[url.path] ?: SKEditFileStamp(url);
+        if (stamp) source[@"file"] = stamps[url.path] = stamp;
+        else source[@"unavailable"] = @YES;
+    }
     CMTimeRange clipped = SKEditRange(item, @"clippedRange");
     CMTimeRange full = SKEditRange(item, @"mediaRange");
     if (SKEditNumericRange(clipped)) source[@"clipped"] = [NSValue valueWithCMTimeRange:clipped];
@@ -191,7 +236,7 @@ static NSDictionary *SKEditSource(id item, id media, CMTime duration) {
     BOOL direct = [cls containsString:@"MediaComponent"] || [cls containsString:@"AnchoredClip"] ||
                   [cls containsString:@"MediaRef"];
     if (direct && ![cls containsString:@"Collection"] && [source[@"lane"] isEqual:@0] &&
-        source[@"path"] && source[@"clipped"] && source[@"full"] &&
+        source[@"file"] && source[@"clipped"] && source[@"full"] &&
         CMTimeRangeContainsTimeRange(full, clipped) && CMTimeCompare(duration, clipped.duration) == 0 &&
         SKEditNormalSpeed(item) && SKEditNoChildren(item, @"containedItems", NO) &&
         SKEditNoChildren(item, @"anchoredItems", YES)) {
@@ -234,7 +279,40 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return time - shift;
 }
 
-@implementation SpliceKitEditSession
+@implementation SpliceKitEditSession {
+    NSMutableArray<NSDictionary *> *_verifiedChanges;
+    NSDictionary *_pendingChange;
+}
+
+// A void call can throw or return before a change is observable. Keep it
+// separate from both a preflight failure and a change verified by readback.
+- (void)beginChange:(NSString *)stage start:(double)start end:(double)end {
+    _pendingChange = @{@"stage":stage, @"start":@(start), @"end":@(end)};
+}
+
+- (void)confirmChange {
+    if (!_verifiedChanges) _verifiedChanges = [NSMutableArray array];
+    [_verifiedChanges addObject:_pendingChange];
+    _pendingChange = nil;
+}
+
+- (NSDictionary *)mutationFailure:(NSString *)failure {
+    BOOL partial = _verifiedChanges.count || _pendingChange || _selectionWarning;
+    NSString *message = failure ?: @"Unconfirmed edit";
+    if (_selectionWarning && ![message containsString:_selectionWarning])
+        message = [message stringByAppendingFormat:@". %@", _selectionWarning];
+    if (partial) {
+        message = [message stringByAppendingFormat:@". Verified %lu change(s)%@. Inspect the timeline and refresh before retrying",
+            (unsigned long)_verifiedChanges.count, _pendingChange ?
+            [NSString stringWithFormat:@", %@ unconfirmed", _pendingChange[@"stage"]] : @""];
+    }
+    NSMutableDictionary *result = [@{@"status":partial ? @"partial" : @"error", @"lastError":message,
+        @"verifiedChanges":[_verifiedChanges copy] ?: @[], @"uncertain":_pendingChange ? @YES : @NO,
+        @"lastVerifiedStage":_verifiedChanges.lastObject[@"stage"] ?: @"none"} mutableCopy];
+    if (_pendingChange) result[@"attemptedChange"] = _pendingChange;
+    if (_selectionWarning) result[@"selectionWarning"] = _selectionWarning;
+    return result;
+}
 
 + (instancetype)capture {
     @try {
@@ -242,6 +320,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         edit->_timeline = SpliceKit_getActiveTimelineModule();
         edit->_sequence = SKEditObject(edit.timeline, @"sequence");
         edit->_primary = SKEditObject(edit.sequence, @"primaryObject");
+        edit->_library = SKEditObject(edit.sequence, @"library");
+        edit->_libraryIdentity = SKEditLibraryIdentity(edit.library);
         edit->_frame = SKEditTime(edit.sequence, @"frameDuration");
         if (!edit.primary || !CMTIME_IS_NUMERIC(edit.frame) || edit.frame.value <= 0) return nil;
         edit->_rows = [edit readRows];
@@ -252,7 +332,10 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 }
 
 - (BOOL)active {
-    return SKEditActive(_timeline, _sequence) && SKEditObject(_sequence, @"primaryObject") == _primary &&
+    return (!_mayEdit || _mayEdit()) && SKEditActive(_timeline, _sequence) &&
+           SKEditObject(_sequence, @"primaryObject") == _primary &&
+           SKEditObject(_sequence, @"library") == _library &&
+           (!_libraryIdentity || [_libraryIdentity isEqual:SKEditLibraryIdentity(_library)]) &&
            CMTimeCompare(SKEditTime(_sequence, @"frameDuration"), _frame) == 0;
 }
 
@@ -262,6 +345,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     SEL rangeSel = NSSelectorFromString(@"effectiveRangeOfObject:");
     if (![items isKindOfClass:NSArray.class] || ![_primary respondsToSelector:rangeSel]) return nil;
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:items.count];
+    NSMutableDictionary *stamps = [NSMutableDictionary dictionary];
     for (id item in [items copy]) {
         CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))SK_EDIT_STRET)(_primary, rangeSel, item);
         if (!SKEditNumericRange(range)) return nil;
@@ -271,7 +355,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         [rows addObject:@{@"item":item, @"media":media ?: NSNull.null,
             @"range":[NSValue valueWithCMTimeRange:range],
             @"start":@(CMTimeGetSeconds(range.start)), @"end":@(CMTimeGetSeconds(end)),
-            @"source":SKEditSource(item, media, range.duration)}];
+            @"source":SKEditSource(item, media, range.duration, stamps)}];
     }
     return [self active] ? [rows copy] : nil;
 }
@@ -311,19 +395,14 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 
 - (NSArray *)sourceRevision {
     NSMutableArray *revision = [NSMutableArray array];
-    NSMutableDictionary *stamps = [NSMutableDictionary dictionary];
     for (NSDictionary *row in _rows) {
         NSDictionary *source = row[@"source"];
         NSString *path = source[@"path"];
         NSMutableDictionary *record = [@{@"start":row[@"start"], @"end":row[@"end"],
             @"class":source[@"class"], @"linear":source[@"linear"] ?: @NO} mutableCopy];
+        if (source[@"unavailable"]) return nil;
         if (path) {
-            if (!stamps[path]) {
-                NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil];
-                stamps[path] = attrs ? @[attrs[NSFileSystemFileNumber] ?: @0, attrs[NSFileSize] ?: @0,
-                    @([attrs[NSFileModificationDate] timeIntervalSince1970])] : @[];
-            }
-            record[@"file"] = stamps[path];
+            record[@"file"] = source[@"file"];
             record[@"path"] = path;
         }
         for (NSString *key in @[@"origin", @"trim", @"lane", @"mediaDuration", @"audioAligned"])
@@ -382,11 +461,51 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 - (NSString *)selectAt:(double)time {
     NSDictionary *row = [self rowAt:time];
     SEL select = @selector(selectClipAtPlayhead:);
-    if (!row || ![row[@"source"][@"lane"] isEqual:@0] ||
+    NSArray *previous = SKEditSelection(_timeline);
+    if (!row || ![row[@"source"][@"lane"] isEqual:@0] || ![self selectionIsItems:previous] ||
         ![_timeline respondsToSelector:select] || ![self matches] || ![self seek:time])
         return @"Cannot confirm selection position";
-    ((void (*)(id, SEL, id))objc_msgSend)(_timeline, select, nil);
-    return [self at:time selected:@[row[@"item"]]] ? nil : @"Clip selection was not confirmed";
+    BOOL confirmed = NO;
+    @try {
+        // Prove that select actually ran even when this clip was selected on entry.
+        if (previous.count && ![self setItems:@[]]) return @"Cannot isolate the requested selection";
+        if (![self at:time selected:@[]]) return @"Selection or playhead changed";
+        ((void (*)(id, SEL, id))objc_msgSend)(_timeline, select, nil);
+        confirmed = [self at:time selected:@[row[@"item"]]];
+        return confirmed ? nil : @"Clip selection was not confirmed";
+    } @finally {
+        if (!confirmed) [self restoreItems:previous affected:nil];
+    }
+}
+
+// A dependent delete must consume precisely the selected primary items.
+// In particular, a second repeat must never delete an automatically chosen neighbour.
+- (NSString *)deleteItems:(NSArray *)selected attempted:(BOOL *)attempted {
+    if (!selected.count || ![_timeline respondsToSelector:@selector(delete:)] ||
+        ![self matches] || ![self selectionIsItems:selected]) return @"No verified selection to delete";
+    NSMutableArray *kept = [NSMutableArray array];
+    double shift = 0;
+    NSUInteger found = 0;
+    for (NSDictionary *row in _rows) {
+        if ([selected indexOfObjectIdenticalTo:row[@"item"]] == NSNotFound) {
+            [kept addObject:@[row, @(shift)]];
+        } else {
+            ++found;
+            shift += [row[@"start"] doubleValue] - [row[@"end"] doubleValue];
+        }
+    }
+    if (found != selected.count || ![self matches] || ![self selectionIsItems:selected] || ![self active])
+        return @"Delete requires an unchanged primary selection";
+    *attempted = YES;
+    ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);
+    NSArray *after = [self readRows];
+    if (!after || after.count != kept.count) return @"Deletion unconfirmed. Inspect before retrying";
+    for (NSUInteger i = 0; i < kept.count; ++i) {
+        if (!SKEditSameRow(kept[i][0], after[i], [kept[i][1] doubleValue]))
+            return @"Unexpected timeline after deletion. Inspect before retrying";
+    }
+    _rows = after;
+    return nil;
 }
 
 // Never let a restoration failure conceal a confirmed mutation, or attempt
@@ -412,7 +531,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 - (NSString *)bladeAt:(double)time {
     NSDictionary *row = [self rowAt:time];
     SEL blade = @selector(blade:);
-    if (!row || time <= [row[@"start"] doubleValue] + SKEditEpsilon || ![row[@"source"][@"lane"] isEqual:@0])
+    if (!row || row[@"source"][@"unavailable"] || time <= [row[@"start"] doubleValue] + SKEditEpsilon ||
+        ![row[@"source"][@"lane"] isEqual:@0])
         return @"No unique primary clip to split at this frame";
     NSArray *previous = SKEditSelection(_timeline);
     if (![self selectionIsItems:previous] || ![_timeline respondsToSelector:blade] ||
@@ -421,6 +541,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     @try {
         NSArray *target = @[row[@"item"]];
         if (![self setItems:target] || ![self at:time selected:target]) return @"Blade target was not confirmed";
+        [self beginChange:@"split" start:time end:time];
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, blade, nil);
         NSArray *after = [self readRows];
         NSUInteger index = [_rows indexOfObjectIdenticalTo:row];
@@ -432,6 +553,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
             if (i != index && !SKEditSameRow(_rows[i], after[i + (i > index)], 0))
                 return @"Another item changed during the split";
         _rows = after;
+        [self confirmChange];
     } @finally {
         [self restoreItems:previous affected:row[@"item"]];
     }
@@ -505,13 +627,14 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     if (copied == before || ![board.types containsObject:@"com.apple.flexo.proFFPasteboardUTI"] ||
         ![self matches] || ![self setItems:@[]] || ![self seek:at] || ![self at:at selected:@[]] ||
         board.changeCount != copied) return @"Copy or destination not confirmed. Original retained";
+    double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
+    [self beginChange:@"paste" start:at end:at + length];
     ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(paste:), nil);
     NSArray *after = [self readRows];
     NSString *uncertain = @"Paste not confirmed. Original retained. Inspect the timeline before retrying";
     if (after.count != _rows.count + 1) return uncertain;
     NSUInteger index = 0;
     while (index < _rows.count && [_rows[index][@"start"] doubleValue] < at) ++index;
-    double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
     NSDictionary *inserted = after[index];
     if (![inserted[@"source"] isEqual:row[@"source"]] || inserted[@"item"] == row[@"item"] ||
         !SKEditClose([inserted[@"start"] doubleValue], at) ||
@@ -520,10 +643,14 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (!SKEditSameRow(_rows[i], after[i + (i >= index)], i >= index ? length : 0)) return uncertain;
     }
     _rows = after;
+    [self confirmChange];
     return nil;
 }
 
 - (NSString *)editFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    _verifiedChanges = nil;
+    _pendingChange = nil;
+    _selectionWarning = nil;
     NSArray *previous = SKEditSelection(_timeline);
     id original = [self rowAt:start][@"item"];
     BOOL changedSelection = NO;
@@ -548,8 +675,9 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if ((failure = [self selectSegment:segment])) return failure;
         NSUInteger index = [_rows indexOfObjectIdenticalTo:segment];
         if (index == NSNotFound || ![segment[@"source"][@"linear"] boolValue] ||
-            ![self selectionIsItems:@[segment[@"item"]]] || ![self active])
+            ![self selectionIsItems:@[segment[@"item"]]] || ![self matches])
             return @"Original selection, mapping or sequence changed";
+        [self beginChange:@"delete" start:[segment[@"start"] doubleValue] end:[segment[@"end"] doubleValue]];
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);
         NSArray *after = [self readRows];
         if (!after || after.count + 1 != _rows.count) return @"Ripple delete not confirmed. Inspect before retrying";
@@ -558,12 +686,27 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
                 return @"Unexpected ripple result. Inspect the timeline before retrying";
         }
         _rows = after;
+        [self confirmChange];
         return nil;
     } @catch (NSException *e) {
         return e.reason ?: @"Edit not confirmed. Inspect before retrying";
     } @finally {
         if (changedSelection) [self restoreItems:previous affected:original];
     }
+}
+
+- (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
+                         revision:(NSArray *)revision analyzed:(NSUInteger)analyzed skipped:(NSUInteger)skipped {
+    NSMutableDictionary *report = [@{@"originalCount":@(inventory.count), @"analyzedCount":@(analyzed),
+        @"skippedCount":@(skipped), @"deletedCount":@0, @"status":@"error"} mutableCopy];
+    if (skipped || !inventory.count || analyzed != inventory.count) {
+        report[@"lastError"] = @"Incomplete audio coverage. Resolve skipped items and scan again. No cuts made";
+    } else if (_rows != inventory || ![self matches] || ![revision isEqual:self.sourceRevision]) {
+        report[@"lastError"] = @"Project or source changed during the scan. No cuts made";
+    } else {
+        [report addEntriesFromDictionary:[self removePauses:ranges]];
+    }
+    return report;
 }
 
 - (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges {
@@ -579,6 +722,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         @try { failure = [self editFrom:start to:end moveTo:nil]; }
         @catch (NSException *e) { failure = e.reason ?: @"Removal unconfirmed. Inspect the timeline"; }
         NSMutableDictionary *entry = [@{@"index":@(entries.count), @"success":failure ? @NO : @YES} mutableCopy];
+        entry[@"range"] = @{@"start":@(start), @"end":@(end)};
         [entries addObject:entry];
         if (failure) { entry[@"error"] = failure; break; }
         [removed addObject:@{@"start":@(start), @"end":@(end)}];
@@ -586,6 +730,11 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (_selectionWarning) { entry[@"warning"] = _selectionWarning; break; }
     }
     NSMutableDictionary *summary = [SKBatchSummary(entries, plan.count, @"ok") mutableCopy];
+    if (failure || (entries.count && _selectionWarning)) {
+        [summary addEntriesFromDictionary:[self mutationFailure:failure ?: _selectionWarning]];
+        if (removed.count) summary[@"status"] = @"partial";
+        summary[@"failedRange"] = entries.lastObject[@"range"];
+    }
     [summary addEntriesFromDictionary:@{@"deletedCount":@(removed.count), @"totalSilences":@(plan.count),
                                       @"timeRemoved":@(total), @"removed":removed}];
     return summary;

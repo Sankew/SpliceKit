@@ -43,11 +43,19 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
     completion(rejectFile ? nil : (id)self, rejectFile ? [NSError errorWithDomain:@"fixture" code:1 userInfo:nil] : nil);
 }
 @end
+// Exercise the production transcript panel and handlers with only rendering
+// and persistence replaced. No AppKit windows or speech services are started.
+#import "../Sources/SpliceKitTranscriptPanel.h"
+@interface FixtureTranscriptPanel : SpliceKitTranscriptPanel
+@property (copy) NSString *notice;
+@end
+#define SpliceKitTranscriptPanel FixtureTranscriptPanel
 #define NSWorkspace TestImportWorkspace
 #define NSPasteboard TestPasteboard
 #import "../Sources/SpliceKitServer.m"
 #undef NSPasteboard
 #undef NSWorkspace
+#undef SpliceKitTranscriptPanel
 
 // The dispatch table references UI types even for system.version. Satisfy
 // their class symbols without linking or initializing any editor panels.
@@ -56,9 +64,15 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #pragma clang diagnostic ignored "-Wprotocol"
 @implementation SpliceKitCaptionPanel @end
 @implementation SpliceKitCaptionStyle @end
-@implementation SpliceKitCommandPalette @end
+static dispatch_block_t fixtureInference;
+@implementation SpliceKitCommandPalette
++ (instancetype)sharedPalette { return [self new]; }
+- (void)executeNaturalLanguage:(NSString *)query completion:(void(^)(NSArray<NSDictionary *> *, NSString *))completion {
+    if (fixtureInference) fixtureInference();
+    completion(@[@{@"type":@"effect", @"name":@"Fixture"}], nil);
+}
+@end
 @implementation SpliceKitLogPanel @end
-@implementation SpliceKitTranscriptPanel @end
 #pragma clang diagnostic pop
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #__VA_ARGS__); exit(1); } } while (0)
@@ -539,7 +553,9 @@ static void checkFraming(void) {
 
 #import "../Sources/SpliceKitTimelineEdits.m"
 #import "timeline_edits.h"
+#import "timeline_actions.h"
 #import "timeline_share.h"
+#import "timeline_transcript.h"
 
 #include "native_gain.h"
 
@@ -733,9 +749,17 @@ int main(void) {
     @autoreleasepool {
         checkImports();
         checkMenuDispatch();
+        timelineMedia = [[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:
+            NSUUID.UUID.UUIDString]] URLByResolvingSymlinksInPath];
+        CHECK([@"fixture" writeToURL:timelineMedia atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         checkExportCleanup();
         checkFraming();
         checkTimedEdits();
+        checkGuardedActions();
+        checkAgentActions();
+        checkTranscriptPauses();
+        checkOriginalMedia();
+        CHECK([NSFileManager.defaultManager removeItemAtURL:timelineMedia error:nil]);
         checkGain();
         checkRegistries();
     }
