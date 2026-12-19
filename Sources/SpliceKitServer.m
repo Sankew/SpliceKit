@@ -1932,11 +1932,64 @@ static BOOL SpliceKit_interchangeOnMain(dispatch_block_t work) {
 // A resource can itself contain a sequence. Only projects in a document,
 // library event or event are timelines for import. A project accompanied by
 // browser assets is still a project, never a reason to try both importers.
+// Used by the converter, importer and staged exporter. A source document's
+// resource IDs have no meaning in another document, even if both use "r1".
+BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
+    if (![document.rootElement.name isEqual:@"fcpxml"] ||
+        [document.rootElement elementsForName:@"resources"].count > 1) return NO;
+    NSMutableDictionary<NSString *, NSString *> *types = [NSMutableDictionary dictionary];
+    for (NSXMLElement *resource in [document nodesForXPath:@"/fcpxml/resources/* | //text-style-def" error:nil]) {
+        NSString *key = [resource attributeForName:@"id"].stringValue;
+        if (!key.length || types[key]) return NO;
+        types[key] = resource.name;
+    }
+    NSDictionary *expected = @{
+        @"asset-clip": @[@"asset"], @"ref-clip": @[@"media"], @"mc-clip": @[@"media"],
+        @"video": @[@"asset", @"effect"], @"audio": @[@"asset", @"effect"],
+        @"title": @[@"effect"], @"filter-audio": @[@"effect"], @"filter-video": @[@"effect"],
+        @"filter-video-mask": @[@"effect"], @"text-style": @[@"text-style-def"]
+    };
+    for (NSXMLElement *node in [document nodesForXPath:
+            @"//*[@ref or @format or self::asset-clip or self::ref-clip or self::mc-clip or "
+             "self::video or self::audio or self::title or self::filter-video or self::filter-audio]" error:nil]) {
+        NSString *format = [node attributeForName:@"format"].stringValue;
+        if (format && ![types[format] isEqual:@"format"]) return NO;
+        NSString *ref = [node attributeForName:@"ref"].stringValue;
+        NSArray *allowed = expected[node.name];
+        if (!ref && !allowed) continue;
+        NSString *type = ref.length ? types[ref] : nil;
+        if (!type || (allowed && ![allowed containsObject:type])) return NO;
+    }
+    return YES;
+}
+
+// FCPXML times are signed rational seconds. Do not let a permissive numeric
+// prefix (e.g. "1/0s" or "1s...") stand in for the expected edit duration.
+CMTime SpliceKit_FCPXMLTime(NSString *value) {
+    if (![value isKindOfClass:NSString.class] || ![value hasSuffix:@"s"]) return kCMTimeInvalid;
+    const char *start = value.UTF8String;
+    if (!start || (*start != '-' && (*start < '0' || *start > '9'))) return kCMTimeInvalid;
+    char *end = NULL;
+    errno = 0;
+    long long ticks = strtoll(start, &end, 10);
+    if (errno || end == start) return kCMTimeInvalid;
+    long long scale = 1;
+    if (*end == '/') {
+        const char *denominator = end + 1;
+        if (*denominator < '1' || *denominator > '9') return kCMTimeInvalid;
+        scale = strtoll(denominator, &end, 10);
+        if (errno || scale > INT32_MAX) return kCMTimeInvalid;
+    }
+    if (*end != 's' || end + 1 - start != [value lengthOfBytesUsingEncoding:NSUTF8StringEncoding])
+        return kCMTimeInvalid;
+    return CMTimeMake(ticks, (int32_t)scale);
+}
+
 static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSString *> **projectNames) {
     if (![xml isKindOfClass:NSString.class] || !xml.length) return nil;
     NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml
         options:NSXMLNodeLoadExternalEntitiesNever error:nil];
-    if (![document.rootElement.name isEqual:@"fcpxml"]) return nil;
+    if (!SpliceKit_FCPXMLReferencesValid(document)) return nil;
     NSArray *projects = [document nodesForXPath:
         @"/fcpxml/project | /fcpxml/event/project | /fcpxml/library/event/project" error:nil];
     if (projects.count != [document nodesForXPath:@"//project" error:nil].count) return nil;

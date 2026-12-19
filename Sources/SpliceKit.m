@@ -37,6 +37,8 @@ extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
 extern NSDictionary *SpliceKit_publishFCPXMLCopy(NSString *source, NSString *path);
 extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
+extern BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document);
+extern CMTime SpliceKit_FCPXMLTime(NSString *value);
 extern NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params);
 extern void SpliceKit_installMixerSkimHooks(void);
 extern void SpliceKitURLImport_bootstrapAtLaunchPhase(NSString *phase);
@@ -1582,8 +1584,9 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
 
     NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml
         options:NSXMLNodeLoadExternalEntitiesNever error:nil];
-    if (!document || [document nodesForXPath:@"/fcpxml/event/project/sequence/spine" error:nil].count != 1)
-        return otio_reject(error, @"Native conversion did not produce a complete FCPXML timeline");
+    if (!SpliceKit_FCPXMLReferencesValid(document) ||
+        [document nodesForXPath:@"/fcpxml/event/project/sequence/spine" error:nil].count != 1)
+        return otio_reject(error, @"Native conversion produced an incomplete timeline or invalid resource reference");
     SpliceKit_log(@"[OTIO] Converted %@ → FCPXML (%lu bytes, %lu spine items, %lu assets)",
         otioPath.lastPathComponent, (unsigned long)xml.length,
         (unsigned long)spineItems.count, (unsigned long)assets.count);

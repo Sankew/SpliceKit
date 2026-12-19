@@ -264,13 +264,36 @@ static void checkRangeEnds(void) {
 #import "native_exchange_exports.h"
 #import "native_exchange_otio.h"
 
+static void checkXMLReferences(void) {
+    for (NSString *fixture in @[@"fcpx_transitions.fcpxml", @"Test Library.fcpxmld/Info.fcpxml"]) {
+        NSString *path = [@"Tests/fixtures/upstream_otio_fcpxml" stringByAppendingPathComponent:fixture];
+        CHECK([SpliceKit_FCPXMLKind(readExport(path), NULL) isEqual:@"project"]);
+    }
+    CHECK(CMTimeCompare(SpliceKit_FCPXMLTime(@"-1001/24000s"), CMTimeMake(-1001,24000)) == 0);
+    for (NSString *time in @[@"", @"1", @"1.0s", @"1/0s", @"1/-2s", @"1/2147483648s",
+                              @"9223372036854775808s", @"1s/2s", @"0 s"])
+        CHECK(!CMTIME_IS_VALID(SpliceKit_FCPXMLTime(time)));
+    for (NSString *fragment in @[@"<asset-clip/>", @"<asset-clip ref='absent'/>",
+        @"<asset-clip ref='fmt'/>", @"<video ref='fmt'/>", @"<filter-video ref='a'/>",
+        @"<filter-audio ref='missing'/>", @"<clip format='a'/>", @"<ref-clip ref='a'/>",
+        @"<title ref='a'/>", @"<text-style ref='a'/>", @"<text-style-def id='a'/>"]) {
+        NSString *bad = [NSString stringWithFormat:@"<fcpxml><resources><asset id='a'/><format id='fmt'/>"
+            "</resources><project><sequence><spine>%@</spine></sequence></project></fcpxml>", fragment];
+        CHECK(SpliceKit_handleFCPXMLImport(@{@"xml": bad, @"internal": @YES, @"allowFileFallback": @YES})[@"error"]);
+        CHECK(!imports && !clipImports && !lastImportURL);
+    }
+    puts("PASS typed FCPXML references, upstream projects and exact time syntax");
+}
+
 static void checkImports(void) {
     checkRangeEnds();
     timeline = [TestTimeline new];
+    checkXMLReferences();
     checkXMLExports();
     checkMusicExports();
-    NSDictionary *input = @{@"xml": @"<fcpxml><library><event><asset-clip/><project name='Edit'><sequence><spine>"
-        "<asset-clip name='Other'><adjust-volume amount='-6dB'/><adjust-blend amount='0.4'/></asset-clip>"
+    NSDictionary *input = @{@"xml": @"<fcpxml><resources><asset id='a'/></resources><library><event>"
+        "<asset-clip ref='a'/><project name='Edit'><sequence><spine>"
+        "<asset-clip ref='a' name='Other'><adjust-volume amount='-6dB'/><adjust-blend amount='0.4'/></asset-clip>"
         "</spine></sequence></project></event></library></fcpxml>"};
     NSDictionary *internal = @{@"xml": input[@"xml"], @"internal": @YES, @"allowFileFallback": @YES};
     acceptImport = YES;
@@ -305,8 +328,8 @@ static void checkImports(void) {
     for (NSString *bad in @[@"<fcpxml>", @"<fcpxml><project/><asset-clip/></fcpxml>", @"<fcpxml/>"])
         CHECK(SpliceKit_handleFCPXMLImport(@{@"xml": bad, @"internal": @YES, @"allowFileFallback": @YES})[@"error"]);
     CHECK(!clipImports && !lastImportURL && imports == 7 && releases == 8);
-    NSString *clips = @"<fcpxml><resources><media><sequence><spine/></sequence></media></resources>"
-                       "<event><asset-clip/></event></fcpxml>";
+    NSString *clips = @"<fcpxml><resources><media id='m'><sequence><spine/></sequence></media><asset id='a'/></resources>"
+                       "<event><asset-clip ref='a'/></event></fcpxml>";
     result = SpliceKit_handlePasteboardImportXML(@{@"xml": clips});
     CHECK([result[@"importKind"] isEqual:@"clips"] && [result[@"importOK"] boolValue]);
     CHECK([result[@"status"] isEqual:@"accepted"] && clipImports == 1 && imports == 7);
@@ -424,7 +447,8 @@ static void checkGain(void) {
     acceptImport = YES;
     for (NSString *attribute in @[@"amount='0dB'", @"amount='-15dB'", @"amount='+6dB'",
                                   @"amount='-infdB'", @"amount='invalid'", @""]) {
-        NSString *xml = [NSString stringWithFormat:@"<fcpxml><project><sequence><spine><asset-clip name='Other'>"
+        NSString *xml = [NSString stringWithFormat:@"<fcpxml><resources><asset id='a'/></resources>"
+            "<project><sequence><spine><asset-clip ref='a' name='Other'>"
             "<adjust-volume %@/></asset-clip></spine></sequence></project></fcpxml>", attribute];
         CHECK([SpliceKit_handlePasteboardImportXML(@{@"xml": xml})[@"importOK"] boolValue]);
         CHECK([importedXML isEqual:xml] && !timeline.selections && !b.staticWrites && !b.points.count);
