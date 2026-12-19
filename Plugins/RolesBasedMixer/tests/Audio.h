@@ -77,6 +77,43 @@ static BOOL publishGain(NSString *uid, double gain) {
     return [out writeToFile:storeFile() atomically:YES];
 }
 static void audioTests(void) {
+    test("a racing store replacement preserves the new file and rolls back the live bypass", ^BOOL{
+        project(YES);
+        NSString *key = storeFile();
+        if (!rbui_state(key) || !rbui_save(key)) return NO;
+        FixtureEffect *eq = [FixtureEffect new];
+        eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
+        dialogue().effects = @[eq];
+        FixtureStack *stack = [FixtureStack new]; stack.gain = 0.8;
+        NSDictionary *newer = @{@"busses":@{@"music":@{@"stackData":archive(stack)}}};
+        __block BOOL wrote = NO;
+        eq.onChange = ^{ if (!wrote) wrote = [newer writeToFile:key atomically:YES]; };
+        NSString *result = rbby_click(@"dialogue", NO);
+        eq.onChange = nil;
+        if (![result hasPrefix:@"ERR"] || !wrote || !eq.enabled || ![file() isEqual:newer] ||
+            host.undoManager.canUndo) return NO;
+        return [rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"] && !eq.enabled &&
+            [file()[@"busses"] isEqual:newer[@"busses"]] && file()[@"ui"][@"bypass"][@"dialogue"];
+    });
+    test("a later sibling cannot authorize rollback on a replacement live clip", ^BOOL{
+        project(YES);
+        FixtureEffect *eq = [FixtureEffect new], *limit = [FixtureEffect new];
+        eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
+        limit.effectID = @"Limit"; limit.parameter = @2; limit.enabled = YES;
+        dialogue().effects = @[eq];
+        FFAnchoredClip *child = rbm_clipFor(rbm_root(), @"alice");
+        child.localAudioEffects.effects = @[limit];
+        FFAnchoredClip *replacement = makeClip(kRoleMixName, @"mix", 0.91);
+        limit.onChange = ^{
+            host.primaryObject.anchoredItems[1] = replacement;
+            ++gRBGen;
+        };
+        NSString *result = rbby_click(@"dialogue", YES);
+        limit.onChange = nil;
+        return [result hasPrefix:@"ERR"] && replacement.localAudioEffects.gain == 0.91 &&
+            !replacement.localAudioEffects.effects.count && limit.enabled &&
+            !file()[@"ui"][@"bypass"] && !host.undoManager.canUndo;
+    });
     test("Undo cannot target a replacement clip at the same level and an all-refused group reports failure", ^BOOL{
         project(YES); host.undoManager.groupsByEvent = NO;
         if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return NO;

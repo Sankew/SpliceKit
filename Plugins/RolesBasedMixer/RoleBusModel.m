@@ -445,23 +445,31 @@ static BOOL rbm_publishChange(NSArray *uuids, NSString *what, RBStoreEdit edit) 
     return YES;
 }
 static BOOL rbm_afterChange(NSArray *uuids, NSString *what) { return rbm_publishChange(uuids, what, nil); }
-// Do not create an undo step or publish playback for a failed disk edit.
-static NSString *rbm_revert(id root, NSDictionary *before) {
+static NSArray *rbm_undoImage(id root, NSArray *uids);
+// A bypass group can include live clips and a saved stack. A newer file
+// wins on disk. Only roll back live targets that still carry our edit.
+static NSString *rbm_revert(id root, NSDictionary *before, NSDictionary *receipts) {
     NSString *key = seqKeyOf(root);
-    if (key && [NSFileManager.defaultManager fileExistsAtPath:key] &&
-        !rb_cacheMatches(key, [NSDictionary dictionaryWithContentsOfFile:key])) {
+    BOOL conflict = key && [NSFileManager.defaultManager fileExistsAtPath:key] &&
+        !rb_cacheMatches(key, [NSDictionary dictionaryWithContentsOfFile:key]);
+    NSString *conflictMessage = @"ERR The saved mix changed. Kept the newer library settings. Check the project before retrying.";
+    if (conflict) {
         [gStore removeObjectForKey:key]; [gStartRec removeObjectForKey:key]; gRBGen++;
-        rbRefreshLiveMix();
-        return @"ERR The saved mix changed. Kept the newer library settings. Check the project before retrying.";
+        if (!receipts) { rbRefreshLiveMix(); return conflictMessage; }
     }
     BOOL restored = YES;
-    for (NSString *u in before) if (!rbm_restore(root, u, before[u])) restored = NO;
+    for (NSString *u in before) {
+        if (conflict && !rbm_clipFor(root, u)) continue;
+        if (receipts && ![receipts[u] isEqual:rbm_undoImage(root, @[u])]) { restored = NO; continue; }
+        if (!rbm_restore(root, u, before[u])) restored = NO;
+    }
     if (root == rbm_root()) {
         rbRefreshLiveMix();
         BOOL skip = gRBSkipRebuild; gRBSkipRebuild = NO;
         @try { rbm_rebuild(); } @finally { gRBSkipRebuild = skip; }
         rbm_notify(@"save failed", before.allKeys);
     }
+    if (conflict) return conflictMessage;
     NSString *message = restored ? @"ERR Mix not saved. The previous settings were restored." :
         @"ERR Mix not saved. Could not confirm rollback. Reopen the project and check the mix.";
     rb_log(@"%@ %@", seqKeyOf(root), message);
@@ -525,25 +533,25 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
         BOOL ok = YES;
         for (NSString *u in states) if (!rbm_restore(root, u, states[u])) ok = NO;
         NSArray *applied = ok ? rbm_undoImage(root, states.allKeys) : nil;
-        if (!applied || !rbm_afterChange(states.allKeys, @"undo")) { rbm_revert(root, cur); return; }
+        if (!applied || !rbm_afterChange(states.allKeys, @"undo")) { rbm_revert(root, cur, nil); return; }
         if (root == rbm_root() && manager == seqUndoManager()) rbm_registerUndo(manager, cur, name, applied);
         } @finally { gUndoEditingKey = nil; rbRefreshLiveMix(); }
     }];
     [um setActionName:name];
 }
-static NSString *rbm_commitEdited(NSDictionary *before, NSString *name, NSString *what, RBStoreEdit edit) {
+static NSString *rbm_commitEdited(NSDictionary *before, NSString *name, NSString *what, RBStoreEdit edit, NSDictionary *receipts) {
     id root = rbm_root();
     NSUndoManager *um = seqUndoManager();
     NSArray *applied = um ? rbm_undoImage(root, before.allKeys) : nil;
-    if (um && !applied) return rbm_revert(root, before);
-    if (!rbm_publishChange(before.allKeys, what, edit)) return rbm_revert(root, before);
+    if (um && !applied) return rbm_revert(root, before, receipts);
+    if (!rbm_publishChange(before.allKeys, what, edit)) return rbm_revert(root, before, receipts);
     if (root != rbm_root() || um != seqUndoManager()) return @"ERR Project changed after saving. Undo unavailable.";
     if (um) { [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name, applied); } @finally { [um endUndoGrouping]; } }
     return nil;
 }
 
 static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
-    return rbm_commitEdited(before, name, what, nil);
+    return rbm_commitEdited(before, name, what, nil, nil);
 }
 // ---------- edit grouping ----------
 static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
@@ -555,7 +563,7 @@ static NSString *rbm_begin(NSString *name) {
     if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditKey = seqKeyOf(gEditRoot); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
-static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel) {
+static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel, NSDictionary *receipts) {
     if (gEditDepth <= 0) return @"not in an edit";
     if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
     NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
@@ -563,7 +571,10 @@ static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel) {
     NSString *key = gEditKey; gEditKey = nil;
     NSString *failure = gEditFailure; gEditFailure = nil;
     if (!b.count && failure) return failure;
-    if (cancel || (edit && root != rbm_root())) return rbm_revert(root, b);
+    if (receipts && !cancel) for (NSString *u in b) {
+        if (![receipts[u] isEqual:rbm_undoImage(root, @[u])]) { cancel = YES; break; }
+    }
+    if (cancel || (edit && root != rbm_root())) return rbm_revert(root, b, receipts);
     if (b.count && ![seqKeyOf(root) isEqual:key]) {
         @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
         return @"ERR Project location changed. Edit cancelled.";
@@ -582,11 +593,11 @@ static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel) {
         }
         return @"edit finished after switching projects";
     }
-    NSString *error = b.count ? rbm_commitEdited(b, n, w, edit) : nil;
+    NSString *error = b.count ? rbm_commitEdited(b, n, w, edit, receipts) : nil;
     if (error) return error;
     return [NSString stringWithFormat:@"edit ended: %lu busses, one undo step '%@'", (unsigned long)b.count, n];
 }
-static NSString *rbm_end(void) { return rbm_finish(nil, NO); }
+static NSString *rbm_end(void) { return rbm_finish(nil, NO, nil); }
 // run a mutation on a role's bus. blk returns nil on success or an error string.
 static NSString *rbm_applyMutation(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
     id root = rbm_root(); if (!root) return @"ERR no open project";

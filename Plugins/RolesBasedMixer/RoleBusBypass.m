@@ -74,6 +74,7 @@ static NSString *rbby_click(NSString *uid, BOOL group) {
     NSString *name = on.count ? @"Bypass Effects" : @"Turn On Effects";
     NSString *e = nil;
     RBStoreEdit edit = nil;
+    NSMutableDictionary *receipts = [NSMutableDictionary dictionary];
     rbm_begin(name);
     @try {
         BOOL ok = YES;
@@ -82,13 +83,18 @@ static NSString *rbby_click(NSString *uid, BOOL group) {
             if (!rbm_controlTarget(root, u, &clip) || (clip ?: NSNull.null) != targets[u]) { ok = NO; break; }
             NSString *r = on.count ? rbby_off(root, u, by, mem, name) : rbby_on(root, u, mem, name);
             if (![r isEqual:@"edit pending"]) { ok = NO; break; }
+            NSArray *state = rbm_undoImage(root, @[u]);
+            if (!state || !rbm_controlTarget(root, u, &clip) || (clip ?: NSNull.null) != targets[u]) {
+                ok = NO; break;
+            }
+            receipts[u] = state;
         }
         if (ok && ui == gUIState[k] && root == rbm_root() && [k isEqual:seqKeyOf(root)]) {
             NSMutableDictionary *proposal = [ui mutableCopy]; proposal[@"bypass"] = [mem copy];
             edit = rbui_edit(k, proposal);
         }
     } @catch (id error) { rb_log(@"bypass refused: %@", error); }
-    @finally { e = rbm_finish(edit, !edit); [gUIState removeObjectForKey:k]; }
+    @finally { e = rbm_finish(edit, !edit, receipts); [gUIState removeObjectForKey:k]; }
     if (![e hasPrefix:@"edit ended:"]) return e ?: @"ERR Bypass could not be confirmed.";
     gRBGen++;
     NSMutableArray *nm = [NSMutableArray array]; for (NSString *u in did) [nm addObject:rbm_nameOf(root, u) ?: u];

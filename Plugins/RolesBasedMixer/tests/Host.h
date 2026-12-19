@@ -50,9 +50,14 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSString *effectID;
 @property NSNumber *parameter;
 @property (nonatomic) BOOL enabled, reject;
+@property (nonatomic, copy) void (^onChange)(void);
 @end
 @implementation FixtureEffect
-- (void)setEnabled:(BOOL)on { if (!self.reject) _enabled = on; }
+- (void)setEnabled:(BOOL)on {
+    if (self.reject) return;
+    _enabled = on;
+    if (_onChange) _onChange();
+}
 - (id)channelFolder { return self; }
 - (id)channelState { return self.parameter; }
 - (void)configureWithChannelState:(NSNumber *)v { if (!self.reject) self.parameter = v; }
