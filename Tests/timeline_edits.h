@@ -114,8 +114,10 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     FixtureAnchoredClip *c = self.selectedItems.firstObject;
     CHECK(self.selectedItems.count == 1 && c.left < t && t < c.left + c.length);
     NSMutableArray *clips = [self.clips mutableCopy];
-    [clips insertObject:piece(t, c.left + c.length - t, c.trim + t - c.left)
-                atIndex:[clips indexOfObjectIdenticalTo:c] + 1];
+    FixtureAnchoredClip *right = piece(t, c.left + c.length - t, c.trim + t - c.left);
+    right.fileURL = c.fileURL;
+    right.originalMediaURL = c.originalMediaURL;
+    [clips insertObject:right atIndex:[clips indexOfObjectIdenticalTo:c] + 1];
     c.length = t - c.left;
     self.clips = clips;
     [self.splits addObject:@(t)];

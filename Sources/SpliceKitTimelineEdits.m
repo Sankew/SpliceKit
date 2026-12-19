@@ -650,6 +650,11 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return nil;
 }
 
+- (NSString *)preflightFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    @try { return [self checkFrom:start to:end moveTo:destination]; }
+    @catch (NSException *exception) { return exception.reason ?: @"Cannot verify edit eligibility"; }
+}
+
 - (NSString *)splitIfNeeded:(double)t {
     if (SKEditClose(t, [_rows.lastObject[@"end"] doubleValue])) return nil;
     NSDictionary *row = [self rowAt:t];
@@ -781,8 +786,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     for (NSDictionary *range in plan) {
         double start = [self align:[range[@"start"] doubleValue] direction:1];
         double end = [self align:[range[@"end"] doubleValue] direction:-1];
-        NSString *issue = [self analysisIssueFrom:start to:end moveTo:nil];
-        if (issue) return @{@"error":issue, @"deletedCount":@0};
+        NSString *issue = [self preflightFrom:start to:end moveTo:nil];
+        if (issue) return @{@"error":issue, @"status":@"error", @"deletedCount":@0, @"totalSilences":@(plan.count)};
         [prepared addObject:@{@"start":@(start), @"end":@(end)}];
     }
     for (NSDictionary *range in prepared) {
@@ -800,7 +805,11 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     NSMutableDictionary *summary = [SKBatchSummary(entries, plan.count, @"ok") mutableCopy];
     if (failure || (entries.count && _selectionWarning)) {
         [summary addEntriesFromDictionary:[self mutationFailure:failure ?: _selectionWarning]];
-        if (removed.count) summary[@"status"] = @"partial";
+        if (removed.count) {
+            summary[@"status"] = @"partial";
+            summary[@"lastError"] = [NSString stringWithFormat:@"Removed %lu of %lu pauses. %@",
+                (unsigned long)removed.count, (unsigned long)plan.count, summary[@"lastError"]];
+        }
         summary[@"failedRange"] = entries.lastObject[@"range"];
     }
     [summary addEntriesFromDictionary:@{@"deletedCount":@(removed.count), @"totalSilences":@(plan.count),

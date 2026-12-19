@@ -40,6 +40,8 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 - (NSString *)analysisIssueFrom:(double)start to:(double)end moveTo:(NSNumber *)destination;
 - (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
 - (BOOL)hasSingleAudioSource:(NSDictionary *)row;
+// Read-only eligibility for each original interval, repeated live in editFrom:.
+- (NSString *)preflightFrom:(double)start to:(double)end moveTo:(NSNumber *)destination;
 - (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
                          revision:(NSArray *)revision analyzed:(NSUInteger)analyzed skipped:(NSUInteger)skipped;
 - (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges;

@@ -1475,41 +1475,65 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
         return;
     }
 
-    // Delete selected search result words
-    // Collect word indices from search results (reverse order for safe deletion)
-    NSMutableArray<NSNumber *> *wordIndicesToDelete = [NSMutableArray array];
-    @synchronized (self.mutableWords) {
-        for (NSValue *rangeVal in self.searchResultRanges) {
-            NSRange range = rangeVal.rangeValue;
-            for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                NSRange intersection = NSIntersectionRange(range, word.textRange);
-                if (intersection.length > 0) {
-                    [wordIndicesToDelete addObject:@(word.wordIndex)];
-                }
+    // Freeze the original hits. A phrase can span several words and two
+    // matches can refer to the same word. Delete each word just once.
+    NSArray *original = self.words;
+    SpliceKitEditSession *session = self.editSession;
+    NSMutableArray<NSIndexSet *> *hits = [NSMutableArray array];
+    NSMutableIndexSet *requested = [NSMutableIndexSet indexSet];
+    for (NSValue *rangeVal in self.searchResultRanges) {
+        NSMutableIndexSet *words = [NSMutableIndexSet indexSet];
+        NSRange range = rangeVal.rangeValue;
+        for (NSUInteger i = 0; i < original.count; ++i) {
+            SpliceKitTranscriptWord *word = original[i];
+            if (word.wordIndex != i) {
+                [self updateStatusUI:@"Search results changed. Refresh before deleting"];
+                return;
             }
+            if (NSIntersectionRange(range, word.textRange).length) [words addIndex:i];
+        }
+        if (!words.count) {
+            [self updateStatusUI:@"A search result has no matching words. Refresh before deleting"];
+            return;
+        }
+        [hits addObject:words];
+        [requested addIndexes:words];
+    }
+
+    NSMutableDictionary *ranges = [NSMutableDictionary dictionary];
+    for (NSUInteger i = requested.lastIndex; i != NSNotFound; i = [requested indexLessThanIndex:i]) {
+        NSDictionary *range = [self prepareWordEdit:i count:1 destination:nil];
+        NSString *issue = range[@"error"] ?: [session preflightFrom:[range[@"start"] doubleValue]
+            to:[range[@"end"] doubleValue] moveTo:nil];
+        if (issue) { [self updateStatusUI:issue]; return; }
+        ranges[@(i)] = range;
+    }
+
+    [self updateStatusUI:@"Deleting search results..."];
+    NSMutableIndexSet *deleted = [NSMutableIndexSet indexSet];
+    NSString *failure = nil;
+    for (NSUInteger i = requested.lastIndex; i != NSNotFound; i = [requested indexLessThanIndex:i]) {
+        SpliceKitTranscriptWord *word = original[i];
+        NSDictionary *range = ranges[@(i)];
+        if (self.editSession != session || i >= self.mutableWords.count || self.mutableWords[i] != word ||
+            word.wordIndex != i || [session align:word.startTime direction:-1] != [range[@"start"] doubleValue] ||
+            [session align:word.endTime direction:1] != [range[@"end"] doubleValue]) {
+            failure = @"Search results changed. Refresh before continuing";
+            break;
+        }
+        NSDictionary *step = [self deleteWordsFromIndex:i count:1];
+        BOOL ok = [step[@"status"] isEqual:@"ok"];
+        // A verified deletion can precede a refresh or selection failure.
+        if (ok || [step[@"lastVerifiedStage"] isEqual:@"delete"]) [deleted addIndex:i];
+        if (!ok) {
+            failure = step[@"error"] ?: step[@"lastError"] ?: @"Deletion unconfirmed. Inspect the timeline";
+            break;
         }
     }
-
-    if (wordIndicesToDelete.count == 0) return;
-
-    // Sort descending so we delete from end first
-    [wordIndicesToDelete sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-        return [b compare:a];
-    }];
-
-    // Preflight every hit before removing a later one. A refusal on an
-    // earlier clip must leave the original search result set intact.
-    NSOrderedSet *hits = [NSOrderedSet orderedSetWithArray:wordIndicesToDelete];
-    for (NSNumber *idx in hits) {
-        NSDictionary *range = [self prepareWordEdit:idx.unsignedIntegerValue count:1 destination:nil];
-        if (range[@"error"]) { [self updateStatusUI:range[@"error"]]; return; }
-    }
-    [self updateStatusUI:@"Deleting search results..."];
-    for (NSNumber *idx in hits) {
-        NSDictionary *step = [self deleteWordsFromIndex:idx.unsignedIntegerValue count:1];
-        if (![step[@"status"] isEqual:@"ok"]) return;
-    }
-    [self updateStatusUI:@"Deleted search results"];
+    NSUInteger completed = 0;
+    for (NSIndexSet *hit in hits) if ([deleted containsIndexes:hit]) ++completed;
+    [self updateStatusUI:[NSString stringWithFormat:@"Deleted %lu of %lu search results (%lu words). %@",
+        (unsigned long)completed, (unsigned long)hits.count, (unsigned long)deleted.count, failure ?: @""]];
 }
 
 - (void)deleteSilencesClicked:(id)sender {

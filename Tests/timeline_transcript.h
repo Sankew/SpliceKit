@@ -511,7 +511,81 @@ static void checkUnknownWordEdits(void) {
     puts("PASS panel and RPC honor undecoded speech, aligned word and drop edges, search and independent known rows");
 }
 
+// Two distinct, precise files. Keep the production asset track-count and
+// duration checks, including a change that becomes visible after one edit.
+@interface FixtureTrackEdit : FixtureCoarseEdit
+@property BOOL multipleTracks, changeAfterDelete;
+@end
+@implementation FixtureTrackEdit
+- (NSArray *)stampForPath:(NSString *)path {
+    return @[@1, @([path isEqual:timelineMedia.path] ? 2 : 3), @6, @12345, @0, @12345, @1, @YES];
+}
+- (AVAsset *)assetForPath:(NSString *)path {
+    FixtureTimeline *host = self.timeline;
+    if (![path isEqual:timelineMedia.path]) return (id)host;
+    FixtureTimeline *asset = [FixtureTimeline new];
+    asset.audioTracks = self.multipleTracks || (self.changeAfterDelete && host.deletions.count) ? 2 : 1;
+    return (id)asset;
+}
+@end
+
+static void checkTranscriptBatchPreflight(void) {
+    NSURL *other = [timelineMedia URLByAppendingPathExtension:@"second"];
+    CHECK([@"second" writeToURL:other atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    for (NSString *command in @[@"selected", @"filtered", @"search"]) {
+        for (NSString *mode in @[@"multiple", @"changed", @"ignored", @"ordinary"]) {
+            FixtureTimeline *host = transcriptHost();
+            host.clips = @[piece(0, 6, 0), piece(6, 6, 6)];
+            [(FixtureAnchoredClip *)host.clips.lastObject setFileURL:other];
+            host.selectedItems = @[host.clips.firstObject];
+            id selected = host.selectedItems.firstObject;
+            FixtureTrackEdit *edit = [FixtureTrackEdit capture];
+            edit.multipleTracks = [mode isEqual:@"multiple"];
+            edit.changeAfterDelete = [mode isEqual:@"changed"];
+            host.ignoreDeleteNumber = [mode isEqual:@"ignored"] ? 2 : 0;
+            fixturePanel.editSession = edit;
+            fixturePanel.editRevision = edit.sourceRevision;
+            mixedWord(0, 2);
+            mixedWord(3, 3).textRange = NSMakeRange(4, 2);
+            mixedWord(6, 2);
+            mixedWord(9, 3).textRange = NSMakeRange(12, 2);
+            [fixturePanel detectSilences];
+            CHECK(fixturePanel.silences.count == 2 && !edit.analysisIssue);
+            BOOL search = [command isEqual:@"search"], ordinary = [mode isEqual:@"ordinary"];
+            if (search) {
+                [fixturePanel.searchResultRanges addObjectsFromArray:@[[NSValue valueWithRange:NSMakeRange(4, 2)],
+                                                                       [NSValue valueWithRange:NSMakeRange(12, 2)]]];
+                [fixturePanel deleteResultsClicked:nil];
+                if (edit.multipleTracks) CHECK([fixturePanel.notice containsString:@"one aligned audio track"]);
+                else CHECK([fixturePanel.notice containsString:ordinary ? @"2 of 2 search results" : @"1 of 2 search results"]);
+                if (host.ignoreDeleteNumber) CHECK([fixturePanel.notice containsString:@"delete unconfirmed"]);
+            } else {
+                NSDictionary *response = runPauseEdit([command isEqual:@"selected"]);
+                if (edit.multipleTracks) CHECK([response[@"error"] containsString:@"one aligned audio track"]);
+                else if (ordinary) CHECK([response[@"deletedCount"] isEqual:@2]);
+                else {
+                    CHECK([response[@"status"] isEqual:@"partial"] && [response[@"deletedCount"] isEqual:@1]);
+                    CHECK([response[@"lastError"] containsString:@"1 of 2 pauses"]);
+                    CHECK([response[@"uncertain"] boolValue] == (host.ignoreDeleteNumber != 0));
+                }
+            }
+            if (edit.multipleTracks) {
+                CHECK(!host.blades && !host.seeks && !host.deletions.count && host.clips.count == 2);
+                CHECK(host.selectedItems.firstObject == selected && fixturePanel.words.count == 4);
+            } else if (ordinary) {
+                CHECK([host.deletions isEqual:search ? @[@[@9,@12], @[@3,@6]] : @[@[@8,@9], @[@2,@3]]]);
+            } else if (edit.changeAfterDelete) {
+                CHECK(host.deletions.count == 1 && [host.deletions.firstObject[0] isEqual:search ? @9 : @8]);
+                CHECK(host.blades == (search ? 1 : 2));
+            }
+        }
+    }
+    CHECK([NSFileManager.defaultManager removeItemAtURL:other error:nil]);
+    puts("PASS preflight two-track pauses and search, live track changes, partial deletes and eligible batches");
+}
+
 static void checkTranscriptPauses(void) {
+    checkTranscriptBatchPreflight();
     checkUnknownWordEdits();
     checkNativeCoverage();
     checkOccurrenceProjection();
