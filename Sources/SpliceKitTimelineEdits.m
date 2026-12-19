@@ -489,10 +489,29 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return SKEditClose(time, CMTimeGetSeconds(tick)) && [self active] && SKEditSeek(_timeline, _sequence, tick, NULL);
 }
 
+// With nothing selected, Final Cut Pro 12.4 and 13 report the primary item
+// under the playhead in selectedRangesOrItems. Drop only that implicit item.
+// A range, any other object or a second entry is returned unchanged.
+- (NSArray *)selectedRanges {
+    if (![_timeline respondsToSelector:@selector(selectedRangesOrItems)]) return nil;
+    NSArray *all = SKEditArray(SKEditObject(_timeline, @"selectedRangesOrItems"));
+    NSArray *chosen = SKEditSelection(_timeline);
+    if (all.count != 1 || !chosen || chosen.count) return all;
+    CMTime playhead = SKEditTime(_timeline, @"playheadTime");
+    if (!CMTIME_IS_NUMERIC(playhead)) return all;
+    for (NSDictionary *row in _rows) {
+        if (row[@"item"] != all.firstObject) continue;
+        CMTimeRange range = [row[@"range"] CMTimeRangeValue];
+        if (CMTimeCompare(playhead, range.start) >= 0 && CMTimeCompare(playhead, CMTimeRangeGetEnd(range)) <= 0)
+            return @[];
+    }
+    return all;
+}
+
 - (BOOL)selectionIsItems:(NSArray *)items {
     if (!SKEditSameItems(items, SKEditSelection(_timeline))) return NO;
     if (![_timeline respondsToSelector:@selector(selectedRangesOrItems)]) return YES;
-    return SKEditSameItems(items, SKEditArray(SKEditObject(_timeline, @"selectedRangesOrItems")));
+    return SKEditSameItems(items, [self selectedRanges]);
 }
 
 - (BOOL)at:(double)time selected:(NSArray *)items {

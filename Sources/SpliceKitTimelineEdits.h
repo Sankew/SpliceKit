@@ -27,6 +27,8 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 @property (nonatomic, copy) BOOL (^mayEdit)(void);
 - (BOOL)seek:(double)time;
 - (BOOL)selectionIsItems:(NSArray *)items;
+// selectedRangesOrItems without the implicit playhead item, or nil if unavailable.
+- (NSArray *)selectedRanges;
 - (void)restoreItems:(NSArray *)previous affected:(id)affected;
 - (double)align:(double)seconds direction:(NSInteger)direction;
 - (NSDictionary *)rowAt:(double)time;

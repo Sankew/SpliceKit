@@ -6343,7 +6343,7 @@ static NSArray *SpliceKit_rangeItems(id timeline) {
 static NSDictionary *SpliceKit_selectionState(SpliceKitEditSession *edit) {
     if (![edit matches]) return nil;
     NSArray *items = SKEditSelection(edit.timeline);
-    NSArray *all = SpliceKit_rangeItems(edit.timeline);
+    NSArray *all = [edit selectedRanges];
     if (!items || !all) return nil;
     NSMutableDictionary *state = [@{@"items":items} mutableCopy];
     if (SKEditSameItems(items, all)) return state;
@@ -19636,14 +19636,22 @@ NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id repla
     }
 }
 
+static BOOL SpliceKit_XMLHasCMTimeDuration(id object) {
+    NSMethodSignature *signature = object ? [object methodSignatureForSelector:@selector(duration)] : nil;
+    return signature.numberOfArguments == 2 && signature.methodReturnType[0] == '{' &&
+           signature.methodReturnLength == sizeof(SpliceKit_CMTime);
+}
+
 // Snapshot the actual sequence and its rational duration on the editor
 // thread. The event clip is an export input, not proof of what was written.
+// FFAnchoredSequence in Final Cut Pro 12.4 and 13 has no -duration. Its
+// primary storyline does, and that is the duration FCPXML writes on <sequence>.
 static NSDictionary *SpliceKit_XMLProjectFacts(id sequence) {
     NSString *name = SpliceKit_XMLObject(sequence, @"displayName");
-    NSMethodSignature *signature = [sequence methodSignatureForSelector:@selector(duration)];
-    if (![name isKindOfClass:NSString.class] || !name.length || signature.numberOfArguments != 2 ||
-        signature.methodReturnType[0] != '{' || signature.methodReturnLength != sizeof(SpliceKit_CMTime)) return nil;
-    SpliceKit_CMTime raw = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, @selector(duration));
+    if (![name isKindOfClass:NSString.class] || !name.length) return nil;
+    id timed = SpliceKit_XMLHasCMTimeDuration(sequence) ? sequence : SpliceKit_XMLObject(sequence, @"primaryObject");
+    if (!SpliceKit_XMLHasCMTimeDuration(timed)) return nil;
+    SpliceKit_CMTime raw = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timed, @selector(duration));
     CMTime duration = {raw.value, raw.timescale, raw.flags, raw.epoch};
     if (!CMTIME_IS_NUMERIC(duration) || duration.value < 0 || duration.timescale <= 0 || duration.epoch ||
         (duration.flags & kCMTimeFlags_HasBeenRounded)) return nil;

@@ -134,8 +134,19 @@ static NSString *const projectXML = @"<fcpxml version='1.14'><project name='Edit
 @property (copy) NSString *displayName, *projectUID;
 @property (strong) NSURL *originalMediaURL;
 @property SpliceKit_CMTime duration;
+@property (strong) id anchoredSequence;
 @end
-@implementation TestExportTimeline @end
+@implementation TestExportTimeline
+- (id)sequence { return self.anchoredSequence ?: self; }
+@end
+
+// Like FFAnchoredSequence in Final Cut Pro 12.4 and 13: a named project with
+// no -duration of its own. Only its primary storyline reports one.
+@interface TestAnchoredSequence : NSObject
+@property (copy) NSString *displayName, *projectUID;
+@property (strong) id primaryObject;
+@end
+@implementation TestAnchoredSequence @end
 
 static NSString *fixtureProject(NSString *resources, NSString *spine) {
     return [NSString stringWithFormat:@"<fcpxml version='1.14'><resources>%@</resources>"
@@ -588,6 +599,30 @@ static void checkXMLExports(void) {
     CHECK([empty[@"status"] isEqual:@"ok"] && [empty[@"durationSeconds"] isEqual:@0]);
     editor.duration = (SpliceKit_CMTime){1, 1, 1, 0};
     puts("PASS new files publish exclusively, project changes abort and empty projects remain exportable");
+
+    TestAnchoredSequence *anchored = [TestAnchoredSequence new];
+    anchored.displayName = @"Edit";
+    CHECK(![anchored respondsToSelector:@selector(duration)]);
+    editor.anchoredSequence = anchored;
+    __typeof__(xmlWriter) priorWriter = xmlWriter;
+    xmlWriter = ^BOOL(NSURL *url) {
+        return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSString *storyline = [folder stringByAppendingPathComponent:@"Storyline.fcpxml"];
+    CHECK([SpliceKit_handleFCPXMLExport(@{@"path": storyline})[@"error"] containsString:@"verifiable duration"]);
+    CHECK(![files fileExistsAtPath:storyline]);
+    anchored.primaryObject = editor;
+    NSDictionary *fromStoryline = SpliceKit_handleFCPXMLExport(@{@"path": storyline});
+    CHECK([fromStoryline[@"status"] isEqual:@"ok"] && [fromStoryline[@"durationSeconds"] isEqual:@1]);
+    CHECK([fromStoryline[@"projectName"] isEqual:@"Edit"] && [readExport(storyline) isEqual:projectXML]);
+    NSString *longer = [folder stringByAppendingPathComponent:@"Longer.fcpxml"];
+    editor.duration = (SpliceKit_CMTime){2, 1, 1, 0};
+    CHECK([SpliceKit_handleFCPXMLExport(@{@"path": longer})[@"error"] containsString:@"duration"]);
+    CHECK(![files fileExistsAtPath:longer]);
+    editor.duration = (SpliceKit_CMTime){1, 1, 1, 0};
+    editor.anchoredSequence = nil;
+    xmlWriter = priorWriter;
+    puts("PASS a sequence without -duration exports with its primary storyline duration and still checks it");
 
     NSString *newPackage = [folder stringByAppendingPathComponent:@"New.fcpxmld"];
     CHECK(SpliceKit_handleFCPXMLExport(@{@"path": newPackage})[@"error"] && ![files fileExistsAtPath:newPackage]);

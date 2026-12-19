@@ -66,7 +66,79 @@ static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
 - (void)waitForSeconds:(double)seconds { self.onWait(); }
 @end
 
+// Final Cut Pro 12.4 and 13 list the primary item under the playhead in
+// selectedRangesOrItems while nothing is selected. A range is an NSValue here.
+@interface FixturePlayheadTimeline : FixtureTimeline
+@property (strong) id rangeEntry;
+@end
+@implementation FixturePlayheadTimeline
+- (NSArray *)selectedRangesOrItems {
+    if (self.rangeEntry) return @[self.rangeEntry];
+    if (self.selectedItems.count) return self.selectedItems;
+    double t = SpliceKit_secondsFromTime(self.playhead);
+    for (FixtureAnchoredClip *c in self.clips)
+        if (t >= c.left && t < c.left + c.length) return @[c];
+    return @[];
+}
+@end
+
+static FixturePlayheadTimeline *playheadFixture(void) {
+    FixturePlayheadTimeline *host = [FixturePlayheadTimeline new];
+    timeline = host;
+    host.clips = @[piece(0, 12, 0), piece(12, 3, 20)];
+    host.selectedItems = @[];
+    host.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
+    host.targets = [NSMutableArray array];
+    host.markers = [NSMutableArray array];
+    host.splits = [NSMutableArray array];
+    host.deletions = [NSMutableArray array];
+    host.audioTracks = 1;
+    return host;
+}
+
+static void checkImplicitPlayheadItem(void) {
+    NSValue *range = [NSValue valueWithCMTimeRange:CMTimeRangeMake(CMTimeMake(1, 1), CMTimeMake(2, 1))];
+    FixturePlayheadTimeline *host = playheadFixture();
+    SpliceKitEditSession *edit = [FixtureEdit capture];
+    CHECK(edit && [[edit selectedRanges] isEqual:@[]] && [edit selectionIsItems:@[]]);
+    host.rangeEntry = range;
+    CHECK([[edit selectedRanges] isEqual:@[range]] && ![edit selectionIsItems:@[]]);
+    host.rangeEntry = host.clips.lastObject;
+    CHECK([edit selectedRanges].count == 1 && ![edit selectionIsItems:@[]]);
+    host.rangeEntry = nil;
+    host.selectedItems = @[host.clips.lastObject];
+    CHECK([edit selectionIsItems:@[host.clips.lastObject]] && ![edit selectionIsItems:@[]]);
+    host.selectedItems = @[];
+    // At an edit point either neighbour may be reported.
+    host.playhead = (SpliceKit_CMTime){12, 1, 1, 0};
+    host.rangeEntry = host.clips.firstObject;
+    CHECK([[edit selectedRanges] isEqual:@[]] && [edit selectionIsItems:@[]]);
+    host.rangeEntry = nil;
+    CHECK([[edit selectedRanges] isEqual:@[]] && [edit selectionIsItems:@[]]);
+
+    NSArray *mark = @[@{@"action":@"selectClipAtPlayhead"}, @{@"action":@"addMarker"}];
+    host = playheadFixture();
+    NSDictionary *marked = SpliceKit_handleBatchActions(@{@"actions":mark});
+    CHECK([marked[@"status"] isEqual:@"ok"] && [marked[@"executed"] isEqual:@2]);
+    CHECK(host.targets.count == 1 && host.targets.firstObject == host.clips.firstObject);
+    host = playheadFixture();
+    CHECK([SpliceKit_handleTimelineAction(@{@"action":@"selectClipAtPlayhead"})[@"verified"] boolValue]);
+    CHECK(host.selectedItems.count == 1 && host.selectedItems.firstObject == host.clips.firstObject);
+    host = playheadFixture();
+    NSDictionary *cut = SpliceKit_handleBladeAtTimes(@{@"times":@[@2]});
+    CHECK([cut[@"status"] isEqual:@"ok"] && [cut[@"applied"] isEqual:@1] && host.clips.count == 3);
+    CHECK([host.splits isEqual:@[@2]] && !host.selectedItems.count);
+
+    host = playheadFixture();
+    host.rangeEntry = range;
+    NSDictionary *refused = SpliceKit_handleBatchActions(@{@"actions":mark});
+    CHECK(![refused[@"status"] isEqual:@"ok"] && !host.targets.count && !host.selectedItems.count);
+    CHECK(SpliceKit_handleBladeAtTimes(@{@"times":@[@2]})[@"cuts"][0][@"error"] && !host.blades);
+    puts("PASS an empty selection ignores only the implicit playhead item and still refuses a range");
+}
+
 static void checkGuardedActions(void) {
+    checkImplicitPlayheadItem();
     NSDictionary *capabilities = SpliceKit_handleSystemVersion(@{})[@"capabilities"];
     CHECK(capabilities[@"guardedTimelineActions"] == (__bridge id)kCFBooleanTrue);
     CHECK(capabilities[@"guardedTimelineActionsV2"] == (__bridge id)kCFBooleanTrue);
