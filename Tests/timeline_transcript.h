@@ -198,7 +198,60 @@ static void checkTranscriptRevisions(void) {
     puts("PASS read generation, search, delete, move, speaker, threshold, retry and project replacement");
 }
 
+static void checkOccurrenceProjection(void) {
+    for (NSNumber *ui in @[@NO, @YES]) {
+        for (NSString *scenario in @[@"repeat", @"short", @"unknown", @"crossing", @"gap"]) {
+            BOOL shortClip = [scenario isEqual:@"short"] || [scenario isEqual:@"unknown"];
+            BOOL crossing = [scenario isEqual:@"crossing"], gap = [scenario isEqual:@"gap"];
+            double length = shortClip ? 0.4 : 2;
+            FixtureTimeline *host = transcriptHost();
+            host.clips = @[piece(0, 2, 0), piece(2, length, crossing || gap ? 10 : 0),
+                           piece(2 + length, 2, 16)];
+            for (FixtureAnchoredClip *c in host.clips) c.originalMediaURL = timelineMedia;
+            host.selectedItems = @[];
+            fixturePanel.editSession = [FixtureEdit capture];
+            fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+            fixturePanel.silenceThreshold = 0.3;
+            NSArray *infos = [fixturePanel collectClipInfosForSequence:host primaryObject:host errorMessage:NULL];
+            CHECK(infos.count == 3);
+            NSMutableArray *unknown = [NSMutableArray array];
+            NSArray *clips = SKTranscriptOccurrences([infos arrayByAddingObject:infos[1]], unknown);
+            CHECK(clips.count == 3 && !unknown.count);
+            NSArray *raw = @[@{@"word":@"hello", @"startTime":@0, @"endTime":@2},
+                             @{@"word":@"edge", @"startTime":@9.8, @"endTime":crossing ? @10.6 : @10},
+                             @{@"word":@"next", @"startTime":@10.8, @"endTime":@12.5},
+                             @{@"word":@"end", @"startTime":@16, @"endTime":@18}];
+            for (NSDictionary *clip in clips) {
+                BOOL missing = [scenario isEqual:@"unknown"] && clip == clips[1];
+                SKProjectParakeetWords(missing ? @[] : raw, clip, fixturePanel.mutableWords, unknown);
+            }
+            [fixturePanel applyUntranscribedClips:unknown];
+            [fixturePanel detectSilences];
+            if (crossing) {
+                SpliceKitTranscriptWord *edge = fixturePanel.words[1];
+                CHECK(edge.startTime == 2 && fabs(edge.endTime - 2.6) < 1e-6 && edge.sourceMediaTime == 110);
+                CHECK(fabs(fixturePanel.words[2].endTime - 4) < 1e-6);
+            }
+            CHECK(unknown.count == ([scenario isEqual:@"unknown"] ? 1 : 0));
+            CHECK(fixturePanel.silences.count == (gap ? 1 : 0));
+            CHECK([runPauseEdit(ui.boolValue)[@"deletedCount"] isEqual:@(gap ? 1 : 0)]);
+            if (gap) CHECK([host.deletions isEqual:@[@[@2, @2.8]]]);
+            else CHECK(!host.blades && !host.deletions.count && host.clips.count == 3);
+        }
+    }
+    // Native transcript timecode and Apple file-relative segments use the same intersection.
+    for (NSNumber *offset in @[@0, @100]) {
+        double o = offset.doubleValue;
+        SpliceKitTranscriptWord *edge = SKTranscriptWordInRange(o + 9.8, o + 10.6, o + 10, 2, 3602);
+        CHECK(edge.startTime == 3602 && edge.sourceMediaTime == o + 10 && fabs(edge.duration - 0.6) < 1e-6);
+        CHECK(!SKTranscriptWordInRange(o + 9, o + 10, o + 10, 2, 3602));
+        CHECK(!SKTranscriptWordInRange(o + 12, o + 13, o + 10, 2, 3602));
+    }
+    puts("PASS occurrence collection, repeated and short media, unknown spans and both trim edges");
+}
+
 static void checkTranscriptPauses(void) {
+    checkOccurrenceProjection();
     checkTranscriptRevisions();
     checkScanScopeAndProgress();
     for (NSNumber *ui in @[@NO, @YES]) {

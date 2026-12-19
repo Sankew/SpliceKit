@@ -56,6 +56,7 @@ static void SpliceKitTranscript_loadSpeechFramework(void) {
     });
 }
 
+
 // macOS 26+ check for speaker diarization support
 static BOOL SpliceKitTranscript_isSpeakerDiarizationAvailable(void) {
     NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
@@ -178,6 +179,75 @@ static NSDictionary *SpliceKitTranscript_untranscribedEntry(NSDictionary *clipIn
     double trimStart = [clipInfo[@"trimStart"] doubleValue];
     double duration = [clipInfo[@"duration"] doubleValue];
     return SpliceKitTranscript_untranscribedEntryForSourceRange(clipInfo, trimStart, trimStart + duration);
+}
+
+// The recognizer works on files. Only coalesce coincident A/V components
+// with identical, unrounded source and project intervals.
+static NSArray *SKTranscriptOccurrences(NSArray *clips, NSMutableArray *unknown) {
+    NSMutableArray *result = [NSMutableArray array];
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSDictionary *clip in clips) {
+        NSURL *url = clip[@"mediaURL"];
+        if (!url.path.length) {
+            [unknown addObject:SpliceKitTranscript_untranscribedEntry(clip)];
+            continue;
+        }
+        NSArray *key = @[url.path, clip[@"timelineStart"], clip[@"trimStart"],
+                         clip[@"duration"], clip[@"mediaOrigin"]];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [result addObject:clip];
+    }
+    return result;
+}
+
+// Intersect in a single coordinate system before converting to project time.
+// Both ends of a spoken word can cross the edges of a visible occurrence.
+static SpliceKitTranscriptWord *SKTranscriptWordInRange(double start, double end,
+        double trim, double duration, double timelineStart) {
+    if (!isfinite(start) || !isfinite(end) || !isfinite(trim) || !isfinite(timelineStart) ||
+        !(duration > 0)) return nil;
+    double first = MAX(trim, start), last = MIN(trim + duration, end);
+    if (last <= first) return nil;
+    SpliceKitTranscriptWord *word = [SpliceKitTranscriptWord new];
+    word.startTime = timelineStart + (first - trim);
+    word.duration = last - first;
+    word.clipTimelineStart = timelineStart;
+    word.sourceMediaOffset = trim;
+    word.sourceMediaTime = first;
+    return word;
+}
+
+static NSUInteger SKProjectParakeetWords(NSArray *words, NSDictionary *clip,
+                                          NSMutableArray *output, NSMutableArray *unknown) {
+    NSUInteger before = output.count;
+    double origin = [clip[@"mediaOrigin"] doubleValue], trim = [clip[@"trimStart"] doubleValue];
+    double duration = [clip[@"duration"] doubleValue], timeline = [clip[@"timelineStart"] doubleValue];
+    BOOL invalid = NO;
+    for (NSDictionary *raw in words) {
+        if (![raw isKindOfClass:NSDictionary.class] || ![raw[@"word"] isKindOfClass:NSString.class] ||
+            ![raw[@"startTime"] isKindOfClass:NSNumber.class] || ![raw[@"endTime"] isKindOfClass:NSNumber.class]) {
+            invalid = YES;
+            continue;
+        }
+        double start = [raw[@"startTime"] doubleValue], end = [raw[@"endTime"] doubleValue];
+        if (!isfinite(start) || !isfinite(end) || end <= start) { invalid = YES; continue; }
+        SpliceKitTranscriptWord *word = SKTranscriptWordInRange(start + origin, end + origin,
+                                                                trim, duration, timeline);
+        if (!word) continue;
+        word.text = raw[@"word"];
+        word.confidence = [raw[@"confidence"] doubleValue];
+        word.clipHandle = clip[@"handle"];
+        word.sourceMediaPath = [clip[@"mediaURL"] path];
+        NSString *speaker = raw[@"speaker"] ?: @"Unknown";
+        word.speaker = speaker.length <= 3 && [speaker hasPrefix:@"S"]
+            ? [@"Speaker " stringByAppendingString:[speaker substringFromIndex:1]] : speaker;
+        [output addObject:word];
+    }
+    // A tiny occurrence may be below the engine's usable audio window.
+    if (invalid || (duration < 0.5 && before == output.count))
+        [unknown addObject:SpliceKitTranscript_untranscribedEntry(clip)];
+    return output.count - before;
 }
 
 static NSDictionary *SpliceKitTranscript_silenceToDictionary(SpliceKitTranscriptSilence *silence) {
@@ -1013,7 +1083,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     NSMutableDictionary *section = [@{
         @"status": @"ready",
-        @"formatVersion": @3,
+        @"formatVersion": @4,
         @"sourceRevision": self.editRevision ?: @[],
         @"sourceLibrary": self.editSession.libraryIdentity ?: @[],
         @"sourceSequenceID": SpliceKit_sequenceIdentity(self.editSession.sequence)[@"mediaIdentifier"] ?: @"",
@@ -1139,7 +1209,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // Persistence keys can be shared by same-named projects. A name alone
     // cannot rebind a cached transcript for destructive edits.
     NSString *liveID = SpliceKit_sequenceIdentity(sequence)[@"mediaIdentifier"];
-    self.editRevision = liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
+    // Earlier caches may have dropped repeated occurrences or partial words.
+    self.editRevision = formatVersion == 4 && liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
         [self.editSession.libraryIdentity isEqual:transcript[@"sourceLibrary"]] &&
         [transcript[@"sourceRevision"] isKindOfClass:NSArray.class] ? transcript[@"sourceRevision"] : nil;
     @synchronized (self.mutableWords) {
@@ -1693,7 +1764,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             clipDuration = CMTimeToSeconds(d);
         }
 
-        BOOL isMedia = [className containsString:@"MediaComponent"];
+        BOOL isMedia = [className containsString:@"MediaComponent"] || [className containsString:@"MediaRef"];
         BOOL isCollection = [className containsString:@"Collection"] || [className containsString:@"AnchoredClip"];
         BOOL isTransition = [className containsString:@"Transition"];
 
@@ -2035,6 +2106,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // [clip assets] (an NSSet of FFAsset) then unions them all together.
     // We replicate that exact pattern here.
     __block NSArray *assetArray = nil;
+    __block NSArray *occurrences = nil;
     __block NSMapTable *clipInfosByAsset = nil;
     __block NSDictionary<NSString *, NSArray<NSDictionary *> *> *clipInfosByPath = nil;
     // Source ranges ([start, end], FCP timecode space) actually submitted for
@@ -2075,6 +2147,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 [self setErrorState:collectError ?: @"No items on timeline."];
                 return;
             }
+            occurrences = clipInfos;
             SpliceKitTranscriptDiag_logClipInfos(clipInfos, @"FCP Native");
             SpliceKitTranscriptDiag_logFCPNativeState(clipInfos);
 
@@ -2337,7 +2410,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                             pieces = next;
                         }
                         for (NSArray<NSNumber *> *piece in pieces) {
-                            if (piece[1].doubleValue - piece[0].doubleValue < 0.05) continue;
+                            if (piece[1].doubleValue <= piece[0].doubleValue) continue;
                             [partiallyUntranscribed addObject:SpliceKitTranscript_untranscribedEntryForSourceRange(
                                 candidate, piece[0].doubleValue, piece[1].doubleValue)];
                         }
@@ -2347,7 +2420,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 // Get phrases from transcript
                 id phrases = ((id (*)(id, SEL))objc_msgSend)(transcript,
                     NSSelectorFromString(@"phrases"));
-                if (!phrases || ![phrases isKindOfClass:[NSArray class]]) continue;
+                if (![phrases isKindOfClass:NSArray.class]) {
+                    for (NSDictionary *clip in targetClipInfos) [coveredClipInfos removeObject:clip];
+                    continue;
+                }
 
                 NSMutableArray<NSDictionary *> *assetWords = [NSMutableArray array];
 
@@ -2394,25 +2470,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                     NSURL *mediaURL = clipInfo[@"mediaURL"];
                     NSString *sourcePath = mediaURL.path ?: [self mediaPathForTranscriptAsset:asset];
 
+                    BOOL projected = NO;
                     for (NSDictionary *assetWord in assetWords) {
                         double startTime = [assetWord[@"startTime"] doubleValue];
                         double duration = [assetWord[@"duration"] doubleValue];
-                        if (startTime < trimStart || startTime >= trimStart + clipDuration) {
-                            continue;
-                        }
-
-                        double timelineDuration = MIN(duration, (trimStart + clipDuration) - startTime);
-                        if (timelineDuration <= 0) continue;
-
-                        SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
+                        SpliceKitTranscriptWord *word = SKTranscriptWordInRange(startTime, startTime + duration,
+                            trimStart, clipDuration, timelineStart);
+                        if (!word) continue;
+                        projected = YES;
                         word.text = assetWord[@"text"] ?: @"";
-                        word.startTime = timelineStart + (startTime - trimStart);
-                        word.duration = timelineDuration;
-                        word.confidence = 1.0; // FCP native doesn't provide per-word confidence
+                        word.confidence = 1.0;
                         word.clipHandle = clipHandle;
-                        word.clipTimelineStart = timelineStart;
-                        word.sourceMediaOffset = trimStart;
-                        word.sourceMediaTime = startTime; // FCP native times are source-relative
                         word.sourceMediaPath = sourcePath;
                         word.speaker = @"Unknown";
 
@@ -2421,10 +2489,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                         }
                         totalWords++;
                     }
+                    if (!projected && clipDuration < 0.5) [coveredClipInfos removeObject:clipInfo];
                 }
             }
         } @catch (NSException *e) {
             SpliceKit_log(@"[Transcript] Exception extracting results: %@", e.reason);
+            [self setErrorState:@"Incomplete FCP transcript. Refresh before editing."];
+            return;
         }
 
         SpliceKit_log(@"[Transcript] Extracted %lu words from FCP native transcription", (unsigned long)totalWords);
@@ -2436,16 +2507,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             SpliceKit_log(@"[Transcript] %@ source %.2f-%.2fs was not submitted for transcription; "
                           "excluding it from silence detection", partial[@"name"],
                           [partial[@"sourceStart"] doubleValue], [partial[@"sourceEnd"] doubleValue]);
-        }
-        for (NSArray<NSDictionary *> *clipsForPath in clipInfosByPath.allValues) {
-            for (NSDictionary *clipInfo in clipsForPath) {
-                if (![coveredClipInfos containsObject:clipInfo]) {
-                    NSURL *mediaURL = clipInfo[@"mediaURL"];
-                    SpliceKit_log(@"[Transcript] FCP Native returned no transcript for %@; excluding its range "
-                                  "from silence detection", mediaURL.lastPathComponent);
-                    [failedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
-                }
-            }
+        for (NSDictionary *clipInfo in occurrences) {
+            if (![coveredClipInfos containsObject:clipInfo])
+                [failedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
         }
 
         // Finalize on main thread
@@ -2563,12 +2627,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     self.completedTranscriptions = 0;
     self.totalTranscriptions = 0;
 
-    NSMutableArray *transcribableClips = [NSMutableArray array];
-    for (NSDictionary *clipInfo in clips) {
-        if (clipInfo[@"mediaURL"]) {
-            [transcribableClips addObject:clipInfo];
-        }
-    }
+    NSArray *transcribableClips = SKTranscriptOccurrences(clips, self.pendingUntranscribedClips);
 
     if (transcribableClips.count == 0) {
         [self setErrorState:@"Could not find source media files for any clips. Try providing a file path directly."];
@@ -2673,6 +2732,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 [self.pendingUntranscribedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
             }
         } else {
+            if (clipDuration < 0.5 && !words.count) {
+                @synchronized (self.pendingUntranscribedClips) {
+                    [self.pendingUntranscribedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
+                }
+            }
             // Apple Speech returns file-relative timestamps, but sourceMediaTime and
             // sourceMediaOffset must be in FCP's timecode coordinate space for
             // matching words back to the verified source after edits.
@@ -2923,70 +2987,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     SpliceKit_log(@"[Transcript] Found %lu items on timeline", (unsigned long)clips.count);
     SpliceKitTranscriptDiag_logClipInfos(clips, @"Parakeet");
 
-    // Filter to clips with media URLs
-    NSMutableArray *transcribableClips = [NSMutableArray array];
-    NSUInteger skippedNoMedia = 0;
-    NSUInteger skippedTooShort = 0;
-    for (NSDictionary *clipInfo in clips) {
-        if (!clipInfo[@"mediaURL"]) {
-            skippedNoMedia++;
-            continue;
-        }
-        double dur = [clipInfo[@"duration"] doubleValue];
-        if (dur < 0.5) {
-            skippedTooShort++;
-            SpliceKit_log(@"[Transcript] Skipping clip (%.2fs, too short for transcription): %@",
-                dur, [clipInfo[@"mediaURL"] lastPathComponent]);
-            continue;
-        }
-        [transcribableClips addObject:clipInfo];
-    }
-
-    if (skippedNoMedia > 0) {
-        SpliceKit_log(@"[Transcript] Skipped %lu items without source media (gaps, generators, titles)",
-            (unsigned long)skippedNoMedia);
-    }
-    if (skippedTooShort > 0) {
-        SpliceKit_log(@"[Transcript] Skipped %lu clips shorter than 0.5s (too short for speech recognition)",
-            (unsigned long)skippedTooShort);
-    }
-
-    // Deduplicate clip infos that share the same source file and time range.
-    // FCP stores video (v1) and audio (a1) as separate FFAnchoredMediaComponent
-    // objects — without dedup, the same words get mapped to both, doubling the count.
-    {
-        NSMutableArray *deduped = [NSMutableArray array];
-        NSMutableSet *seen = [NSMutableSet set];
-        for (NSDictionary *clipInfo in transcribableClips) {
-            NSURL *mediaURL = clipInfo[@"mediaURL"];
-            double trimStart = [clipInfo[@"trimStart"] doubleValue];
-            double duration = [clipInfo[@"duration"] doubleValue];
-            NSString *key = [NSString stringWithFormat:@"%@|%.2f|%.2f", mediaURL.path, trimStart, duration];
-            if ([seen containsObject:key]) {
-                SpliceKit_log(@"[Transcript] Dedup: skipping duplicate component for %@", mediaURL.lastPathComponent);
-                continue;
-            }
-            [seen addObject:key];
-            [deduped addObject:clipInfo];
-        }
-        if (deduped.count < transcribableClips.count) {
-            SpliceKit_log(@"[Transcript] Deduplicated %lu → %lu clip infos (removed audio/video duplicates)",
-                (unsigned long)transcribableClips.count, (unsigned long)deduped.count);
-        }
-        transcribableClips = deduped;
-    }
-
-    if (transcribableClips.count == 0) {
-        NSString *reason = @"No transcribable clips found on timeline.";
-        if (skippedTooShort > 0 && skippedNoMedia == 0) {
-            reason = [NSString stringWithFormat:
-                @"All %lu clips are too short for transcription (< 0.5 seconds). "
-                @"Parakeet needs at least 1 second of audio.", (unsigned long)skippedTooShort];
-        } else if (skippedNoMedia > 0) {
-            reason = @"No clips with source media files found. The timeline may only contain gaps, generators, or titles.";
-        }
-        [self setErrorState:reason];
-        SpliceKit_log(@"[Transcript] %@", reason);
+    // Submit the entire file once even when only a short occurrence is visible.
+    NSMutableArray *failedClips = [NSMutableArray array];
+    NSArray *transcribableClips = SKTranscriptOccurrences(clips, failedClips);
+    if (!transcribableClips.count) {
+        [self setErrorState:@"No clips with source media files found."];
         return;
     }
 
@@ -3323,20 +3328,17 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             resultsByFile[file] = words;
         }
     }
-    NSMutableArray<NSDictionary *> *failedClips = [NSMutableArray array];
 
     // Process results for each clip
     @synchronized (self.mutableWords) {
         for (NSDictionary *clipInfo in transcribableClips) {
             NSURL *mediaURL = clipInfo[@"mediaURL"];
-            double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
             double trimStart = [clipInfo[@"trimStart"] doubleValue];
             double clipDuration = [clipInfo[@"duration"] doubleValue];
             double mediaOrigin = [clipInfo[@"mediaOrigin"] doubleValue];
-            NSString *clipHandle = clipInfo[@"handle"];
 
             NSArray *wordDicts = resultsByFile[mediaURL.path];
-            if (!wordDicts) {
+            if (!wordDicts || errorsByFile[mediaURL.path]) {
                 NSString *reason = errorsByFile[mediaURL.path] ?: @"no result";
                 SpliceKit_log(@"[Transcript] Could not transcribe %@ (%@); excluding its range from silence detection",
                               mediaURL.lastPathComponent, reason);
@@ -3344,48 +3346,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 continue;
             }
 
-            // Convert trimStart from FCP's timecode coordinate space to file-relative.
-            // FCP stores times including embedded timecode offsets (e.g. camera TC at 22:32:24 = 81144s),
-            // but Parakeet returns file-relative timestamps starting from 0.
-            double fileRelativeTrimStart = trimStart - mediaOrigin;
-
-            // Log diagnostics for coordinate mapping
-            if (wordDicts.count > 0) {
-                double minTime = [[wordDicts[0] valueForKey:@"startTime"] doubleValue];
-                double maxTime = [[wordDicts[wordDicts.count - 1] valueForKey:@"startTime"] doubleValue];
-                SpliceKit_log(@"[Transcript] %@ — %lu raw words (%.2fs-%.2fs), filter window: %.2fs-%.2fs (mediaOrigin=%.2fs)",
-                    mediaURL.lastPathComponent, (unsigned long)wordDicts.count,
-                    minTime, maxTime, fileRelativeTrimStart, fileRelativeTrimStart + clipDuration, mediaOrigin);
-            }
-
-            NSUInteger wordsAdded = 0;
-            for (NSDictionary *wd in wordDicts) {
-                NSString *text = wd[@"word"];
-                double startTime = [wd[@"startTime"] doubleValue];
-                double endTime = [wd[@"endTime"] doubleValue];
-                double confidence = [wd[@"confidence"] doubleValue];
-                NSString *speaker = wd[@"speaker"] ?: @"Unknown";
-                // Expand short diarization labels (S1, S2) to readable names
-                if (speaker.length <= 3 && [speaker hasPrefix:@"S"]) {
-                    speaker = [NSString stringWithFormat:@"Speaker %@", [speaker substringFromIndex:1]];
-                }
-
-                if (startTime >= fileRelativeTrimStart && startTime < fileRelativeTrimStart + clipDuration) {
-                    SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
-                    word.text = text;
-                    word.startTime = timelineStart + (startTime - fileRelativeTrimStart);
-                    word.duration = MIN(endTime - startTime, (fileRelativeTrimStart + clipDuration) - startTime);
-                    word.confidence = confidence;
-                    word.clipHandle = clipHandle;
-                    word.clipTimelineStart = timelineStart;
-                    word.sourceMediaOffset = trimStart;
-                    word.sourceMediaTime = startTime + mediaOrigin;
-                    word.sourceMediaPath = mediaURL.path;
-                    word.speaker = speaker;
-                    [self.mutableWords addObject:word];
-                    wordsAdded++;
-                }
-            }
+            NSUInteger wordsAdded = SKProjectParakeetWords(wordDicts, clipInfo, self.mutableWords, failedClips);
 
             SpliceKit_log(@"[Transcript] Parakeet got %lu words from %@",
                 (unsigned long)wordsAdded, mediaURL.lastPathComponent);
@@ -4023,16 +3984,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                     [speakerNames addObject:speakerLabel];
                 }
 
-                if (timestamp >= trimStart && timestamp < trimStart + trimDuration) {
-                    SpliceKitTranscriptWord *word = [[SpliceKitTranscriptWord alloc] init];
+                SpliceKitTranscriptWord *word = SKTranscriptWordInRange(timestamp, timestamp + duration,
+                    trimStart, trimDuration, timelineStart);
+                if (word) {
                     word.text = text;
-                    word.startTime = timelineStart + (timestamp - trimStart);
-                    word.duration = MIN(duration, (trimStart + trimDuration) - timestamp);
                     word.confidence = confidence;
                     word.clipHandle = clipHandle;
-                    word.clipTimelineStart = timelineStart;
-                    word.sourceMediaOffset = trimStart;
-                    word.sourceMediaTime = timestamp; // raw time in source file (immutable)
                     word.sourceMediaPath = audioURL.path;
                     word.speaker = speakerLabel;
                     [words addObject:word];
