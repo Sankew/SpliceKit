@@ -99,16 +99,16 @@ static FixtureTimeline *decodeNativeFixture(id middle, NSUInteger missing, BOOL 
     id left = nativePhrase(@[nativeWord(@"left", 100, 2)]), right = nativePhrase(@[nativeWord(@"right", 103, 9)]);
     transcript.phrases = middle ? @[left, middle, right] : @[left, right];
     id asset = [NSObject new];
-    NSMapTable *results = [NSMapTable strongToStrongObjectsMapTable], *byAsset = [NSMapTable strongToStrongObjectsMapTable];
+    NSMapTable *results = [NSMapTable strongToStrongObjectsMapTable];
     [results setObject:transcript forKey:asset];
-    [byAsset setObject:@[infos.firstObject] forKey:asset];
-    NSArray *submitted = @[@[@(missing ? 101 : 100), @(missing == 2 ? 111 : 112)]];
+    NSArray *submissions = @[@{@"keys":@[asset], @"clipInfo":infos.firstObject,
+                               @"start":@(missing ? 101 : 100), @"end":@(missing == 2 ? 111 : 112)}];
     __block NSUInteger completions = 0;
     NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
     id observation = [center addObserverForName:@"SpliceKitTranscriptDidComplete" object:fixturePanel
         queue:nil usingBlock:^(NSNotification *note) { ++completions; }];
-    [fixturePanel processNativeResults:results occurrences:infos byAsset:byAsset byPath:@{timelineMedia.path:infos}
-        submittedRanges:@{timelineMedia.path:submitted} wholeSequence:NO started:[NSDate date]];
+    [fixturePanel processNativeResults:results occurrences:infos submissions:submissions
+        wholeSequence:NO started:[NSDate date]];
     [center removeObserver:observation];
     CHECK(completions == 1 && fixturePanel.status == SpliceKitTranscriptStatusReady);
     CHECK([fixturePanel.words.firstObject.text isEqual:@"left"] && [fixturePanel.words[1].text isEqual:@"right"]);
@@ -120,6 +120,119 @@ static FixtureTimeline *decodeNativeFixture(id middle, NSUInteger missing, BOOL 
 @property (copy) NSURL *URL;
 @end
 @implementation FixtureLibraryIdentity @end
+
+// The private result map is enumerated through keyEnumerator/objectForKey:.
+// A fixed key order exercises both arrival orders and an omitted result.
+@interface FixtureOrderedResults : NSObject
+@property (copy) NSArray *keys;
+@property (strong) NSMapTable *values;
+@end
+@implementation FixtureOrderedResults
+- (NSEnumerator *)keyEnumerator { return self.keys.objectEnumerator; }
+- (id)objectForKey:(id)key { return [self.values objectForKey:key]; }
+@end
+
+static FixtureNativeEntry *nativeTranscript(NSArray *words) {
+    FixtureNativeEntry *transcript = [FixtureNativeEntry new];
+    transcript.phrases = @[nativePhrase(words)];
+    return transcript;
+}
+
+// Clip i is submitted with its own key and transcripts[i] for i < transcripts.count.
+// Later clips are deduplicated occurrences. Each returned entry is a clip index,
+// or a key object that can be matched by its media path only.
+static FixtureTimeline *decodeNativeResults(NSArray *clips, NSArray *transcripts, NSArray *returned) {
+    FixtureTimeline *host = transcriptHost();
+    host.clips = clips;
+    for (FixtureAnchoredClip *clip in host.clips) clip.originalMediaURL = clip.fileURL;
+    host.selectedItems = @[];
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    fixturePanel.engine = SpliceKitTranscriptEngineFCPNative;
+    fixturePanel.silenceThreshold = 0.3;
+    NSArray *infos = [fixturePanel collectClipInfosForSequence:host primaryObject:host errorMessage:NULL];
+    CHECK(infos.count == clips.count);
+    NSMutableArray *keys = [NSMutableArray array], *submissions = [NSMutableArray array], *order = [NSMutableArray array];
+    FixtureOrderedResults *results = [FixtureOrderedResults new];
+    results.values = [NSMapTable strongToStrongObjectsMapTable];
+    for (NSUInteger i = 0; i < transcripts.count; ++i) {
+        id key = [NSObject new];
+        double trim = [infos[i][@"trimStart"] doubleValue];
+        [keys addObject:key];
+        [submissions addObject:@{@"keys":@[key], @"clipInfo":infos[i], @"start":@(trim),
+                                 @"end":@(trim + [infos[i][@"duration"] doubleValue])}];
+        [results.values setObject:transcripts[i] forKey:key];
+    }
+    for (id entry in returned) {
+        if ([entry isKindOfClass:NSNumber.class]) {
+            [order addObject:keys[[entry unsignedIntegerValue]]];
+            continue;
+        }
+        [order addObject:entry];
+        [results.values setObject:transcripts.firstObject forKey:entry];
+    }
+    results.keys = order;
+    [fixturePanel processNativeResults:(NSMapTable *)results occurrences:infos submissions:submissions
+        wholeSequence:NO started:[NSDate date]];
+    CHECK(fixturePanel.status == SpliceKitTranscriptStatusReady);
+    return host;
+}
+
+// A (source 100-104) and B (103-109) are distinct imports of one file. A's
+// result is trim-specific. B's later phrase lies in its unshared tail and C
+// speaks on its first frame, immediately after B.
+static FixtureTimeline *decodeSharedPath(NSArray *returned) {
+    return decodeNativeResults(@[piece(0, 4, 0), piece(4, 6, 3), piece(10, 2, 9)],
+        @[nativeTranscript(@[nativeWord(@"early", 100, 3), nativeWord(@"shared", 103, 1)]),
+          nativeTranscript(@[nativeWord(@"shared", 103, 1), nativeWord(@"later", 106, 1)]),
+          nativeTranscript(@[nativeWord(@"next", 109, 1)])], returned);
+}
+
+static NSArray *transcriptTexts(void) {
+    return [fixturePanel.words valueForKey:@"text"];
+}
+
+static void checkSharedPathCoverage(void) {
+    FixtureLibraryIdentity *pathOnly = [FixtureLibraryIdentity new];
+    pathOnly.URL = timelineMedia;
+    for (NSNumber *selected in @[@NO, @YES]) {
+        for (NSArray *returned in @[@[@0, @1, @2], @[@2, @1, @0], @[@1, @0, @2]]) {
+            FixtureTimeline *host = decodeSharedPath(returned);
+            CHECK([transcriptTexts() isEqual:(@[@"early", @"shared", @"shared", @"later", @"next"])]);
+            CHECK(fixturePanel.words[3].startTime == 7 && fixturePanel.words[4].startTime == 10);
+            CHECK(!fixturePanel.untranscribedRanges.count && fixturePanel.silences.count == 2);
+            // Ordinary control: both genuine pauses inside B are removable.
+            CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@2]);
+            CHECK([[NSSet setWithArray:host.deletions] isEqual:[NSSet setWithArray:@[@[@5, @7], @[@8, @10]]]]);
+        }
+        for (NSArray *returned in @[@[@0, @2], @[@2, @0]]) {
+            // A's shared interval still projects into B. B's unreturned tail stays unknown.
+            FixtureTimeline *host = decodeSharedPath(returned);
+            CHECK([transcriptTexts() isEqual:(@[@"early", @"shared", @"shared", @"next"])]);
+            CHECK([fixturePanel.untranscribedRanges isEqual:@[@[@5, @10]]] && !fixturePanel.silences.count);
+            CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@0]);
+            SpliceKitTranscriptSilence *gap = [SpliceKitTranscriptSilence new];
+            gap.startTime = 5;
+            gap.endTime = 10;
+            gap.duration = 5;
+            gap.afterWordIndex = 2;
+            [fixturePanel.mutableSilences addObject:gap];
+            CHECK(runPauseEdit(selected.boolValue)[@"error"] && !host.blades && !host.deletions.count);
+        }
+    }
+    // A key known only by path cannot be attributed to either submission.
+    decodeSharedPath(@[pathOnly]);
+    CHECK(!fixturePanel.words.count && fixturePanel.untranscribedRanges.count == 3);
+    // A truly shared occurrence of the same interval projects from one result,
+    // whether the key is the submitted asset or the file's only submission.
+    for (id returned in @[@0, pathOnly]) {
+        decodeNativeResults(@[piece(0, 4, 0), piece(4, 4, 0)],
+            @[nativeTranscript(@[nativeWord(@"early", 100, 3), nativeWord(@"shared", 103, 1)])], @[returned]);
+        CHECK([transcriptTexts() isEqual:(@[@"early", @"shared", @"early", @"shared"])]);
+        CHECK(!fixturePanel.untranscribedRanges.count && fixturePanel.words[2].startTime == 4);
+    }
+    puts("PASS native results bound to their submitting asset, both orders, omitted and path-only keys");
+}
 
 static void checkNativeCoverage(void) {
     for (NSUInteger missing = 0; missing <= 2; ++missing) {
@@ -609,6 +722,7 @@ static void checkTranscriptPauses(void) {
     checkTranscriptBatchPreflight();
     checkUnknownWordEdits();
     checkNativeCoverage();
+    checkSharedPathCoverage();
     checkOccurrenceProjection();
     checkTranscriptRevisions();
     checkScanScopeAndProgress();
