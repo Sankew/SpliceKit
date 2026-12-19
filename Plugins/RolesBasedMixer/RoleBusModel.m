@@ -487,7 +487,8 @@ static NSArray *rbm_undoImage(id root, NSArray *uids) {
         NSDictionary *state = rbm_stackState(unarchive(archive(stack)));
         NSNumber *enabled = clip ? rb_playback(clip) : @(entryOn(entry));
         if (!enabled || ![state isEqual:rbm_stackState(stack)]) return nil;
-        buses[uid] = @[state, enabled];
+        buses[uid] = @[state, enabled, clip ? rb_ownerToken(clip) : NSNull.null,
+                       clip ? (uidOfRole(rbFirstRole(clip)) ?: @"") : (entry[@"main"] ?: @"")];
     }
     if (root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return nil;
     return @[owner, rb_ownerToken(root), CFBridgingRelease(CMTimeCopyAsDictionary(time, kCFAllocatorDefault)), buses];
@@ -546,9 +547,11 @@ static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what
 }
 // ---------- edit grouping ----------
 static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
+static NSString *gEditFailure;
 static id gEditRoot;
 static NSString *gEditKey;
 static NSString *rbm_begin(NSString *name) {
+    if (!gEditDepth) gEditFailure = nil;
     if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditKey = seqKeyOf(gEditRoot); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
@@ -558,6 +561,8 @@ static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel) {
     NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
     id root = gEditRoot; gEditRoot = nil;
     NSString *key = gEditKey; gEditKey = nil;
+    NSString *failure = gEditFailure; gEditFailure = nil;
+    if (!b.count && failure) return failure;
     if (cancel || (edit && root != rbm_root())) return rbm_revert(root, b);
     if (b.count && ![seqKeyOf(root) isEqual:key]) {
         @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
@@ -583,7 +588,7 @@ static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel) {
 }
 static NSString *rbm_end(void) { return rbm_finish(nil, NO); }
 // run a mutation on a role's bus. blk returns nil on success or an error string.
-static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
+static NSString *rbm_applyMutation(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
     id root = rbm_root(); if (!root) return @"ERR no open project";
     if (gEditDepth && (root != gEditRoot || ![gEditKey isEqual:seqKeyOf(root)])) return @"ERR project changed during the edit";
     NSString *u = rbm_resolve(root, roleArg); if (!u) return [NSString stringWithFormat:@"ERR no audio role '%@' in this project", roleArg];
@@ -626,6 +631,11 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
     return [NSString stringWithFormat:@"%@ ok: fx=%lu lvl0=%.2fdB keys=%@", rbm_nameOf(root, u), (unsigned long)[msg0(st, "effects") count], rbm_dB(rbm_levelAt(st, 0)), rbm_keysStr(st)];
 }
 
+static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
+    NSString *result = rbm_applyMutation(roleArg, action, what, blk);
+    if (gEditDepth && [result hasPrefix:@"ERR"] && !gEditFailure) gEditFailure = result;
+    return result;
+}
 // ---------- mutations ----------
 static NSString *rbm_setConstant(id st, double dB) {
     dB = rb_clampDB(dB); if (isnan(dB)) { rb_log(@"rbm_setConstant: NaN dB skipped"); return @"NaN level skipped"; }

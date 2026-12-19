@@ -77,6 +77,19 @@ static BOOL publishGain(NSString *uid, double gain) {
     return [out writeToFile:storeFile() atomically:YES];
 }
 static void audioTests(void) {
+    test("Undo cannot target a replacement clip at the same level and an all-refused group reports failure", ^BOOL{
+        project(YES); host.undoManager.groupsByEvent = NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return NO;
+        FFAnchoredClip *replacement = makeClip(kRoleMixName, @"mix", dialogue().gain);
+        host.primaryObject.anchoredItems[1] = replacement; ++gRBGen;
+        [host.undoManager undo];
+        if (fabs(replacement.localAudioEffects.gain - rbm_lin(-12)) > 1e-6) return NO;
+        replacement.markers = @[@"protected"];
+        rbm_begin(@"Protected edit");
+        NSString *edit = [RBBusModel setLevelDB:-9 forRole:@"dialogue"];
+        NSString *end = rbm_end();
+        return [edit hasPrefix:@"ERR"] && [end hasPrefix:@"ERR"] && !host.undoManager.canRedo;
+    });
     test("pending Off recovery is evidence of a missing mix even before the first file read", ^BOOL{
         project(NO);
         NSString *key = storeFile();
