@@ -30,11 +30,18 @@
 @property BOOL ignoreURL, noSetter, wrongOutput;
 @end
 @implementation FixtureShareTarget
+@synthesize destinationURL = _destinationURL;
 - (BOOL)respondsToSelector:(SEL)sel {
     if (self.noSetter && sel == @selector(setDestinationURL:)) return NO;
     return [super respondsToSelector:sel];
 }
-- (void)setDestinationURL:(NSURL *)url { if (!self.ignoreURL) _destinationURL = url; }
+- (NSURL *)destinationURL {
+    @synchronized (self) { return _destinationURL; }
+}
+- (void)setDestinationURL:(NSURL *)url {
+    if (self.ignoreURL) return;
+    @synchronized (self) { _destinationURL = url; }
+}
 - (NSArray *)outputURLs {
     return self.destinationURL && !self.wrongOutput ? @[self.destinationURL] : @[[NSURL fileURLWithPath:@"/default.mp4"]];
 }
