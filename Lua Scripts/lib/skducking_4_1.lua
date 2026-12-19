@@ -69,6 +69,16 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
     if not finite(first) or not finite(last) or not (first < last) then
         error("Cannot determine music clip bounds")
     end
+    local last_frame
+    local boundary = music.lastWritableTime
+    if boundary ~= nil then
+        if type(boundary) ~= "table" then error("Invalid last writable music frame") end
+        last_frame = seconds(boundary)
+        if last_frame < first or last_frame >= last or
+                (boundary.seconds ~= nil and (not finite(boundary.seconds) or math.abs(boundary.seconds - last_frame) > 0.000001)) then
+            error("Invalid last writable music frame")
+        end
+    end
 
     local clips = {}
     for _, clip in ipairs(state.items) do
@@ -95,6 +105,16 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
         end
     end
 
+    -- Earlier guarded bridges can still apply a fade that fits. Never guess
+    -- a frame rate, probe the cut, or leave a half-written envelope on them.
+    if not last_frame and FADE_DURATION > 0 then
+        for _, region in ipairs(regions) do
+            if region.finish < last and region.finish + FADE_DURATION >= last then
+                error("Cannot verify the final music frame for a shortened release. Update the bridge or shorten the fade")
+            end
+        end
+    end
+
     local normal = db_to_gain(NORMAL_VOLUME)
     local ducked = db_to_gain(NORMAL_VOLUME + DUCK_AMOUNT)
     local function move(time, restoring)
@@ -109,11 +129,16 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
         end
         return seek.actualTime
     end
-    local function point(time, gain)
-        if time < first or time >= last then return end
+    local function point(time, gain, after)
+        if time < first or time >= last then error("Ducking point is outside the music clip") end
         -- Use host readback, including any rounding to the sequence timebase.
         local target = move(time, false)
         if not (first <= target and target < last) then error("Ducking point is outside the music clip") end
+        if time == last_frame and math.abs(target - time) > 0.000001 then
+            error("Final music frame unconfirmed")
+        end
+        -- A snapped release must never replace the ducked point at the same time.
+        if after and target <= after then return nil end
         local result = sk.rpc("inspector.set", {
             property = "volume", value = gain, atPlayhead = true, clipHandle = music.handle,
             expectedPlayheadSeconds = target,
@@ -132,26 +157,52 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
             error(type(reason) == "string" and reason or "Timed gain write or curve unconfirmed")
         end
         progress.written = progress.written + 1
+        return target
     end
 
+    local omitted, skipped = 0, 0
     for _, region in ipairs(regions) do
-        if region.start > first and FADE_DURATION > 0 then
-            point(math.max(first, region.start - FADE_DURATION), normal)
+        if last_frame and region.start > last_frame then
+            skipped = skipped + 1
+        else
+            if region.start > first and FADE_DURATION > 0 then
+                point(math.max(first, region.start - FADE_DURATION), normal)
+            end
+            local held = point(region.start, ducked)
+            if FADE_DURATION == 0 then
+                if region.finish < last and (not last_frame or region.finish <= last_frame) then
+                    point(region.finish, normal, held)
+                end
+            elseif region.finish >= last then
+                omitted = omitted + 1
+            else
+                local finish = math.min(region.finish, last_frame or region.finish)
+                if finish > held then held = point(finish, ducked, held) or held end
+                local release = region.finish + FADE_DURATION
+                if last_frame then release = math.min(release, last_frame) end
+                local after = math.max(held, region.finish)
+                if release <= after or not point(release, normal, after) then omitted = omitted + 1 end
+            end
         end
-        point(region.start, ducked)
-        if FADE_DURATION > 0 then point(region.finish, ducked) end
-        point(region.finish + FADE_DURATION, normal)
+    end
+    if skipped > 0 then
+        print(string.format("Skipped %d dialogue region%s with no writable music frame", skipped, skipped == 1 and "" or "s"))
+    end
+    if omitted > 0 then
+        print(string.format("Omitted %d release ramp%s with no later writable music frame", omitted, omitted == 1 and "" or "s"))
     end
     -- After a failed point the original project or gain may no longer be live.
     -- Only restore after completing the whole envelope, using the same guard.
     if progress.written > 0 then move(state.playheadTime.seconds, true) end
-    print(string.format("Audio ducking applied %d points over %d regions at %+.1f dB",
-                        progress.written, #regions, NORMAL_VOLUME + DUCK_AMOUNT))
+    local applied = #regions - skipped
+    print(string.format("Audio ducking applied %d point%s over %d region%s at %+.1f dB",
+                        progress.written, progress.written == 1 and "" or "s",
+                        applied, applied == 1 and "" or "s", NORMAL_VOLUME + DUCK_AMOUNT))
 end
 
 -- Remain callable by installed entry points. New entries reject a cached
--- version of the helper which predates project-bound writes.
-return setmetatable({snapshotVerified = true, seekVerified = true}, {__call = function(_, ...)
+-- version of the helper which predates project-bound writes or bounded releases.
+return setmetatable({snapshotVerified = true, seekVerified = true, boundedRelease = true}, {__call = function(_, ...)
     local progress = {written = 0}
     local ok, reason = pcall(apply, progress, ...)
     if not ok then

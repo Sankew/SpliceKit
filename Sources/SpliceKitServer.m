@@ -16111,6 +16111,26 @@ static NSDictionary *SpliceKit_duckingSeekIdentity(SKMixerSession *session, NSDi
     return @{@"sequenceHandle": saved.sequenceHandle, @"duckingRevision": saved.revision};
 }
 
+// Match the absolute frame grid used by SKEditSeek. Round the exclusive out
+// point up to ticks, then step strictly below it before aligning to a frame.
+// This also handles audio cuts between frames and fractional frame rates.
+static NSDictionary *SpliceKit_duckingLastWritableTime(NSDictionary *music, CMTime frame) {
+    NSDictionary *startTime = music[@"startTime"], *endTime = music[@"endTime"];
+    if (!CMTIME_IS_NUMERIC(frame) || frame.value <= 0 || frame.timescale <= 0 || frame.epoch ||
+        [startTime[@"timescale"] intValue] <= 0 || [endTime[@"timescale"] intValue] <= 0) return nil;
+    CMTime start = CMTimeMake([startTime[@"value"] longLongValue], [startTime[@"timescale"] intValue]);
+    CMTime end = CMTimeMake([endTime[@"value"] longLongValue], [endTime[@"timescale"] intValue]);
+    CMTime limit = CMTimeConvertScale(end, frame.timescale, kCMTimeRoundingMethod_RoundTowardPositiveInfinity);
+    if (!CMTIME_IS_NUMERIC(limit) || limit.timescale != frame.timescale || limit.value <= 0) return nil;
+    int64_t ticks = ((limit.value - 1) / frame.value) * frame.value;
+    CMTime last = CMTimeMake(ticks, frame.timescale);
+    if (CMTimeCompare(last, start) < 0 || CMTimeCompare(last, end) >= 0) return nil;
+    NSDictionary *result = SpliceKit_serializeCMTime((SpliceKit_CMTime){ticks, frame.timescale, last.flags, 0});
+    if (!SpliceKit_validSeconds(result[@"seconds"]) ||
+        llround([result[@"seconds"] doubleValue] * frame.timescale) != ticks) return nil;
+    return result;
+}
+
 static NSDictionary *SpliceKit_selectDuckingClip(SKMixerSession *session, NSDictionary *params, id timeline,
                                                  id sequence, SpliceKit_CMTime at) {
     SKDuckingSnapshot *saved = session.ducking;
@@ -16127,10 +16147,12 @@ static NSDictionary *SpliceKit_selectDuckingClip(SKMixerSession *session, NSDict
         !SpliceKit_duckingMatches(session, params, timeline, sequence, at, YES))
         return @{@"error": @"Music selection unconfirmed. Inspect the timeline before continuing."};
     saved.selected = YES;
-    return @{@"status": @"ok", @"lane": saved.music[@"lane"], @"handle": saved.clipHandle,
-             @"clip": SKEditObject(clip, @"displayName") ?: @"", @"class": saved.music[@"class"],
-             @"startTime": saved.music[@"startTime"], @"endTime": saved.music[@"endTime"],
-             @"sequenceHandle": saved.sequenceHandle, @"duckingRevision": saved.revision};
+    NSMutableDictionary *result = [@{@"status": @"ok", @"lane": saved.music[@"lane"], @"handle": saved.clipHandle,
+        @"clip": SKEditObject(clip, @"displayName") ?: @"", @"class": saved.music[@"class"],
+        @"startTime": saved.music[@"startTime"], @"endTime": saved.music[@"endTime"],
+        @"sequenceHandle": saved.sequenceHandle, @"duckingRevision": saved.revision} mutableCopy];
+    result[@"lastWritableTime"] = SpliceKit_duckingLastWritableTime(saved.music, saved.frame);
+    return result;
 }
 
 static id SpliceKit_singleGainSelection(id timeline) {

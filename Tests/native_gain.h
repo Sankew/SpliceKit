@@ -41,6 +41,7 @@
 @property (strong) NSNumber *sample;
 @property BOOL brokenWalk;
 @property NSInteger keyEpoch;
+@property CMTimeScale keyTimescale;
 @property (copy) NSString *audioRoleIdentifier;
 @property (strong) GainClip *audio;
 @property NSUInteger begins, ends, saves, removals;
@@ -113,11 +114,11 @@
     }
 }
 - (BOOL)getKeyframeAfterTime:(CMTime)after time:(CMTime *)time curveDoubleValue:(double *)value {
-    for (NSNumber *seconds in [self.points.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-        CMTime key = CMTimeMakeWithEpoch(2 * seconds.longLongValue, 2, self.keyEpoch);
+    for (NSNumber *ticks in [self.points.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+        CMTime key = CMTimeMakeWithEpoch(2 * ticks.longLongValue, 2 * (self.keyTimescale ?: 1), self.keyEpoch);
         if (self.brokenWalk || CMTimeCompare(key, after) > 0) {
             *time = key;
-            *value = [self.points[seconds] doubleValue];
+            *value = [self.points[ticks] doubleValue];
             return YES;
         }
     }
@@ -465,6 +466,53 @@ static void checkDuckingSeekReceipt(NSDictionary *request, NSDictionary *state, 
           [result[@"actualTime"] isEqual:actual] && [result[@"time"][@"seconds"] isEqual:actual]);
 }
 
+static void checkDuckingReleaseFrame(void) {
+    CMTime frame = CMTimeMake(1, 25);
+    NSMutableDictionary *musicRange = [@{@"startTime":@{@"value":@0, @"timescale":@1},
+                                          @"endTime":@{@"value":@10, @"timescale":@1}} mutableCopy];
+    NSDictionary *last = SpliceKit_duckingLastWritableTime(musicRange, frame);
+    CHECK([last[@"value"] isEqual:@249] && [last[@"timescale"] isEqual:@25] && [last[@"seconds"] isEqual:@9.96]);
+    musicRange[@"startTime"] = @{@"value":@480000, @"timescale":@48000};
+    musicRange[@"endTime"] = @{@"value":@480001, @"timescale":@48000};
+    CHECK([SpliceKit_duckingLastWritableTime(musicRange, frame)[@"seconds"] isEqual:@10]);
+    musicRange[@"startTime"] = @{@"value":@480001, @"timescale":@48000};
+    musicRange[@"endTime"] = @{@"value":@480002, @"timescale":@48000};
+    CHECK(!SpliceKit_duckingLastWritableTime(musicRange, frame));
+    musicRange[@"endTime"] = @{@"value":@300300, @"timescale":@24000};
+    frame = CMTimeMake(1001, 24000);
+    CHECK([SpliceKit_duckingLastWritableTime(musicRange, frame)[@"value"] isEqual:@299299]);
+    CHECK(!SpliceKit_duckingLastWritableTime(musicRange, kCMTimeInvalid));
+    puts("PASS ducking resolves the final frame strictly inside integer, mixed-scale and fractional music bounds");
+
+    GainLaneClip *anchor = gainLaneClip(0, 0), *nextAnchor = gainLaneClip(0, 3);
+    GainLaneClip *music = gainLaneClip(-1, 0), *next = gainLaneClip(-1, 3);
+    anchor.anchoredItems = @[music];
+    nextAnchor.anchoredItems = @[next];
+    music.keyTimescale = 24000;
+    music.points = [@{@180000:@0.25} mutableCopy]; // local time 7.5, project time 2.5
+    NSDictionary *untouched = next.channelState;
+    GainTimeline *project = gainProject(@[anchor, nextAnchor]);
+    NSDictionary *state = duckingRead();
+    NSMutableDictionary *guard = duckingGuard(state);
+    NSDictionary *selection = SpliceKit_handleRequest(@{@"method":@"timeline.selectClipInLane", @"params":guard})[@"result"];
+    last = selection[@"lastWritableTime"];
+    CHECK([last[@"value"] isEqual:@71071] && [last[@"timescale"] isEqual:@24000]);
+    CHECK([last[@"seconds"] isEqual:@(71071.0 / 24000)] && [selection[@"endTime"][@"seconds"] isEqual:@3]);
+    checkDuckingSeekReceipt(duckingSeekRequest(state, last[@"seconds"]), state, last[@"seconds"]);
+    [guard removeObjectForKey:@"lane"];
+    [guard addEntriesFromDictionary:@{@"property":@"volume", @"atPlayhead":@YES, @"clipHandle":selection[@"handle"],
+                                      @"expectedPlayheadSeconds":last[@"seconds"], @"value":@1}];
+    NSDictionary *point = SpliceKit_handleRequest(@{@"method":@"inspector.set", @"params":guard})[@"result"];
+    CHECK([point[@"volumeCurveVerified"] isEqual:@YES] && [point[@"keyframeVerified"] isEqual:@YES]);
+    CHECK([point[@"localTime"][@"value"] isEqual:@191071] && [music.points isEqual:@{@180000:@0.25,@191071:@1}]);
+    CHECK(SpliceKit_handleRequest(duckingSeekRequest(state, @3))[@"error"] && project.seeks == 1);
+    checkDuckingSeekReceipt(duckingSeekRequest(state, @1), state, @1);
+    CHECK(project.seeks == 2 && SKEditSameItems(project.selectedItems, @[music]));
+    CHECK(music.timedWrites == 1 && !music.staticWrites && !next.timedWrites && !next.staticWrites);
+    CHECK([next.channelState isEqual:untouched] && !next.removals);
+    puts("PASS guarded last-frame gain preserves the preceding key, adjacent clip, selection and original playhead");
+}
+
 static void checkDuckingSeeks(void) {
     GainLaneClip *music = gainLaneClip(-1, 0), *anchor = gainLaneClip(0, 0), *dialogue = gainLaneClip(0, 3);
     anchor.anchoredItems = @[music];
@@ -558,6 +606,7 @@ static void checkDuckingGuards(void) {
     NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"})[@"result"];
     CHECK(version[@"capabilities"][@"duckingSnapshotVerified"] == (__bridge id)kCFBooleanTrue);
     CHECK(version[@"capabilities"][@"duckingSeekVerified"] == (__bridge id)kCFBooleanTrue);
+    checkDuckingReleaseFrame();
     checkDuckingSeeks();
     GainLaneClip *music = gainLaneClip(-1, 0), *anchor = gainLaneClip(0, 0), *dialogue = gainLaneClip(0, 3);
     anchor.anchoredItems = @[music];

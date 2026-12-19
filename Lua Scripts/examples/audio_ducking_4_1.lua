@@ -8,6 +8,7 @@
   Every non-gap, non-transition primary clip is treated as dialogue.
   Overlapping fades form one region. Only the selected music clip is
   automated. The bridge must support timed inspector volume writes.
+  Releases shorten to the last music frame. Check the log for omitted ramps.
 ]]
 
 local MUSIC_LANE = 1
@@ -15,7 +16,8 @@ local DUCK_AMOUNT = -15.0  -- dB relative to the normal level
 local NORMAL_VOLUME = 0.0  -- dB (unity)
 local FADE_DURATION = 0.3  -- seconds
 local duck = require("skducking_4_1")
-if type(duck) ~= "table" or duck.snapshotVerified ~= true or duck.seekVerified ~= true then
+if type(duck) ~= "table" or duck.snapshotVerified ~= true or duck.seekVerified ~= true or
+        duck.boundedRelease ~= true then
     error("Update lib/skducking_4_1.lua together with this example and reopen Final Cut Pro")
 end
 duck(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
