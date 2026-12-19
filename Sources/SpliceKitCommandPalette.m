@@ -2962,8 +2962,11 @@ static NSString *FCPStripStopWords(NSString *query) {
     if ([cmd.type isEqual:@"plannedEffect"] || [cmd.type isEqual:@"plannedTransition"]) {
         NSString *token = objc_getAssociatedObject(cmd, @selector(showMatchingEffects:type:));
         NSString *type = [cmd.type isEqual:@"plannedEffect"] ? @"effect" : @"transition";
+        NSMutableDictionary *step = [@{@"type":type, @"effectID":cmd.action} mutableCopy];
+        NSNumber *freeze = objc_getAssociatedObject(cmd, @selector(aiPlanToken));
+        if (freeze) step[@"freezeExtend"] = freeze;
         [self hidePalette];
-        [self executeAIResults:@[@{@"type":type, @"effectID":cmd.action}] plan:token];
+        [self executeAIResults:@[step] plan:token];
         return;
     }
 
@@ -4483,6 +4486,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
 - (void)showMatchingEffects:(NSString *)keyword type:(NSString *)effectType {
     NSString *plan = self.aiPlanToken;
+    NSNumber *freeze = self.aiResults.firstObject[@"freezeExtend"];
     NSString *run = self.paletteRun;
     // Search installed effects/transitions matching the keyword and show as selectable rows
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -4518,6 +4522,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                     cmd.action = item[@"effectID"] ?: @"";
                     cmd.type = applyType;
                     objc_setAssociatedObject(cmd, @selector(showMatchingEffects:type:), plan, OBJC_ASSOCIATION_COPY);
+                    objc_setAssociatedObject(cmd, @selector(aiPlanToken), freeze, OBJC_ASSOCIATION_COPY);
                     cmd.category = SpliceKitCommandCategoryEffects;
                     cmd.categoryName = item[@"category"] ?: effectType;
                     cmd.shortcut = @"";
@@ -4695,7 +4700,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                 NSDictionary *act = actions[0];
                 NSString *actType = act[@"type"];
                 NSString *actName = act[@"name"];
-                if (actName && ([actType isEqualToString:@"effect"] || [actType isEqualToString:@"transition"])) {
+                if (actName && [act[@"repeat"] unsignedIntegerValue] <= 1 &&
+                    ([actType isEqualToString:@"effect"] || [actType isEqualToString:@"transition"])) {
+                    self.aiResults = actions;
                     self.aiCompletedQuery = query;
                     self.aiLoading = NO;
                     NSString *filterType = [actType isEqualToString:@"transition"] ? @"transition" : @"filter";
@@ -5169,7 +5176,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
           @"properties": @{
               @"name": @{@"type": @"string", @"description": @"Transition name (e.g. Cross Dissolve, Flow, Wipe)"},
               @"effectID": @{@"type": @"string", @"description": @"Effect ID (alternative to name)"},
-              @"freeze_extend": @{@"type": @"boolean", @"description": @"Auto freeze-extend if not enough media handles"}
+              @"freeze_extend": @{@"type": @"boolean", @"description": @"Request freeze handles when supported. The editor decides trim prompts. Inspect any partial result."}
           }});
 
     addTool(@"list_transitions",

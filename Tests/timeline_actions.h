@@ -2,9 +2,14 @@
 // A fake registry keeps this test independent of FCP and NSApplication.
 @interface FFEffect : NSObject @end
 @implementation FFEffect
-+ (NSArray *)userVisibleEffectIDs { return @[@".../Fixture"]; }
-+ (NSString *)effectTypeForEffectID:(NSString *)effectID { return @"effect.video"; }
-+ (NSString *)displayNameForEffectID:(NSString *)effectID { return @"Fixture"; }
++ (NSArray *)userVisibleEffectIDs { return @[@".../Fixture", @".../FixtureTransition"]; }
++ (NSString *)defaultVideoTransitionEffectID { return @".../FixtureTransition"; }
++ (NSString *)effectTypeForEffectID:(NSString *)effectID {
+    return [effectID isEqual:self.defaultVideoTransitionEffectID] ? @"effect.video.transition" : @"effect.video";
+}
++ (NSString *)displayNameForEffectID:(NSString *)effectID {
+    return [effectID isEqual:self.defaultVideoTransitionEffectID] ? @"Fixture Transition" : @"Fixture";
+}
 @end
 @interface PESelectionManager : NSObject @end
 @implementation PESelectionManager
@@ -298,7 +303,10 @@ static void checkIntervalConfirmation(void) {
     puts("PASS interval confirmation, questions, negation, stale and dismissed requests and single dispatch");
 }
 
+#import "timeline_transitions.h"
+
 static void checkAgentActions(void) {
+    checkTransitionDecisions();
     checkNavigationBeforeWrite();
     checkStandardPlans();
     checkIntervalConfirmation();
