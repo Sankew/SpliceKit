@@ -97,8 +97,8 @@ struct TimelineExchange {
             if path.isEmpty { input["otio_json"] = a["otio_json"] }
             // Only the conversion is retriable. Never import a timeline twice after an ambiguous reply.
             let request = BridgeRequest("otio.toFCPXML", input)
-            if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV2"]),
-               converted["status"] == "ok", let xml = converted["fcpxml"].stringValue,
+            if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV3"]),
+               !converted.rejectsEdit, converted["status"] == "ok", let xml = converted["fcpxml"].stringValue,
                let prepared = try? prepareProject(xml) {
                 let reply = try await insert(prepared, requireProject: true)
                 return try report(reply, data: Data(prepared.utf8), format: path.isEmpty ? "otio_json" : ext,
@@ -214,8 +214,12 @@ struct TimelineExchange {
                 summary["status"] = "skipped"
             } else {
                 do {
-                    guard let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull else {
+                    guard !doc.rejectsEdit, let xml = doc["xml"].stringValue, !xml.isEmpty, doc["error"].isNull else {
                         throw ToolFailure(doc["error"].stringValue ?? "Missing FCPXML from adapter.")
+                    }
+                    let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
+                    guard try document.nodes(forXPath: "//project").count == 1 else {
+                        throw ToolFailure("Expected one project per converted timeline.")
                     }
                     summary["converter"] = summary["converter"] ?? "external_adapter"
                     let reply = try await insert(xml, requireProject: true)
@@ -282,18 +286,25 @@ struct TimelineExchange {
     }
 
     private func insert(_ xml: String, internalImport: Bool = true, requireProject: Bool = false) async throws -> Value {
-        let kind = try Self.kind(XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever]))
+        let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])
+        let kind = try Self.kind(document)
+        let projectCount = try document.nodes(forXPath: "//project").count
         guard !requireProject || kind == "project" else { throw ToolFailure("Expected a converted project.") }
         let request = BridgeRequest("fcpxml.import", ["xml": .string(xml), "internal": .bool(internalImport),
                                                         "requireProject": .bool(kind == "project")])
         let result: Value
         if internalImport && kind == "project" {
-            result = try await bridge.guardedCall(request, requiring: ["fcpxmlImportAcknowledgement"])
+            result = try await bridge.guardedCall(request, requiring: ["fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified"])
         } else {
             result = try await bridge.call(request)
         }
-        guard result["importOK"] == true, result["importKind"] == .string(kind),
-              result["status"] == "accepted" || (internalImport && result["status"] == "imported") else {
+        let accepted = result["status"] == "accepted" && !result["verifiedProjectCount"].truthy && !result["imported"].truthy
+        let imported = internalImport && result["status"] == "imported" &&
+            (result.fields["imported"] == nil || result["imported"] == true) &&
+            (kind != "project" || result["verifiedProjectCount"].intValue == projectCount)
+        guard !result.rejectsEdit, result["importOK"] == true, result["importKind"] == .string(kind),
+              ["accepted", "parseOK"].allSatisfy({ result.fields[$0] == nil || result[$0] == true }),
+              accepted || imported else {
             throw ToolFailure("Unconfirmed \(kind) import. Check Final Cut Pro before retrying: \(try result.json())")
         }
         return result

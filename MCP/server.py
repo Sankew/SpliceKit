@@ -1601,13 +1601,18 @@ def _insert_xml(xml, internal=True, *, require_project=False):
     if require_project and kind != "project":
         raise ValueError("Timeline conversion did not produce a project")
     if internal and kind == "project":
-        r = bridge.guarded_call("fcpxml.import", ["fcpxmlImportAcknowledgement"], xml=xml, internal=True, requireProject=True)
+        r = bridge.guarded_call("fcpxml.import", ["fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified"],
+                                xml=xml, internal=True, requireProject=True)
     else:
         r = bridge.call("fcpxml.import", xml=xml, internal=internal, requireProject=kind == "project")
-    if isinstance(r, dict) and _err(r):
-        raise BridgeError(r["error"])
-    if (not isinstance(r, dict) or r.get("importOK") is not True or r.get("importKind") != kind
-            or r.get("status") not in (("accepted", "imported") if internal else ("accepted",))):
+    if (_unconfirmed(r) or r.get("importOK") is not True or r.get("importKind") != kind
+            or (r.get("status") == "imported" and "imported" in r and r["imported"] is not True)
+            or any(key in r and r[key] is not True for key in ("accepted", "parseOK"))
+            or r.get("status") not in (("accepted", "imported") if internal else ("accepted",))
+            or (kind == "project" and r["status"] == "imported"
+                and (type(r.get("verifiedProjectCount")) is not int
+                     or r["verifiedProjectCount"] != len(list(ET.fromstring(xml).iter("project")))))
+            or (r["status"] == "accepted" and (r.get("verifiedProjectCount") or r.get("imported")))):
         raise BridgeError(f"Unconfirmed {kind} import. Check Final Cut Pro before retrying: {_fmt(r)}")
     return r
 
@@ -2810,6 +2815,11 @@ def raw_call(method: str, params: str = "{}") -> str:
         return f"Invalid JSON params: {e}"
     if not isinstance(p, dict):
         return "Error: params must be a JSON object"
+    if method == "fcpxml.import" and set(p) <= {"xml", "internal", "requireProject"}:
+        try:
+            return _fmt(_insert_xml(p.get("xml"), p.get("internal", True), require_project=p.get("requireProject", False)))
+        except (BridgeError, ValueError) as exc:
+            return f"Error: {exc}"
     if method in _TRANSCRIPT_EDITS:
         return _transcript_edit(method, **p)
     if method == "timeline.action" and p.get("action") == "selectClipAtPlayhead" and not p.get("dry_run"):
@@ -4578,7 +4588,7 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     ext = Path(path).suffix.lower()
     xml = None
     summary = {"format": ext[1:] if path else "otio_json"}
-    if ext in (".fcpxml", ".fcpxmld"):
+    if ext in (".fcpxml", ".xml", ".fcpxmld"):
         try:
             xml = otio_adapter._otio_read_fcpx_document(path)
         except OSError as exc:
@@ -4587,8 +4597,8 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
         # Only conversion can fall back to the adapter. Never replay an import
         # after a lost reply, or after a failure in optional summary generation.
         params = {"path": str(Path(path).absolute())} if path else {"path": "/dev/null", "otio_json": otio_json}
-        converted = bridge.guarded_call("otio.toFCPXML", ["otioTimelineConversionV2"], **params)
-        if isinstance(converted, dict) and not _err(converted) and converted.get("status") == "ok":
+        converted = bridge.guarded_call("otio.toFCPXML", ["otioTimelineConversionV3"], **params)
+        if not _unconfirmed(converted) and converted.get("status") == "ok":
             try:
                 candidate = otio_adapter._otio_fcpxml_clean_for_paste(converted["fcpxml"])
                 if _xml_kind(candidate) == "project":
@@ -4632,9 +4642,14 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
             entry["status"] = "skipped"
         else:
             try:
-                if document.get("error"):
-                    raise ValueError(document["error"])
-                reply = _insert_xml(document.get("xml"), require_project=True)
+                if _unconfirmed(document):
+                    raise ValueError(document.get("error") or _fmt(document))
+                # Each adapter entry represents one timeline. Native XML can
+                # separately carry a collection, counted against its exact receipt.
+                xml = document.get("xml")
+                if _xml_kind(xml) != "project" or len(list(ET.fromstring(xml).iter("project"))) != 1:
+                    raise ValueError("Expected one project per converted timeline")
+                reply = _insert_xml(xml, require_project=True)
                 entry.update(reply)
                 imported += reply["status"] == "imported"
                 accepted += reply["status"] == "accepted"

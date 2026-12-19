@@ -16,8 +16,10 @@ else:
 
 
 PROJECT = '<fcpxml><event><project name="京都"><sequence><spine/></sequence></project></event></fcpxml>'
-READY = {"capabilities": {"fcpxmlImportAcknowledgement": True, "otioTimelineConversionV2": True}}
-IMPORTED = {"importOK": True, "importKind": "project", "status": "imported"}
+READY = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
+                          "otioTimelineConversionV3": True, "otioTimelineConversionV2": True}}
+IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1}
+ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted"}
 
 
 class FakeTrack(list):
@@ -179,18 +181,47 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertIn("Unconfirmed", self.module.import_fcpxml(PROJECT, internal=False))
             call.assert_called_once()
         clips = "<fcpxml><event><asset-clip/></event></fcpxml>"
-        with patch.object(self.module.bridge, "call", return_value=dict(IMPORTED, importKind="clips", status="accepted")) as call:
+        with patch.object(self.module.bridge, "call", return_value=dict(ACCEPTED, importKind="clips")) as call:
             self.assertEqual(json.loads(self.module.import_fcpxml(clips))["status"], "accepted")
             self.assertIs(call.call_args.kwargs["requireProject"], False)
             call.assert_called_once()
 
+    def test_project_receipts_fail_closed_and_never_replay_after_cancellation(self):
+        docs = [{"xml": PROJECT}, {"xml": PROJECT}, {"xml": PROJECT}]
+        for bad in (dict(ACCEPTED, accepted=False), dict(ACCEPTED, status="cancelled"),
+                    dict(ACCEPTED, status="failed"), dict(ACCEPTED, cancelled=True),
+                    dict(ACCEPTED, success=False), dict(ACCEPTED, status="imported"),
+                    dict(IMPORTED, verifiedProjectCount=True), dict(IMPORTED, verifiedProjectCount=2),
+                    dict(IMPORTED, uncertain=True), {"error": "lost reply"}):
+            with self.subTest(bad=bad), patch.object(self.module.otio_adapter, "convert", return_value=docs), \
+                    patch.object(self.module.bridge, "call", side_effect=[READY, IMPORTED, READY, bad]) as call:
+                result = self.module.import_otio(path="collection.aaf")
+                self.assertIsInstance(result, self.module.FailedResult)
+                report = json.loads(result)
+                self.assertEqual((report["status"], report["timelines_imported"], report["timelines_accepted"]),
+                                 ("partial", 1, 0))
+                self.assertEqual(report["skippedIndices"], [2])
+                self.assertEqual(call.call_count, 4)
+        two = PROJECT.replace("</event>", '<project name="京都"><sequence><spine/></sequence></project></event>')
+        for n in (1, 2, 3):
+            with patch.object(self.module.bridge, "call", side_effect=[READY, dict(IMPORTED, verifiedProjectCount=n)]) as call:
+                report = self.module.import_fcpxml(two)
+                self.assertEqual(report.startswith("Error:"), n != 2)
+                self.assertEqual(call.call_count, 2)
+        with patch.object(self.module.bridge, "call", side_effect=[
+                {"capabilities": {"fcpxmlImportAcknowledgement": True}}, ACCEPTED]) as call:
+            self.assertIn("Update", self.module.import_fcpxml(PROJECT))
+            self.assertEqual(json.loads(self.module.import_fcpxml(PROJECT, internal=False)), ACCEPTED)
+            self.assertEqual(call.call_count, 2)
+
     def test_adapter_only_host_accepts_without_claiming_completion(self):
         timeline = '<asset-clip duration="300/30s"><audio lane="-1" ref="music" duration="240/24s"/></asset-clip>'
         xml = PROJECT.replace("<spine/>", "<spine>" + timeline + "</spine>")
-        probe = {"capabilities": {"fcpxmlImportAcknowledgement": True, "otioTimelineConversionV2": 1}}
+        probe = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
+                                  "otioTimelineConversionV2": True, "otioTimelineConversionV3": 1}}
         docs = [{"summary": {"name": "Mixed"}, "xml": xml}]
         with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
-                patch.object(self.module.bridge, "call", side_effect=[probe, probe, dict(IMPORTED, status="accepted")]) as call:
+                patch.object(self.module.bridge, "call", side_effect=[probe, probe, ACCEPTED]) as call:
             report = json.loads(self.module.import_otio(path="京都.otio"))
         self.assertEqual(report["status"], "accepted")
         self.assertEqual((report["timelines_imported"], report["timelines_accepted"]), (0, 1))

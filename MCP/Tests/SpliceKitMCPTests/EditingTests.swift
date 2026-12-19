@@ -530,8 +530,8 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     #expect(requests.count == 1)
 }
 
-private let importReady: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true]]
-private let importedProject: Value = ["status": "imported", "importOK": true, "importKind": "project"]
+private let importReady: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true, "fcpxmlProjectReceiptVerified": true]]
+private let importedProject: Value = ["status": "imported", "importOK": true, "importKind": "project", "verifiedProjectCount": 1]
 private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"
 
 @Test func internalProjectImportsProbeCapabilitiesAndValidateReceipts() async throws {
@@ -562,6 +562,41 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(requests.first?["params"]["requireProject"] == false)
 }
 
+@Test func cancelledOrIncompleteProjectReceiptsStopTheCollectionWithoutReplay() async throws {
+    let documents: Value = [["xml": projectXML], ["xml": projectXML], ["xml": projectXML]]
+    let accepted: Value = ["status": "accepted", "importOK": true, "importKind": "project"]
+    let failures: [[String: Value]] = [
+        ["status": "cancelled"], ["status": "failed"], ["accepted": false], ["success": false], ["cancelled": true],
+        ["status": "imported"], ["status": "imported", "verifiedProjectCount": true],
+        ["status": "imported", "verifiedProjectCount": 2], ["uncertain": true], ["error": "lost reply"]
+    ]
+    for changes in failures {
+        let invalid = accepted.fields.merging(changes) { _, new in new }
+        let replies = [reply(1, importReady), reply(2, importedProject), reply(3, importReady), reply(4, .object(invalid))]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            do {
+                _ = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "aaf")
+                Issue.record("Unexpected import success")
+            } catch let failure as ToolFailure {
+                let report = try Value.string(failure.message).decodedJSON()
+                #expect(report["status"] == "partial")
+                #expect(report["timelines_imported"] == 1 && report["timelines_accepted"] == 0)
+                #expect(report["skippedIndices"] == [2])
+            }
+        }
+        #expect(requests.count == 4)
+    }
+    let legacy: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true]]
+    let requests = try await recordedRequests(replies: [reply(1, legacy), reply(2, accepted)]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let name = "import_fcpxml"
+        await #expect(throws: ToolFailure.self) { try await flow.call(name, arguments(name, ["xml": projectXML])) }
+        let result = try await flow.call(name, arguments(name, ["xml": projectXML, "internal": false]))
+        #expect(try Value.string(result).decodedJSON() == accepted)
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+}
+
 @Test func adapterOutputRequiresAnIndependentImportProbe() async throws {
     let documents: Value = [["xml": projectXML]]
     for flag: Value in [.null, false, 1, "true"] {
@@ -583,8 +618,8 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(requests.last?["params"]["requireProject"] == true)
 }
 
-@Test func nativeConversionRequiresV2AndNeverReplaysAnAmbiguousImport() async throws {
-    let flags: Value = ["capabilities": ["otioTimelineConversionV2": true]]
+@Test func nativeConversionRequiresV3AndNeverReplaysAnAmbiguousImport() async throws {
+    let flags: Value = ["capabilities": ["otioTimelineConversionV3": true]]
     let converted: Value = ["status": "ok", "fcpxml": projectXML]
     for result: Value in [["status": "accepted", "importOK": true, "importKind": "project"], ["error": "lost reply"]] {
         let replies = [reply(1, flags), reply(2, converted), reply(3, importReady), reply(4, result)]
@@ -616,7 +651,9 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     </event></library></fcpxml>
     """
     try Data(xml.utf8).write(to: directory.appendingPathComponent("Info.fcpxml"))
-    let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, importedProject)]) { bridge in
+    var receipt = importedProject.fields
+    receipt["verifiedProjectCount"] = 2
+    let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, .object(receipt))]) { bridge in
         let args = try arguments("import_otio", ["path": .string(directory.path)])
         let text = try await TimelineExchange(bridge: bridge).run("import_otio", args)
         let imported = try Value.string(text).decodedJSON()

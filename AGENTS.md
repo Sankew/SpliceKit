@@ -459,9 +459,12 @@ Supported formats:
 - `.aaf` — Avid AAF (requires Avid-specific metadata on clips)
 - `.otioz` / `.otiod` — OTIO bundles (media files must exist on disk)
 
-Project import requires `capabilities.fcpxmlImportAcknowledgement`. Treat
-`accepted` as handoff only and check Final Cut Pro before retrying a lost reply.
-Native OTIO conversion requires `capabilities.otioTimelineConversionV2`. For other conversions,
+Internal project import requires both `fcpxmlImportAcknowledgement` and
+`fcpxmlProjectReceiptVerified`. A completed import must verify every project in
+the document. Treat `accepted` as handoff only. For older hosts, `import_fcpxml`
+with `internal=False` requests a file handoff and may show a library picker.
+Check Final Cut Pro after any lost reply. Do not replay the request.
+Native OTIO conversion requires `capabilities.otioTimelineConversionV3`. For other conversions,
 the Swift MCP server can call the checkout’s optional `MCP/otio-adapter`. Set
 `SPLICEKIT_OTIO_ADAPTER` to its absolute path in the MCP client, or link it at
 `~/.local/bin/splicekit-otio-adapter` for the installed app and Final Cut Pro’s

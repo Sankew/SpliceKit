@@ -57,8 +57,8 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                              {"summary": {"name": "B"}, "error": "Bad source"}]
                 with patch.object(server.otio_adapter, "convert", return_value=documents), \
                         patch.object(server.bridge, "call", side_effect=[
-                            {"capabilities": {"fcpxmlImportAcknowledgement": True}},
-                            {"status": "imported", "importOK": True, "importKind": "project"}]) as call:
+                            {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True}},
+                            {"status": "imported", "importOK": True, "importKind": "project", "verifiedProjectCount": 1}]) as call:
                     result = await session.call_tool("import_otio", {"path": "example.edl"})
                     self.assertTrue(result.isError)
                     self.assertIn("partial", result.content[0].text)
