@@ -424,7 +424,95 @@ static void checkOccurrenceProjection(void) {
     puts("PASS occurrence collection, repeated and short media, unknown spans and both trim edges");
 }
 
+@interface FixtureTranscriptSelection : NSObject
+@property NSRange selectedRange;
+@end
+@implementation FixtureTranscriptSelection @end
+
+static NSString *editTranscriptSelection(BOOL panel, NSUInteger start, NSUInteger count, NSNumber *destination) {
+    if (panel) {
+        if (destination) {
+            [fixturePanel handleDropOfWordStart:start count:count atCharIndex:destination.unsignedIntegerValue * 4];
+        } else {
+            FixtureTranscriptSelection *view = [FixtureTranscriptSelection new];
+            view.selectedRange = NSMakeRange(start * 4, count * 4);
+            fixturePanel.textView = (id)view;
+            [fixturePanel handleDeleteKeyInTextView];
+        }
+        return fixturePanel.notice;
+    }
+    NSString *revision = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(revision.length);
+    NSMutableDictionary *params = [@{@"startIndex":@(start), @"count":@(count), @"expectedRevision":revision} mutableCopy];
+    if (destination) params[@"destIndex"] = destination;
+    NSDictionary *result = destination ? SpliceKit_handleTranscriptMoveWords(params) :
+        SpliceKit_handleTranscriptDeleteWords(params);
+    return result[@"error"] ?: result[@"lastError"];
+}
+
+static FixtureTimeline *wordCoverageHost(NSString *kind) {
+    FixtureTimeline *host = transcriptHost();
+    host.clips = @[piece(0, 6, 0), piece(6, 6, 6)];
+    host.selectedItems = @[];
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    NSDictionary *clip = @{@"mediaURL":timelineMedia, @"timelineStart":@0, @"trimStart":@100,
+                           @"mediaOrigin":@100, @"duration":@6};
+    BOOL edge = [kind isEqual:@"edge"], anchor = [kind isEqual:@"anchor"];
+    NSMutableArray *raw = [NSMutableArray arrayWithObject:
+        @{@"word":@"before", @"startTime":edge ? @1.02 : @1, @"endTime":@1.5}];
+    if ([kind isEqual:@"missing"]) [raw addObject:@{@"word":@"unreadable", @"startTime":@2}];
+    [raw addObject:@{@"word":@"after", @"startTime":anchor ? @4.02 : @4, @"endTime":@4.5}];
+    NSMutableArray *unknown = [NSMutableArray array];
+    CHECK(SKProjectParakeetWords(raw, clip, fixturePanel.mutableWords, unknown) == 2);
+    if (edge || anchor || [kind isEqual:@"between"]) {
+        double left = edge ? 101.001 : anchor ? 104 : 102;
+        [unknown addObject:SpliceKitTranscript_untranscribedEntryForSourceRange(clip, left, left + 0.01)];
+    }
+    addSpokenWord(7, 0.4);
+    addSpokenWord(9, 0.4);
+    NSUInteger index = 0;
+    for (SpliceKitTranscriptWord *word in fixturePanel.mutableWords) {
+        word.wordIndex = index;
+        word.textRange = NSMakeRange(4 * index++, 2);
+    }
+    [fixturePanel applyUntranscribedClips:unknown];
+    [fixturePanel detectSilences];
+    return host;
+}
+
+static void checkUnknownWordEdits(void) {
+    for (NSNumber *panel in @[@YES, @NO]) {
+        for (NSString *kind in @[@"missing", @"between", @"edge", @"anchor"]) {
+            FixtureTimeline *host = wordCoverageHost(kind);
+            if (![kind isEqual:@"anchor"]) {
+                NSUInteger count = [kind isEqual:@"edge"] ? 1 : 2;
+                CHECK([editTranscriptSelection(panel.boolValue, 0, count, nil) containsString:@"untranscribed"]);
+                CHECK([editTranscriptSelection(panel.boolValue, 0, count, @3) containsString:@"untranscribed"]);
+            }
+            if ([kind isEqual:@"anchor"] || [kind isEqual:@"missing"])
+                CHECK([editTranscriptSelection(panel.boolValue, 2, 1, @1) containsString:@"untranscribed"]);
+            CHECK(!host.seeks && !host.blades && !host.copied && !host.deletions.count && host.clips.count == 2);
+            CHECK(fixturePanel.words.count == 4 && [fixturePanel.words[1].text isEqual:@"after"]);
+        }
+        FixtureTimeline *host = wordCoverageHost(@"known");
+        editTranscriptSelection(panel.boolValue, 0, 2, nil);
+        CHECK(host.deletions.count == 1 && fixturePanel.words.count == 2);
+        host = wordCoverageHost(@"missing");
+        [fixturePanel.searchResultRanges addObjectsFromArray:@[[NSValue valueWithRange:NSMakeRange(0, 2)],
+                                                               [NSValue valueWithRange:NSMakeRange(8, 2)]]];
+        [fixturePanel deleteResultsClicked:nil];
+        CHECK([fixturePanel.notice containsString:@"untranscribed"] && !host.seeks && !host.deletions.count);
+        editTranscriptSelection(panel.boolValue, 2, 1, nil);
+        CHECK(host.deletions.count == 1 && fixturePanel.words.count == 3);
+        CHECK([editTranscriptSelection(panel.boolValue, 0, 2, nil) containsString:@"untranscribed"]);
+        CHECK(host.deletions.count == 1);
+    }
+    puts("PASS panel and RPC honor undecoded speech, aligned word and drop edges, search and independent known rows");
+}
+
 static void checkTranscriptPauses(void) {
+    checkUnknownWordEdits();
     checkNativeCoverage();
     checkOccurrenceProjection();
     checkTranscriptRevisions();

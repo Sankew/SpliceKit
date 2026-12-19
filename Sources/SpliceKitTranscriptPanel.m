@@ -1501,15 +1501,8 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     // earlier clip must leave the original search result set intact.
     NSOrderedSet *hits = [NSOrderedSet orderedSetWithArray:wordIndicesToDelete];
     for (NSNumber *idx in hits) {
-        if (idx.unsignedIntegerValue >= self.mutableWords.count) {
-            [self updateStatusUI:@"Search results changed. Refresh the transcript"];
-            return;
-        }
-        SpliceKitTranscriptWord *word = self.mutableWords[idx.unsignedIntegerValue];
-        double start = [self.editSession align:word.startTime direction:-1];
-        double end = [self.editSession align:word.endTime direction:1];
-        NSString *issue = [self.editSession analysisIssueFrom:start to:end moveTo:nil];
-        if (issue) { [self updateStatusUI:issue]; return; }
+        NSDictionary *range = [self prepareWordEdit:idx.unsignedIntegerValue count:1 destination:nil];
+        if (range[@"error"]) { [self updateStatusUI:range[@"error"]]; return; }
     }
     [self updateStatusUI:@"Deleting search results..."];
     for (NSNumber *idx in hits) {
@@ -3536,7 +3529,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             double clipEnd = clipTrimStart + [clip[@"duration"] doubleValue];
             double overlapStart = MAX(srcStart, clipTrimStart);
             double overlapEnd = MIN(srcEnd, clipEnd);
-            if (overlapEnd - overlapStart <= 0.001) continue;
+            if (overlapEnd <= overlapStart) continue;
             double clipTimelineStart = [clip[@"timelineStart"] doubleValue];
             [ranges addObject:@[@(clipTimelineStart + (overlapStart - clipTrimStart)),
                                 @(clipTimelineStart + (overlapEnd - clipTrimStart))]];
@@ -4689,7 +4682,24 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     return YES;
 }
 
-- (NSDictionary *)editWords:(NSUInteger)startIndex count:(NSUInteger)count destination:(NSNumber *)destination {
+// Work in project coordinates after frame alignment. An unknown interval
+// can sit between two valid words or just inside the extra frame margin.
+- (NSString *)coverageIssueFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    for (NSArray *range in self.untranscribedRanges) {
+        if (![range isKindOfClass:NSArray.class] || range.count != 2 ||
+            ![range[0] isKindOfClass:NSNumber.class] || ![range[1] isKindOfClass:NSNumber.class])
+            return @"Unverified transcript coverage. Refresh before editing";
+        double left = [range[0] doubleValue], right = [range[1] doubleValue];
+        if (!isfinite(left) || !isfinite(right) || right <= left)
+            return @"Unverified transcript coverage. Refresh before editing";
+        if (start < right && end > left) return @"Edit overlaps untranscribed media";
+        if (destination && destination.doubleValue >= left && destination.doubleValue < right)
+            return @"Move destination falls in untranscribed media";
+    }
+    return nil;
+}
+
+- (NSDictionary *)prepareWordEdit:(NSUInteger)startIndex count:(NSUInteger)count destination:(NSNumber *)destination {
     NSString *failure = [self editReadiness];
     if (failure) return @{@"error":failure};
     NSUInteger n = self.mutableWords.count, destIndex = destination.unsignedIntegerValue;
@@ -4702,13 +4712,16 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     double dest = destIndex == 0 ? self.editSession.origin :
         (destIndex == n ? self.mutableWords.lastObject.endTime : self.mutableWords[destIndex].startTime);
     dest = [self.editSession align:dest direction:destIndex == n ? 1 : -1];
-    failure = [self.editSession analysisIssueFrom:start to:end moveTo:destination ? @(dest) : nil];
+    NSNumber *moveTo = destination ? @(dest) : nil;
+    failure = [self coverageIssueFrom:start to:end moveTo:moveTo] ?:
+              [self.editSession analysisIssueFrom:start to:end moveTo:moveTo];
     if (!failure && destination && destIndex) {
         // Index zero uses the project origin. Otherwise the destination
         // word can end exactly where the incoming clip starts, so verify
         // both the word that supplied the time and the cut.
         SpliceKitTranscriptWord *anchor = self.mutableWords[MIN(destIndex, n - 1)];
-        failure = [self.editSession analysisIssueForRow:[self.editSession rowAt:anchor.startTime]];
+        failure = [self coverageIssueFrom:anchor.startTime to:anchor.endTime moveTo:nil] ?:
+                  [self.editSession analysisIssueForRow:[self.editSession rowAt:anchor.startTime]];
     }
     if (failure) return @{@"error":failure};
     for (SpliceKitTranscriptWord *word in self.mutableWords) {
@@ -4719,8 +4732,16 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             (destination && word.startTime < dest - 1e-6 && word.endTime > dest + 1e-6))
             return @{@"error":@"Unmapped source or the frame boundary would cut another word"};
     }
+    return @{@"start":@(start), @"end":@(end), @"dest":@(dest)};
+}
+
+- (NSDictionary *)editWords:(NSUInteger)startIndex count:(NSUInteger)count destination:(NSNumber *)destination {
+    NSDictionary *plan = [self prepareWordEdit:startIndex count:count destination:destination];
+    if (plan[@"error"]) return plan;
+    double start = [plan[@"start"] doubleValue], end = [plan[@"end"] doubleValue], dest = [plan[@"dest"] doubleValue];
+    NSUInteger destIndex = destination.unsignedIntegerValue;
     self.readRevision = nil;
-    failure = [self.editSession editFrom:start to:end moveTo:destination ? @(dest) : nil];
+    NSString *failure = [self.editSession editFrom:start to:end moveTo:destination ? @(dest) : nil];
     if (failure) {
         self.editRevision = nil;
         return [self.editSession mutationFailure:failure];
@@ -4793,12 +4814,9 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     for (SpliceKitTranscriptWord *word in self.mutableWords) {
         if (![self wordMatchesSource:word]) return @{@"error":@"Cannot match words to the current primary media"};
     }
-    for (NSArray *unknown in self.untranscribedRanges) {
-        if (unknown.count != 2) return @{@"error":@"Unverified transcript coverage"};
-        for (NSDictionary *range in ranges)
-            if ([range[@"start"] doubleValue] < [unknown[1] doubleValue] &&
-                [range[@"end"] doubleValue] > [unknown[0] doubleValue])
-                return @{@"error":@"Pause overlaps untranscribed media"};
+    for (NSDictionary *range in ranges) {
+        failure = [self coverageIssueFrom:[range[@"start"] doubleValue] to:[range[@"end"] doubleValue] moveTo:nil];
+        if (failure) return @{@"error":failure};
     }
     self.readRevision = nil;
     NSMutableDictionary *response = [[self.editSession removePauses:ranges] mutableCopy];
