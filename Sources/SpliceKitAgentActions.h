@@ -19,18 +19,22 @@ static NSMutableDictionary<NSString *, SKAgentState *> *SKAgents(void) {
     return states;
 }
 
+static void SKRegisterAgent(NSString *token, SKTimelineTarget *target, NSTimeInterval deadline) {
+    SKAgentState *state = [SKAgentState new];
+    state.target = target;
+    state.deadline = deadline;
+    state.confirmed = [NSMutableArray array];
+    SKAgents()[token] = state;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 310 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [SKAgents() removeObjectForKey:token];
+    });
+}
+
 NSString *SpliceKit_beginAgentActions(void) {
     NSString *token = NSUUID.UUID.UUIDString;
     NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 285;
     SpliceKit_executeOnMainThread(^{
-        SKAgentState *state = [SKAgentState new];
-        state.target = [SKTimelineTarget capture];
-        state.deadline = deadline;
-        state.confirmed = [NSMutableArray array];
-        SKAgents()[token] = state;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 310 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-            [SKAgents() removeObjectForKey:token];
-        });
+        SKRegisterAgent(token, [SKTimelineTarget capture], deadline);
     });
     return token;
 }
@@ -405,11 +409,57 @@ NSDictionary *SKIntervalRequest(NSString *query) {
     return @{@"action":action, @"interval":@([[q substringWithRange:[match rangeAtIndex:3]] doubleValue])};
 }
 
+// A run row holds the exact Tab-time target. It is neither a running
+// agent nor a transferable RPC token. All access is on the UI thread.
+@interface SKPaletteBinding : NSObject
+@property (strong) SKTimelineTarget *target;
+@property (copy) NSString *query;
+@property NSInteger engine;
+@property NSTimeInterval expires;
+@end
+@implementation SKPaletteBinding @end
+
 NSDictionary *SKPalettePreview(NSString *query, BOOL agent, NSInteger engine) {
     NSDictionary *interval = SKIntervalRequest(query);
     if (interval[@"error"]) return interval;
     if (!interval && !agent) return nil;
-    return @{@"type":@"run", @"name":query, @"engine":@(engine)};
+    SKPaletteBinding *binding = [SKPaletteBinding new];
+    binding.query = query;
+    binding.engine = engine;
+    binding.target = [SKTimelineTarget capture];
+    // Preserve independent agent tasks with no project open. Such a
+    // session has no edit authority, even if a project is opened later.
+    if (!binding.target && (interval || SKEditObject(SpliceKit_getActiveTimelineModule(), @"sequence")))
+        return @{@"error":@"Cannot verify the original project, selection and playhead. Check the timeline and press Tab again"};
+    binding.expires = NSProcessInfo.processInfo.systemUptime + 90;
+    __weak SKPaletteBinding *pending = binding;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        pending.expires = 0;
+        pending.target = nil;
+    });
+    return @{@"type":@"run", @"name":binding.query, @"engine":@(engine), @"binding":binding};
+}
+
+void SKDiscardPalettePreview(NSDictionary *preview) {
+    SKPaletteBinding *binding = preview[@"binding"];
+    if (![binding isKindOfClass:SKPaletteBinding.class]) return;
+    binding.expires = 0;
+    binding.target = nil;
+}
+
+NSString *SKConfirmPalettePreview(NSDictionary *preview, NSString *query, NSInteger engine, BOOL visible) {
+    SKPaletteBinding *binding = preview[@"binding"];
+    if (![binding isKindOfClass:SKPaletteBinding.class]) return nil;
+    SKTimelineTarget *target = binding.target;
+    NSTimeInterval expires = binding.expires;
+    SKDiscardPalettePreview(preview); // Consume even a rejected confirmation.
+    if (!visible || ![binding.query isEqual:query] || binding.engine != engine ||
+        expires <= NSProcessInfo.processInfo.systemUptime) return nil;
+    if (SKIntervalRequest(query)) return SKIssuePlan(target);
+    if (target ? ![target matches] : SKEditObject(SpliceKit_getActiveTimelineModule(), @"sequence") != nil) return nil;
+    NSString *token = NSUUID.UUID.UUIDString;
+    SKRegisterAgent(token, target, NSProcessInfo.processInfo.systemUptime + 285);
+    return token;
 }
 
 NSDictionary *SKConfirmedInterval(NSString *token, NSDictionary *interval, BOOL (^current)(void)) {

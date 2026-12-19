@@ -2334,13 +2334,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 
 #pragma mark - Show / Hide
 
-- (void)cancelPaletteRun {
-    if (self.paletteAgentToken.length) SpliceKit_endAgentActions(self.paletteAgentToken);
-    self.paletteAgentToken = nil;
-    self.paletteRun = nil;
-    self.aiPlanToken = nil;
-    self.aiLoading = NO;
-}
+#import "SpliceKitPalettePreview.h"
 
 - (void)showPalette {
     [self cancelPaletteRun];
@@ -2632,10 +2626,10 @@ static NSString *FCPStripStopWords(NSString *query) {
     // Only clear AI state if the query actually changed from what AI answered
     BOOL queryChanged = ![query isEqualToString:(self.aiLoading ? self.aiQuery : self.aiCompletedQuery) ?: @""];
     if (queryChanged) {
+        [self cancelPaletteRun];
         self.aiResults = nil;
         self.aiError = nil;
         self.aiCompletedQuery = nil;
-        [self cancelPaletteRun];
     }
 
     [self.tableView reloadData];
@@ -2949,20 +2943,11 @@ static NSString *FCPStripStopWords(NSString *query) {
     NSInteger row = self.tableView.selectedRow;
     if (row < 0) return;
 
+    if ([self confirmRunPreviewAtRow:row]) return;
     // If AI result row is selected
     if ((self.aiLoading || self.aiResults.count > 0) && row == 0) {
         if (self.aiResults.count > 0) {
             NSArray *actions = self.aiResults;
-            NSDictionary *preview = actions.firstObject;
-            if ([preview[@"type"] isEqual:@"run"]) {
-                self.aiResults = nil;
-                self.aiCompletedQuery = nil;
-                if (self.panel.isVisible && [preview[@"name"] isEqual:self.searchField.stringValue] &&
-                    [preview[@"engine"] integerValue] == self.aiEngine)
-                    [self startPaletteAI:preview[@"name"]];
-                else [self refreshSearchResultsForCurrentQuery];
-                return;
-            }
             NSString *token = self.aiPlanToken;
             [self hidePalette];
             if (![actions.firstObject[@"type"] isEqual:@"gemma_summary"])
@@ -4584,31 +4569,13 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 // Exact playback or navigation requests can work when inference is unavailable.
 //
 
-- (void)triggerAI:(NSString *)query {
-    if (self.aiLoading || !self.panel.isVisible || ![query isEqual:self.searchField.stringValue]) return;
-    // Don't re-trigger if we already have results for this exact query
-    if ([query isEqualToString:self.aiCompletedQuery] && self.aiResults.count > 0) return;
-
-    BOOL agent = self.aiEngine == SpliceKitAIEngineAppleAgentic || self.aiEngine == SpliceKitAIEngineGemma4;
-    NSDictionary *preview = SKPalettePreview(query, agent, self.aiEngine);
-    if (preview) {
-        self.aiError = preview[@"error"];
-        self.aiResults = self.aiError ? nil : @[preview];
-        self.aiCompletedQuery = query;
-        [self.tableView reloadData];
-        [self updateStatusLabel];
-        [self updateHeroStageAnimated:YES];
-        if (self.aiResults.count) FCPSelectSingleTableRow(self.tableView, 0);
-        return;
-    }
-    [self startPaletteAI:query];
-}
-
-- (void)startPaletteAI:(NSString *)query {
+- (void)startPaletteAI:(NSString *)query token:(NSString *)token {
+    SpliceKitAIEngine engine = self.aiEngine;
     NSString *run = NSUUID.UUID.UUIDString;
     self.paletteRun = run;
     BOOL (^current)(void) = ^BOOL{
-        return [run isEqual:self.paletteRun] && self.panel.isVisible && [query isEqual:self.searchField.stringValue];
+        return [run isEqual:self.paletteRun] && self.panel.isVisible && self.aiEngine == engine &&
+               [query isEqual:self.searchField.stringValue];
     };
     self.aiLoading = YES;
     self.aiQuery = query;
@@ -4619,7 +4586,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     [self updateHeroStageAnimated:YES];
 
     // Intercept repetitive patterns (all engines) — models can't reliably loop 40+ times
-    if ([self handleRepeatPatternIfNeeded:query current:current completion:^(NSString *summary, NSString *error) {
+    if ([self handleRepeatPatternIfNeeded:query plan:token current:current completion:^(NSString *summary, NSString *error) {
         if (!current()) return;
         self.aiLoading = NO;
         if (error) {
@@ -4634,8 +4601,12 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     }]) return;
 
     // Dispatch to Gemma 4 if selected
-    if (self.aiEngine == SpliceKitAIEngineGemma4) {
-        [self executeNaturalLanguageGemma:query paletteRun:run completion:^(NSString *summary, NSString *error) {
+    if (engine == SpliceKitAIEngineGemma4 || engine == SpliceKitAIEngineAppleAgentic) {
+        if (!current()) { SpliceKit_endAgentActions(token); return; }
+        self.paletteAgentToken = token;
+    }
+    if (engine == SpliceKitAIEngineGemma4) {
+        [self executeNaturalLanguageGemma:query agentToken:token completion:^(NSString *summary, NSString *error) {
             if (!current()) return;
             self.paletteAgentToken = nil;
             self.aiLoading = NO;
@@ -4664,8 +4635,8 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     }
 
     // Dispatch to Apple Intelligence+ (agentic with tools)
-    if (self.aiEngine == SpliceKitAIEngineAppleAgentic) {
-        [self executeNaturalLanguageAppleAgentic:query paletteRun:run completion:^(NSString *summary, NSString *error) {
+    if (engine == SpliceKitAIEngineAppleAgentic) {
+        [self executeNaturalLanguageAppleAgentic:query agentToken:token completion:^(NSString *summary, NSString *error) {
             if (!current()) return;
             self.paletteAgentToken = nil;
             self.aiLoading = NO;
@@ -4712,7 +4683,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         return;
     }
 
-    NSString *planToken = SpliceKit_capturePalettePlan();
+    NSString *planToken = token;
     [self executeNaturalLanguage:query completion:^(NSArray<NSDictionary *> *actions, NSString *error) {
         if (!current()) return;
         self.aiPlanToken = planToken;
@@ -5635,17 +5606,12 @@ static NSString * const kGemmaSystemPrompt =
 
 - (void)executeNaturalLanguageGemma:(NSString *)query
                          completion:(void(^)(NSString *summary, NSString *error))completion {
-    [self executeNaturalLanguageGemma:query paletteRun:nil completion:completion];
+    if ([self handleRepeatPatternIfNeeded:query plan:nil current:nil completion:completion]) return;
+    [self executeNaturalLanguageGemma:query agentToken:SpliceKit_beginAgentActions() completion:completion];
 }
 
-- (void)executeNaturalLanguageGemma:(NSString *)query paletteRun:(NSString *)run
+- (void)executeNaturalLanguageGemma:(NSString *)query agentToken:(NSString *)agentToken
                          completion:(void(^)(NSString *summary, NSString *error))completion {
-
-    // Check for repeat pattern first (faster than multi-turn LLM loop)
-    if ([self handleRepeatPatternIfNeeded:query current:nil completion:completion]) return;
-
-    NSString *agentToken = SpliceKit_beginAgentActions();
-    if (run && [run isEqual:self.paletteRun]) self.paletteAgentToken = agentToken;
     self.gemmaCancelled = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *totalStart = [NSDate date];
@@ -6039,14 +6005,16 @@ static NSString * const kGemmaSystemPrompt =
 }
 
 // Shared repeat pattern handler — returns YES if the pattern was detected and handled
-- (BOOL)handleRepeatPatternIfNeeded:(NSString *)query
+- (BOOL)handleRepeatPatternIfNeeded:(NSString *)query plan:(NSString *)plan
                             current:(BOOL (^)(void))current
                          completion:(void(^)(NSString *summary, NSString *error))completion {
     NSDictionary *intervalRequest = SKIntervalRequest(query);
     if (!intervalRequest) return NO;
     NSString *action = intervalRequest[@"action"];
     double interval = [intervalRequest[@"interval"] doubleValue];
-    NSString *token = intervalRequest[@"error"] ? nil : SpliceKit_capturePalettePlan();
+    // Palette requests must use the Tab-time target. Only an immediate
+    // non-palette command can capture its own target at dispatch.
+    NSString *token = current ? plan : (intervalRequest[@"error"] ? nil : SpliceKit_capturePalettePlan());
     dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *result = intervalRequest[@"error"] ? intervalRequest :
             SKConfirmedInterval(token, intervalRequest, current);
@@ -6062,17 +6030,12 @@ static NSString * const kGemmaSystemPrompt =
 
 - (void)executeNaturalLanguageAppleAgentic:(NSString *)query
                                 completion:(void(^)(NSString *summary, NSString *error))completion {
-    [self executeNaturalLanguageAppleAgentic:query paletteRun:nil completion:completion];
+    if ([self handleRepeatPatternIfNeeded:query plan:nil current:nil completion:completion]) return;
+    [self executeNaturalLanguageAppleAgentic:query agentToken:SpliceKit_beginAgentActions() completion:completion];
 }
 
-- (void)executeNaturalLanguageAppleAgentic:(NSString *)query paletteRun:(NSString *)run
+- (void)executeNaturalLanguageAppleAgentic:(NSString *)query agentToken:(NSString *)agentToken
                                 completion:(void(^)(NSString *summary, NSString *error))completion {
-
-    // Check for repeat pattern first (model can't reliably loop)
-    if ([self handleRepeatPatternIfNeeded:query current:nil completion:completion]) return;
-
-    NSString *agentToken = SpliceKit_beginAgentActions();
-    if (run && [run isEqual:self.paletteRun]) self.paletteAgentToken = agentToken;
     NSDate *totalStart = [NSDate date];
     SpliceKit_log(@"[AppleAI+] ═══ Starting query: \"%@\" ═══", query);
 
@@ -6157,7 +6120,19 @@ static NSString * const kGemmaSystemPrompt =
 }
 
 - (void)setAiEngine:(SpliceKitAIEngine)aiEngine {
-    _aiEngine = aiEngine;
+    if (!NSThread.isMainThread) {
+        SpliceKit_executeOnMainThread(^{ self.aiEngine = aiEngine; });
+        return;
+    }
+    if (_aiEngine != aiEngine) {
+        [self cancelPaletteRun];
+        self.aiResults = nil;
+        self.aiCompletedQuery = nil;
+        self.aiError = nil;
+        _aiEngine = aiEngine;
+        [self.tableView reloadData];
+        [self.tableView deselectAll:nil];
+    }
     // Keep the popup in sync whenever the property changes (API, init, or UI)
     if (self.aiEnginePopup && self.aiEnginePopup.indexOfSelectedItem != (NSInteger)aiEngine) {
         dispatch_async(dispatch_get_main_queue(), ^{

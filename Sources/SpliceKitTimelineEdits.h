@@ -62,6 +62,8 @@ NSArray *SKPreflightToolArguments(NSArray *calls, NSDictionary *methods);
 NSString *SKValidateStandardPlan(NSArray *actions);
 NSDictionary *SKIntervalRequest(NSString *query);
 NSDictionary *SKPalettePreview(NSString *query, BOOL agent, NSInteger engine);
+void SKDiscardPalettePreview(NSDictionary *preview);
+NSString *SKConfirmPalettePreview(NSDictionary *preview, NSString *query, NSInteger engine, BOOL visible);
 NSDictionary *SKConfirmedInterval(NSString *token, NSDictionary *interval, BOOL (^current)(void));
 NSString *SpliceKit_beginAgentActions(void);
 NSString *SpliceKit_endAgentActions(NSString *token);
