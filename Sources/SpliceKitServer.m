@@ -27469,6 +27469,68 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMixerSession *session);
 #import "SpliceKitAgentActions.h"
 
+// Take ownership of the request and its target before acknowledging it.
+// A public batch uses absolute seeks. Only a supplied one-use AI plan has
+// project-relative offsets, so never mint a replacement plan for this hop.
+static NSDictionary *SKDeferredTimeline(NSString *method, NSDictionary *params, BOOL batch) {
+    NSMutableDictionary *queued = [[NSMutableDictionary alloc] initWithDictionary:params copyItems:YES];
+    [queued removeObjectForKey:@"async"];
+    if (batch) {
+        NSMutableArray *steps = [NSMutableArray array];
+        for (NSDictionary *step in queued[@"actions"])
+            [steps addObject:[[NSDictionary alloc] initWithDictionary:step copyItems:YES]];
+        queued[@"actions"] = [steps copy];
+    } else if ([queued[@"dry_run"] boolValue]) {
+        NSDictionary *preview = SpliceKit_handleTimelineAction(queued);
+        return @{@"result":SpliceKit_asyncDispatch(method, queued, ^NSDictionary *(NSDictionary *ignored) {
+            return preview;
+        })};
+    }
+    SKTimelineRequest *request = [SKTimelineRequest new];
+    SpliceKit_executeOnMainThread(^{
+        if (!request.active) return;
+        NSString *token = queued[@"expectedPlanToken"];
+        SKTimelineTarget *target = token ? SKConsumePlan(token) : [SKTimelineTarget capture];
+        if (target && request.active) request.reply = @{@"target":target};
+    });
+    SKTimelineTarget *bound = request.reply[@"target"];
+    request.reply = nil;
+    if (!bound || !request.active) {
+        request.cancelled = YES;
+        return @{@"error":@{@"code":@(-32000), @"message":@"Cannot bind the original project, selection or plan. No action queued"}};
+    }
+    NSDictionary *ack = SpliceKit_asyncDispatch(method, [queued copy], ^NSDictionary *(NSDictionary *input) {
+        SpliceKit_executeOnMainThread(^{
+            @try {
+                if (!request.active || ![bound matches]) return;
+                SpliceKit_installEffectDragSwizzlesNow();
+                SpliceKit_autoDismissBlockingDialogs();
+                if (!request.active || ![bound matches]) return;
+                if (batch) {
+                    request.reply = SKRunActions(input, bound, request);
+                } else {
+                    request.progress = @{@"status":@"partial", @"uncertain":@YES, @"action":input[@"action"],
+                        @"lastError":@"Timeline action unconfirmed. Inspect the timeline before retrying"};
+                    request.reply = SpliceKit_handleTimelineAction(input);
+                }
+            } @catch (NSException *exception) {
+                request.reply = request.progress ?: @{@"status":@"error", @"error":exception.reason ?: @"Action refused"};
+            }
+        });
+        request.cancelled = YES;
+        NSDictionary *reply = request.reply ?: request.progress;
+        if (reply) return reply;
+        NSString *reason = @"Original project, layout, playhead or selection changed, or the request expired. No action submitted";
+        if (!batch || input[@"clipCount"]) return @{@"status":@"error", @"error":reason};
+        NSUInteger count = [input[@"actions"] count];
+        NSMutableDictionary *refusal = [SKBatchSummary(@[], count, @"ok") mutableCopy];
+        [refusal addEntriesFromDictionary:@{@"guarded":@YES, @"executed":@0, @"count":@(count),
+            @"receipts":@[], @"results":@[], @"lastError":reason}];
+        return refusal;
+    });
+    return @{@"result":ack};
+}
+
 static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMixerSession *session) {
     NSString *method = request[@"method"];
     id rawParams = request[@"params"];
@@ -27499,6 +27561,8 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     if (command || timelineAction || batch) {
         NSString *issue = command ? SKCommandIssue(params) : batch ? SKBatchIssue(params) : SKSingleTimelineIssue(params);
         if (issue) return @{@"error":@{@"code":@(-32602), @"message":issue}};
+        if ((timelineAction || batch) && [params[@"async"] boolValue])
+            return SKDeferredTimeline(method, params, batch);
     }
 
     // Capture is read-only and must not dismiss a prompt during analysis setup.

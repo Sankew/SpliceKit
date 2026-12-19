@@ -30,6 +30,79 @@ static NSDictionary *deferredEvent(int fds[2], NSString *method, NSDictionary *p
     return event;
 }
 
+static void checkDeferredTargets(int fds[2]) {
+    for (NSString *method in @[@"timeline.batchActions", @"timeline.action", @"command.execute"]) {
+        BOOL batch = [method isEqual:@"timeline.batchActions"];
+        for (NSString *change in @[@"project", @"selection", @"layout", @"playhead", @"timeout", @"unchanged"]) {
+            FixtureTimeline *original = twoTargets();
+            id selected = original.selectedItems.firstObject;
+            NSMutableDictionary *step = [@{@"action":@"delete"} mutableCopy];
+            NSDictionary *input = batch ? @{@"actions":@[step]} : step;
+            NSDictionary *event = deferredEvent(fds, method, input, ^{
+                CHECK(!original.deletions.count && original.selectedItems.firstObject == selected);
+                if ([change isEqual:@"project"]) twoTargets();
+                if ([change isEqual:@"selection"]) original.selectedItems = @[original.clips.lastObject];
+                if ([change isEqual:@"layout"]) [(FixtureAnchoredClip *)original.clips.lastObject setTrim:4];
+                if ([change isEqual:@"playhead"]) original.playhead = (SpliceKit_CMTime){2,1,1,0};
+                if ([change isEqual:@"timeout"]) timeoutMain = YES;
+                step[@"action"] = @"selectAll"; // A local caller can reuse its mutable request.
+            });
+            if ([change isEqual:@"timeout"]) {
+                CHECK(deferredMain);
+                timeoutMain = NO;
+                deferredMain();
+                deferredMain = nil;
+            }
+            BOOL ok = [change isEqual:@"unchanged"];
+            CHECK([event[@"status"] isEqual:ok ? @"ok" : @"error"]);
+            CHECK([event[@"result"][@"status"] isEqual:event[@"status"]]);
+            if (ok) {
+                CHECK([original.deletions isEqual:@[@[@0,@3]]] && original.clips.count == 1);
+            } else {
+                CHECK(event[@"error"] && !original.deletions.count && ![(FixtureTimeline *)timeline deletions].count);
+                CHECK(!original.seeks && original.selectedItems.firstObject ==
+                    ([change isEqual:@"selection"] ? original.clips.lastObject : selected));
+                if (batch) CHECK([event[@"executed"] isEqual:@0] && [event[@"attemptedIndices"] isEqual:@[]] &&
+                                 [event[@"skippedIndices"] isEqual:@[@0]]);
+            }
+        }
+    }
+    FixtureTimeline *host = twoTargets();
+    NSDictionary *preview = deferredEvent(fds, @"command.execute", @{@"action":@"delete", @"dry_run":@YES}, ^{
+        host.selectedItems = @[];
+    });
+    CHECK([preview[@"status"] isEqual:@"ok"] && [preview[@"result"][@"dry_run"] isEqual:@YES]);
+    CHECK([preview[@"result"][@"would_fire"] isEqual:@YES] && !host.deletions.count);
+    NSDictionary *batch = @{@"actions":@[@{@"action":@"delete"}], @"async":@YES};
+    timeoutMain = YES;
+    CHECK(SpliceKit_handleRequest(@{@"method":@"timeline.batchActions", @"params":batch})[@"error"]);
+    timeoutMain = NO;
+    CHECK(deferredMain);
+    deferredMain();
+    deferredMain = nil;
+    CHECK(!host.deletions.count && [SpliceKit_handleAsyncStatus(@{})[@"count"] isEqual:@0]);
+    for (NSNumber *plan in @[@NO, @YES]) {
+        host = twoTargets();
+        host.clips = @[piece(3600, 6, 0)];
+        host.selectedItems = @[];
+        host.playhead = (SpliceKit_CMTime){3600,1,1,0};
+        NSString *token = plan.boolValue ? SpliceKit_capturePalettePlan() : nil;
+        NSMutableDictionary *input = [@{@"actions":@[@{@"type":@"seek", @"seconds":plan.boolValue ? @3 : @3603},
+                                                        @{@"action":@"blade"}]} mutableCopy];
+        if (token) input[@"expectedPlanToken"] = token;
+        NSDictionary *event = deferredEvent(fds, @"timeline.batchActions", input, ^{
+            CHECK(!host.blades && !host.seeks && (!token || !SKPendingPlans()[token]));
+        });
+        CHECK([event[@"status"] isEqual:@"ok"] && [host.splits isEqual:@[@3603]]);
+        if (token) {
+            input[@"async"] = @YES;
+            CHECK(SpliceKit_handleRequest(@{@"method":@"timeline.batchActions", @"params":input})[@"error"]);
+            CHECK(host.blades == 1);
+        }
+    }
+    puts("PASS deferred actions retain the original project, selected clips, plan, seek timebase and request");
+}
+
 static void checkAsyncActions(void) {
     CHECK(!sClientQueue && !sAsyncQueue);
     int fds[2];
@@ -46,6 +119,7 @@ static void checkAsyncActions(void) {
         @"params":@{@"patterns":@[@"command.completed"]}});
     CHECK([subscription[@"result"][@"status"] isEqual:@"subscribed"]);
     CHECK(SpliceKit_asyncFdWantsEvent(fds[1], @"command.completed") && !SpliceKit_asyncFdWantsEvent(fds[1], @"other"));
+    checkDeferredTargets(fds);
 
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"}, *remove = @{@"action":@"delete"};
     for (NSString *mode in @[@"refused", @"partial", @"repeated", @"ok"]) {
