@@ -13,16 +13,24 @@ enum PatchError: LocalizedError {
 
 enum DeveloperToolsIssue: LocalizedError {
     case missing
+    case missingXcode(String)
     case repair(String)
     case requested
     case requestFailed(String)
 
+    var canRequestInstaller: Bool {
+        if case .missing = self { return true }
+        return false
+    }
+
     var errorDescription: String? {
         switch self {
         case .missing:
-            return "SpliceKit needs Apple’s free Command Line Tools to build a small helper for this copy of Final Cut Pro."
+            return "Apple’s free Command Line Tools are missing or incomplete. SpliceKit needs them to build a small helper for this copy of Final Cut Pro."
+        case .missingXcode(let path):
+            return "The selected Xcode is missing or has moved.\n\(path)\n\nOpen your current Xcode and check Settings → Locations → Command Line Tools. If you removed Xcode, ask your Mac administrator to reset the system-wide developer selection to its default (xcode-select --reset)."
         case .repair(let detail):
-            return "The selected developer tools couldn’t build the helper. Open Xcode to finish setup and check Settings → Locations → Command Line Tools, or check Software Update in System Settings.\n\n\(detail)"
+            return "The selected tools couldn’t build the helper. Check System Settings → General → Software Update for Command Line Tools and SDK updates. If you use Xcode, open it to finish setup and check Settings → Locations → Command Line Tools.\n\n\(detail)"
         case .requested:
             return "Installation requested. In Apple’s window click Install, review the license and click Done when installation finishes. Then click Retry. If you cancel, you can return later."
         case .requestFailed(let detail):
@@ -49,11 +57,12 @@ struct SetupHelper {
         }
         let check = resources.appendingPathComponent("developer-tools.sh")
         let probe = run("/bin/bash", [check.path, "patcher"])
-        // Only the explicit missing-selection result offers Apple's installer.
+        // Only missing or incomplete standalone tools offer Apple's installer.
         // A shell failure (often 1) or a full temporary volume needs a different remedy.
         switch probe.status {
         case 0: break
         case 10: throw DeveloperToolsIssue.missing
+        case 4: throw DeveloperToolsIssue.missingXcode(probe.output.trimmingCharacters(in: .whitespacesAndNewlines))
         case 2: throw DeveloperToolsIssue.repair(probe.output)
         case 3: throw PatchError.msg("Check free space and write access to the temporary folder, then click Retry.\n\n\(probe.output)")
         default: throw PatchError.msg("The developer tools check couldn’t run. Check the error below and click Retry.\n\n\(probe.output)")

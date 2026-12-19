@@ -258,7 +258,7 @@ class PatcherModel: ObservableObject {
     }
 
     func requestDeveloperTools() {
-        guard case .missing = toolsIssue, !isRequestingTools, !isPatching else { return }
+        guard toolsIssue?.canRequestInstaller == true, !isRequestingTools, !isPatching else { return }
         isRequestingTools = true
         Task {
             toolsIssue = await Task.detached { DeveloperToolsIssue.requestInstaller() }.value
