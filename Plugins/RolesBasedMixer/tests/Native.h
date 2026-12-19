@@ -103,6 +103,8 @@ static void nativeTests(void) {
     test("conversion needs a mapped duplicate, a reloaded complete tree and every audio lane off", ^BOOL{
         FixtureProject *original = project(YES);
         FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = original.URL; lib.projects = @[original];
+        NSSet *before = rbn2_projectSet(lib);
+        unsigned long epoch = gStreamEpoch;
         NSMutableDictionary *ticket = [rbdup_capture(original, lib, YES) mutableCopy];
         FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES;
         task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
@@ -110,10 +112,14 @@ static void nativeTests(void) {
         [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:original.persistentID];
         ticket[@"task"] = task; lib.projects = @[original, copy];
         gRBNTransfer = ticket; gRBN2Orig = original; gRBNBusy = YES;
-        rbn_beginCopy(copy, storeFile());
         id root = copy.primaryObject;
         BOOL (^reload)(NSString *) = ^BOOL(NSString *why) { return YES; };
         @try {
+            if (rbn2_copyCandidate(lib, before, original) != copy || rb_converting(original) ||
+                rb_converting(copy) || !rbPlaybackPlan(root)[@"master"]) return NO;
+            rbn_beginCopy(copy, storeFile());
+            if (!gEnabled || gStreamEpoch != epoch || !rb_converting(copy) || rb_converting(original) ||
+                ![rbPlaybackPlan(root) isEqual:@{}] || !rbPlaybackPlan(original.primaryObject)[@"master"]) return NO;
             copy.allAudioLanes = YES; copy.focus = 2; copy.ignoreLaneToggle = YES;
             if (rbn2_prepareLanes(copy, root, reload) || copy.laneToggles != 2 || copy.focus != 2) return NO;
             NSString *why = nil;
@@ -134,8 +140,10 @@ static void nativeTests(void) {
             if (!rbn2_prepareLanes(copy, root, reload) || copy.focus || copy.allAudioLanes ||
                 copy.extraLane.allAudioLanes || !rbn2_editableCopy(copy, root)) return NO;
             task.isCancelled = YES;
-            return !rbn2_editableCopy(copy, root) && !copy.removeCalls && !original.removeCalls && intact(0.5);
+            if (rbn2_editableCopy(copy, root) || copy.removeCalls || original.removeCalls || !intact(0.5)) return NO;
         } @finally { rbn_finish(@"fixture", NO); }
+        return gEnabled && !gRBNBusy && gStreamEpoch == epoch && !rb_converting(copy) &&
+            !rb_converting(original) && rbPlaybackPlan(root)[@"master"] && rbPlaybackPlan(original.primaryObject)[@"master"];
     });
     test("each wrapper must carry audio and video and cannot acquire another edit", ^BOOL{
         NSXMLDocument *doc = fixtureNestedExport();
@@ -491,14 +499,20 @@ static void nativeTests(void) {
     });
     test("an unrelated new project is not the Duplicate result", ^BOOL{
         FixtureProject *orig = project(YES);
-        FixtureLibrary *lib = [FixtureLibrary new]; lib.projects = @[orig];
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = orig.URL; lib.projects = @[orig];
         NSSet *before = rbn2_projectSet(lib);
-        FixtureProject *other = project(NO); other.mediaIdentifier = @"unrelated";
+        FixtureProject *other = project(NO); other.URL = orig.URL; other.mediaIdentifier = @"unrelated";
         host = orig; lib.projects = @[orig, other];
+        unsigned long epoch = gStreamEpoch;
         gRBNTransfer = nil;
-        gRBN2Orig = orig; gRBNBusy = YES; gRBNPlugOff = YES; gEnabled = NO;
+        gRBN2Orig = orig; gRBNBusy = YES;
+        BOOL pending = gEnabled && !rb_converting(orig) && !rb_converting(other) &&
+            !rbn2_copyCandidate(lib, before, orig) && rbPlaybackPlan(orig.primaryObject)[@"master"];
         rbn2_waitCopy(lib, before, @"original", @"copy", @{}, @{}, nil, NO, NO, 120);
-        return !gRBNBusy && gEnabled && !other.removeCalls && !orig.removeCalls;
+        return pending && !gRBNBusy && gEnabled && gStreamEpoch == epoch &&
+            !rb_converting(orig) && !rb_converting(other) && !gRBNConvertingFile &&
+            [gRBNLast containsString:@"Could not identify a unique duplicate"] &&
+            !other.removeCalls && !orig.removeCalls && intact(0.5) && rbPlaybackPlan(orig.primaryObject)[@"master"];
     });
     test("unavailable host does not stay busy or disable the mixer", ^BOOL{
         rbn_run(NO);
