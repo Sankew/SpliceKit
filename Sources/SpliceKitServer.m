@@ -35,6 +35,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -714,15 +715,19 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"flexMusicSafePublication": @YES,
             @"flexMusicVerifiedDuration": @YES,
             @"fcpxmlVerifiedPublication": @YES,
+            @"fcpxmlStructureVerified": @YES,
+            @"fileRevisionVerified": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
             @"otioTimelineConversionV3": @YES,
+            @"otioTimelineConversionV4": @YES,
 #else
             @"otioTimelineConversionV2": @NO,
 #endif
 #if defined(SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT) && SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT
             @"fcpxmlImportAcknowledgement": @YES,
             @"fcpxmlProjectReceiptVerified": @YES,
+            @"fcpxmlImportDestinationVerified": @YES,
 #else
             @"fcpxmlImportAcknowledgement": @NO,
 #endif
@@ -1976,6 +1981,54 @@ static BOOL SpliceKit_interchangeOnMain(dispatch_block_t work) {
     return dispatch_semaphore_wait(finished, DISPATCH_TIME_NOW) == 0;
 }
 
+CMTime SpliceKit_FCPXMLTime(NSString *value);
+
+static BOOL SpliceKit_XMLTimesValid(NSXMLElement *node, NSSet<NSString *> *timeAttributes) {
+    BOOL point = [node.name isEqual:@"timept"];
+    if (([node.name isEqual:@"gap"] || [node.name isEqual:@"transition"]) &&
+        ![node attributeForName:@"duration"]) return NO;
+    if ((point || [node.name isEqual:@"keyframe"]) && ![node attributeForName:@"time"]) return NO;
+    if (point && ![node attributeForName:@"value"]) return NO;
+    for (NSXMLNode *attribute in node.attributes) {
+        NSString *key = attribute.name;
+        // A keyframe's value can be a gain, a position or another parameter.
+        if (![timeAttributes containsObject:key] && !(point && [key isEqual:@"value"]) &&
+            !([key isEqual:@"time"] && (point || [node.name isEqual:@"keyframe"]))) continue;
+        CMTime time = SpliceKit_FCPXMLTime(attribute.stringValue);
+        if (!CMTIME_IS_NUMERIC(time)) return NO;
+        if ([key isEqual:@"frameDuration"] && time.value <= 0) return NO;
+        if (([key isEqual:@"duration"] || [key isEqual:@"audioDuration"] || [key isEqual:@"srcDuration"]) &&
+            time.value < 0) return NO;
+    }
+    return YES;
+}
+
+// Consume the local edge lists in depth-first order. Only an edge back
+// onto the current path is a cycle. Completed compounds can be reused on
+// any lane, and long flat lists of resources need no recursion.
+static BOOL SpliceKit_XMLMediaFinite(NSDictionary<NSString *, NSMutableArray<NSString *> *> *edges) {
+    NSMutableArray<NSString *> *path = [NSMutableArray arrayWithObject:@""];
+    NSMutableSet *active = [NSMutableSet setWithObject:@""], *complete = [NSMutableSet set];
+    while (path.count) {
+        NSString *owner = path.lastObject;
+        NSMutableArray *children = edges[owner];
+        NSString *child = children.lastObject;
+        if (!child) {
+            [active removeObject:owner];
+            [complete addObject:owner];
+            [path removeLastObject];
+            continue;
+        }
+        [children removeLastObject];
+        if ([active containsObject:child]) return NO;
+        if (![complete containsObject:child]) {
+            [active addObject:child];
+            [path addObject:child];
+        }
+    }
+    return YES;
+}
+
 // Used by the converter, importer and staged exporter. A source document's
 // resource IDs have no meaning in another document, even if both use "r1".
 BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
@@ -1984,7 +2037,8 @@ BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
     NSMutableDictionary<NSString *, NSString *> *types = [NSMutableDictionary dictionary];
     for (NSXMLElement *resource in [document nodesForXPath:@"/fcpxml/resources/* | //text-style-def" error:nil]) {
         NSString *key = [resource attributeForName:@"id"].stringValue;
-        if (!key.length || types[key]) return NO;
+        if (![key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length || types[key])
+            return NO;
         types[key] = resource.name;
     }
     NSDictionary *expected = @{
@@ -1993,18 +2047,35 @@ BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
         @"title": @[@"effect"], @"filter-audio": @[@"effect"], @"filter-video": @[@"effect"],
         @"filter-video-mask": @[@"effect"], @"text-style": @[@"text-style-def"]
     };
-    for (NSXMLElement *node in [document nodesForXPath:
-            @"//*[@ref or @format or self::asset-clip or self::ref-clip or self::mc-clip or "
-             "self::video or self::audio or self::title or self::filter-video or self::filter-audio]" error:nil]) {
+    NSSet *timeAttributes = [NSSet setWithArray:@[@"start", @"offset", @"duration", @"audioStart", @"audioDuration",
+        @"tcStart", @"posterOffset", @"frameDuration", @"srcStart", @"srcDuration", @"startOffset", @"endOffset"]];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *edges = [NSMutableDictionary dictionary];
+    NSArray *nodes = [document nodesForXPath:@"//*" error:nil];
+    if (!nodes.count) return NO;
+    for (NSXMLElement *node in nodes) {
+        if (!SpliceKit_XMLTimesValid(node, timeAttributes)) return NO;
         NSString *format = [node attributeForName:@"format"].stringValue;
         if (format && ![types[format] isEqual:@"format"]) return NO;
         NSString *ref = [node attributeForName:@"ref"].stringValue;
         NSArray *allowed = expected[node.name];
-        if (!ref && !allowed) continue;
+        if (!ref && (!allowed || [node.name isEqual:@"text-style"] || [node.name isEqual:@"filter-video-mask"])) continue;
         NSString *type = ref.length ? types[ref] : nil;
         if (!type || (allowed && ![allowed containsObject:type])) return NO;
+        if ([type isEqual:@"media"]) {
+            // The empty key is the document's project and browser roots.
+            NSString *owner = @"";
+            for (NSXMLNode *parent = node.parent; parent && parent != document.rootElement; parent = parent.parent) {
+                if ([parent.name isEqual:@"media"] && [parent.parent.name isEqual:@"resources"]) {
+                    owner = [(NSXMLElement *)parent attributeForName:@"id"].stringValue;
+                    if (!owner.length) return NO;
+                    break;
+                }
+            }
+            if (!edges[owner]) edges[owner] = [NSMutableArray array];
+            [edges[owner] addObject:ref];
+        }
     }
-    return YES;
+    return SpliceKit_XMLMediaFinite(edges);
 }
 
 // FCPXML times are signed rational seconds. Do not let a permissive numeric
@@ -2072,17 +2143,20 @@ static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSDictionary *> **r
 NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
     NSString *xml = params[@"xml"];
     if (![xml isKindOfClass:NSString.class] || !xml.length) return @{@"error": @"xml parameter required"};
-    if ([params[@"requireProject"] boolValue] && ![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
-        return @{@"error": @"The converter did not produce an FCPXML project"};
     BOOL useInternal = [params[@"internal"] boolValue];
+    id expected = params[@"expectedDestinationToken"];
+    if (expected && (!useInternal || ![expected isKindOfClass:NSString.class] || ![expected length]))
+        return @{@"error": @"A destination token requires an internal project import", @"importOK": @NO};
+    if ((expected || [params[@"requireProject"] boolValue]) && ![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
+        return @{@"error": @"The converter did not produce an FCPXML project", @"importOK": @NO};
     BOOL allowFileFallback = params[@"allowFileFallback"] ?
         [params[@"allowFileFallback"] boolValue] : !useInternal;
 
     // File fallback is available only for positively identified preflight
     // failures. A timeout, exception or rejection can follow a partial edit.
     if (useInternal) {
-        NSDictionary *pbResult = SpliceKit_handlePasteboardImportXML(@{@"xml": xml});
-        if (!allowFileFallback || ![pbResult[@"canUseFile"] boolValue]) return pbResult;
+        NSDictionary *pbResult = SpliceKit_handlePasteboardImportXML(params);
+        if (expected || !allowFileFallback || ![pbResult[@"canUseFile"] boolValue]) return pbResult;
     }
 
     NSString *kind = SpliceKit_FCPXMLKind(xml, NULL);
@@ -2152,7 +2226,24 @@ static BOOL SpliceKit_XMLLibraryContains(id library, id event) {
     return NO;
 }
 
-static NSDictionary *SpliceKit_configureXMLDestination(id options, NSArray *libraries, id sequence) {
+// Use the lifetime of each host object, never a display name, a reusable
+// address or a handle that would keep a closed library alive. Called on main.
+static NSString *SpliceKit_XMLObjectToken(id object) {
+    static NSMapTable *tokens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tokens = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                       valueOptions:NSPointerFunctionsStrongMemory];
+    });
+    NSString *token = [tokens objectForKey:object];
+    if (!token) {
+        token = NSUUID.UUID.UUIDString;
+        [tokens setObject:token forKey:object];
+    }
+    return token;
+}
+
+static NSDictionary *SpliceKit_resolveXMLDestination(NSArray *libraries, id sequence) {
     if (![libraries isKindOfClass:NSArray.class] || !libraries.count) return nil;
     id event = SpliceKit_XMLObject(sequence, @"event") ?: SpliceKit_XMLObject(sequence, @"containerEvent");
     id owner = SpliceKit_XMLObject(event, @"library");
@@ -2170,14 +2261,24 @@ static NSDictionary *SpliceKit_configureXMLDestination(id options, NSArray *libr
     }
     if (!library && libraries.count == 1) library = libraries.firstObject;
     if (!library || [libraries indexOfObjectIdenticalTo:library] == NSNotFound) return nil;
+    NSString *token = [NSString stringWithFormat:@"%@.%@", SpliceKit_XMLObjectToken(library),
+                       event ? SpliceKit_XMLObjectToken(event) : @"none"];
+    return event ? @{@"library": library, @"event": event, @"destinationToken": token}
+                 : @{@"library": library, @"destinationToken": token};
+}
+
+static NSDictionary *SpliceKit_configureXMLDestination(id options, NSArray *libraries, id sequence) {
+    NSDictionary *destination = SpliceKit_resolveXMLDestination(libraries, sequence);
+    if (!destination) return nil;
+    id library = destination[@"library"], event = destination[@"event"];
     BOOL setLibrary = SpliceKit_XMLSetObject(options, @"setLibrary:", library);
     BOOL setURL = SpliceKit_XMLSetObject(options, @"setLibraryURL:", SpliceKit_XMLObject(library, @"url"));
     if (!setLibrary && !setURL) return nil;
-    if (!event) return @{@"library": library};
+    if (!event) return destination;
     BOOL setEvent = SpliceKit_XMLSetObject(options, @"setEvent:", event);
     BOOL setTarget = SpliceKit_XMLSetObject(options, @"setTarget:", event);
     if (!setEvent && !setTarget) return nil;
-    return @{@"library": library, @"event": event};
+    return destination;
 }
 
 // Match one-to-one, including repeated names. Distinct pointers are required
@@ -2236,9 +2337,23 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
         return @{@"error": [NSString stringWithFormat:@"No supported %@ importer in Final Cut Pro", kind],
                  @"canUseFile": @YES, @"importOK": @NO, @"importKind": kind};
     }
+    // Options setters and importer discovery can call back into the editor.
+    // Confirm the same target once more at the single mutation boundary.
+    id libraries = SpliceKit_XMLObject(objc_getClass("FFLibraryDocument"), @"copyActiveLibraries");
+    id activeSequence = SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence");
+    NSDictionary *current = SpliceKit_resolveXMLDestination(libraries, activeSequence);
+    if (![destination[@"destinationToken"] isEqual:current[@"destinationToken"]])
+        return @{@"error": @"The active library or event changed before submission. No import was sent.",
+                 @"importOK": @NO, @"importKind": kind};
     id receipt = type[0] == '@' ? ((id (*)(id, SEL, id))objc_msgSend)(task, action, options)
         : @(((BOOL (*)(id, SEL, id))objc_msgSend)(task, action, options));
     id failure = ((id (*)(id, SEL))objc_msgSend)(task, @selector(error));
+    id results = SpliceKit_XMLObject(task, @"importResults");
+    for (id value in @[receipt ?: NSNull.null, results ?: NSNull.null]) {
+        if ([value isKindOfClass:NSDictionary.class] && value[@"parseOK"] && ![value[@"parseOK"] isEqual:@YES])
+            return @{@"error": @"FCPXML parsing was not confirmed. Check the library before retrying.",
+                     @"parseOK": @NO, @"importOK": @NO, @"imported": @NO, @"importKind": kind};
+    }
     BOOL emptyReceipt = (([receipt isKindOfClass:NSArray.class] || [receipt isKindOfClass:NSSet.class] ||
                           [receipt isKindOfClass:NSDictionary.class]) && ![receipt count]) ||
                         ([receipt isKindOfClass:NSString.class] && ![(NSString *)receipt length]);
@@ -2248,14 +2363,16 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
                             kind, failure ?: receipt ?: @"no confirmation"],
                  @"parseOK": @YES, @"importOK": @NO, @"importKind": kind};
     }
-    id results = SpliceKit_XMLObject(task, @"importResults");
     NSSet *identities = nil;
-    BOOL affirmative = NO, ownershipProven = YES;
+    BOOL affirmative = NO, ownershipProven = YES, pending = NO, incomplete = NO, accepted = NO;
     for (id value in results ? @[receipt, results] : @[receipt]) {
         NSDictionary *info = [value isKindOfClass:NSDictionary.class] ? value : nil;
         id sequences = info[@"projects"] ?: info[@"sequences"];
         NSString *status = [info[@"status"] isKindOfClass:NSString.class] ? [info[@"status"] lowercaseString] : nil;
-        BOOL positiveStatus = [@[@"accepted", @"imported", @"ok", @"success", @"completed", @"queued"] containsObject:status ?: @""];
+        BOOL waiting = [@[@"accepted", @"queued", @"pending"] containsObject:status ?: @""];
+        BOOL positiveStatus = waiting || [@[@"imported", @"ok", @"success", @"completed"] containsObject:status ?: @""];
+        pending |= waiting;
+        accepted |= [info[@"accepted"] isEqual:@YES];
         BOOL rejected = value == NSNull.null || [value isKindOfClass:NSError.class] ||
             ([value isKindOfClass:NSNumber.class] && ![value isEqual:@YES]) ||
             (info[@"error"] && info[@"error"] != NSNull.null) ||
@@ -2270,6 +2387,12 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
         }
         for (NSString *key in @[@"cancelled", @"canceled", @"failed", @"partial"]) {
             if (info[key] && ![info[key] isEqual:@NO]) rejected = YES;
+        }
+        for (NSString *key in @[@"imported", @"completed", @"queued", @"pending"]) {
+            if (!info[key]) continue;
+            if (![info[key] isEqual:@YES] && ![info[key] isEqual:@NO]) rejected = YES;
+            else if ([key isEqual:@"imported"] || [key isEqual:@"completed"]) incomplete |= ![info[key] boolValue];
+            else pending |= [info[key] boolValue];
         }
         if (positiveStatus || [value isEqual:@YES]) affirmative = YES;
         BOOL collection = [value isKindOfClass:NSArray.class] || [value isKindOfClass:NSSet.class];
@@ -2290,11 +2413,13 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
         if (rejected) return @{@"error": @"Unexpected, cancelled or partial FCPXML import result. Check the library before retrying.",
                                @"importOK": @NO, @"importKind": kind};
     }
-    if (!affirmative) return @{@"error": @"Unconfirmed FCPXML import. Check the library before retrying.",
-                               @"importOK": @NO, @"importKind": kind};
-    BOOL confirmed = identities.count && ownershipProven;
+    if (!affirmative || (incomplete && !accepted && !pending))
+        return @{@"error": @"Unconfirmed FCPXML import. Check the library before retrying.",
+                 @"importOK": @NO, @"imported": @NO, @"importKind": kind};
+    BOOL confirmed = identities.count && ownershipProven && !pending && !incomplete;
     NSMutableDictionary *reply = [@{@"status": confirmed ? @"imported" : @"accepted",
-        @"importOK": @YES, @"importKind": kind, @"method": @"pasteboard"} mutableCopy];
+        @"importOK": @YES, @"imported": @(confirmed), @"importKind": kind, @"method": @"pasteboard"} mutableCopy];
+    if (destination[@"destinationToken"]) reply[@"destinationToken"] = destination[@"destinationToken"];
     if (confirmed) reply[@"verifiedProjectCount"] = @(identities.count);
     if (results) {
         reply[@"hasResults"] = @YES;
@@ -2305,6 +2430,9 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
 
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
     NSString *xml = params[@"xml"];
+    id expected = params[@"expectedDestinationToken"];
+    if (expected && (![expected isKindOfClass:NSString.class] || ![expected length]))
+        return @{@"error": @"Invalid import destination token", @"importOK": @NO};
     if (xml && (![xml isKindOfClass:NSString.class] || !xml.length))
         return @{@"error": @"xml must be a nonempty string"};
 
@@ -2325,6 +2453,10 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             }
             NSArray *requests = nil;
             NSString *kind = SpliceKit_FCPXMLKind(document, &requests);
+            if (expected && ![kind isEqual:@"project"]) {
+                result = @{@"error": @"Expected a project for the selected destination", @"importOK": @NO};
+                return;
+            }
             if (!kind) {
                 result = @{@"error": @"Expected FCPXML containing a project sequence or browser clips"};
                 return;
@@ -2369,7 +2501,8 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             id parseError = ((id (*)(id, SEL))objc_msgSend)(task, errorSel);
             if (parseError) {
                 NSString *errDesc = ((id (*)(id, SEL))objc_msgSend)(parseError, @selector(localizedDescription));
-                result = @{@"error": [NSString stringWithFormat:@"FCPXML parse error: %@", errDesc]};
+                result = @{@"error": [NSString stringWithFormat:@"FCPXML parse error: %@", errDesc],
+                           @"parseOK": @NO, @"importOK": @NO, @"importKind": kind};
                 return;
             }
 
@@ -2397,6 +2530,11 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             id libraries = SpliceKit_XMLObject(objc_getClass("FFLibraryDocument"), @"copyActiveLibraries");
             id sequence = SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence");
             NSDictionary *destination = SpliceKit_configureXMLDestination(options, libraries, sequence);
+            if (expected && ![expected isEqual:destination[@"destinationToken"]]) {
+                result = @{@"error": @"The import library or event changed. This project was not submitted.",
+                           @"importOK": @NO, @"importKind": kind};
+                return;
+            }
             if (!destination) {
                 result = @{@"error": @"Cannot identify one active import library and event. Select a project or open just the intended library.",
                            @"importOK": @NO, @"importKind": kind};
@@ -2411,6 +2549,10 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
         }
     });
     if (!finished || !result) return @{@"error": @"FCPXML import timed out. Check the library before retrying.", @"importOK": @NO};
+    if (expected && [result[@"canUseFile"] boolValue]) {
+        return @{@"error": result[@"error"] ?: @"The selected import destination is unavailable",
+                 @"importOK": @NO, @"importKind": @"project", @"canUseFile": @NO};
+    }
     return result;
 }
 
@@ -20478,7 +20620,7 @@ static NSNumber *SpliceKit_fileNanoseconds(struct timespec t) {
 
 // Match client lstat values as integers, including the low bits of the
 // timestamps. A double can lose hundreds of nanoseconds at today's epoch.
-static NSDictionary *SpliceKit_fileIdentity(const struct stat *s) {
+static NSDictionary *SpliceKit_fileStamp(const struct stat *s) {
     NSNumber *mtime = SpliceKit_fileNanoseconds(s->st_mtimespec);
     NSNumber *ctime = SpliceKit_fileNanoseconds(s->st_ctimespec);
     if (!mtime || !ctime) return nil;
@@ -20487,14 +20629,61 @@ static NSDictionary *SpliceKit_fileIdentity(const struct stat *s) {
 }
 
 static BOOL SpliceKit_fileMatches(const struct stat *s, NSDictionary *expected) {
-    NSDictionary *actual = SpliceKit_fileIdentity(s);
+    NSDictionary *actual = SpliceKit_fileStamp(s);
     if (!actual || ![expected isKindOfClass:NSDictionary.class]) return NO;
     for (NSString *key in actual) {
         NSNumber *number = expected[key];
         if (![number isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)number) == CFBooleanGetTypeID() ||
+            (![number isKindOfClass:NSDecimalNumber.class] && CFNumberIsFloatType((__bridge CFNumberRef)number)) ||
             ![number.stringValue isEqual:[actual[key] stringValue]]) return NO;
     }
     return YES;
+}
+
+// Equal-size edits can share both timestamps. Hash exactly the observed byte
+// count from a regular descriptor, checking its identity and the directory
+// entry on both sides. Bound memory even for long audio renders.
+static NSDictionary *SpliceKit_fileRevision(NSString *path, const struct stat *file, NSTimeInterval deadline) {
+    NSDictionary *stamp = SpliceKit_fileStamp(file);
+    if (!stamp || !S_ISREG(file->st_mode) || file->st_size < 0) return nil;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return nil;
+    @try {
+        struct stat check;
+        if (fstat(fd, &check) || !S_ISREG(check.st_mode) || !SpliceKit_fileMatches(&check, stamp)) return nil;
+        CC_SHA256_CTX context;
+        if (!CC_SHA256_Init(&context)) return nil;
+        unsigned char buffer[32768], digest[CC_SHA256_DIGEST_LENGTH];
+        off_t remaining = file->st_size;
+        while (remaining > 0) {
+            if (NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+            ssize_t count = read(fd, buffer, (size_t)MIN((off_t)sizeof(buffer), remaining));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0 || !CC_SHA256_Update(&context, buffer, (CC_LONG)count)) return nil;
+            remaining -= count;
+        }
+        if (!CC_SHA256_Final(digest, &context) || fstat(fd, &check) || !SpliceKit_fileMatches(&check, stamp) ||
+            lstat(path.fileSystemRepresentation, &check) || !S_ISREG(check.st_mode) ||
+            check.st_nlink != file->st_nlink || !SpliceKit_fileMatches(&check, stamp)) return nil;
+        static const char hex[] = "0123456789abcdef";
+        char text[CC_SHA256_DIGEST_LENGTH * 2 + 1] = {0};
+        for (size_t i = 0; i < sizeof(digest); i++) {
+            text[i * 2] = hex[digest[i] >> 4];
+            text[i * 2 + 1] = hex[digest[i] & 15];
+        }
+        NSMutableDictionary *revision = [stamp mutableCopy];
+        revision[@"sha256"] = [NSString stringWithUTF8String:text];
+        return [revision copy];
+    } @finally {
+        close(fd);
+    }
+}
+
+static BOOL SpliceKit_revisionMatches(NSString *path, const struct stat *file, NSDictionary *expected,
+                                       NSTimeInterval deadline) {
+    if (!SpliceKit_fileMatches(file, expected) || ![expected[@"sha256"] isKindOfClass:NSString.class] ||
+        [expected[@"sha256"] length] != CC_SHA256_DIGEST_LENGTH * 2) return NO;
+    return [SpliceKit_fileRevision(path, file, deadline)[@"sha256"] isEqual:expected[@"sha256"]];
 }
 
 static BOOL SpliceKit_sameDirectory(NSString *path, const struct stat *original) {
@@ -20520,7 +20709,7 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
                                           NSDictionary *expectedDestination, NSTimeInterval deadline,
                                           NSString *(^prepare)(const struct stat *),
                                           NSString *(^writeFile)(NSString *),
-                                          NSString *(^validate)(NSString *)) {
+                                          NSString *(^validate)(NSString *, NSDictionary *)) {
     if (!SpliceKit_validOutputPath(path))
         return @{@"error": @"A valid output filename is required"};
     if (replaceExisting != (__bridge id)kCFBooleanTrue && replaceExisting != (__bridge id)kCFBooleanFalse)
@@ -20534,8 +20723,16 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         return @{@"error": @"Destination must be a regular file, not a folder, link or device"};
     if (exists && ![replaceExisting boolValue])
         return @{@"error": @"Destination exists. Choose a new filename or explicitly allow replacement."};
-    if (expectedDestination && (!exists || !SpliceKit_fileMatches(&before, expectedDestination)))
-        return @{@"error": @"Destination changed before export. Verify it before requesting replacement."};
+    if (exists && !expectedDestination)
+        return @{@"error": @"Replacement requires the approved file identity and SHA-256. Choose a new filename or refresh the destination."};
+    NSDictionary *approved = nil;
+    if (expectedDestination) {
+        if (exists && SpliceKit_fileMatches(&before, expectedDestination) &&
+            [expectedDestination[@"sha256"] isKindOfClass:NSString.class])
+            approved = SpliceKit_fileRevision(destination, &before, deadline);
+        if (!approved || ![approved[@"sha256"] isEqual:expectedDestination[@"sha256"]])
+            return @{@"error": @"Destination changed before export. Verify it before requesting replacement."};
+    }
     NSString *parent = destination.stringByDeletingLastPathComponent;
     struct stat directory;
     if (stat(parent.fileSystemRepresentation, &directory) || !S_ISDIR(directory.st_mode))
@@ -20569,25 +20766,31 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         if (lstat(stage.fileSystemRepresentation, &generated) != 0 || !S_ISREG(generated.st_mode) ||
             generated.st_size <= 0 || generated.st_nlink != 1)
             return @{@"error": @"Exporter did not create a new nonempty regular file"};
-        failure = validate(stage);
+        NSDictionary *candidate = SpliceKit_fileRevision(stage, &generated, deadline);
+        if (!candidate) return @{@"error": @"Cannot verify the staged output before validation"};
+        failure = validate(stage, candidate);
         if (failure) return @{@"error": failure};
+        if (!SpliceKit_revisionMatches(stage, &generated, candidate, deadline))
+            return @{@"error": @"The staged output changed during validation or timed out"};
 
         // Serialize only the commit. Two requests can render concurrently, but
         // a request cannot overwrite a result that arrived while it rendered.
         @synchronized (NSFileManager.defaultManager) {
             if (NSProcessInfo.processInfo.systemUptime >= deadline)
                 return @{@"error": @"Export timed out before publication"};
-            struct stat staged;
-            if (!SpliceKit_sameDirectory(parent, &directory) || !SpliceKit_sameDirectory(folder, &stagingDirectory) ||
-                lstat(stage.fileSystemRepresentation, &staged) || !S_ISREG(staged.st_mode) || staged.st_nlink != 1 ||
-                !SpliceKit_fileMatches(&staged, SpliceKit_fileIdentity(&generated)))
-                return @{@"error": @"Export directory or staged output changed during validation"};
             if (exists) {
                 struct stat current;
                 if (lstat(destination.fileSystemRepresentation, &current) || !S_ISREG(current.st_mode) ||
-                    current.st_nlink != 1 || !SpliceKit_fileMatches(&current, SpliceKit_fileIdentity(&before)))
+                    current.st_nlink != 1 || !SpliceKit_revisionMatches(destination, &current, approved, deadline))
                     return @{@"error": @"Destination changed during export. Choose another filename."};
             }
+            struct stat staged;
+            if (!SpliceKit_sameDirectory(parent, &directory) || !SpliceKit_sameDirectory(folder, &stagingDirectory) ||
+                lstat(stage.fileSystemRepresentation, &staged) || !S_ISREG(staged.st_mode) || staged.st_nlink != 1 ||
+                !SpliceKit_fileMatches(&staged, candidate))
+                return @{@"error": @"Export directory or staged output changed during validation"};
+            if (NSProcessInfo.processInfo.systemUptime >= deadline)
+                return @{@"error": @"Export timed out before publication"};
             int rc = exists ? rename(stage.fileSystemRepresentation, destination.fileSystemRepresentation)
                             : renamex_np(stage.fileSystemRepresentation, destination.fileSystemRepresentation, RENAME_EXCL);
             if (!exists && rc && (errno == ENOTSUP || errno == EINVAL)) {
@@ -20595,13 +20798,16 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
                 if (!rc) unlink(stage.fileSystemRepresentation);
             }
             if (rc) return @{@"error": [NSString stringWithFormat:@"Cannot publish output: %s", strerror(errno)]};
-            struct stat committed;
-            if (!lstat(destination.fileSystemRepresentation, &committed) &&
-                committed.st_ino == generated.st_ino && committed.st_dev == generated.st_dev) {
-                NSDictionary *identity = SpliceKit_fileIdentity(&committed);
-                if (identity) return @{@"status": @"ok", @"path": path, @"bytes": @(generated.st_size),
-                                       @"fileIdentity": identity};
-            }
+        }
+        // Rename can update ctime. Return the committed stamp and require
+        // the same bytes that passed XML validation or audio decoding.
+        struct stat committed;
+        if (!lstat(destination.fileSystemRepresentation, &committed) &&
+            committed.st_ino == generated.st_ino && committed.st_dev == generated.st_dev &&
+            committed.st_size == generated.st_size && committed.st_nlink == 1) {
+            NSDictionary *identity = SpliceKit_fileRevision(destination, &committed, INFINITY);
+            if ([identity[@"sha256"] isEqual:candidate[@"sha256"]])
+                return @{@"status": @"ok", @"path": path, @"bytes": @(committed.st_size), @"fileIdentity": identity};
         }
         return @{@"error": @"The published file changed or could not be confirmed. Inspect the destination before retrying."};
     } @catch (NSException *exception) {
@@ -20714,7 +20920,7 @@ static NSString *SpliceKit_validateProjectXML(NSString *stage, NSString *path, N
     NSString *xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
     NSArray *requests = nil;
     if (![SpliceKit_FCPXMLKind(xml, &requests) isEqual:@"project"] || requests.count != 1)
-        return @"Expected one complete FCPXML project with valid resource references";
+        return @"Expected one complete FCPXML project with valid times and non-circular resource references";
     NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodeLoadExternalEntitiesNever error:nil];
     NSXMLElement *project = [[document nodesForXPath:@"//project" error:nil] firstObject];
     NSXMLElement *sequence = [project elementsForName:@"sequence"].firstObject;
@@ -20883,14 +21089,15 @@ NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path) {
     struct stat file;
     NSString *info = SpliceKit_XMLFilePath(path);
     if (lstat(info.fileSystemRepresentation, &file) || !S_ISREG(file.st_mode)) return nil;
-    return SpliceKit_fileIdentity(&file);
+    return SpliceKit_fileRevision(info, &file, NSProcessInfo.processInfo.systemUptime + 20);
 }
 
 void SpliceKit_removeXMLCapture(NSDictionary *snapshot) {
     NSString *source = snapshot[@"path"];
     struct stat current;
     if (SpliceKit_validOutputPath(source) && !lstat(source.fileSystemRepresentation, &current) &&
-        S_ISREG(current.st_mode) && SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"]))
+        S_ISREG(current.st_mode) && SpliceKit_revisionMatches(source, &current, snapshot[@"fileIdentity"],
+                                                             NSProcessInfo.processInfo.systemUptime + 20))
         unlink(source.fileSystemRepresentation);
 }
 
@@ -20936,7 +21143,7 @@ static NSDictionary *SpliceKit_exportXMLFile(NSString *requestedPath, id replace
                 NSString *source = snapshot[@"path"];
                 struct stat current;
                 if (!SpliceKit_validOutputPath(source) || lstat(source.fileSystemRepresentation, &current) ||
-                    !S_ISREG(current.st_mode) || !SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"]))
+                    !S_ISREG(current.st_mode) || !SpliceKit_revisionMatches(source, &current, snapshot[@"fileIdentity"], deadline))
                     return @"The captured FCPXML changed before the save panel closed";
                 return SpliceKit_XMLMediaConflict(source, path, existing);
             }
@@ -20954,9 +21161,12 @@ static NSDictionary *SpliceKit_exportXMLFile(NSString *requestedPath, id replace
                 return error.localizedDescription ?: @"Cannot copy FCPXML export";
             struct stat current;
             if (lstat([snapshot[@"path"] fileSystemRepresentation], &current) ||
-                !SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"])) return @"The captured FCPXML changed during the copy";
+                !SpliceKit_revisionMatches(snapshot[@"path"], &current, snapshot[@"fileIdentity"], deadline))
+                return @"The captured FCPXML changed during the copy";
             return nil;
-        }, ^NSString *(NSString *stage) {
+        }, ^NSString *(NSString *stage, NSDictionary *candidate) {
+            if (snapshot && ![candidate[@"sha256"] isEqual:snapshot[@"fileIdentity"][@"sha256"]])
+                return @"The staged copy differs from the approved XML capture";
             return SpliceKit_validateProjectXML(stage, path, capture, replacing ? &original : NULL, metadata);
         });
     if (published[@"error"]) {
@@ -24725,14 +24935,15 @@ static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportCla
             if (session.status != AVAssetExportSessionStatusCompleted || session.error)
                 return session.error.localizedDescription ?: @"FlexMusic export failed or was cancelled";
             return nil;
-        }, ^NSString *(NSString *stage) {
+        }, ^NSString *(NSString *stage, NSDictionary *candidate) {
             return SpliceKit_checkRenderedMusic(stage, durationSeconds, fitted, deadline, &measured);
         });
     if (published[@"error"]) return published;
     return @{@"status": @"ok", @"path": outputPath, @"format": format,
              @"durationSeconds": durationSecondsNum, @"requestedDurationSeconds": durationSecondsNum,
              @"fittedDurationSeconds": @(fitted), @"actualDurationSeconds": @(measured),
-             @"durationToleranceSeconds": @(SpliceKit_musicTolerance), @"fileSizeBytes": published[@"bytes"]};
+             @"durationToleranceSeconds": @(SpliceKit_musicTolerance), @"fileSizeBytes": published[@"bytes"],
+             @"fileIdentity": published[@"fileIdentity"]};
 }
 
 static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
@@ -28751,10 +28962,12 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
         result = SpliceKit_handlePlaybackShuttle(params);
     }
     // fcpxml.* namespace
-    else if ([method isEqualToString:@"fcpxml.import"]) {
-        result = SpliceKit_handleFCPXMLImport(params);
-    } else if ([method isEqualToString:@"fcpxml.pasteImport"]) {
-        result = SpliceKit_handlePasteboardImportXML(params);
+    else if ([method isEqualToString:@"fcpxml.import"] || [method isEqualToString:@"fcpxml.pasteImport"]) {
+        result = [method isEqualToString:@"fcpxml.import"] ? SpliceKit_handleFCPXMLImport(params)
+                                                          : SpliceKit_handlePasteboardImportXML(params);
+        // Keep explicit parse and import failures visible across JSON-RPC.
+        if (result[@"error"] && result[@"importOK"])
+            return @{@"error": @{@"code": @(-32000), @"message": result[@"error"], @"data": result}};
     } else if ([method isEqualToString:@"otio.toFCPXML"]) {
         result = SpliceKit_handleOTIOToFCPXML(params);
     }

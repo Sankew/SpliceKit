@@ -13,10 +13,29 @@ static NSString *readExport(NSString *path) {
 
 static NSDictionary *existingOutput(NSString *path) {
     struct stat s;
-    CHECK(lstat(path.fileSystemRepresentation, &s) == 0);
+    CHECK(exportLstat(path.fileSystemRepresentation, &s) == 0);
+    // Independent one-shot digest over the exact output bytes.
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    unsigned char bytes[CC_SHA256_DIGEST_LENGTH];
+    CHECK(data && data.length <= UINT32_MAX && CC_SHA256(data.bytes, (CC_LONG)data.length, bytes));
+    NSMutableString *digest = [NSMutableString string];
+    for (size_t i = 0; i < sizeof(bytes); i++) [digest appendFormat:@"%02x", (unsigned)bytes[i]];
     return @{@"device": @(s.st_dev), @"inode": @(s.st_ino), @"size": @(s.st_size),
         @"mtimeNS": @(s.st_mtimespec.tv_sec * 1000000000LL + s.st_mtimespec.tv_nsec),
-        @"ctimeNS": @(s.st_ctimespec.tv_sec * 1000000000LL + s.st_ctimespec.tv_nsec)};
+        @"ctimeNS": @(s.st_ctimespec.tv_sec * 1000000000LL + s.st_ctimespec.tv_nsec), @"sha256": [digest copy]};
+}
+
+static void changeExportBytes(NSString *path, NSData *replacement, NSDictionary *approval) {
+    CHECK(freezeExportClock && replacement.length == [approval[@"size"] unsignedIntegerValue]);
+    NSFileHandle *writer = [NSFileHandle fileHandleForWritingAtPath:path];
+    CHECK(writer);
+    [writer writeData:replacement];
+    [writer closeFile];
+    NSDictionary *changed = existingOutput(path);
+    for (NSString *key in @[@"device", @"inode", @"size", @"mtimeNS", @"ctimeNS"])
+        CHECK([approval[key] isEqual:changed[key]]);
+    CHECK(![approval[@"sha256"] isEqual:changed[@"sha256"]]);
+    CHECK([changed isEqual:SpliceKit_XMLApprovedDestination(path)]);
 }
 
 static NSDictionary *decodedExport(NSString *path, id expected) {
@@ -69,6 +88,132 @@ static NSString *const projectXML = @"<fcpxml version='1.14'><project name='Edit
 @end
 @implementation TestExportTimeline @end
 
+static NSString *fixtureProject(NSString *resources, NSString *spine) {
+    return [NSString stringWithFormat:@"<fcpxml version='1.14'><resources>%@</resources>"
+        "<project name='Edit'><sequence duration='1s'><spine>%@</spine></sequence></project></fcpxml>", resources, spine];
+}
+
+static void checkXMLStructure(NSString *info, NSString *sidecar) {
+    NSString *root = @"<ref-clip ref='m' duration='1s'/>";
+    NSString *selfReference = @"<media id='m'><sequence duration='1s'><spine><ref-clip ref='m' duration='1s'/>"
+                               "</spine></sequence></media>";
+    NSString *cycle = @"<media id='m'><sequence duration='1s'><spine><ref-clip ref='n' duration='1s'/>"
+                       "</spine></sequence></media><media id='n'><sequence duration='1s'><spine>"
+                       "<ref-clip ref='m' duration='1s'/></spine></sequence></media>";
+    NSString *finite = [cycle stringByReplacingOccurrencesOfString:root withString:@"<gap duration='1s'/>"];
+    NSString *previous = readExport(info);
+    NSDictionary *identity = existingOutput(info);
+    NSUInteger projects = imports, clips = clipImports;
+    __block NSUInteger writes = 0;
+    NSArray *invalid = @[
+        fixtureProject(@"", @"<gap offset='0s' duration='1/0s'/>"),
+        fixtureProject(@"", @"<gap duration='-1s'/>"),
+        fixtureProject(@"", @"<gap offset='0s'/>"),
+        fixtureProject(@"", @"<gap duration='1s' offset='1s...'/>"),
+        fixtureProject(@"", @"<gap duration='1s'><marker start='1/2147483648s'/></gap>"),
+        fixtureProject(@"", @"<gap duration='1s'><clip audioDuration='-1/24s' duration='1s'/></gap>"),
+        fixtureProject(@"", @"<transition offset='0s'/>"),
+        fixtureProject(@"", @"<clip duration='1s'><timeMap><timept time='0s' value='2/0s'/></timeMap></clip>"),
+        fixtureProject(@"", @"<clip duration='1s'><timeMap><timept time='0s'/></timeMap></clip>"),
+        fixtureProject(@"", @"<clip duration='1s'><adjust-volume><param><keyframeAnimation>"
+                            "<keyframe time='1/0s' value='1dB'/></keyframeAnimation></param></adjust-volume></clip>"),
+        fixtureProject(@"<format id='fmt' frameDuration='0s'/>", @"<gap duration='1s'/>"),
+        fixtureProject(selfReference, root), fixtureProject(cycle, root),
+        fixtureProject([finite stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>"
+                                                        withString:@"<gap duration='1/0s'/>"], root)
+    ];
+    for (NSString *payload in invalid) {
+        xmlWriter = ^BOOL(NSURL *url) {
+            writes++;
+            return [payload writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        };
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES,
+                                              @"expectedDestination": identity})[@"error"]);
+        CHECK([existingOutput(info) isEqual:identity] && [readExport(info) isEqual:previous]);
+        CHECK([readExport(sidecar) isEqual:@"untouched"]);
+        CHECK(SpliceKit_handleFCPXMLImport(@{@"xml": payload, @"internal": @YES, @"requireProject": @YES,
+                                              @"allowFileFallback": @YES})[@"error"]);
+        CHECK(imports == projects && clipImports == clips && !lastImportURL);
+    }
+    CHECK(writes == invalid.count);
+    puts("PASS invalid child times and reachable self or mutual compound cycles preserve the package and skip import");
+
+    NSString *siblings = @"<ref-clip ref='m' duration='1/2s'/><ref-clip ref='m' offset='1/2s' duration='1/2s'/>";
+    NSString *overlap = @"<gap offset='0s' duration='1s'><asset-clip ref='a' lane='1' offset='0s' duration='1s'/>"
+                         "<asset-clip ref='a' lane='2' offset='1/4s' duration='1/2s'/></gap>";
+    for (NSString *payload in @[projectXML, fixtureProject(finite, siblings),
+            fixtureProject(@"<asset id='a' start='-1/24s' duration='2s'/>", overlap)]) {
+        xmlWriter = ^BOOL(NSURL *url) {
+            return [payload writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        };
+        NSDictionary *result = SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES,
+                                                                @"expectedDestination": existingOutput(info)});
+        CHECK([result[@"status"] isEqual:@"ok"] && [readExport(info) isEqual:payload]);
+        CHECK([readExport(sidecar) isEqual:@"untouched"]);
+    }
+    xmlWriter = nil;
+    CHECK([previous writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    puts("PASS gap-only, reused finite compounds and overlapping connected clips publish in a package");
+}
+
+static void checkXMLRevision(NSString *info, NSString *sidecar) {
+    NSString *previous = readExport(info);
+    NSString *first = [projectXML stringByReplacingOccurrencesOfString:@"<gap " withString:@"<gap name='京都' "];
+    NSString *second = [first stringByReplacingOccurrencesOfString:@"京都" withString:@"東京"];
+    CHECK([first writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(!lstat(info.fileSystemRepresentation, &fixedExportStamp));
+    freezeExportClock = YES;
+    NSDictionary *approval = existingOutput(info);
+    CHECK([SpliceKit_XMLApprovedDestination(info.stringByDeletingLastPathComponent) isEqual:approval]);
+    __block NSUInteger writes = 0;
+    xmlWriter = ^BOOL(NSURL *url) {
+        writes++;
+        changeExportBytes(info, [second dataUsingEncoding:NSUTF8StringEncoding], approval);
+        return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSDictionary *replace = @{@"path": info, @"replaceExisting": @YES, @"expectedDestination": approval};
+    CHECK([SpliceKit_handleFCPXMLExport(replace)[@"error"] containsString:@"changed during export"]);
+    CHECK([SpliceKit_handleFCPXMLExport(replace)[@"error"] containsString:@"changed before export"]);
+    CHECK(writes == 1 && [readExport(info) isEqual:second] && [readExport(sidecar) isEqual:@"untouched"]);
+    freezeExportClock = NO;
+    xmlWriter = ^BOOL(NSURL *url) {
+        return [first writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSDictionary *result = SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES,
+                                                            @"expectedDestination": existingOutput(info)});
+    CHECK([result[@"fileIdentity"] isEqual:existingOutput(info)] && [readExport(info) isEqual:first]);
+    CHECK(!lstat(info.fileSystemRepresentation, &fixedExportStamp));
+    freezeExportClock = YES;
+    changeExportBytes(info, [second dataUsingEncoding:NSUTF8StringEncoding], result[@"fileIdentity"]);
+    NSString *copy = [info.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent
+                         stringByAppendingPathComponent:@"changed.fcpxml"];
+    CHECK(SpliceKit_publishFCPXMLCopy(result, copy, nil)[@"error"] && ![NSFileManager.defaultManager fileExistsAtPath:copy]);
+    SpliceKit_removeXMLCapture(result);
+    CHECK([readExport(info) isEqual:second] && [readExport(sidecar) isEqual:@"untouched"]);
+    freezeExportClock = NO;
+    // A validator must not certify bytes that changed while it was reading.
+    // Cross the production digest buffer boundary and alter only the last cut.
+    NSString *padding = [@"" stringByPaddingToLength:40000 withString:@" " startingAtIndex:0];
+    NSString *large = [padding stringByAppendingString:first];
+    NSData *different = [[padding stringByAppendingString:second] dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *tampered = SpliceKit_exportFile(info, @"fcpxml", @YES, existingOutput(info),
+        NSProcessInfo.processInfo.systemUptime + 5, nil, ^NSString *(NSString *stage) {
+            CHECK([large writeToFile:stage atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            return nil;
+        }, ^NSString *(NSString *stage, NSDictionary *candidate) {
+            CHECK(!lstat(stage.fileSystemRepresentation, &fixedExportStamp));
+            freezeExportClock = YES;
+            changeExportBytes(stage, different, candidate);
+            return nil;
+        });
+    freezeExportClock = NO;
+    CHECK([tampered[@"error"] containsString:@"staged output changed"]);
+    CHECK([readExport(info) isEqual:second] && [readExport(sidecar) isEqual:@"untouched"]);
+    xmlWriter = nil;
+    CHECK([previous writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    puts("PASS equal-stamp XML saves survive stale approval, mid-export edits and stale menu capture cleanup");
+}
+
 static void checkXMLExports(void) {
     TestTimeline *previousTimeline = timeline;
     TestExportTimeline *editor = [TestExportTimeline new];
@@ -84,6 +229,8 @@ static void checkXMLExports(void) {
     CHECK([files createDirectoryAtPath:package withIntermediateDirectories:NO attributes:nil error:nil]);
     CHECK([previous writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     CHECK([@"untouched" writeToFile:sidecar atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    checkXMLStructure(info, sidecar);
+    checkXMLRevision(info, sidecar);
     NSDictionary *identity = existingOutput(info);
     NSDictionary *replace = @{@"path": info, @"replaceExisting": @YES, @"expectedDestination": identity};
     NSString *dangling = [projectXML stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>"
@@ -125,7 +272,8 @@ static void checkXMLExports(void) {
         CHECK([@"footage" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
         NSDictionary *original = existingOutput(path);
         CHECK(SpliceKit_handleFCPXMLExport(@{@"path": path})[@"error"]);
-        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": path, @"replaceExisting": @YES})[@"error"]);
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": path, @"replaceExisting": @YES,
+                                            @"expectedDestination": original})[@"error"]);
         CHECK([existingOutput(path) isEqual:original] && [readExport(path) isEqual:@"footage"]);
     }
     CHECK(SpliceKit_handleFCPXMLExport(@{@"path": folder})[@"error"]);
@@ -142,7 +290,15 @@ static void checkXMLExports(void) {
         CHECK([readExport(sidecar) isEqual:@"untouched"] && [files contentsOfDirectoryAtPath:package error:nil].count == 2);
     };
     rejectDestination(@[]);
-    for (NSString *key in identity) {
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES})[@"error"] && writes == before);
+    NSMutableDictionary *legacy = [identity mutableCopy];
+    [legacy removeObjectForKey:@"sha256"];
+    rejectDestination(legacy);
+    for (id invalid in @[[identity[@"sha256"] uppercaseString], @"", @"xyz", @YES, NSNull.null]) {
+        legacy[@"sha256"] = invalid;
+        rejectDestination(legacy);
+    }
+    for (NSString *key in @[@"device", @"inode", @"size", @"mtimeNS", @"ctimeNS"]) {
         NSMutableDictionary *changed = [identity mutableCopy];
         [changed removeObjectForKey:key];
         rejectDestination(changed);
@@ -176,11 +332,13 @@ static void checkXMLExports(void) {
     CHECK([published[@"status"] isEqual:@"ok"] && [published[@"bytes"] unsignedIntegerValue] == projectXML.length);
     CHECK([published[@"projectName"] isEqual:@"Edit"] && [published[@"durationSeconds"] isEqual:@1]);
     CHECK([published[@"path"] isEqual:info] && [readExport(info) isEqual:projectXML]);
+    CHECK([published[@"fileIdentity"] isEqual:existingOutput(info)]);
     puts("PASS fcpxml.export decodes exact destination integers and rejects invalid stamps before writing");
     CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"]);
     NSString *plain = [folder stringByAppendingPathComponent:@"Cut.xml"];
     NSDictionary *capture = SpliceKit_handleFCPXMLExport(@{@"path": plain});
     CHECK([capture[@"status"] isEqual:@"ok"]);
+    CHECK([capture[@"fileIdentity"] isEqual:existingOutput(plain)]);
     NSDictionary *approval = SpliceKit_XMLApprovedDestination(package);
     CHECK([SpliceKit_publishFCPXMLCopy(capture, package, approval)[@"status"] isEqual:@"ok"]);
     CHECK(SpliceKit_publishFCPXMLCopy(capture, package, approval)[@"error"]);
@@ -261,8 +419,10 @@ static void checkXMLExports(void) {
 
     // Let a second request publish to the same path after the first captured
     // the previous destination but before that first writer returns.
+    NSDictionary *approved = existingOutput(info);
     dispatch_group_async(jobs, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES})[@"error"]);
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES,
+                                            @"expectedDestination": approved})[@"error"]);
     });
     CHECK(!dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
     NSDictionary *second = SpliceKit_publishFCPXMLCopy(newCapture, package, SpliceKit_XMLApprovedDestination(package));
@@ -367,15 +527,26 @@ static void checkMusicExports(void) {
     CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
     params[@"outputPath"] = path;
     song.sourceURL = [NSURL fileURLWithPath:path];
+    __block BOOL prepared = NO;
+    song.onPrepare = ^{ prepared = YES; };
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] && !prepared);
+    NSMutableDictionary *legacy = [existingOutput(path) mutableCopy];
+    [legacy removeObjectForKey:@"sha256"];
+    params[@"expectedDestination"] = legacy;
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] && !prepared);
+    params[@"expectedDestination"] = existingOutput(path);
+    song.onPrepare = nil;
     for (NSNumber *direct in @[@YES, @NO]) {
         song.directAsset = direct.boolValue;
         CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"over source media"]);
     }
     NSString *alias = [folder stringByAppendingPathComponent:@"source.wav"];
     CHECK([files linkItemAtPath:path toPath:alias error:nil]);
+    params[@"expectedDestination"] = existingOutput(path);
     song.sourceURL = [NSURL fileURLWithPath:alias];
     CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"over source media"]);
     CHECK([files removeItemAtPath:alias error:nil]);
+    params[@"expectedDestination"] = existingOutput(path);
     CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"verify source media"]);
     song.sourceURL = nil;
     CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"verify source media"]);
@@ -428,6 +599,22 @@ static void checkMusicExports(void) {
     CHECK([result[@"fittedDurationSeconds"] isEqual:@1.03] && [result[@"actualDurationSeconds"] isEqual:@1]);
     CHECK([result[@"durationToleranceSeconds"] isEqual:@0.1] && [readExport(alias) isEqual:@"original"]);
     CHECK([[NSData dataWithContentsOfFile:path] length] == 8044);
+    CHECK([result[@"fileIdentity"] isEqual:existingOutput(path)]);
+    NSDictionary *approval = result[@"fileIdentity"];
+    CHECK(!lstat(path.fileSystemRepresentation, &fixedExportStamp));
+    freezeExportClock = YES;
+    NSMutableData *newPCM = [NSMutableData dataWithContentsOfFile:path];
+    memset((uint8_t *)newPCM.mutableBytes + 44, 196, 4000);
+    params[@"expectedDestination"] = approval;
+    song.onPrepare = ^{ changeExportBytes(path, newPCM, approval); };
+    NSUInteger sessions = musicSessions;
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"changed during export"]);
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"changed before export"]);
+    CHECK(musicSessions == sessions + 1 && [[NSData dataWithContentsOfFile:path] isEqual:newPCM]);
+    CHECK([readExport(alias) isEqual:@"original"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 2);
+    song.onPrepare = nil;
+    freezeExportClock = NO;
+    puts("PASS rendered audio reports committed bytes and preserves equal-stamp PCM changes");
     [params removeObjectForKey:@"expectedDestination"];
     [params removeObjectForKey:@"replaceExisting"];
     [params removeObjectForKey:@"outputPath"];
@@ -435,6 +622,10 @@ static void checkMusicExports(void) {
     song.fittedMilliseconds = 1000;
     result = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
     CHECK([result[@"status"] isEqual:@"ok"] && [result[@"actualDurationSeconds"] isEqual:@1]);
+    CHECK([result[@"fileIdentity"] isEqual:existingOutput(result[@"path"])]);
+    CHECK([newPCM writeToFile:result[@"path"] atomically:YES]);
+    NSDictionary *competitor = existingOutput(result[@"path"]);
+    CHECK([result[@"fileSizeBytes"] isEqual:competitor[@"size"]] && ![result[@"fileIdentity"] isEqual:competitor]);
     CHECK([files removeItemAtPath:result[@"path"] error:nil]);
     SpliceKit_releaseHandle(handle);
     CHECK([files removeItemAtPath:folder error:nil]);

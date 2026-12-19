@@ -799,8 +799,39 @@ static NSString *otio_fcpxEffectName(NSDictionary *effect, NSDictionary *meta) {
     ) ?: @"";
 }
 
-static NSString *otio_fcpxEffectElement(NSDictionary *meta) {
-    return otio_string(meta[@"element"] ?: meta[@"type"] ?: otio_fcpxNestedValue(meta, @"effect", @"element"));
+// A filter's domain belongs to the occurrence. Check every declaration
+// before choosing either the XML element or the shared resource key.
+static NSString *otio_filterElement(NSDictionary *meta) {
+    NSDictionary *nested = otio_dict(meta[@"effect"]);
+    NSString *element = nil;
+    for (NSDictionary *fields in @[meta, otio_dict(meta[@"attrs"]) ?: @{}, nested ?: @{},
+                                    otio_dict(nested[@"attrs"]) ?: @{}, otio_dict(nested[@"resource"]) ?: @{}]) {
+        for (NSString *key in @[@"element", @"type"]) {
+            id value = fields[key];
+            if (!value) continue;
+            NSString *kind = nil;
+            if ([value isEqual:@"audio"] || [value isEqual:@"filter-audio"]) kind = @"filter-audio";
+            if ([value isEqual:@"video"] || [value isEqual:@"filter-video"]) kind = @"filter-video";
+            if (!kind || (element && ![element isEqual:kind])) return nil;
+            element = kind;
+        }
+    }
+    return element ?: @"filter-video";
+}
+
+// OTIO can default enabled to true even for a preserved bypassed FCPXML
+// occurrence. Either bypass keeps it off. Reject unknown flag encodings.
+static NSNumber *otio_effectEnabled(NSDictionary *effect, NSDictionary *meta) {
+    NSDictionary *nested = otio_dict(meta[@"effect"]);
+    BOOL enabled = YES;
+    for (NSDictionary *fields in @[effect, meta, otio_dict(meta[@"attrs"]) ?: @{}, nested ?: @{},
+                                    otio_dict(nested[@"attrs"]) ?: @{}]) {
+        id value = fields[@"enabled"];
+        if (!value || [value isEqual:@YES] || [value isEqual:@"1"] || [value isEqual:@"true"]) continue;
+        if ([value isEqual:@NO] || [value isEqual:@"0"] || [value isEqual:@"false"]) enabled = NO;
+        else return nil;
+    }
+    return @(enabled);
 }
 
 static id otio_fcpxEffectParams(NSDictionary *meta) {
@@ -1120,6 +1151,11 @@ static BOOL otio_fullRange(NSDictionary *container, CMTime length) {
     return otio_exact(start) && !start.value && otio_exact(duration) && CMTimeCompare(duration, length) == 0;
 }
 
+static BOOL otio_hasContainerMarkers(NSDictionary *container) {
+    id markers = container[@"markers"];
+    return markers && markers != NSNull.null && (!otio_array(markers) || [markers count]);
+}
+
 // Normalize each track before producing any XML. Transitions straddle a cut
 // and consume no additional storyline time. Every other item, gaps included,
 // advances this track's own cursor exactly once.
@@ -1131,6 +1167,8 @@ static NSArray *otio_timedChildren(NSDictionary *track, BOOL primary, CMTime *to
         return otio_reject(error, @"Native OTIO requires flat video and audio tracks");
     if ([otio_array(track[@"effects"]) count])
         return otio_reject(error, @"Track effects require the external OTIO adapter");
+    if (otio_hasContainerMarkers(track))
+        return otio_reject(error, @"Native conversion cannot preserve OTIO Track markers");
     NSMutableArray *items = [NSMutableArray array];
     CMTime cursor = kCMTimeZero, previousCut = kCMTimeZero, transitionEnd = kCMTimeZero;
     BOOL previousTransition = NO;
@@ -1224,6 +1262,8 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
         projectName = otioPath.lastPathComponent.stringByDeletingPathExtension ?: @"Imported";
     }
     NSDictionary *stack = otio_dict(root[@"tracks"]);
+    if (otio_hasContainerMarkers(stack) || otio_hasContainerMarkers(root))
+        return otio_reject(error, @"Native conversion cannot preserve OTIO Stack or Timeline markers");
     NSMutableArray *videoTracks = [NSMutableArray array], *audioTracks = [NSMutableArray array];
     NSMutableDictionary<NSString *, NSValue *> *assetLengths = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSValue *> *videoRates = [NSMutableDictionary dictionary];
@@ -1431,16 +1471,18 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                 for (NSDictionary *eff in child[@"effects"] ?: @[]) {
                     NSDictionary *fcpxMeta = otio_fcpxMeta(eff);
                     NSString *eName = otio_fcpxEffectName(eff, fcpxMeta);
-                    NSString *fcpxElement = otio_fcpxEffectElement(fcpxMeta);
+                    NSNumber *effectEnabled = otio_effectEnabled(eff, fcpxMeta);
+                    if (!effectEnabled) return otio_reject(error, @"Invalid OTIO effect enabled state");
                     NSString *eSchema = eff[@"OTIO_SCHEMA"] ?: @"";
 
                     if ([eName hasPrefix:@"adjust-"]) {
+                        if (!effectEnabled.boolValue) continue;
                         // Adjust elements go directly on <clip>
                         NSMutableString *attrStr = [NSMutableString string];
                         NSDictionary *attrs = otio_dict(fcpxMeta[@"attrs"]) ?: fcpxMeta;
                         for (NSString *key in attrs) {
                             if ([key isEqualToString:@"params"]) continue;
-                            if ([key isEqualToString:@"element"]) continue;
+                            if ([key isEqualToString:@"element"] || [key isEqualToString:@"enabled"]) continue;
                             if ([key isEqualToString:@"resource"]) continue;
                             id val = attrs[key];
                             if ([val isKindOfClass:[NSString class]]) {
@@ -1460,6 +1502,7 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                         }
                     } else if (fcpxMeta[@"time_map"] || [eSchema hasPrefix:@"FreezeFrame."] ||
                                [eSchema hasPrefix:@"LinearTimeWarp."]) {
+                        if (!effectEnabled.boolValue) continue;
                         if (timeMapXml.length)
                             return otio_reject(error, @"Multiple time maps require the external OTIO adapter");
                         NSString *map = otio_timeMap(eff, child, &videoDuration, error);
@@ -1468,11 +1511,10 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                     } else {
                         // Allocate per effect identity as occurrences are written. The
                         // old ref can collide with an asset or a built-in transition.
-                        BOOL audioFilter = [fcpxElement isEqual:@"filter-audio"] || [fcpxMeta[@"type"] isEqual:@"audio"];
-                        NSString *element = audioFilter ? @"filter-audio" : @"filter-video";
+                        NSString *element = otio_filterElement(fcpxMeta);
+                        if (!element) return otio_reject(error, @"Unsupported or conflicting OTIO filter media types");
                         NSString *uid = otio_fcpxEffectUID(fcpxMeta);
-                        if (!uid.length || !eName.length ||
-                            (fcpxElement.length && ![@[@"filter-audio", @"filter-video", @"audio", @"video"] containsObject:fcpxElement]))
+                        if (!uid.length || !eName.length)
                             return otio_reject(error, [NSString stringWithFormat:
                                 @"Cannot identify the OTIO filter %@ (%@). Use the external adapter.",
                                 eName, otio_fcpxEffectRef(fcpxMeta) ?: @"no reference"]);
@@ -1486,6 +1528,7 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                         }
                         [filterXml appendFormat:@"\n                            <%@ name=\"%@\" ref=\"%@\"",
                             element, otio_esc(eName), mappedRef];
+                        if (!effectEnabled.boolValue) [filterXml appendString:@" enabled=\"0\""];
                         id params = otio_fcpxEffectParams(fcpxMeta);
                         if ([otio_dict(params) count] || [otio_array(params) count]) {
                             [filterXml appendString:@">"];

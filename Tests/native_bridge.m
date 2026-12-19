@@ -1,7 +1,21 @@
 // Exercise production handlers in a standalone process, with in-memory stand-ins
 // for editor objects. Never access the real pasteboard or start the bridge.
 #import <AppKit/AppKit.h>
+#import <sys/stat.h>
 #include <float.h>
+// Model one destination on a coarse volume. Keep the actual directory,
+// inode, size, links and bytes. Only its two recorded timestamps stand still.
+static struct stat fixedExportStamp;
+static BOOL freezeExportClock;
+static int applyExportClock(int status, struct stat *item) {
+    if (!status && freezeExportClock && item->st_dev == fixedExportStamp.st_dev && item->st_ino == fixedExportStamp.st_ino) {
+        item->st_mtimespec = fixedExportStamp.st_mtimespec;
+        item->st_ctimespec = fixedExportStamp.st_ctimespec;
+    }
+    return status;
+}
+static int exportLstat(const char *path, struct stat *item) { return applyExportClock(lstat(path, item), item); }
+static int exportFstat(int fd, struct stat *item) { return applyExportClock(fstat(fd, item), item); }
 static NSUInteger generalReads, releases, imports, clipImports;
 static BOOL acceptImport, importPartially, missingDocumentSelector;
 static id importReceipt, importResults;
@@ -52,7 +66,11 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #define SpliceKitTranscriptPanel FixtureTranscriptPanel
 #define NSWorkspace TestImportWorkspace
 #define NSPasteboard TestPasteboard
+#define lstat exportLstat
+#define fstat exportFstat
 #import "../Sources/SpliceKitServer.m"
+#undef fstat
+#undef lstat
 #undef NSPasteboard
 #undef NSWorkspace
 #undef SpliceKitTranscriptPanel
@@ -82,11 +100,17 @@ static dispatch_block_t fixtureInference;
 + (NSString *)generic { return @"fixture.xml"; }
 + (NSString *)current { return @"fixture.xml.current"; }
 @end
+static dispatch_block_t onImportTarget;
 @interface FFXMLImportOptions : NSObject
-@property (strong) id library, event, target;
+@property (nonatomic, strong) id library, event, target;
 @property (strong) NSURL *libraryURL;
 @end
-@implementation FFXMLImportOptions @end
+@implementation FFXMLImportOptions
+- (void)setTarget:(id)target {
+    _target = target;
+    if (onImportTarget) onImportTarget();
+}
+@end
 @interface FFAnchoredSequence : NSObject
 @property (copy) NSString *displayName;
 @property (copy) NSString *persistentID;
@@ -405,6 +429,111 @@ static void checkProjectReceipts(NSDictionary *request) {
     puts("PASS import resolves one library and confirms only the complete set of distinct owned projects");
 }
 
+@interface TestImportTimeline : TestTimeline
+@property (strong) FFAnchoredSequence *event;
+@end
+@implementation TestImportTimeline @end
+
+static void checkImportEvidence(NSDictionary *request) {
+    FFAnchoredSequence *edit = [FFAnchoredSequence new];
+    edit.displayName = @"Edit";
+    edit.library = objc_getClass("FFLibraryDocument");
+    NSUInteger before = imports, clips = clipImports;
+    for (NSNumber *secondary in @[@NO, @YES]) {
+        for (NSDictionary *evidence in @[
+                @{@"status": @"accepted", @"imported": @NO, @"projects": @[edit]},
+                @{@"status": @"queued"}, @{@"status": @"pending"}, @{@"pending": @YES},
+                @{@"accepted": @YES, @"completed": @NO}]) {
+            importReceipt = secondary.boolValue ? @[edit] : evidence;
+            importResults = secondary.boolValue ? evidence : @[edit];
+            NSDictionary *reply = SpliceKit_handleFCPXMLImport(request);
+            CHECK([reply[@"status"] isEqual:@"accepted"] && [reply[@"importOK"] isEqual:@YES]);
+            CHECK([reply[@"imported"] isEqual:@NO] && !reply[@"verifiedProjectCount"] && [reply[@"destinationToken"] length]);
+            CHECK(imports == ++before && clipImports == clips && !lastImportURL);
+        }
+        for (NSDictionary *evidence in @[@{@"parseOK": @NO, @"projects": @[edit]},
+                                         @{@"imported": @NO}, @{@"imported": @"false"}]) {
+            importReceipt = secondary.boolValue ? @[edit] : evidence;
+            importResults = secondary.boolValue ? evidence : @[edit];
+            NSDictionary *reply = SpliceKit_handleFCPXMLImport(request);
+            CHECK(reply[@"error"] && [reply[@"importOK"] isEqual:@NO] && !reply[@"verifiedProjectCount"]);
+            if (evidence[@"parseOK"]) CHECK([reply[@"parseOK"] isEqual:@NO]);
+            CHECK(imports == ++before && clipImports == clips && !lastImportURL);
+        }
+    }
+    importReceipt = @[edit];
+    importResults = @{@"parseOK": @NO, @"status": @"accepted", @"projects": @[edit]};
+    for (NSString *method in @[@"fcpxml.import", @"fcpxml.pasteImport"]) {
+        NSDictionary *response = SpliceKit_handleRequest(@{@"method": method, @"params": request});
+        NSDictionary *failure = response[@"error"][@"data"];
+        CHECK(!response[@"result"] && [response[@"error"][@"code"] isEqual:@(-32000)]);
+        CHECK([failure[@"parseOK"] isEqual:@NO] && [failure[@"importOK"] isEqual:@NO]);
+        CHECK([failure[@"imported"] isEqual:@NO] && !failure[@"verifiedProjectCount"]);
+        CHECK(imports == ++before && clipImports == clips && !lastImportURL);
+    }
+    importReceipt = @{@"parseOK": @YES, @"status": @"completed", @"imported": @YES};
+    importResults = @[edit];
+    NSDictionary *first = SpliceKit_handleFCPXMLImport(request);
+    CHECK([first[@"status"] isEqual:@"imported"] && [first[@"imported"] isEqual:@YES]);
+    CHECK([first[@"verifiedProjectCount"] isEqual:@1] && [first[@"destinationToken"] length]);
+    CHECK(imports == ++before && clipImports == clips && !lastImportURL);
+    puts("PASS either host channel can veto completion and a pending import never reports a verified count");
+
+    // Change only the library, with no selected event on either side.
+    FFLibrary *otherLibrary = [FFLibrary new];
+    NSDictionary *other = SpliceKit_resolveXMLDestination(@[otherLibrary], nil);
+    NSMutableDictionary *next = [request mutableCopy];
+    next[@"expectedDestinationToken"] = other[@"destinationToken"];
+    CHECK(![other[@"destinationToken"] isEqual:first[@"destinationToken"]]);
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"] && imports == before);
+
+    TestTimeline *saved = timeline;
+    TestImportTimeline *active = [TestImportTimeline new];
+    timeline = active;
+    FFAnchoredSequence *a = [FFAnchoredSequence new], *b = [FFAnchoredSequence new];
+    a.library = b.library = edit.library;
+    a.displayName = b.displayName = @"Identical event names";
+    edit.event = active.event = a;
+    first = SpliceKit_handleFCPXMLImport(request);
+    CHECK([first[@"status"] isEqual:@"imported"] && imports == ++before);
+    next[@"expectedDestinationToken"] = first[@"destinationToken"];
+    FFAnchoredSequence *another = [FFAnchoredSequence new];
+    another.displayName = @"Edit";
+    another.library = edit.library;
+    another.event = a;
+    importResults = @[another];
+    NSDictionary *second = SpliceKit_handleFCPXMLImport(next);
+    CHECK([second[@"status"] isEqual:@"imported"] && imports == ++before);
+    CHECK([second[@"destinationToken"] isEqual:first[@"destinationToken"]]);
+    active.event = b;
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
+    active.event = a;
+    onImportTarget = ^{ active.event = b; };
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
+    onImportTarget = nil;
+    active.event = a;
+    missingDocumentSelector = YES;
+    NSDictionary *unavailable = SpliceKit_handleRequest(@{@"method": @"fcpxml.import", @"params": next})[@"error"][@"data"];
+    CHECK([unavailable[@"importOK"] isEqual:@NO] && [unavailable[@"canUseFile"] isEqual:@NO]);
+    missingDocumentSelector = NO;
+    next[@"internal"] = @NO;
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
+    next[@"internal"] = @YES;
+    for (id invalid in @[@"", @42, NSNull.null]) {
+        next[@"expectedDestinationToken"] = invalid;
+        CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
+    }
+    next[@"expectedDestinationToken"] = first[@"destinationToken"];
+    next[@"xml"] = @"<fcpxml><resources><asset id='a'/></resources><asset-clip ref='a'/></fcpxml>";
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
+    CHECK(imports == before && clipImports == clips && !lastImportURL);
+    CHECK([first[@"verifiedProjectCount"] isEqual:@1] && [second[@"verifiedProjectCount"] isEqual:@1]);
+    timeline = saved;
+    importReceipt = nil;
+    importResults = nil;
+    puts("PASS collection receipts bind the library and event and stop a switched target before any further submission");
+}
+
 static void checkImports(void) {
     checkRangeEnds();
     timeline = [TestTimeline new];
@@ -458,10 +587,11 @@ static void checkImports(void) {
     [[TestPasteboard generalPasteboard] setData:[clips dataUsingEncoding:NSUTF8StringEncoding] forType:@"fixture.xml"];
     CHECK([SpliceKit_handlePasteboardImportXML(@{})[@"importKind"] isEqual:@"clips"] && clipImports == 2);
     TestBooleanImporter *booleanTask = [TestBooleanImporter new];
-    CHECK(SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[], @{})[@"error"]);
+    NSDictionary *destination = SpliceKit_resolveXMLDestination(@[objc_getClass("FFLibraryDocument")], timeline);
+    CHECK(SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[], destination)[@"error"]);
     CHECK(booleanTask.projects == 1 && !booleanTask.clips);
     booleanTask.accept = YES;
-    CHECK([SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[], @{})[@"status"] isEqual:@"accepted"]);
+    CHECK([SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[], destination)[@"status"] isEqual:@"accepted"]);
     CHECK(booleanTask.projects == 2 && !booleanTask.clips);
     timeoutMain = YES;
     CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && !lastImportURL);
@@ -474,6 +604,7 @@ static void checkImports(void) {
     puts("PASS only the requested importer runs and project confirmation requires the expected sequence");
 
     checkProjectReceipts(internal);
+    checkImportEvidence(internal);
     checkNativeOTIO();
 
     // The app may not have consumed the first URL by the next request.
@@ -614,8 +745,9 @@ static void checkGain(void) {
     // absent feature marker must fail even if the server's gate defaults to NO.
     for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified", @"volumeCurveVerified",
                              @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"fcpxmlProjectReceiptVerified",
-                             @"flexMusicSafePublication", @"flexMusicVerifiedDuration",
-                             @"fcpxmlVerifiedPublication", @"otioTimelineConversionV3"]) {
+                             @"fcpxmlImportDestinationVerified", @"flexMusicSafePublication", @"flexMusicVerifiedDuration",
+                             @"fcpxmlVerifiedPublication", @"fcpxmlStructureVerified", @"fileRevisionVerified",
+                             @"otioTimelineConversionV3", @"otioTimelineConversionV4"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);
     }
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};
