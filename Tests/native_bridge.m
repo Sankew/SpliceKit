@@ -68,13 +68,21 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 + (NSString *)generic { return @"fixture.xml"; }
 + (NSString *)current { return @"fixture.xml.current"; }
 @end
-@interface FFXMLImportOptions : NSObject @end
+@interface FFXMLImportOptions : NSObject
+@property (strong) id library, event, target;
+@property (strong) NSURL *libraryURL;
+@end
 @implementation FFXMLImportOptions @end
 @interface FFAnchoredSequence : NSObject
 @property (copy) NSString *displayName;
+@property (copy) NSString *persistentID;
+@property (strong) id library, event;
 @end
 @implementation FFAnchoredSequence @end
-@interface FFLibrary : NSObject @end
+@interface FFLibrary : NSObject
+@property (strong) NSURL *url;
+@property (copy) NSArray *events;
+@end
 @implementation FFLibrary
 + (id)eventClipForSequence:(id)sequence { return sequence; }
 @end
@@ -100,7 +108,7 @@ static BOOL (^xmlWriter)(NSURL *);
 - (id)importWithOptions:(id)options {
     imports++;
     self.attempted = YES;
-    return acceptImport ? (importReceipt ?: options) : nil;
+    return acceptImport ? (importReceipt ?: @YES) : nil;
 }
 - (BOOL)importClipsWithOptions:(id)options { clipImports++; return YES; }
 - (id)importResults { return importResults; }
@@ -285,6 +293,94 @@ static void checkXMLReferences(void) {
     puts("PASS typed FCPXML references, upstream projects and exact time syntax");
 }
 
+static void checkProjectReceipts(NSDictionary *request) {
+    NSUInteger before = imports, clips = clipImports;
+    FFLibrary *a = [FFLibrary new], *b = [FFLibrary new];
+    a.url = [NSURL fileURLWithPath:@"/A.fcpbundle"];
+    b.url = [NSURL fileURLWithPath:@"/B.fcpbundle"];
+    FFAnchoredSequence *event = [FFAnchoredSequence new], *otherEvent = [FFAnchoredSequence new];
+    event.displayName = @"First";
+    otherEvent.displayName = @"Second";
+    FFAnchoredSequence *active = [FFAnchoredSequence new];
+    active.event = event;
+    FFXMLImportOptions *options = [FFXMLImportOptions new];
+    CHECK(!SpliceKit_configureXMLDestination(options, @[], active));
+    CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], nil));
+    CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], active));
+    a.events = b.events = @[event];
+    CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], active));
+    a.events = @[];
+    active.library = a;
+    CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], active));
+    active.library = nil;
+    NSDictionary *target = SpliceKit_configureXMLDestination(options, @[a, b], active);
+    CHECK(target[@"library"] == b && target[@"event"] == event && options.library == b);
+    CHECK(options.event == event && options.target == event && [options.libraryURL isEqual:b.url]);
+    active.displayName = @"Edit";
+    BOOL owned = YES;
+    NSArray *one = @[@{@"name": @"Edit", @"event": @""}];
+    CHECK(SpliceKit_matchXMLProjects(@[active], one, target, &owned) && owned);
+    active.event = otherEvent;
+    CHECK(!SpliceKit_matchXMLProjects(@[active], one, target, &owned));
+    active.event = event;
+    active.library = a;
+    CHECK(!SpliceKit_matchXMLProjects(@[active], one, target, &owned));
+    CHECK(imports == before && clipImports == clips && !lastImportURL);
+
+    id library = objc_getClass("FFLibraryDocument");
+    FFAnchoredSequence *edit = [FFAnchoredSequence new], *copy = [FFAnchoredSequence new];
+    edit.displayName = copy.displayName = @"Edit";
+    edit.library = copy.library = library;
+    FFAnchoredSequence *unexpected = [FFAnchoredSequence new];
+    unexpected.displayName = @"Unexpected";
+    unexpected.library = library;
+    for (id receipt in @[@{@"status": @"cancelled"}, @{@"status": @"CANCELED"}, @{@"accepted": @NO},
+                         @{@"status": @"accepted", @"cancelled": @YES}, @{@"success": @NO}, @[@"opaque"],
+                         @[edit, unexpected], @[edit, [NSObject new]], @{@"projects": @[]},
+                         @{@"projects": @[edit], @"sequences": @[unexpected]}]) {
+        importReceipt = receipt;
+        CHECK(SpliceKit_handleFCPXMLImport(request)[@"error"]);
+        CHECK(imports == ++before && clipImports == clips && !lastImportURL);
+    }
+    importReceipt = @{@"accepted": @YES};
+    importResults = [NSObject new];
+    NSDictionary *reply = SpliceKit_handleFCPXMLImport(request);
+    CHECK([reply[@"status"] isEqual:@"accepted"] && !reply[@"verifiedProjectCount"]);
+    importResults = @{@"accepted": @NO};
+    CHECK(SpliceKit_handleFCPXMLImport(request)[@"error"]);
+    importReceipt = @[edit];
+    importResults = @[copy];
+    CHECK(SpliceKit_handleFCPXMLImport(request)[@"error"]);
+    importReceipt = @YES;
+    copy.library = nil;
+    CHECK([SpliceKit_handleFCPXMLImport(request)[@"status"] isEqual:@"accepted"]);
+    copy.library = b;
+    CHECK(SpliceKit_handleFCPXMLImport(request)[@"error"]);
+    copy.library = library;
+    NSDictionary *two = @{@"internal": @YES, @"allowFileFallback": @YES,
+        @"xml": @"<fcpxml><event name='First'><project name='Edit'><sequence><spine/></sequence></project></event>"
+                 "<event name='Second'><project name='Edit'><sequence><spine/></sequence></project></event></fcpxml>"};
+    edit.event = event;
+    copy.event = otherEvent;
+    for (id results in @[@[edit], @[edit, edit], @[edit, copy, unexpected], @[edit, unexpected], @[edit, @"other"]]) {
+        importResults = results;
+        CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
+    }
+    importResults = @[copy, edit];
+    edit.persistentID = copy.persistentID = @"same";
+    CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
+    copy.persistentID = @"other";
+    copy.event = event;
+    CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
+    copy.event = otherEvent;
+    reply = SpliceKit_handleFCPXMLImport(two);
+    CHECK([reply[@"status"] isEqual:@"imported"] && [reply[@"verifiedProjectCount"] isEqual:@2]);
+    CHECK(imports == before + 13 && clipImports == clips && !lastImportURL);
+    importReceipt = nil;
+    importResults = nil;
+    puts("PASS import resolves one library and confirms only the complete set of distinct owned projects");
+}
+
 static void checkImports(void) {
     checkRangeEnds();
     timeline = [TestTimeline new];
@@ -316,11 +412,13 @@ static void checkImports(void) {
     importResults = @{@"clips": @[@"browser"]};
     CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 5);
     FFAnchoredSequence *project = [FFAnchoredSequence new];
+    project.library = objc_getClass("FFLibraryDocument");
     project.displayName = @"Different";
     importResults = @[project];
     CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && imports == 6);
     project.displayName = @"Edit";
-    CHECK([SpliceKit_handleFCPXMLImport(internal)[@"status"] isEqual:@"imported"] && imports == 7);
+    result = SpliceKit_handleFCPXMLImport(internal);
+    CHECK([result[@"status"] isEqual:@"imported"] && [result[@"verifiedProjectCount"] isEqual:@1] && imports == 7);
     importResults = nil;
     missingDocumentSelector = YES;
     CHECK(SpliceKit_handlePasteboardImportXML(input)[@"error"]);
@@ -336,10 +434,10 @@ static void checkImports(void) {
     [[TestPasteboard generalPasteboard] setData:[clips dataUsingEncoding:NSUTF8StringEncoding] forType:@"fixture.xml"];
     CHECK([SpliceKit_handlePasteboardImportXML(@{})[@"importKind"] isEqual:@"clips"] && clipImports == 2);
     TestBooleanImporter *booleanTask = [TestBooleanImporter new];
-    CHECK(SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[@"Edit"])[@"error"]);
+    CHECK(SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[], @{})[@"error"]);
     CHECK(booleanTask.projects == 1 && !booleanTask.clips);
     booleanTask.accept = YES;
-    CHECK([SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[@"Edit"])[@"status"] isEqual:@"accepted"]);
+    CHECK([SpliceKit_performXMLImport(booleanTask, @{}, @"project", @[], @{})[@"status"] isEqual:@"accepted"]);
     CHECK(booleanTask.projects == 2 && !booleanTask.clips);
     timeoutMain = YES;
     CHECK(SpliceKit_handleFCPXMLImport(internal)[@"error"] && !lastImportURL);
@@ -351,6 +449,7 @@ static void checkImports(void) {
     importReceipt = nil;
     puts("PASS only the requested importer runs and project confirmation requires the expected sequence");
 
+    checkProjectReceipts(internal);
     checkNativeOTIO();
 
     // The app may not have consumed the first URL by the next request.
@@ -488,7 +587,8 @@ static void checkGain(void) {
     // This combined fixture links the real conversion and import paths. An
     // absent feature marker must fail even if the server's gate defaults to NO.
     for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified",
-                             @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"flexMusicSafePublication"]) {
+                             @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"fcpxmlProjectReceiptVerified",
+                             @"flexMusicSafePublication"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);
     }
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};

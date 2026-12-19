@@ -714,6 +714,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
 #endif
 #if defined(SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT) && SPLICEKIT_FCPXML_IMPORT_ACKNOWLEDGEMENT
             @"fcpxmlImportAcknowledgement": @YES,
+            @"fcpxmlProjectReceiptVerified": @YES,
 #else
             @"fcpxmlImportAcknowledgement": @NO,
 #endif
@@ -1985,7 +1986,7 @@ CMTime SpliceKit_FCPXMLTime(NSString *value) {
     return CMTimeMake(ticks, (int32_t)scale);
 }
 
-static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSString *> **projectNames) {
+static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSDictionary *> **requestedProjects) {
     if (![xml isKindOfClass:NSString.class] || !xml.length) return nil;
     NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml
         options:NSXMLNodeLoadExternalEntitiesNever error:nil];
@@ -1994,13 +1995,16 @@ static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSString *> **proje
         @"/fcpxml/project | /fcpxml/event/project | /fcpxml/library/event/project" error:nil];
     if (projects.count != [document nodesForXPath:@"//project" error:nil].count) return nil;
     if (projects.count) {
-        NSMutableArray *names = [NSMutableArray array];
+        NSMutableArray *requests = [NSMutableArray array];
         for (NSXMLElement *project in projects) {
             if ([project elementsForName:@"sequence"].count != 1 ||
                 [project nodesForXPath:@"sequence/spine" error:nil].count != 1) return nil;
-            [names addObject:[project attributeForName:@"name"].stringValue ?: @""];
+            NSXMLElement *parent = (NSXMLElement *)project.parent;
+            NSString *event = [parent.name isEqual:@"event"] ? [parent attributeForName:@"name"].stringValue : nil;
+            [requests addObject:@{@"name": [project attributeForName:@"name"].stringValue ?: @"",
+                                  @"event": event ?: @""}];
         }
-        if (projectNames) *projectNames = names;
+        if (requestedProjects) *requestedProjects = requests;
         return @"project";
     }
     NSArray *containers = [document nodesForXPath:
@@ -2072,10 +2076,108 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
 // to import it. Result: clean import, no dialogs, no temp files.
 //
 
-// A true return acknowledges the request. Only actual sequence objects with
-// the requested names prove project completion. Opaque host receipts are
-// useful for diagnostics but cannot be counted as imported timelines.
-static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *kind, NSArray *names) {
+static id SpliceKit_XMLObject(id object, NSString *key) {
+    SEL selector = NSSelectorFromString(key);
+    if (![object respondsToSelector:selector]) return nil;
+    NSMethodSignature *signature = [object methodSignatureForSelector:selector];
+    if (signature.numberOfArguments != 2 || signature.methodReturnType[0] != '@') return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+}
+
+static BOOL SpliceKit_XMLSetObject(id options, NSString *key, id value) {
+    SEL selector = NSSelectorFromString(key);
+    if (!value || ![options respondsToSelector:selector]) return NO;
+    NSMethodSignature *signature = [options methodSignatureForSelector:selector];
+    if (signature.numberOfArguments != 3 || [signature getArgumentTypeAtIndex:2][0] != '@' ||
+        signature.methodReturnType[0] != 'v') return NO;
+    ((void (*)(id, SEL, id))objc_msgSend)(options, selector, value);
+    return YES;
+}
+
+// An FFLibrary's events can be records wrapping the actual event project.
+static BOOL SpliceKit_sameXMLEvent(id a, id b) {
+    return a && b && (a == b || SpliceKit_XMLObject(a, @"project") == b || SpliceKit_XMLObject(b, @"project") == a);
+}
+
+static BOOL SpliceKit_XMLLibraryContains(id library, id event) {
+    id events = SpliceKit_XMLObject(library, @"events");
+    if (![events conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+    for (id record in events) if (SpliceKit_sameXMLEvent(record, event)) return YES;
+    return NO;
+}
+
+static NSDictionary *SpliceKit_configureXMLDestination(id options, NSArray *libraries, id sequence) {
+    if (![libraries isKindOfClass:NSArray.class] || !libraries.count) return nil;
+    id event = SpliceKit_XMLObject(sequence, @"event") ?: SpliceKit_XMLObject(sequence, @"containerEvent");
+    id owner = SpliceKit_XMLObject(event, @"library");
+    id sequenceLibrary = SpliceKit_XMLObject(sequence, @"library");
+    if (owner && sequenceLibrary && owner != sequenceLibrary) return nil;
+    id library = owner ?: sequenceLibrary;
+    if (event) {
+        for (id candidate in libraries) {
+            if (!SpliceKit_XMLLibraryContains(candidate, event)) continue;
+            if (library && candidate != library) return nil;
+            library = candidate;
+        }
+        if (!library) return nil;
+    }
+    if (!library && libraries.count == 1) library = libraries.firstObject;
+    if (!library || [libraries indexOfObjectIdenticalTo:library] == NSNotFound) return nil;
+    BOOL setLibrary = SpliceKit_XMLSetObject(options, @"setLibrary:", library);
+    BOOL setURL = SpliceKit_XMLSetObject(options, @"setLibraryURL:", SpliceKit_XMLObject(library, @"url"));
+    if (!setLibrary && !setURL) return nil;
+    if (!event) return @{@"library": library};
+    BOOL setEvent = SpliceKit_XMLSetObject(options, @"setEvent:", event);
+    BOOL setTarget = SpliceKit_XMLSetObject(options, @"setTarget:", event);
+    if (!setEvent && !setTarget) return nil;
+    return @{@"library": library, @"event": event};
+}
+
+// Match one-to-one, including repeated names. Distinct pointers are required
+// and two wrappers for one persistent identity still represent only one edit.
+static NSSet *SpliceKit_matchXMLProjects(NSArray *candidates, NSArray *requests,
+                                         NSDictionary *destination, BOOL *ownershipProven) {
+    if (!requests.count || candidates.count != requests.count) return nil;
+    NSMutableArray<NSDictionary *> *remaining = [requests mutableCopy];
+    BOOL multipleEvents = [NSSet setWithArray:[requests valueForKey:@"event"]].count > 1;
+    NSMutableSet *identities = [NSMutableSet set], *persistentIDs = [NSMutableSet set];
+    id library = destination[@"library"], target = destination[@"event"];
+    for (id candidate in candidates) {
+        if (![candidate isKindOfClass:objc_getClass("FFAnchoredSequence")]) return nil;
+        NSValue *identity = [NSValue valueWithPointer:(__bridge const void *)candidate];
+        if ([identities containsObject:identity]) return nil;
+        [identities addObject:identity];
+        id persistentID = SpliceKit_XMLObject(candidate, @"persistentID");
+        if (persistentID) {
+            if ([persistentIDs containsObject:persistentID]) return nil;
+            [persistentIDs addObject:persistentID];
+        }
+        NSString *name = SpliceKit_XMLObject(candidate, @"displayName");
+        id event = SpliceKit_XMLObject(candidate, @"event") ?: SpliceKit_XMLObject(candidate, @"containerEvent");
+        NSString *eventName = SpliceKit_XMLObject(event, @"displayName") ?: SpliceKit_XMLObject(event, @"name");
+        BOOL targetsEvent = target && !multipleEvents;
+        if (![name isKindOfClass:NSString.class] || !name.length) return nil;
+        NSUInteger index = [remaining indexOfObjectPassingTest:^BOOL(NSDictionary *request, NSUInteger i, BOOL *stop) {
+            if (![name isEqual:request[@"name"]]) return NO;
+            if (targetsEvent || ![request[@"event"] length]) return YES;
+            return !eventName.length || [eventName isEqual:request[@"event"]];
+        }];
+        if (index == NSNotFound) return nil;
+        if (!targetsEvent && [remaining[index][@"event"] length] && !eventName.length) *ownershipProven = NO;
+        [remaining removeObjectAtIndex:index];
+        id owner = SpliceKit_XMLObject(event, @"library"), direct = SpliceKit_XMLObject(candidate, @"library");
+        if ((owner && owner != library) || (direct && direct != library) ||
+            (targetsEvent && event && !SpliceKit_sameXMLEvent(event, target))) return nil;
+        if ((targetsEvent && !event) || (!direct && !owner && !(event && SpliceKit_XMLLibraryContains(library, event))))
+            *ownershipProven = NO;
+    }
+    return identities;
+}
+
+// A positive acknowledgment can confirm submission without confirming the
+// resulting projects. Reject contradictory evidence from either host channel.
+static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *kind, NSArray *requests,
+                                                NSDictionary *destination) {
     BOOL project = [kind isEqual:@"project"];
     SEL action = NSSelectorFromString(project ? @"importWithOptions:" : @"importClipsWithOptions:");
     NSMethodSignature *signature = [task respondsToSelector:action] ? [task methodSignatureForSelector:action] : nil;
@@ -2098,41 +2200,54 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
                             kind, failure ?: receipt ?: @"no confirmation"],
                  @"parseOK": @YES, @"importOK": @NO, @"importKind": kind};
     }
-    SEL resultsSel = NSSelectorFromString(@"importResults");
-    id results = [task respondsToSelector:resultsSel] ? ((id (*)(id, SEL))objc_msgSend)(task, resultsSel) : nil;
-    BOOL confirmed = NO;
+    id results = SpliceKit_XMLObject(task, @"importResults");
+    NSSet *identities = nil;
+    BOOL affirmative = NO, ownershipProven = YES;
     for (id value in results ? @[receipt, results] : @[receipt]) {
         NSDictionary *info = [value isKindOfClass:NSDictionary.class] ? value : nil;
         id sequences = info[@"projects"] ?: info[@"sequences"];
-        BOOL rejected = [value isKindOfClass:NSError.class] ||
-            ([value isKindOfClass:NSNumber.class] && ![value boolValue]) ||
+        NSString *status = [info[@"status"] isKindOfClass:NSString.class] ? [info[@"status"] lowercaseString] : nil;
+        BOOL positiveStatus = [@[@"accepted", @"imported", @"ok", @"success", @"completed", @"queued"] containsObject:status ?: @""];
+        BOOL rejected = value == NSNull.null || [value isKindOfClass:NSError.class] ||
+            ([value isKindOfClass:NSNumber.class] && ![value isEqual:@YES]) ||
             (info[@"error"] && info[@"error"] != NSNull.null) ||
-            [info[@"importOK"] isEqual:@NO] || [info[@"success"] isEqual:@NO] ||
-            [@[@"error", @"failed", @"partial"] containsObject:info[@"status"] ?: @""] ||
+            (info[@"status"] && !positiveStatus) ||
             (info[@"importKind"] && ![info[@"importKind"] isEqual:kind]) ||
-            (project && info[@"clips"] && !sequences);
-        if (project) {
+            (info[@"projects"] && info[@"sequences"]) ||
+            (project ? info[@"clips"] != nil : sequences != nil);
+        for (NSString *key in @[@"accepted", @"success", @"importOK", @"ok"]) {
+            if (!info[key]) continue;
+            if (![info[key] isEqual:@YES]) rejected = YES;
+            else affirmative = YES;
+        }
+        for (NSString *key in @[@"cancelled", @"canceled", @"failed", @"partial"]) {
+            if (info[key] && ![info[key] isEqual:@NO]) rejected = YES;
+        }
+        if (positiveStatus || [value isEqual:@YES]) affirmative = YES;
+        BOOL collection = [value isKindOfClass:NSArray.class] || [value isKindOfClass:NSSet.class];
+        BOOL sequence = [value isKindOfClass:objc_getClass("FFAnchoredSequence")];
+        if (project && (sequences || collection || sequence)) {
             id candidates = sequences ?: value;
             if ([candidates isKindOfClass:NSSet.class]) candidates = [candidates allObjects];
             if (![candidates isKindOfClass:NSArray.class]) candidates = @[candidates];
-            NSMutableArray *remaining = [names mutableCopy];
-            BOOL foundSequence = NO;
-            for (id candidate in candidates) {
-                if (![candidate isKindOfClass:objc_getClass("FFAnchoredSequence")] ||
-                    ![candidate respondsToSelector:@selector(displayName)]) continue;
-                foundSequence = YES;
-                NSString *name = ((id (*)(id, SEL))objc_msgSend)(candidate, @selector(displayName));
-                NSUInteger index = name.length ? [remaining indexOfObject:name] : NSNotFound;
-                if (index != NSNotFound) [remaining removeObjectAtIndex:index];
-            }
-            if (foundSequence && !remaining.count) confirmed = YES;
-            else if (sequences || foundSequence) rejected = YES;
+            NSSet *matched = SpliceKit_matchXMLProjects(candidates, requests, destination, &ownershipProven);
+            if (!matched || (identities && ![identities isEqualToSet:matched])) rejected = YES;
+            else { identities = matched; affirmative = YES; }
+        } else if (!project && (collection || info[@"clips"])) {
+            id clips = info[@"clips"] ?: value;
+            if ((![clips isKindOfClass:NSArray.class] && ![clips isKindOfClass:NSSet.class]) || ![clips count])
+                rejected = YES;
+            else affirmative = YES;
         }
-        if (rejected) return @{@"error": @"Unexpected or partial FCPXML import result. Check the library before retrying.",
+        if (rejected) return @{@"error": @"Unexpected, cancelled or partial FCPXML import result. Check the library before retrying.",
                                @"importOK": @NO, @"importKind": kind};
     }
+    if (!affirmative) return @{@"error": @"Unconfirmed FCPXML import. Check the library before retrying.",
+                               @"importOK": @NO, @"importKind": kind};
+    BOOL confirmed = identities.count && ownershipProven;
     NSMutableDictionary *reply = [@{@"status": confirmed ? @"imported" : @"accepted",
         @"importOK": @YES, @"importKind": kind, @"method": @"pasteboard"} mutableCopy];
+    if (confirmed) reply[@"verifiedProjectCount"] = @(identities.count);
     if (results) {
         reply[@"hasResults"] = @YES;
         reply[@"resultClass"] = NSStringFromClass([results class]);
@@ -2160,8 +2275,8 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                 document = genericType ? [general stringForType:genericType] : nil;
                 if (!document && currentType) document = [general stringForType:currentType];
             }
-            NSArray *names = nil;
-            NSString *kind = SpliceKit_FCPXMLKind(document, &names);
+            NSArray *requests = nil;
+            NSString *kind = SpliceKit_FCPXMLKind(document, &requests);
             if (!kind) {
                 result = @{@"error": @"Expected FCPXML containing a project sequence or browser clips"};
                 return;
@@ -2231,55 +2346,15 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                 ((void (*)(id, SEL, long long))objc_msgSend)(options, setConflictSel, 3);
             }
 
-            // Set the target library (required to avoid "which library?" dialog)
-            id activeLibs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
-            if (activeLibs && [(NSArray *)activeLibs count] > 0) {
-                id library = ((id (*)(id, SEL, unsigned long))objc_msgSend)(
-                    activeLibs, @selector(objectAtIndex:), 0);
-                SEL setLibrarySel = NSSelectorFromString(@"setLibrary:");
-                if ([options respondsToSelector:setLibrarySel]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(options, setLibrarySel, library);
-                }
-                // Also set libraryURL
-                SEL urlSel = NSSelectorFromString(@"url");
-                if ([library respondsToSelector:urlSel]) {
-                    id libURL = ((id (*)(id, SEL))objc_msgSend)(library, urlSel);
-                    SEL setLibURLSel = NSSelectorFromString(@"setLibraryURL:");
-                    if (libURL && [options respondsToSelector:setLibURLSel]) {
-                        ((void (*)(id, SEL, id))objc_msgSend)(options, setLibURLSel, libURL);
-                    }
-                }
+            id libraries = SpliceKit_XMLObject(objc_getClass("FFLibraryDocument"), @"copyActiveLibraries");
+            id sequence = SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence");
+            NSDictionary *destination = SpliceKit_configureXMLDestination(options, libraries, sequence);
+            if (!destination) {
+                result = @{@"error": @"Cannot identify one active import library and event. Select a project or open just the intended library.",
+                           @"importOK": @NO, @"importKind": kind};
+                return;
             }
-
-            // Set target event from the current timeline's sequence
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (timeline) {
-                SEL seqSel = NSSelectorFromString(@"sequence");
-                id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, seqSel);
-                if (sequence) {
-                    SEL eventSel = NSSelectorFromString(@"event");
-                    SEL containerEventSel = NSSelectorFromString(@"containerEvent");
-                    id event = nil;
-                    if ([sequence respondsToSelector:eventSel]) {
-                        event = ((id (*)(id, SEL))objc_msgSend)(sequence, eventSel);
-                    } else if ([sequence respondsToSelector:containerEventSel]) {
-                        event = ((id (*)(id, SEL))objc_msgSend)(sequence, containerEventSel);
-                    }
-                    if (event) {
-                        SEL setEventSel = NSSelectorFromString(@"setEvent:");
-                        if ([options respondsToSelector:setEventSel]) {
-                            ((void (*)(id, SEL, id))objc_msgSend)(options, setEventSel, event);
-                        }
-                        SEL setTargetSel = NSSelectorFromString(@"setTarget:");
-                        if ([options respondsToSelector:setTargetSel]) {
-                            ((void (*)(id, SEL, id))objc_msgSend)(options, setTargetSel, event);
-                        }
-                    }
-                }
-            }
-
-            result = SpliceKit_performXMLImport(task, options, kind, names);
+            result = SpliceKit_performXMLImport(task, options, kind, requests, destination);
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"FCPXML import exception: %@. Check the library before retrying.", e.reason],
                        @"importOK": @NO};
