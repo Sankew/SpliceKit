@@ -1184,12 +1184,13 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
     let target = folder.appendingPathComponent("Cut.otio")
     let exchange = TimelineExchange(bridge: Bridge())
     let old = Data("old".utf8), saved = Data("new".utf8), output = Data("converted".utf8)
-    for scenario in ["new inode", "in place", "later save", "unsupported", "open writer", "native", "native race"] {
+    for scenario in ["new inode", "in place", "later save", "unsupported", "open writer", "native", "native race", "unconfirmed"] {
         try old.write(to: target)
         let original = try #require(try exchange.destinationStamp(target))
         let writer = try FileHandle(forWritingTo: target)
         defer { try? writer.close() }
         var displaced: Value?
+        var sidecar: URL?
         var attempts = 0
         var code: Int32 = 0
         let result: Value
@@ -1210,25 +1211,33 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
                 displaced = try exchange.destinationStamp(destination)
                 switch scenario {
                 case "native", "native race": code = TimelineExchange.exchangeFiles(stage, destination)
-                case "unsupported": code = ENOTSUP
+                case "unsupported":
+                    let extra = stage.deletingLastPathComponent().appendingPathComponent("keep")
+                    try saved.write(to: extra)
+                    sidecar = extra
+                    code = ENOTSUP
                 default: code = try modelExchange(stage, destination)
                 }
                 if scenario == "later save" { try saved.write(to: destination, options: .atomic) }
-                return code
+                return scenario == "unconfirmed" ? EIO : code
             })
             #expect(scenario == "open writer" || scenario == "native")
             #expect(result["fileExchangeVerified"] == true)
         } catch let failure as ToolFailure {
             if code != 0 {
                 #expect(scenario == "unsupported" || scenario.hasPrefix("native"))
-                #expect(code == ENOTSUP || code == EINVAL)
+                #expect([ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(code))
                 #expect(failure.message.contains("fresh filename"))
                 #expect(attempts == 1)
                 #expect(try exchange.destinationStamp(target) == displaced)
                 #expect(try Data(contentsOf: target) == (scenario == "native race" ? saved : old))
+                if scenario == "unsupported" {
+                    let extra = try #require(sidecar)
+                    #expect(try Data(contentsOf: extra) == saved)
+                }
                 continue
             }
-            #expect(["new inode", "in place", "later save", "native race"].contains(scenario))
+            #expect(["new inode", "in place", "later save", "native race", "unconfirmed"].contains(scenario))
             result = try Value.string(failure.message).decodedJSON()
             #expect(result["status"] == "error" && result["uncertain"] == true)
             #expect(result["fileExchangeVerified"] == false)
@@ -1243,7 +1252,7 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
             try writer.write(contentsOf: saved)
             try writer.synchronize()
         }
-        let expected = ["later save", "native"].contains(scenario) ? old : saved
+        let expected = ["later save", "native", "unconfirmed"].contains(scenario) ? old : saved
         #expect(try Data(contentsOf: recovery) == expected)
         #expect(try Data(contentsOf: target) == (scenario == "later save" ? saved : output))
         #expect(try files.contentsOfDirectory(atPath: recovery.deletingLastPathComponent().path) == [target.lastPathComponent])

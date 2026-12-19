@@ -40,7 +40,7 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             left.write_bytes(b"a")
             right.write_bytes(b"b")
             code = self.module.otio_adapter._exchange_files(left, right)
-            self.assertIn(code, (0, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL))
+            self.assertIn(code, (0, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL))
             self.assertEqual((left.read_bytes(), right.read_bytes()), (b"b", b"a") if not code else (b"a", b"b"))
             return code == 0
 

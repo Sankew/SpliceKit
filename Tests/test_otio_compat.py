@@ -567,10 +567,12 @@ class OTIOCompatTests(unittest.TestCase):
                 source = Path(folder) / ("Source.otio" if route == "import" else "Source.fcpxml")
                 source.write_text("source edit" if route == "import" else PROJECT)
                 target = Path(folder) / ("Edit.fcpxml" if route == "import" else "Edit.otio")
-                for scenario in ("new inode", "in place", "later save", "unsupported", "open writer", "native race"):
+                for scenario in ("new inode", "in place", "later save", "unsupported", "open writer",
+                                 "native race", "unconfirmed"):
                     target.write_bytes(b"old")
                     original = target.lstat()
                     displaced = []
+                    sidecars = []
                     real_exchange = adapter._exchange_files
                     code = 0
 
@@ -579,6 +581,8 @@ class OTIOCompatTests(unittest.TestCase):
                         self.assertEqual(output, target)
                         self.assertEqual(output.read_bytes(), b"old")
                         if scenario == "unsupported":
+                            sidecars.append(stage.parent / "keep")
+                            sidecars[0].write_bytes(b"other save")
                             return errno.ENOTSUP
                         if scenario in ("new inode", "native race"):
                             competitor = target.with_suffix(".incoming")
@@ -594,7 +598,7 @@ class OTIOCompatTests(unittest.TestCase):
                         model_exchange(stage, output)
                         if scenario == "later save":
                             output.write_bytes(b"later")
-                        return 0
+                        return errno.EIO if scenario == "unconfirmed" else 0
 
                     with self.subTest(route=route, scenario=scenario), \
                             patch.object(adapter, "_exchange_files", side_effect=exchange) as swap, \
@@ -613,7 +617,7 @@ class OTIOCompatTests(unittest.TestCase):
                                 text = str(exc)
                         swap.assert_called_once()
                         if code:
-                            self.assertIn(code, (errno.ENOTSUP, errno.EINVAL, errno.ENOSYS))
+                            self.assertIn(code, (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS))
                             self.assertIn("fresh filename", text)
                             self.assertTrue(os.path.samestat(target.lstat(), displaced[0]))
                             self.assertEqual(target.read_bytes(), b"new")
@@ -622,6 +626,7 @@ class OTIOCompatTests(unittest.TestCase):
                             self.assertIn("fresh filename", text)
                             self.assertTrue(os.path.samestat(target.lstat(), original))
                             self.assertEqual(target.read_bytes(), b"old")
+                            self.assertEqual(sidecars[0].read_bytes(), b"other save")
                             continue
                         result = json.loads(text[text.index("{"):])
                         self.assertEqual(result["path"], str(target))
@@ -636,7 +641,7 @@ class OTIOCompatTests(unittest.TestCase):
                         else:
                             self.assertEqual(result["status"], "error")
                             self.assertIs(result["uncertain"], True)
-                        self.assertEqual(recovered.read_bytes(), b"old" if scenario == "later save" else b"new")
+                        self.assertEqual(recovered.read_bytes(), b"old" if scenario in ("later save", "unconfirmed") else b"new")
                         expected = PROJECT.encode() if route == "import" else b"converted"
                         self.assertEqual(target.read_bytes(), b"later" if scenario == "later save" else expected)
 

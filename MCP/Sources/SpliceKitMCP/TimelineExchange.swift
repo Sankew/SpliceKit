@@ -220,6 +220,11 @@ struct TimelineExchange {
             guard let candidate = try destinationStamp(staged), candidate["size"].intValue == bytes else {
                 throw ToolFailure("Missing or incomplete OpenTimelineIO export.")
             }
+            // A failed publication can leave a different file in this slot.
+            // Never remove the folder recursively after touching the final name.
+            func discardCandidate() -> Bool {
+                ownsDirectory() && (try? destinationStamp(staged)) == candidate && Darwin.unlink(staged.path) == 0
+            }
             if let before {
                 guard try destinationStamp(destination) == before else {
                     throw ToolFailure("Destination changed during conversion.")
@@ -229,11 +234,11 @@ struct TimelineExchange {
                 // swap back or remove the recovery entry, even on success.
                 retain = true
                 let code = try exchangeFiles(staged, destination)
-                guard code == 0 else {
-                    retain = !matchesExchangedFile(staged, candidate)
+                if code != 0 && discardCandidate() {
                     throw ToolFailure("Cannot safely exchange files. Choose a fresh filename. \(String(cString: strerror(code)))")
                 }
-                guard ownsDirectory(), matchesExchangedFile(staged, before), matchesExchangedFile(destination, candidate) else {
+                guard code == 0, ownsDirectory(), matchesExchangedFile(staged, before),
+                      matchesExchangedFile(destination, candidate) else {
                     let failure: Value = ["status": "error", "uncertain": true, "fileExchangeVerified": false,
                                           "path": .string(destination.path), "recoveryPath": .string(staged.path),
                                           "error": "Save conflict. Inspect both files before continuing."]
@@ -245,7 +250,7 @@ struct TimelineExchange {
                 retain = true
                 do { try publishNew(staged, to: destination) }
                 catch {
-                    retain = !matchesExchangedFile(staged, candidate)
+                    _ = discardCandidate()
                     throw error
                 }
             }

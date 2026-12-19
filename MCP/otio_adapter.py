@@ -409,12 +409,22 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
         candidate = file_identity(staged)
         if not candidate or candidate["size"] != generated.st_size:
             raise ValueError("Staged file changed during conversion")
+
+        def discard_candidate():
+            # After a publication attempt the folder may now contain other
+            # entries. Only the unchanged, privately staged output is ours.
+            with suppress(OSError, ValueError):
+                if os.path.samestat(private, folder.lstat()) and file_identity(staged) == candidate:
+                    staged.unlink()
+                    return True
+            return False
+
         if before is None:
             retain = True
             try:
                 publish_new_file(staged, target)
             except OSError:
-                retain = not matches_exchanged_file(staged, candidate)
+                discard_candidate()
                 raise
             return
         if file_identity(target) != before:
@@ -423,11 +433,10 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
         # Leave that actual entry reachable, even on success for open writers.
         retain = True
         code = _exchange_files(staged, target)
-        if code:
-            retain = not matches_exchanged_file(staged, candidate)
+        if code and discard_candidate():
             raise OSError(code, "Cannot safely exchange files. Choose a fresh filename", str(target))
         recovery = str(staged.absolute())
-        if not matches_exchanged_file(staged, before) or not matches_exchanged_file(target, candidate):
+        if code or not matches_exchanged_file(staged, before) or not matches_exchanged_file(target, candidate):
             raise ValueError(json.dumps({"status": "error", "uncertain": True, "fileExchangeVerified": False,
                                          "path": str(target), "recoveryPath": recovery,
                                          "error": "Save conflict. Inspect both files before continuing."}))
