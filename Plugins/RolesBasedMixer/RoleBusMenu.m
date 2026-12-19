@@ -74,17 +74,31 @@ static NSString *rb_switchKey(id root) {
     NSString *key = rbdup_storeFile(seq); // no export-copy fallback or timecode edits
     return key.length && !rbIsNative(key) ? key : nil;
 }
-static BOOL rb_clearRecovery(NSString *key) {
+static BOOL rb_clearRecovery(NSString *key, BOOL manualHide) {
     if (!key.length) return NO;
     NSMutableDictionary *file = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
     if (!file) return NO;
-    if (file[kOffRecovery]) {
+    if (file[kOffRecovery] || manualHide) {
+        if (manualHide) {
+            gRestoreKey = nil;
+            NSMutableDictionary *focus = [file[@"focus"] mutableCopy] ?: [NSMutableDictionary dictionary];
+            focus[@"restorePending"] = @YES;
+            file[@"focus"] = focus;
+        }
         [file removeObjectForKey:kOffRecovery];
         [file removeObjectForKey:kVerifyAnchors];
         if (![file writeToFile:key atomically:YES]) return NO;
     }
     if (rb_flagged(key)) rb_flagShown(key, NO);
     return YES;
+}
+// A manual Hide never requests that the switch show the clips again.
+// It can still leave work for a lane manager that was loading at Hide.
+static BOOL rbfm_finishPending(id root, BOOL beforeShow);
+static void rb_retryPresentation(id root) {
+    gSwitchBusy = YES;
+    @try { rb_quiet(^{ rbfm_finishPending(root, NO); }); }
+    @finally { gSwitchBusy = NO; }
 }
 static void rb_hideIfShown(id root) {
     NSString *key = rb_switchKey(root);
@@ -95,7 +109,9 @@ static void rb_hideIfShown(id root) {
     if (!clips.count) {
         // The previous removal may have finished asynchronously, or thrown
         // after removing the last clip. Finish that transaction only.
-        if (rb_flagged(key) || ![NSDictionary dictionaryWithContentsOfFile:key][kOffRecovery]) return;
+        NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
+        if ([file[@"focus"][@"restorePending"] boolValue]) { rb_retryPresentation(root); return; }
+        if (rb_flagged(key) || !file[kOffRecovery]) return;
     }
     gSwitchBusy = YES;
     @try {
@@ -134,6 +150,7 @@ static void rb_restoreIfFlagged(id root) {
     NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
     NSArray *pending = file[kOffRecovery];
     if (!pending && !rb_flagged(key)) {
+        if ([file[@"focus"][@"restorePending"] boolValue]) { rb_retryPresentation(root); return; }
         if (file || ![[NSFileManager defaultManager] fileExistsAtPath:key]) { gRestoreKey = key; gRestoredRoot = root; }
         return;
     }
@@ -175,7 +192,7 @@ static void rb_restoreIfFlagged(id root) {
             if (!after || [gUnconfirmedShows containsObject:root] ||
                 !rb_verifyRestored([NSDictionary dictionaryWithContentsOfFile:key], after, saved) ||
                 ![expected isSubsetOfSet:[NSSet setWithArray:after.allKeys]]) return;
-            if (rb_clearRecovery(key)) { gRestoreKey = key; gRestoredRoot = root; }
+            if (rb_clearRecovery(key, NO)) { gRestoreKey = key; gRestoredRoot = root; }
         });
     } @finally { gSwitchBusy = NO; }
 }

@@ -278,6 +278,42 @@ static void switchTests(void) {
         host.rejectFocus = NO; rb_sweepWhileOff();
         return rb_flagged(storeFile()) && host.focus == 2 && host.allAudioLanes && host.expanded;
     });
+    test("manual Hide retries only refused fields before Show and the second Hide restores every field", ^BOOL{
+        project(NO); host.focus = 2; host.expanded = YES;
+        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.rejectComponents = YES;
+        doHideUser();
+        NSDictionary *d = file()[@"focus"];
+        if (countMixes() || host.allAudioLanes || ![d[@"restorePending"] boolValue] ||
+            ![d[@"laneRetry"][@"dialogue"] isEqual:@1] || rb_flagged(storeFile())) return NO;
+        host.allAudioLanes = YES; // a new user choice on a field that already succeeded
+        if (![doShowUser() isEqual:kRBLayoutWaiting] || countMixes() || !host.allAudioLanes) return NO;
+        host.rejectComponents = NO;
+        doShowUser();
+        d = file()[@"focus"];
+        if (!intact(0.5) || d[@"laneRetry"] || d[@"restorePending"] ||
+            ![d[@"lanesBefore"][@"dialogue"] isEqual:@3] || ![d[@"focusBefore"][@"dialogue"] isEqual:@2]) return NO;
+        host.focus = 0; host.expanded = NO; host.allAudioLanes = NO;
+        doHideUser();
+        return !countMixes() && host.focus == 2 && host.expanded && host.allAudioLanes &&
+            !file()[@"focus"][@"lanesBefore"] && !file()[@"focus"][@"restorePending"];
+    });
+    test("a delayed manual Hide survives Option-Show and retries focus without showing clips on reopen", ^BOOL{
+        project(NO); host.focus = 2; host.expanded = YES;
+        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        rb_restoreOnOpen(); // prime the normal no-work cache
+        host.focus = 0; host.expanded = NO; host.delayLanes = YES;
+        doHideUser();
+        if (![doShowSubsOnlyUser() isEqual:kRBLayoutWaiting] || countMixes()) return NO;
+        host.delayLanes = NO; host.rejectFocus = YES;
+        rb_restoreOnOpen();
+        if (!host.expanded || file()[@"focus"][@"lanesBefore"] || !file()[@"focus"][@"focusBefore"]) return NO;
+        host.expanded = NO; host.rejectFocus = NO; rb_restoreOnOpen(); rb_restoreOnOpen();
+        if (host.focus != 2 || host.expanded || countMixes() || file()[@"focus"][@"restorePending"]) return NO;
+        doShowUser(); if (!intact(0.5)) return NO;
+        host.focus = 0; host.expanded = YES; doHideUser();
+        return !countMixes() && host.focus == 2 && !host.expanded;
+    });
     test("same filename and Mix title cannot classify user media as silence", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);

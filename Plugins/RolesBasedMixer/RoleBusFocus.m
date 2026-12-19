@@ -182,7 +182,7 @@ static void rbln_remember(void) {
         NSMutableDictionary *m = [NSMutableDictionary dictionary]; int on = 0, ex = 0;
         for (id L in rbo_childLanes(f)) { NSMutableArray *all = [NSMutableArray arrayWithObject:L]; [all addObjectsFromArray:rbln_kids(mgr, L)];
             for (id x in all) { NSString *i = rbo_laneID(x); if (!i) continue; BOOL a = rbln_get(mgr, "arrangedStateForOrganizedLane:", x), sh = rbln_get(mgr, "showsComponentsForOrganizedLane:", x); m[i] = @(a * 2 + sh); if (x == L) { on += a; ex += sh; } } }
-        NSMutableDictionary *d = [rbfm_read(root) mutableCopy] ?: [NSMutableDictionary dictionary]; d[@"lanesBefore"] = m; d[@"allLanesBefore"] = @(rbln_allLanes()); rbfm_write(root, d); rb_log(@"lanes: remembered before Show (%d role lanes on, %d expanded)", on, ex);
+        NSMutableDictionary *d = [rbfm_read(root) mutableCopy] ?: [NSMutableDictionary dictionary]; [d removeObjectForKey:@"laneRetry"]; d[@"lanesBefore"] = m; d[@"allLanesBefore"] = @(rbln_allLanes()); rbfm_write(root, d); rb_log(@"lanes: remembered before Show (%d role lanes on, %d expanded)", on, ex);
     } @catch (id e) { rb_log(@"lanes: remember exception %@", e); }
 }
 static id rbln_pres(void) { return msg0(activeTimeline(), "storyPresentation"); }
@@ -240,6 +240,24 @@ static BOOL rbln_restore(void) {
         return rbfm_write(root, d) && done;
     } @catch (id e) { rb_log(@"lanes: restore exception %@", e); return NO; }
 }
+// Keep the unmet maps until their setters read back correctly. A previous
+// version can have those maps without the explicit presentation flag.
+static BOOL rbfm_finishPending(id root, BOOL beforeShow) {
+    if (!root || root != rbm_root()) return NO;
+    NSString *key = seqKeyOf(root);
+    NSDictionary *d = rbfm_read(root);
+    BOOL pending = [d[@"restorePending"] boolValue];
+    if (!pending && !(beforeShow && (d[@"lanesBefore"] || d[@"focusBefore"] || d[@"before"]))) return YES;
+    NSArray *clips = scanBusClips(root);
+    if (!clips || clips.count) return clips && !pending;
+    if (!key || !rbln_restore() || root != rbm_root() || ![key isEqual:seqKeyOf(root)] ||
+        !rbfm_onHide(root) || root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return NO;
+    if (!pending) return YES;
+    NSMutableDictionary *done = [rbfm_read(root) mutableCopy];
+    [done removeObjectForKey:@"restorePending"];
+    return rbfm_write(root, done);
+}
+static NSString *const kRBLayoutWaiting = @"Final Cut has not restored the previous lane layout. Try Show again when the lanes are available.";
 // 2026-12-12 (Brian: Show takes 1.5 s on the 13-min timeline): one click ran 3-4 full timeline layouts and as many rebuilds of the Roles index, one per step (minimize lanes, Audio Lanes on, the
 // Show edit, focus, our full reload). FCP keeps a STACK of story transactions (-[FFStoryTimelinePresentation performTransactionUsingBlock:]): an inner one hands its change log to the outer one and only
 // the outermost posts storyPresentationDidChange (timeline + Roles index redraw). So the whole click runs in ONE outer transaction. An exception must never leave it open (the timeline would stop updating).
@@ -261,6 +279,7 @@ static NSString *doShowUser(void) {
     if (!gEnabled || rb_idleHere()) return @"no editable project";
     id original = rbm_root();
     if (!original || ![msg0(original, "containedItems") count]) return @"no clips to mix";
+    if (!gRBFNoFocus && !rbfm_finishPending(original, YES)) return kRBLayoutWaiting;
     gSelFreeze++;
     @try {
         if (!gRBFNoFocus) rbfm_beforeShow();      /* Option-Show reads it before it expands the lanes */
@@ -302,8 +321,10 @@ static NSString *doHideUser(void) {
                 id root = rbm_root();
                 NSArray *after = scanBusClips(root);
                 if (root == original && after && !after.count && [hr hasPrefix:@"hidden"]) {
-                    rb_clearRecovery(seqKeyOf(root)); // explicit Hide takes precedence over automatic restore
-                    if (!rbln_restore() || !rbfm_onHide(root)) hr = @"hidden: lane restore incomplete. The previous layout was retained.";
+                    if (!rb_clearRecovery(seqKeyOf(root), YES))
+                        hr = @"hidden: could not save the presentation recovery state. Check the library before continuing.";
+                    else if (!rbfm_finishPending(root, NO))
+                        hr = @"hidden: lane restore incomplete. The previous layout was retained.";
                 }
             });
             return hr ?: @"hide failed (see ~/Library/Logs/RolesBasedMixer/rb.log)"; });
@@ -386,6 +407,7 @@ static NSString *doSwitchMixViewUser(id root) {
     rb_log(@"option-click: %@", r); return r; }
 static NSString *doShowSubsOnlyUser(void) {
     id root = msg0(activeSequence(), "primaryObject"); if (!root) return @"no project"; if (rbsw_on()) return findBusClips(root).count ? rbsw_optSwitch(root) : rbsw_optShow(root); if (findBusClips(root).count) return doSwitchMixViewUser(root);      // 2026-11-22 (Brian): already shown -> Option-click SWITCHES between the subrole-mixes and role-mixes views; only a plain click hides
+    if (!rbfm_finishPending(root, YES)) return kRBLayoutWaiting;
     rbfm_beforeShow(); rbln_remember(); rbui_prepareShow(YES); rbln_tx(^{ rbui_expandDialogue(); }); gRBFNoFocus = YES; NSString *r = nil; @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; }
     rb_log(@"subs-only show -> %@", r); return r;
 }

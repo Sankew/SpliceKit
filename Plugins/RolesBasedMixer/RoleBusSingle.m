@@ -62,6 +62,7 @@ static void rbsw_tile(NSString *uid, int mode) {
 // Option-click on the Role Mixes button while the mixes are shown: every subrole mix on (roles expanded) / off (roles collapsed). Role mixes and the focus stay.
 static NSString *rbsw_optSwitch(id root) { BOOL on = !rbsw_anySub(root); rbsw_commit(root, on ? rbsw_subKeys(root) : @[], rbsw_list(seqKeyOf(root), @"swHidden"), on ? rbsw_subKeys(root) : @[], !on, on ? @"all subrole mixes on" : @"all subrole mixes off"); return on ? @"subrole mixes on" : @"subrole mixes off"; }
 static NSString *rbsw_optShow(id root) {      // Option-click while the mixes are hidden: Show with every subrole mix on
+    if (!rbfm_finishPending(root, YES)) return kRBLayoutWaiting;
     rbfm_beforeShow(); rbln_remember(); rbsw_prepareShow(root);
     gRBFNoFocus = YES; NSString *r = nil; @try { r = doShowUser(); } @finally { gRBFNoFocus = NO; }
     id root2 = rbm_root();
