@@ -381,6 +381,10 @@ class OTIOCompatTests(unittest.TestCase):
                 target = Path(folder) / "Cut.xml"
                 if existing:
                     target.write_text(PROJECT)
+                    # The in-place edit below keeps the same byte count. Give
+                    # it a distinct mtime even on a whole-second filesystem.
+                    os.utime(target, (1_600_000_000, 1_600_000_000))
+
                 def change(method):
                     target.write_text(PROJECT.replace("京都", "東京"))
                     return READY
@@ -389,7 +393,7 @@ class OTIOCompatTests(unittest.TestCase):
                     call.assert_called_once_with("system.version")
                     self.assertIn("東京", target.read_text())
 
-    def test_verified_project_publication_preserves_nanoseconds_through_json_rpc(self):
+    def test_verified_package_publication_sends_recorded_file_identity(self):
         module = load_server_module()
         sock = Mock()
         with tempfile.TemporaryDirectory() as folder:
@@ -398,12 +402,9 @@ class OTIOCompatTests(unittest.TestCase):
             target = package / "Info.fcpxml"
             target.write_text(PROJECT)
             (package / "sidecar").write_text("keep")
-            exact = 1_700_000_000_123_456_789
-            os.utime(target, ns=(exact, exact))
             original = target.lstat()
-            self.assertEqual(original.st_mtime_ns, exact)
             expected = {"device": original.st_dev, "inode": original.st_ino, "size": original.st_size,
-                        "mtimeNS": exact, "ctimeNS": original.st_ctime_ns}
+                        "mtimeNS": original.st_mtime_ns, "ctimeNS": original.st_ctime_ns}
             def recv(_size):
                 request = json.loads(sock.sendall.call_args.args[0])
                 if request["id"] == 1:
@@ -424,6 +425,42 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(request["params"], {"path": str(target), "replaceExisting": True, "expectedDestination": expected})
             self.assertTrue(all(type(v) is int for v in request["params"]["expectedDestination"].values()))
             self.assertEqual((package / "sidecar").read_text(), "keep")
+
+    def test_verified_project_publication_preserves_nanoseconds_through_json_rpc(self):
+        module = load_server_module()
+        sock = Mock()
+        sock.recv.side_effect = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "result": READY}).encode() + b"\n",
+            b'{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Destination changed"}}\n',
+        ]
+        # Adjacent nanoseconds collapse to one double. Supply them at lstat so
+        # both the production stamp builder and wire encoder see the low bits.
+        mtime_ns, ctime_ns = 1_700_000_000_123_456_789, 1_700_000_000_123_456_790
+        self.assertNotEqual(int(float(mtime_ns)), mtime_ns)
+        self.assertNotEqual(int(float(ctime_ns)), ctime_ns)
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "Cut.fcpxml"
+            target.write_text(PROJECT)
+            lstat = Path.lstat
+
+            def stamped_lstat(path):
+                info = lstat(path)
+                if path != target:
+                    return info
+                return types.SimpleNamespace(st_mode=info.st_mode, st_nlink=info.st_nlink, st_dev=info.st_dev,
+                                             st_ino=info.st_ino, st_size=info.st_size,
+                                             st_mtime_ns=mtime_ns, st_ctime_ns=ctime_ns)
+
+            with patch.object(Path, "lstat", stamped_lstat), patch("socket.create_connection", return_value=sock):
+                result = module.export_xml(str(target), True)
+            self.assertIn("Destination changed", result)
+            requests = [json.loads(call.args[0]) for call in sock.sendall.call_args_list]
+            self.assertEqual([r["method"] for r in requests], ["system.version", "fcpxml.export"])
+            stamp = requests[1]["params"]["expectedDestination"]
+            self.assertIs(type(stamp["mtimeNS"]), int)
+            self.assertIs(type(stamp["ctimeNS"]), int)
+            self.assertEqual((stamp["mtimeNS"], stamp["ctimeNS"]), (mtime_ns, ctime_ns))
+            self.assertEqual(target.read_text(), PROJECT)
 
     def test_verified_publication_uses_unique_paths_and_respects_no_replace(self):
         with tempfile.TemporaryDirectory() as folder, patch("tempfile.gettempdir", return_value=folder):

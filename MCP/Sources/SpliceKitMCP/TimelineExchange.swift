@@ -5,6 +5,12 @@ import MCP
 
 struct TimelineExchange {
     let bridge: Bridge
+    private let fileInfo: @Sendable (URL) throws -> stat?
+
+    init(bridge: Bridge, fileInfo: @escaping @Sendable (URL) throws -> stat? = TimelineExchange.readFileInfo) {
+        self.bridge = bridge
+        self.fileInfo = fileInfo
+    }
 
     private func convert(_ input: [String: Value]) async throws -> Value {
         let files = FileManager.default
@@ -115,7 +121,7 @@ struct TimelineExchange {
         return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext)
     }
 
-    private func fileInfo(_ url: URL) throws -> stat? {
+    static func readFileInfo(_ url: URL) throws -> stat? {
         var info = stat()
         if lstat(url.path, &info) == 0 { return info }
         if errno == ENOENT { return nil }

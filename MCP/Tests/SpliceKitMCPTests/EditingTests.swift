@@ -867,7 +867,16 @@ private let exportedXML = """
     }
 }
 
-@Test func packageReplacementSendsExactNanosecondsOnTheRealWire() async throws {
+private func destinationOnWire(_ data: Data) throws -> [String: Int] {
+    struct Envelope: Decodable {
+        struct Params: Decodable { let expectedDestination: [String: Int] }
+        let params: Params
+    }
+    let line = try #require(data.split(separator: 10).last)
+    return try JSONDecoder().decode(Envelope.self, from: Data(line)).params.expectedDestination
+}
+
+@Test func packageReplacementSendsRecordedFileIdentity() async throws {
     let files = FileManager.default
     let package = files.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fcpxmld")
     try files.createDirectory(at: package, withIntermediateDirectories: false)
@@ -877,26 +886,16 @@ private let exportedXML = """
     let original = Data(exportedXML.utf8)
     try original.write(to: target)
     try Data("keep".utf8).write(to: sidecar)
-    let time = timeval(tv_sec: 1_700_000_000, tv_usec: 123457)
-    let status = [time, time].withUnsafeBufferPointer { utimes(target.path, $0.baseAddress) }
-    try #require(status == 0)
     var info = stat()
     let inspected = lstat(target.path, &info)
     try #require(inspected == 0)
-    let ns = 1_700_000_000_123_457_000
-    #expect(Int(Double(ns)) != ns)
-    let expected: [String: Int] = ["device": Int(info.st_dev), "inode": Int(info.st_ino), "size": Int(info.st_size),
-                                   "mtimeNS": ns, "ctimeNS": info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec]
+    let expected = ["device": Int(info.st_dev), "inode": Int(info.st_ino), "size": Int(info.st_size),
+                    "mtimeNS": info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec,
+                    "ctimeNS": info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec]
     let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
-    struct Envelope: Decodable {
-        struct Params: Decodable { let expectedDestination: [String: Int] }
-        let params: Params
-    }
     let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
                                                inspectWire: { data in
-        let line = try #require(data.split(separator: 10).last)
-        let request = try JSONDecoder().decode(Envelope.self, from: Data(line))
-        #expect(request.params.expectedDestination == expected)
+        #expect(try destinationOnWire(data) == expected)
     }) { bridge in
         let args = try arguments("export_xml", ["path": .string(package.path), "replace_existing": true])
         await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("export_xml", args) }
@@ -914,6 +913,39 @@ private let exportedXML = """
     #expect(absent.last?["params"]["replaceExisting"] == false)
     #expect(absent.last?["params"]["expectedDestination"].isNull == true)
     #expect(try Data(contentsOf: sidecar) == Data("keep".utf8))
+}
+
+@Test func projectReplacementSendsExactNanosecondsOnTheRealWire() async throws {
+    let target = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fcpxml")
+    let original = Data(exportedXML.utf8)
+    try original.write(to: target)
+    defer { try? FileManager.default.removeItem(at: target) }
+    // These adjacent values collapse to one Double. Supply them before stamp
+    // construction so the test is independent of the volume's precision.
+    let mtimeNS = 1_700_000_000_123_456_789
+    let ctimeNS = 1_700_000_000_123_456_790
+    #expect(Int(Double(mtimeNS)) != mtimeNS)
+    #expect(Int(Double(ctimeNS)) != ctimeNS)
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
+                                               inspectWire: { data in
+        let stamp = try destinationOnWire(data)
+        #expect(stamp["mtimeNS"] == mtimeNS)
+        #expect(stamp["ctimeNS"] == ctimeNS)
+    }) { bridge in
+        let exchange = TimelineExchange(bridge: bridge) { url in
+            guard var info = try TimelineExchange.readFileInfo(url) else { return nil }
+            if url.path == target.path {
+                info.st_mtimespec = timespec(tv_sec: 1_700_000_000, tv_nsec: 123_456_789)
+                info.st_ctimespec = timespec(tv_sec: 1_700_000_000, tv_nsec: 123_456_790)
+            }
+            return info
+        }
+        let args = try arguments("export_xml", ["path": .string(target.path), "replace_existing": true])
+        await #expect(throws: ToolFailure.self) { try await exchange.run("export_xml", args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.export"])
+    #expect(try Data(contentsOf: target) == original)
 }
 
 @Test func legacyMusicRequiresAnIndependentDecodeBeforeExclusivePublication() throws {
