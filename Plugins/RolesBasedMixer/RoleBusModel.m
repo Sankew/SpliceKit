@@ -520,7 +520,30 @@ static BOOL rbm_matchesInputs(NSArray *image, NSDictionary *receipts) {
     return YES;
 }
 static NSString *gUndoEditingKey;
-static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *name, NSArray *expected) {
+// Store only affected bypass entries. A later, unrelated presentation
+// change can coexist with Undo. A different remembered mask cannot.
+static BOOL rbm_masksMatch(NSDictionary *file, NSDictionary *expected) {
+    if (!expected.count) return YES;
+    NSDictionary *ui = file[@"ui"];
+    if (ui && ![ui isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *mem = ui[@"bypass"];
+    if (mem && ![mem isKindOfClass:NSDictionary.class]) return NO;
+    for (NSString *uid in expected) if (![(mem[uid] ?: NSNull.null) isEqual:expected[uid]]) return NO;
+    return YES;
+}
+static BOOL rbm_restoreMasks(NSMutableDictionary *file, NSArray *masks) {
+    if (!rbm_masksMatch(file, masks[1])) return NO;
+    NSMutableDictionary *ui = [file[@"ui"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *mem = [ui[@"bypass"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    for (NSString *uid in masks[0]) {
+        id value = masks[0][uid];
+        if (value == NSNull.null) [mem removeObjectForKey:uid]; else mem[uid] = value;
+    }
+    if (mem.count) ui[@"bypass"] = mem; else [ui removeObjectForKey:@"bypass"];
+    if (ui.count) file[@"ui"] = ui; else [file removeObjectForKey:@"ui"];
+    return YES;
+}
+static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *name, NSArray *expected, NSArray *masks) {
     NSString *key = seqKeyOf(rbm_root());
     if (!expected || !key) return;
     __weak NSUndoManager *owner = um;
@@ -532,7 +555,7 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
         NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:key];
         if (disk ? (!rb_validStore(disk) || !rb_matchingStart(disk, activeSequence()) || !savedBusses(key, nil))
                  : !rb_verifiedAbsent(key)) return;
-        if (![expected isEqual:rbm_undoImage(root, states.allKeys)]) {
+        if (!rbm_masksMatch(disk, masks[1]) || ![expected isEqual:rbm_undoImage(root, states.allKeys)]) {
             rb_log(@"Undo refused: the edited mix or project time changed");
             if (NSApp) NSBeep();
             return;
@@ -551,13 +574,16 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
         BOOL ok = YES;
         for (NSString *u in states) if (!rbm_restore(root, u, states[u])) ok = NO;
         NSArray *applied = ok ? rbm_undoImage(root, states.allKeys) : nil;
-        if (!applied || !rbm_afterChange(states.allKeys, @"undo")) { rbm_revert(root, cur, nil); return; }
-        if (root == rbm_root() && manager == seqUndoManager()) rbm_registerUndo(manager, cur, name, applied);
+        RBStoreEdit restore = nil;
+        if (masks) restore = ^BOOL(NSMutableDictionary *file) { return rbm_restoreMasks(file, masks); };
+        if (!applied || !rbm_publishChange(states.allKeys, @"undo", restore)) { rbm_revert(root, cur, nil); return; }
+        if (root == rbm_root() && manager == seqUndoManager())
+            rbm_registerUndo(manager, cur, name, applied, masks ? @[masks[1], masks[0]] : nil);
         } @finally { gUndoEditingKey = nil; rbRefreshLiveMix(); }
     }];
     [um setActionName:name];
 }
-static NSString *rbm_commitEdited(NSDictionary *before, NSString *name, NSString *what, RBStoreEdit edit, NSDictionary *receipts) {
+static NSString *rbm_commitEdited(NSDictionary *before, NSString *name, NSString *what, RBStoreEdit edit, NSDictionary *receipts, NSArray *masks) {
     id root = rbm_root();
     NSUndoManager *um = seqUndoManager();
     NSArray *applied = um.undoRegistrationEnabled ? rbm_undoImage(root, before.allKeys) : nil;
@@ -565,12 +591,12 @@ static NSString *rbm_commitEdited(NSDictionary *before, NSString *name, NSString
     if (!rbm_publishChange(before.allKeys, what, edit)) return rbm_revert(root, before, receipts);
     if (root != rbm_root() || um != seqUndoManager() || !um.undoRegistrationEnabled ||
         ![applied isEqual:rbm_editImage(root, before.allKeys, NO)]) return @"ERR Mix changed after saving. Undo unavailable.";
-    [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name, applied); } @finally { [um endUndoGrouping]; }
+    [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name, applied, masks); } @finally { [um endUndoGrouping]; }
     return nil;
 }
 
 static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
-    return rbm_commitEdited(before, name, what, nil, nil);
+    return rbm_commitEdited(before, name, what, nil, nil, nil);
 }
 // ---------- edit grouping ----------
 static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
@@ -586,7 +612,7 @@ static NSString *rbm_begin(NSString *name) {
     if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditKey = seqKeyOf(gEditRoot); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
-static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel, NSDictionary *receipts) {
+static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel, NSDictionary *receipts, NSArray *masks) {
     if (gEditDepth <= 0) return @"not in an edit";
     if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
     NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
@@ -620,7 +646,7 @@ static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel, NSDictionary *receipt
         return @"ERR Project changed before saving. Check the previous project.";
     }
     if (b.count && (cancel || manager != seqUndoManager())) return rbm_revert(root, b, receipts);
-    NSString *error = b.count ? rbm_commitEdited(b, n, w, edit, receipts) : nil;
+    NSString *error = b.count ? rbm_commitEdited(b, n, w, edit, receipts, masks) : nil;
     if (error) return error;
     return [NSString stringWithFormat:@"edit ended: %lu busses, one undo step '%@'", (unsigned long)b.count, n];
 }
@@ -628,7 +654,7 @@ static void rbm_trimClearKey(NSString *uuid);
 static NSString *rbm_end(void) {
     id root = gEditRoot;
     NSArray *uids = gEditBefore.allKeys;
-    NSString *result = rbm_finish(nil, NO, nil);
+    NSString *result = rbm_finish(nil, NO, nil, nil);
     if ([result hasPrefix:@"ERR"]) for (NSString *uid in uids) rbm_trimClearKey(rbm_meterKey(root, uid));
     return result;
 }
@@ -682,7 +708,7 @@ static NSString *rbm_applyMutation(NSString *roleArg, NSString *action, NSString
     }
     if (gEditDepth == 0) {
         if (manager != seqUndoManager()) return rbm_revert(root, @{u:callBefore}, @{u:input});
-        NSString *failure = rbm_commitEdited(@{u:callBefore}, action, what, nil, @{u:input});
+        NSString *failure = rbm_commitEdited(@{u:callBefore}, action, what, nil, @{u:input}, nil);
         if (failure) return failure;
     } else { gEditInputs[u] = input; gRBGen++; return @"edit pending"; }
 

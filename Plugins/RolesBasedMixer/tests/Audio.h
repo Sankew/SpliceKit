@@ -110,6 +110,46 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
     });
 }
 static void audioTests(void) {
+    test("Undo and Redo restore bypass masks across visible, hidden and family edits without losing other UI changes", ^BOOL{
+        for (int hidden = 0; hidden < 2; ++hidden) for (int family = 0; family < 2; ++family) {
+            project(YES); NSUndoManager *um = host.undoManager; um.groupsByEvent = NO;
+            FixtureEffect *eq = [FixtureEffect new], *limit = [FixtureEffect new];
+            eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
+            limit.effectID = @"Limit"; limit.parameter = @2;
+            dialogue().effects = @[eq, limit];
+            if (family) ((FixtureStack *)rbm_stack(rbm_root(), @"alice", NO, NULL)).effects = @[[eq copy]];
+            if (hidden && ![doHideUser() hasPrefix:@"hidden"]) return NO;
+            if (![rbby_click(@"dialogue", family) hasPrefix:@"Bypass"]) return NO;
+            NSDictionary *first = file()[@"ui"][@"bypass"];
+            if (![[RBBusModel setEffectAt:1 enabled:YES forRole:@"dialogue"] containsString:@" ok"] ||
+                ![rbby_click(@"dialogue", family) hasPrefix:@"Bypass"]) return NO;
+            NSDictionary *second = file()[@"ui"][@"bypass"];
+            rbui_state(storeFile())[@"hideClips"] = @YES;
+            if ([first isEqual:second] || !rbui_save(storeFile())) return NO;
+            [um undo]; [um undo];
+            if (![first isEqual:file()[@"ui"][@"bypass"]] || rbby_stateOf(rbm_root(), @"dialogue") != 2) return NO;
+            [um redo]; [um redo];
+            if (![second isEqual:file()[@"ui"][@"bypass"]] || rbby_stateOf(rbm_root(), @"dialogue") != 2) return NO;
+            [um undo]; [um undo];
+            [gStore removeAllObjects]; [gUIState removeAllObjects];
+            if (![rbby_click(@"dialogue", family) hasPrefix:@"Turn On"] ||
+                ![file()[@"ui"][@"hideClips"] boolValue] || (family && rbby_stateOf(rbm_root(), @"alice") != 1)) return NO;
+            NSArray *fx = dialogue().effects;
+            if (fx.count != 2 || ![(FixtureEffect *)fx[0] enabled] || [(FixtureEffect *)fx[1] enabled]) return NO;
+        }
+        return YES;
+    });
+    test("Undo cannot overwrite a bypass mask replaced outside the current gesture", ^BOOL{
+        project(YES); NSUndoManager *um = host.undoManager; um.groupsByEvent = NO;
+        FixtureEffect *eq = [FixtureEffect new]; eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
+        dialogue().effects = @[eq];
+        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"]) return NO;
+        rbui_state(storeFile())[@"bypass"] = @{@"dialogue":@{@"by":@"other", @"fx":@[]}};
+        if (!rbui_save(storeFile())) return NO;
+        NSDictionary *changed = file();
+        [um undo];
+        return !eq.enabled && !um.canRedo && [file() isEqual:changed];
+    });
     test("a delayed wheel end cannot commit, dirty or roll back a different live owner or newer state", ^BOOL{
         for (int replace = 0; replace < 3; ++replace) {
             project(YES); host.undoManager.groupsByEvent = NO;
