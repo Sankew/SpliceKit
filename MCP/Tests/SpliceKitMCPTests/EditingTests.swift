@@ -1099,6 +1099,60 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
     #expect(try files.contentsOfDirectory(atPath: folder.path).count == 2)
 }
 
+@Test func freshConvertedFilesHandleUnsupportedLinksWithoutReplacingACompetingSave() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let fresh = Data("fresh".utf8), winner = Data("winner".utf8)
+    for ext in ["otio", "edl", "aaf"] {
+        for code in [ENOTSUP, EPERM] {
+            for scenario in ["save", "race", "neither", "link conflict"] {
+                let target = folder.appendingPathComponent("Cut." + ext)
+                let flow = TimelineExchange(bridge: Bridge(), linkFile: { _, destination in
+                    if scenario == "link conflict" {
+                        try winner.write(to: destination, options: .withoutOverwriting)
+                        return EEXIST
+                    }
+                    return code
+                }, moveExclusive: { stage, destination in
+                    #expect(scenario != "link conflict")
+                    if scenario == "neither" { return ENOTSUP }
+                    if scenario == "race" { try winner.write(to: destination, options: .withoutOverwriting) }
+                    guard renamex_np(stage.path, destination.path, UInt32(RENAME_EXCL)) == 0 else { return errno }
+                    try winner.write(to: stage, options: .withoutOverwriting)
+                    return 0
+                })
+                var priorStage: URL?
+                do {
+                    let result = try await flow.exportConverted(to: target, replace: true, rate: 0, capture: {
+                        try Data(exportedXML.utf8).write(to: $0)
+                    }, adapter: { input in
+                        let stage = URL(fileURLWithPath: input["path"].text)
+                        priorStage = stage
+                        try fresh.write(to: stage)
+                        return ["status": "ok", "path": input["path"], "bytes": .int(fresh.count)]
+                    })
+                    #expect(scenario == "save")
+                    #expect(result["path"].text == target.path)
+                    #expect(try Data(contentsOf: target) == fresh)
+                    let stage = try #require(priorStage)
+                    #expect(try Data(contentsOf: stage) == winner)
+                } catch let failure as ToolFailure {
+                    if scenario == "neither" {
+                        #expect(failure.message.contains("another volume"))
+                        #expect(!files.fileExists(atPath: target.path))
+                        continue
+                    }
+                    #expect(scenario == "race" || scenario == "link conflict")
+                    #expect(try Data(contentsOf: target) == winner)
+                }
+                try files.removeItem(at: target)
+            }
+        }
+    }
+}
+
 @Test func convertedBundlesRefuseLateArchivesAndEvenEmptyDirectories() async throws {
     let files = FileManager.default
     let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -1206,7 +1260,7 @@ private let exportedXML = """
     let folder = files.temporaryDirectory.appendingPathComponent("京都 " + UUID().uuidString)
     try files.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? files.removeItem(at: folder) }
-    let exchange = TimelineExchange(bridge: Bridge())
+    let exchange = TimelineExchange(bridge: Bridge(), linkFile: { _, _ in ENOTSUP })
     let stage = folder.appendingPathComponent("Stage.fcpxml")
     let package = folder.appendingPathComponent("Review.fcpxmld")
     try files.createDirectory(at: package, withIntermediateDirectories: false)
@@ -1233,6 +1287,7 @@ private let exportedXML = """
     try data.write(to: stage)
     #expect(throws: ToolFailure.self) { try exchange.publish(receipt(0), staged: stage, to: newFile, project: expected) }
     for destination in [newFile, package.appendingPathComponent("Info.fcpxml")] {
+        try data.write(to: stage)
         // The public name was absent at preflight. Another writer has won it.
         try prior.write(to: destination)
         #expect(throws: ToolFailure.self) {
@@ -1353,12 +1408,12 @@ private let exportedXML = """
     let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try files.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? files.removeItem(at: folder) }
-    let exchange = TimelineExchange(bridge: Bridge()) { url in
+    let exchange = TimelineExchange(bridge: Bridge(), fileInfo: { url in
         guard var info = try TimelineExchange.readFileInfo(url) else { return nil }
         info.st_mtimespec = timespec(tv_sec: 1_700_000_000, tv_nsec: 0)
         info.st_ctimespec = info.st_mtimespec
         return info
-    }
+    })
     for audio in [false, true] {
         let url = folder.appendingPathComponent(audio ? "Edit.wav" : "Edit.fcpxml")
         let original = Data((audio ? "audio" : exportedXML).utf8)
@@ -1504,14 +1559,14 @@ private func destinationOnWire(_ data: Data) throws -> WireDestination {
         #expect(stamp.mtimeNS == mtimeNS)
         #expect(stamp.ctimeNS == ctimeNS)
     }) { bridge in
-        let exchange = TimelineExchange(bridge: bridge) { url in
+        let exchange = TimelineExchange(bridge: bridge, fileInfo: { url in
             guard var info = try TimelineExchange.readFileInfo(url) else { return nil }
             if url.path == target.path {
                 info.st_mtimespec = timespec(tv_sec: 1_700_000_000, tv_nsec: 123_456_789)
                 info.st_ctimespec = timespec(tv_sec: 1_700_000_000, tv_nsec: 123_456_790)
             }
             return info
-        }
+        })
         let args = try arguments("export_xml", ["path": .string(target.path), "replace_existing": true])
         await #expect(throws: ToolFailure.self) { try await exchange.run("export_xml", args) }
     }
@@ -1526,7 +1581,7 @@ private func destinationOnWire(_ data: Data) throws -> WireDestination {
     defer { try? files.removeItem(at: folder) }
     let stage = folder.appendingPathComponent("stage.wav")
     let destination = folder.appendingPathComponent("music.wav")
-    let exchange = TimelineExchange(bridge: Bridge())
+    let exchange = TimelineExchange(bridge: Bridge(), linkFile: { _, _ in EPERM })
     let params: [String: Value] = ["format": "wav", "durationSeconds": 2]
     func receipt(_ bytes: Int) -> Value {
         ["status": "ok", "path": .string(stage.path), "format": "wav", "durationSeconds": 2, "fileSizeBytes": .int(bytes)]

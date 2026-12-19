@@ -488,6 +488,53 @@ class OTIOCompatTests(unittest.TestCase):
                         expected = PROJECT.encode() if route == "import" else b"converted"
                         self.assertEqual(target.read_bytes(), b"later" if scenario == "later save" else expected)
 
+    def test_fresh_files_use_exclusive_rename_when_links_are_unavailable(self):
+        adapter = self.module.otio_adapter
+        exclusive = adapter._rename_exclusive
+        with tempfile.TemporaryDirectory() as folder:
+            for suffix in (".otio", ".edl", ".aaf", ".fcpxml"):
+                for code in (errno.ENOTSUP, errno.EPERM):
+                    for scenario in ("save", "race", "neither", "link conflict"):
+                        target = Path(folder) / ("Cut" + suffix)
+                        winner = []
+
+                        def link(stage, output, **kwargs):
+                            if scenario == "link conflict":
+                                output.write_bytes(b"winner")
+                                winner.append(output.lstat())
+                                raise FileExistsError(errno.EEXIST, "occupied")
+                            raise OSError(code, "links unavailable")
+
+                        def move(stage, output):
+                            if scenario == "race":
+                                output.write_bytes(b"winner")
+                                winner.append(output.lstat())
+                            if scenario == "neither":
+                                raise OSError(errno.ENOTSUP, "rename unavailable")
+                            exclusive(stage, output)
+                            # A second writer can occupy the old path after the move.
+                            stage.write_bytes(b"late")
+
+                        with self.subTest(suffix=suffix, code=code, scenario=scenario), \
+                                patch.object(os, "link", side_effect=link), \
+                                patch.object(adapter, "_rename_exclusive", side_effect=move) as rename:
+                            try:
+                                with adapter.staged_output(target, True) as staged:
+                                    staged.write_bytes(b"fresh")
+                                self.assertEqual(scenario, "save")
+                                self.assertEqual(target.read_bytes(), b"fresh")
+                                self.assertEqual(staged.read_bytes(), b"late")
+                            except FileExistsError:
+                                self.assertIn(scenario, ("race", "link conflict"))
+                                self.assertTrue(os.path.samestat(winner[0], target.lstat()))
+                                self.assertEqual(target.read_bytes(), b"winner")
+                            except OSError as exc:
+                                self.assertEqual(scenario, "neither")
+                                self.assertIn("another volume", str(exc))
+                                self.assertFalse(target.exists())
+                            self.assertEqual(rename.call_count, 0 if scenario == "link conflict" else 1)
+                            target.unlink(missing_ok=True)
+
     def test_adapter_does_not_replace_a_late_empty_bundle_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "Cut.otiod"
@@ -653,7 +700,9 @@ class OTIOCompatTests(unittest.TestCase):
                             identity["inode"] += 1
                         return {"status": "ok", "path": str(target if outcome == "wrong path" else staged),
                                 "bytes": 0 if outcome == "zero bytes" else staged.stat().st_size, "fileIdentity": identity}
-                    with self.subTest(package=package, outcome=outcome), patch.object(self.module.bridge, "call", side_effect=export) as call:
+                    with self.subTest(package=package, outcome=outcome), \
+                            patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no links")), \
+                            patch.object(self.module.bridge, "call", side_effect=export) as call:
                         result = self.module.export_xml(str(path), replace_existing=True)
                         self.assertEqual(call.call_count, 3)
                         if outcome == "ok":
@@ -992,7 +1041,8 @@ class OTIOCompatTests(unittest.TestCase):
                         target.write_bytes(b"other writer")
                     return {"status": "ok", "path": str(output), "format": "m4a" if outcome == "bad format" else "wav",
                             "durationSeconds": 2, "fileSizeBytes": output.stat().st_size}
-                with self.subTest(outcome=outcome), patch.object(self.module.bridge, "call", side_effect=write) as call:
+                with self.subTest(outcome=outcome), patch.object(os, "link", side_effect=OSError(errno.EPERM, "no links")), \
+                        patch.object(self.module.bridge, "call", side_effect=write) as call:
                     result = self.module.flexmusic_render_to_file("song", 2, str(target), "wav", True)
                     self.assertEqual(call.call_count, 2)
                     if outcome == "ok":

@@ -4762,16 +4762,26 @@ def _native_output(destination, replace, *, expected=None, **params):
     directory = destination.parent.resolve(strict=True)
     if directory.suffix.lower() == ".fcpxmld":
         directory = directory.parent
-    with tempfile.TemporaryDirectory(prefix=".splicekit-", dir=directory) as folder:
-        staged = Path(folder) / destination.name
+    folder = Path(tempfile.mkdtemp(prefix=".splicekit-", dir=directory))
+    private = folder.lstat()
+    staged = folder / destination.name
+    try:
         reply = bridge.call(method, **{key: str(staged)}, replaceExisting=False, **params)
         result = _validate_output(reply, staged, params, legacy=True, project=project)
         if _output_parent(destination, xml=not audio) != parent:
             raise BridgeError("Destination directory changed during export")
         # Exclusive creation also protects an absent Info.fcpxml inside an existing package.
-        os.link(staged, destination, follow_symlinks=False)
+        otio_adapter.publish_new_file(staged, destination)
         result.pop("fileIdentity", None)  # A private stamp predates the link and its ctime change.
         return {**result, "path": str(destination)}
+    finally:
+        # An unverified legacy file or a new occupant at the old stage name
+        # cannot safely be removed by the client.
+        try:
+            if os.path.samestat(private, folder.lstat()):
+                folder.rmdir()
+        except OSError:
+            pass
 
 
 def _export_project(destination, replace):

@@ -1,6 +1,6 @@
 """Optional OpenTimelineIO conversion for SpliceKit. Reads and writes JSON on standard I/O."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import errno
 import hashlib
 import json
@@ -278,22 +278,44 @@ def file_identity(path):
             "mtimeNS": info.st_mtime_ns, "ctimeNS": info.st_ctime_ns, "sha256": digest.hexdigest()}
 
 
-def _publish_directory(staged, target):
-    """A plain POSIX rename can silently replace a late empty directory."""
+def _rename_exclusive(staged, target):
+    """A plain POSIX rename could replace a late file or empty directory."""
     import ctypes
 
     libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
         result = libc.renamex_np(os.fsencode(staged), os.fsencode(target), 4)  # RENAME_EXCL
     elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
         result = libc.renameat2(-100, os.fsencode(staged), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
     elif os.name == "nt":
         return staged.rename(target)  # Windows rename refuses existing destinations.
     else:
-        raise OSError("This volume needs exclusive directory rename for bundle export")
+        raise OSError(errno.ENOTSUP, "Exclusive rename unavailable", str(target))
     if result:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(target))
+
+
+def publish_new_file(staged, target):
+    """Never retry an occupied name or fall back to overwriting it."""
+    original = staged.lstat()
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EINVAL)
+    try:
+        os.link(staged, target, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in unsupported:
+            raise
+        try:
+            _rename_exclusive(staged, target)
+        except OSError as move:
+            if move.errno not in unsupported:
+                raise
+            raise OSError(move.errno, "Exclusive publication unavailable. Choose another volume", str(target)) from move
+    else:
+        if os.path.samestat(original, staged.lstat()):
+            staged.unlink()
+    if not os.path.samestat(original, target.lstat()):
+        raise ValueError(f"Published file changed. Inspect {target} before continuing")
 
 
 def _exchange_files(staged, target):
@@ -350,16 +372,24 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
         if suffix == ".otiod":
             if not stat.S_ISDIR(staged.lstat().st_mode) or not any(staged.iterdir()):
                 raise ValueError("The adapter produced no timeline bundle")
-            _publish_directory(staged, target)
+            _rename_exclusive(staged, target)
+            retain = True
             return
         generated = staged.lstat()
         if not stat.S_ISREG(generated.st_mode) or generated.st_nlink != 1 or not generated.st_size:
             raise ValueError("The adapter produced an empty timeline")
-        if before is None:
-            os.link(staged, target, follow_symlinks=False)
-            return
         candidate = file_identity(staged)
-        if not candidate or candidate["size"] != generated.st_size or file_identity(target) != before:
+        if not candidate or candidate["size"] != generated.st_size:
+            raise ValueError("Staged file changed during conversion")
+        if before is None:
+            retain = True
+            try:
+                publish_new_file(staged, target)
+            except OSError:
+                retain = not matches_exchanged_file(staged, candidate)
+                raise
+            return
+        if file_identity(target) != before:
             raise ValueError("Destination changed during conversion")
         # The syscall can displace a different save than the one just checked.
         # Leave that actual entry reachable, even on success for open writers.
@@ -376,8 +406,13 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
         if receipt is not None:
             receipt.update(fileExchangeVerified=True, recoveryPath=recovery)
     finally:
-        if not retain and os.path.samestat(private, folder.lstat()):
-            shutil.rmtree(folder)
+        with suppress(OSError):
+            if os.path.samestat(private, folder.lstat()):
+                if retain:
+                    # Never clean up a displaced file or reuse its old name.
+                    folder.rmdir()
+                else:
+                    shutil.rmtree(folder)
 
 
 def _read_timeline(path, rate=0):

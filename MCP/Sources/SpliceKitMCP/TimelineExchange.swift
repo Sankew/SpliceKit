@@ -7,10 +7,18 @@ import MCP
 struct TimelineExchange {
     let bridge: Bridge
     private let fileInfo: @Sendable (URL) throws -> stat?
+    private let linkFile: @Sendable (URL, URL) throws -> Int32
+    private let moveExclusive: @Sendable (URL, URL) throws -> Int32
 
-    init(bridge: Bridge, fileInfo: @escaping @Sendable (URL) throws -> stat? = TimelineExchange.readFileInfo) {
+    init(bridge: Bridge, fileInfo: @escaping @Sendable (URL) throws -> stat? = TimelineExchange.readFileInfo,
+         linkFile: @escaping @Sendable (URL, URL) throws -> Int32 = { Darwin.link($0.path, $1.path) == 0 ? 0 : errno },
+         moveExclusive: @escaping @Sendable (URL, URL) throws -> Int32 = {
+             renamex_np($0.path, $1.path, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+         }) {
         self.bridge = bridge
         self.fileInfo = fileInfo
+        self.linkFile = linkFile
+        self.moveExclusive = moveExclusive
     }
 
     func convert(_ input: [String: Value]) async throws -> Value {
@@ -138,7 +146,12 @@ struct TimelineExchange {
             return current.st_dev == directory.st_dev && current.st_ino == directory.st_ino
         }
         var retain = false
-        defer { if !retain && ownsDirectory() { try? files.removeItem(at: folder) } }
+        defer {
+            if ownsDirectory() {
+                if retain { _ = Darwin.rmdir(folder.path) }
+                else { try? files.removeItem(at: folder) }
+            }
+        }
         let source = folder.appendingPathComponent("timeline.fcpxml")
         let staged = folder.appendingPathComponent(destination.lastPathComponent)
         try await capture(source)
@@ -153,19 +166,20 @@ struct TimelineExchange {
             throw ToolFailure("Destination directory changed during conversion.")
         }
         var receipt = result.fields
-        let status: Int32
+        try files.removeItem(at: source)
         if ext == "otiod" {
             guard let info = try fileInfo(staged), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
                   try !files.contentsOfDirectory(atPath: staged.path).isEmpty else {
                 throw ToolFailure("Missing OpenTimelineIO bundle.")
             }
-            status = renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL))
+            let code = try moveExclusive(staged, destination)
+            guard code == 0 else { throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(code)))") }
+            retain = true
         } else {
             guard let candidate = try destinationStamp(staged), candidate["size"].intValue == bytes else {
                 throw ToolFailure("Missing or incomplete OpenTimelineIO export.")
             }
             if let before {
-                try files.removeItem(at: source)
                 guard try destinationStamp(destination) == before else {
                     throw ToolFailure("Destination changed during conversion.")
                 }
@@ -186,18 +200,40 @@ struct TimelineExchange {
                 }
                 receipt["fileExchangeVerified"] = true
                 receipt["recoveryPath"] = .string(staged.path)
-                status = 0
             } else {
-                status = Darwin.link(staged.path, destination.path)
+                retain = true
+                do { try publishNew(staged, to: destination) }
+                catch {
+                    retain = !matchesExchangedFile(staged, candidate)
+                    throw error
+                }
             }
         }
-        guard status == 0 else { throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))") }
         receipt["path"] = .string(destination.path)
         return .object(receipt)
     }
 
     static func exchangeFiles(_ staged: URL, _ destination: URL) -> Int32 {
         renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 ? 0 : errno
+    }
+
+    private func publishNew(_ staged: URL, to destination: URL) throws {
+        guard let original = try fileInfo(staged) else { throw ToolFailure("Missing staged file.") }
+        let unsupported = [ENOTSUP, EOPNOTSUPP, EPERM, EINVAL, ENOSYS]
+        var code = try linkFile(staged, destination)
+        if unsupported.contains(code) {
+            code = try moveExclusive(staged, destination)
+            if unsupported.contains(code) {
+                throw ToolFailure("Exclusive publication unavailable. Choose another volume.")
+            }
+        } else if code == 0, let current = try fileInfo(staged),
+                  current.st_dev == original.st_dev, current.st_ino == original.st_ino {
+            _ = Darwin.unlink(staged.path)
+        }
+        guard code == 0 else { throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(code)))") }
+        guard let output = try fileInfo(destination), output.st_dev == original.st_dev, output.st_ino == original.st_ino else {
+            throw ToolFailure("Published file changed. Inspect \(destination.path) before continuing.")
+        }
     }
 
     private func matchesExchangedFile(_ url: URL, _ expected: Value) -> Bool {
@@ -334,9 +370,11 @@ struct TimelineExchange {
         let folder = root.appendingPathComponent(".splicekit-" + UUID().uuidString)
         try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let staged = folder.appendingPathComponent(destination.lastPathComponent)
+        guard let directory = try fileInfo(folder) else { throw ToolFailure("Missing export directory.") }
         defer {
-            _ = Darwin.unlink(staged.path)
-            _ = Darwin.rmdir(folder.path)
+            if let current = try? fileInfo(folder), current.st_dev == directory.st_dev, current.st_ino == directory.st_ino {
+                _ = Darwin.rmdir(folder.path)
+            }
         }
         let receipt = try await bridge.call(request(staged, expected: nil))
         try Task.checkCancellation()
@@ -349,9 +387,7 @@ struct TimelineExchange {
         let current = try parentIdentity(destination, xml: audio == nil)
         guard parent == nil || parent == current else { throw ToolFailure("Destination directory changed during export.") }
         try Task.checkCancellation()
-        guard Darwin.link(staged.path, destination.path) == 0 else {
-            throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))")
-        }
+        try publishNew(staged, to: destination)
         result["path"] = .string(destination.path)
         result.removeValue(forKey: "fileIdentity") // The private stamp predates the link and its ctime change.
         return .object(result)
