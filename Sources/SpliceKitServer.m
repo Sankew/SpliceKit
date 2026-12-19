@@ -15354,16 +15354,10 @@ static id SpliceKit_getClipEffectStack(id clip) {
     return nil;
 }
 
-// Helper: read volume (dB and linear) from a clip.
-// FCP stores audio effects in a separate effectStack accessed via audioEffectsForIdentifier:
-// (not the main effectStack which is for video effects).
-// Mixer state for volume reads — set before calling readVolume
-static SpliceKit_CMTime sMixerPlayheadTime = {0, 0, 17, 0}; // default: kCMTimeIndefinite
-static id sMixerContainer = nil; // primaryObject for containerToLocalTime conversion
-
-// Convert absolute timeline time to clip-local time for keyframe reads
+// An unsupported local-time conversion must not sample a keyed clip in
+// sequence coordinates. Constant channels can still be read independently.
 static SpliceKit_CMTime SpliceKit_clipLocalTime(id clip, SpliceKit_CMTime absTime, id container) {
-    if (!clip || !container) return absTime;
+    if (!clip || !container) return SKGainConstantTime;
     @try {
         SEL sel = NSSelectorFromString(@"containerToLocalTime:container:");
         if ([clip respondsToSelector:sel]) {
@@ -15371,7 +15365,7 @@ static SpliceKit_CMTime SpliceKit_clipLocalTime(id clip, SpliceKit_CMTime absTim
                 clip, sel, absTime, container);
         }
     } @catch (NSException *e) {}
-    return absTime;
+    return SKGainConstantTime;
 }
 
 // A sample is also returned for a flat or interpolated curve. Walk the
@@ -15965,14 +15959,18 @@ static IMP sOrigFFPlayerBeginSkimming = NULL;
 static IMP sOrigFFPlayerEndSkimming = NULL;
 static IMP sOrigTimelineHandlerDidUpdateSkimming = NULL;
 
-static void SpliceKit_readVolume(id clip, id effectStack, NSMutableDictionary *out) {
+static void SpliceKit_readVolume(id clip, id effectStack, SpliceKit_CMTime time, id root, NSMutableDictionary *out) {
     @try {
         id audio = SpliceKit_gainStack(clip, nil);
         id stack = audio ?: effectStack;
         SEL level = NSSelectorFromString(@"audioLevelChannel");
         if (![stack respondsToSelector:level]) return;
         id channel = ((id (*)(id, SEL))objc_msgSend)(stack, level);
-        SpliceKit_CMTime local = SpliceKit_clipLocalTime(clip, sMixerPlayheadTime, sMixerContainer);
+        SpliceKit_CMTime local = SpliceKit_clipLocalTime(clip, time, root);
+        if (!SpliceKit_isNumericTime(local)) {
+            if (SpliceKit_gainKeyCount(channel) != 0) return;
+            local = SKGainConstantTime;
+        }
         double linear = SpliceKit_checkedGain(channel, local);
         if (!isfinite(linear) || linear < 0) return;
         if (audio) out[@"audioEffectStackHandle"] = SpliceKit_storeHandle(audio);
@@ -17588,30 +17586,111 @@ static BOOL SpliceKit_gainProjectIsActive(id sequence, id root) {
            ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject)) == root;
 }
 
+// Resolve the skim once against the actual entries used for the bank. A
+// role name or a coincident playhead time cannot identify the skimmed clip.
+@interface SKMixerCursor : NSObject
+@property (nonatomic) SpliceKit_CMTime playhead, activeTime;
+@property (nonatomic) BOOL transportPlaying, rawSkimming, skimming;
+@property (nonatomic, copy) NSDictionary *skimmed;
+@end
+@implementation SKMixerCursor @end
+
+static SKMixerCursor *SpliceKit_mixerCursor(id timeline, NSArray *clips) {
+    SKMixerCursor *cursor = [SKMixerCursor new];
+    if ([timeline respondsToSelector:@selector(playheadTime)])
+        cursor.playhead = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
+    cursor.activeTime = cursor.playhead;
+    SEL playing = NSSelectorFromString(@"isPlaying");
+    cursor.transportPlaying = [timeline respondsToSelector:playing] && ((BOOL (*)(id, SEL))objc_msgSend)(timeline, playing);
+    if (cursor.transportPlaying) return cursor;
+
+    SEL tool = NSSelectorFromString(@"isToolSkimming");
+    cursor.rawSkimming = [timeline respondsToSelector:tool] && ((BOOL (*)(id, SEL))objc_msgSend)(timeline, tool);
+    cursor.skimming = cursor.rawSkimming || sMixerSkimmingLatched ||
+        (sMixerLastSkimUpdateTime > 0 && CFAbsoluteTimeGetCurrent() - sMixerLastSkimUpdateTime < 0.35);
+    if (!cursor.skimming) return cursor;
+
+    CMTime time = SKEditTime(timeline, @"skimmingTime");
+    if (!CMTIME_IS_NUMERIC(time)) return cursor;
+    cursor.activeTime = (SpliceKit_CMTime){time.value, time.timescale, time.flags, time.epoch};
+    id item = SKEditObject(timeline, @"skimmingItem");
+    id component = SKEditObject(timeline, @"skimmingItemComponent");
+    double seconds = CMTimeGetSeconds(time);
+    NSDictionary *match = nil;
+    for (NSDictionary *entry in clips) {
+        if (entry[@"item"] != item && entry[@"item"] != component) continue;
+        if (match || seconds < [entry[@"start"] doubleValue] || seconds >= [entry[@"end"] doubleValue])
+            return cursor;
+        match = entry;
+    }
+    cursor.skimmed = match;
+    return cursor;
+}
+
+// A single off-playhead clip remains a valid static fader. Multiple clips
+// require one unambiguous active entry or the actual skimming object.
+static NSDictionary *SpliceKit_mixerEntryForRole(NSArray *clips, NSString *role, SKMixerCursor *cursor,
+                                                  BOOL *playing, BOOL *ambiguous) {
+    if (playing) *playing = NO;
+    if (ambiguous) *ambiguous = NO;
+    if (!SpliceKit_isNumericTime(cursor.activeTime) || (cursor.skimming && !cursor.skimmed)) {
+        if (ambiguous) *ambiguous = YES;
+        return nil;
+    }
+    if ([cursor.skimmed[@"role"] isEqual:role]) {
+        if (playing) *playing = YES;
+        return cursor.skimmed;
+    }
+    double seconds = SpliceKit_secondsFromTime(cursor.activeTime);
+    NSDictionary *first = nil, *active = nil;
+    NSUInteger count = 0;
+    for (NSDictionary *entry in clips) {
+        if (![entry[@"role"] isEqual:role]) continue;
+        if (!first) first = entry;
+        count++;
+        if (seconds < [entry[@"start"] doubleValue] || seconds >= [entry[@"end"] doubleValue]) continue;
+        if (active) {
+            if (ambiguous) *ambiguous = YES;
+            return nil;
+        }
+        active = entry;
+    }
+    if (active) {
+        if (playing) *playing = !cursor.skimming;
+        return active;
+    }
+    if (count > 1 && ambiguous) *ambiguous = YES;
+    return count == 1 ? first : nil;
+}
+
 static BOOL SpliceKit_mixerFaderMatches(NSDictionary *fader, NSDictionary *params) {
     if (!fader) return NO;
     for (NSString *field in @[@"role", @"roleUIDs", @"clipHandle", @"volumeChannelHandle", @"audioEffectStackHandle"]) {
         if (params[field] && ![fader[field] isEqual:params[field]]) return NO;
     }
-    id index = params[@"index"];
-    if (index && (![index isKindOfClass:NSNumber.class] ||
-                  CFGetTypeID((__bridge CFTypeRef)index) == CFBooleanGetTypeID() ||
-                  ![index isEqual:fader[@"index"]])) return NO;
+    for (NSString *field in @[@"index", @"lane"]) {
+        id number = params[field];
+        if (number && (![number isKindOfClass:NSNumber.class] ||
+                      CFGetTypeID((__bridge CFTypeRef)number) == CFBooleanGetTypeID() ||
+                      ![number isEqual:fader[field]])) return NO;
+    }
     id stack = params[@"effectStackHandle"];
     if (stack && ![stack isEqual:fader[@"effectStackHandle"]] && ![stack isEqual:fader[@"audioEffectStackHandle"]])
         return NO;
     return !params[@"handle"] || [params[@"handle"] isEqual:fader[@"volumeChannelHandle"]];
 }
 
-static BOOL SpliceKit_mixerFaderIsLive(NSDictionary *fader, NSArray *clips, NSOrderedSet *roles) {
+static BOOL SpliceKit_mixerFaderIsLive(NSDictionary *fader, NSArray *clips, NSOrderedSet *roles, BOOL timed) {
     NSUInteger index = [fader[@"index"] unsignedIntegerValue];
     NSString *role = fader[@"role"];
     if (index >= roles.count || ![roles[index] isEqual:role] ||
         ![SpliceKit_mixerRoleUIDsForRole(clips, role) isEqual:fader[@"roleUIDs"]]) return NO;
     id clip = SpliceKit_resolveHandle(fader[@"clipHandle"]);
-    for (NSDictionary *entry in clips)
-        if (entry[@"item"] == clip && [entry[@"role"] isEqual:role]) return YES;
-    return NO;
+    if (!clip) return NO;
+    SKMixerCursor *cursor = SpliceKit_mixerCursor(SpliceKit_getActiveTimelineModule(), clips);
+    if (timed && cursor.skimming) return NO;
+    NSDictionary *entry = SpliceKit_mixerEntryForRole(clips, role, cursor, NULL, NULL);
+    return entry[@"item"] == clip && [entry[@"lane"] isEqual:fader[@"lane"]];
 }
 
 // Even an actionBegin callback can replace a clip's stack while the old
@@ -17638,7 +17717,7 @@ static SKGainTarget *SpliceKit_resolveGainTarget(SKMixerSession *session, NSDict
         if (match) return nil; // ambiguous stack
         match = fader;
     }
-    if (!match || !SpliceKit_mixerFaderIsLive(match, clips, roles)) return nil;
+    if (!match || !SpliceKit_mixerFaderIsLive(match, clips, roles, NO)) return nil;
     SKGainTarget *target = [SKGainTarget new];
     target.clip = SpliceKit_resolveHandle(match[@"clipHandle"]);
     target.stack = SpliceKit_resolveHandle(match[@"audioEffectStackHandle"] ?: match[@"effectStackHandle"]);
@@ -17660,7 +17739,7 @@ static BOOL SpliceKit_mixerRoleRequestIsLive(SKMixerSession *session, NSDictiona
         return YES;
     if (!SpliceKit_mixerScopeMatches(session, params, sequence, root)) return NO;
     for (NSDictionary *fader in session.faders) {
-        if (SpliceKit_mixerFaderMatches(fader, params) && SpliceKit_mixerFaderIsLive(fader, clips, roles)) return YES;
+        if (SpliceKit_mixerFaderMatches(fader, params) && SpliceKit_mixerFaderIsLive(fader, clips, roles, NO)) return YES;
     }
     return NO;
 }
@@ -17686,18 +17765,8 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                 return;
             }
 
-            // Get playhead time
-            SpliceKit_CMTime playhead = {0, 1, 0, 0};
-            if ([timeline respondsToSelector:@selector(playheadTime)]) {
-                playhead = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
-            }
-            double playheadSec = (playhead.timescale > 0) ? (double)playhead.value / playhead.timescale : 0;
-            BOOL transportPlaying = NO;
             double transportRate = 0.0;
             double frameRate = 0.0;
-
-            // Set global playhead time for volume reads (picks up keyframed values)
-            sMixerPlayheadTime = playhead;
 
             // Get primaryObject (spine container) — also used for time conversion
             id primaryObj = nil;
@@ -17707,12 +17776,6 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
             if (!primaryObj) {
                 result = @{@"error": @"No primary object on sequence"};
                 return;
-            }
-            sMixerContainer = primaryObj; // For clip-local time conversion in readVolume
-
-            SEL isPlayingSel = NSSelectorFromString(@"isPlaying");
-            if ([timeline respondsToSelector:isPlayingSel]) {
-                transportPlaying = ((BOOL (*)(id, SEL))objc_msgSend)(timeline, isPlayingSel);
             }
 
             SEL frameDurationSel = NSSelectorFromString(@"frameDuration");
@@ -17731,54 +17794,6 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
             SEL rateSel = NSSelectorFromString(@"rate");
             if (timelinePlayer && [timelinePlayer respondsToSelector:rateSel]) {
                 transportRate = ((double (*)(id, SEL))objc_msgSend)(timelinePlayer, rateSel);
-            }
-
-            BOOL toolSkimming = NO;
-            BOOL rawToolSkimming = NO;
-            id skimmedItem = nil;
-            NSString *skimmedRole = nil;
-            NSString *skimmedName = nil;
-            double activeTimeSec = playheadSec;
-            if (!transportPlaying) {
-                CFTimeInterval now = CFAbsoluteTimeGetCurrent();
-                SEL isToolSkimmingSel = NSSelectorFromString(@"isToolSkimming");
-                if ([timeline respondsToSelector:isToolSkimmingSel]) {
-                    rawToolSkimming = ((BOOL (*)(id, SEL))objc_msgSend)(timeline, isToolSkimmingSel);
-                }
-                BOOL recentlyUpdatedSkimming = (sMixerLastSkimUpdateTime > 0) && ((now - sMixerLastSkimUpdateTime) < 0.35);
-                toolSkimming = rawToolSkimming || sMixerSkimmingLatched || recentlyUpdatedSkimming;
-                if (toolSkimming) {
-                    SEL skimmingTimeSel = NSSelectorFromString(@"skimmingTime");
-                    if ([timeline respondsToSelector:skimmingTimeSel]) {
-                        SpliceKit_CMTime skimTime = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, skimmingTimeSel);
-                        if (skimTime.timescale > 0) {
-                            activeTimeSec = (double)skimTime.value / skimTime.timescale;
-                        }
-                    }
-                    SEL skimmingItemSel = NSSelectorFromString(@"skimmingItem");
-                    if ([timeline respondsToSelector:skimmingItemSel]) {
-                        skimmedItem = ((id (*)(id, SEL))objc_msgSend)(timeline, skimmingItemSel);
-                    }
-                    if (!skimmedItem) {
-                        SEL skimmingItemComponentSel = NSSelectorFromString(@"skimmingItemComponent");
-                        if ([timeline respondsToSelector:skimmingItemComponentSel]) {
-                            skimmedItem = ((id (*)(id, SEL))objc_msgSend)(timeline, skimmingItemComponentSel);
-                        }
-                    }
-                    if (skimmedItem) {
-                        skimmedRole = SpliceKit_readClipRole(skimmedItem);
-                        if ([skimmedItem respondsToSelector:@selector(displayName)]) {
-                            id skimNameObj = ((id (*)(id, SEL))objc_msgSend)(skimmedItem, @selector(displayName));
-                            if ([skimNameObj isKindOfClass:[NSString class]]) {
-                                skimmedName = skimNameObj;
-                            }
-                        }
-                    }
-                }
-            }
-            else if (sMixerSkimmingLatched) {
-                sMixerSkimmingLatched = NO;
-                sMixerLastSkimEndTime = CFAbsoluteTimeGetCurrent();
             }
 
             // Get spine items
@@ -17819,8 +17834,20 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
             if (maxFaders < 1) maxFaders = 1;
             if (maxFaders > 64) maxFaders = 64;
 
-            // Step 3: For each role, find the clip at the playhead and build fader data
-            NSMutableArray *faders = [NSMutableArray array];
+            SKMixerCursor *cursor = SpliceKit_mixerCursor(timeline, allClips);
+            SpliceKit_CMTime playhead = cursor.playhead;
+            double playheadSec = playhead.timescale > 0 ? SpliceKit_secondsFromTime(playhead) : 0;
+            double activeTimeSec = cursor.activeTime.timescale > 0 ? SpliceKit_secondsFromTime(cursor.activeTime) : 0;
+            BOOL transportPlaying = cursor.transportPlaying;
+            BOOL rawToolSkimming = cursor.rawSkimming, toolSkimming = cursor.skimming;
+            id skimmedItem = cursor.skimmed[@"item"];
+            NSString *skimmedRole = cursor.skimmed[@"role"];
+            NSString *skimmedName = SKEditObject(skimmedItem, @"displayName");
+            if (transportPlaying && sMixerSkimmingLatched) {
+                sMixerSkimmingLatched = NO;
+                sMixerLastSkimEndTime = CFAbsoluteTimeGetCurrent();
+            }
+
             NSMutableArray *indexed = [NSMutableArray array];
             NSInteger faderIdx = 0;
             NSString *scopeKey = SpliceKit_mixerManagedBusScopeKey(sequence, primaryObj);
@@ -17832,32 +17859,9 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
             for (NSString *role in roleOrder) {
                 if ((NSUInteger)faderIdx >= maxFaders) break;
 
-                // Get the role color from the first clip with this role
-                NSString *roleColor = @"";
-                for (NSDictionary *clip in allClips) {
-                    if ([clip[@"role"] isEqualToString:role] && [clip[@"roleColor"] length] > 0) {
-                        roleColor = clip[@"roleColor"];
-                        break;
-                    }
-                }
-
-                // Find clip with this role at the playhead
-                id bestClip = nil;
-                double bestStart = 0, bestEnd = 0;
-                NSInteger bestLane = 0;
-                for (NSDictionary *clip in allClips) {
-                    if (![clip[@"role"] isEqualToString:role]) continue;
-                    double s = [clip[@"start"] doubleValue];
-                    double e = [clip[@"end"] doubleValue];
-                    // At a cut, lane selection and timed gain both target the incoming clip.
-                    if (activeTimeSec >= s && activeTimeSec < e) {
-                        bestClip = clip[@"item"];
-                        bestStart = s;
-                        bestEnd = e;
-                        bestLane = [clip[@"lane"] integerValue];
-                        break;
-                    }
-                }
+                BOOL playing = NO, ambiguous = NO;
+                NSDictionary *entry = SpliceKit_mixerEntryForRole(allClips, role, cursor, &playing, &ambiguous);
+                NSString *roleColor = entry[@"roleColor"];
 
                 NSMutableDictionary *fader = [NSMutableDictionary dictionary];
                 fader[@"index"] = @(faderIdx);
@@ -17938,79 +17942,28 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                 fader[@"mutedRoleUIDCount"] = @(mutedUIDCount);
                 fader[@"roleUIDCount"] = @(roleUIDs.count);
 
-                if (bestClip) {
-                    // Active: clip with this role is at the playhead
-                    fader[@"clipHandle"] = SpliceKit_storeHandle(bestClip);
-                    fader[@"lane"] = @(bestLane);
-                    fader[@"startSeconds"] = @(bestStart);
-                    fader[@"endSeconds"] = @(bestEnd);
-                    fader[@"class"] = NSStringFromClass([bestClip class]);
-                    fader[@"playing"] = @YES;
-
-                    if ([bestClip respondsToSelector:@selector(displayName)]) {
-                        id name = ((id (*)(id, SEL))objc_msgSend)(bestClip, @selector(displayName));
-                        fader[@"name"] = name ?: @"";
-                    }
-
-                    id es = SpliceKit_getClipEffectStack(bestClip);
-                    if (es) fader[@"effectStackHandle"] = SpliceKit_storeHandle(es);
-                    SpliceKit_readVolume(bestClip, es, fader);
-                } else {
-                    // Not playing: no clip at playhead, but show first clip with this role for info
-                    fader[@"playing"] = @NO;
-                    id firstClip = nil;
-                    for (NSDictionary *clip in allClips) {
-                        if ([clip[@"role"] isEqualToString:role]) {
-                            firstClip = clip[@"item"];
-                            fader[@"lane"] = clip[@"lane"];
-                            break;
-                        }
-                    }
-                    if (firstClip) {
-                        fader[@"clipHandle"] = SpliceKit_storeHandle(firstClip);
-                        if ([firstClip respondsToSelector:@selector(displayName)]) {
-                            id name = ((id (*)(id, SEL))objc_msgSend)(firstClip, @selector(displayName));
-                            fader[@"name"] = name ?: @"";
-                        }
-                        id es = SpliceKit_getClipEffectStack(firstClip);
-                        if (es) fader[@"effectStackHandle"] = SpliceKit_storeHandle(es);
-                        SpliceKit_readVolume(firstClip, es, fader);
-                    } else {
-                        fader[@"name"] = @"";
-                        fader[@"lane"] = @(0);
-                        fader[@"volumeDB"] = @(0);
-                        fader[@"volumeLinear"] = @(1);
-                    }
+                id clip = entry[@"item"];
+                fader[@"playing"] = playing ? @YES : @NO;
+                fader[@"targetAmbiguous"] = ambiguous ? @YES : @NO;
+                fader[@"lane"] = entry[@"lane"] ?: @0;
+                fader[@"name"] = SKEditObject(clip, @"displayName") ?: @"";
+                if (clip) {
+                    fader[@"clipHandle"] = SpliceKit_storeHandle(clip);
+                    fader[@"class"] = NSStringFromClass([clip class]);
+                    fader[@"startSeconds"] = entry[@"start"];
+                    fader[@"endSeconds"] = entry[@"end"];
+                    id stack = SpliceKit_getClipEffectStack(clip);
+                    if (stack) fader[@"effectStackHandle"] = SpliceKit_storeHandle(stack);
+                    SpliceKit_readVolume(clip, stack, cursor.activeTime, primaryObj, fader);
+                } else if (!ambiguous) {
+                    // A managed bus may have no associated clip.
+                    fader[@"volumeDB"] = @0;
+                    fader[@"volumeLinear"] = @1;
                 }
 
                 fader[@"volumeAvailable"] = fader[@"volumeChannelHandle"] ? @YES : @NO;
                 [indexed addObject:fader];
                 faderIdx++;
-            }
-
-            if (toolSkimming && skimmedItem && skimmedRole.length == 0) {
-                for (NSDictionary *clip in allClips) {
-                    if (clip[@"item"] == skimmedItem) {
-                        skimmedRole = clip[@"role"];
-                        if (skimmedName.length == 0 && [clip[@"item"] respondsToSelector:@selector(displayName)]) {
-                            id skimNameObj = ((id (*)(id, SEL))objc_msgSend)(clip[@"item"], @selector(displayName));
-                            if ([skimNameObj isKindOfClass:[NSString class]]) {
-                                skimmedName = skimNameObj;
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-
-            if (!transportPlaying && toolSkimming && skimmedRole.length > 0) {
-                for (NSMutableDictionary *fader in indexed) {
-                    BOOL roleMatches = [fader[@"role"] isEqualToString:skimmedRole];
-                    fader[@"playing"] = @(roleMatches);
-                    if (roleMatches && skimmedName.length > 0) {
-                        fader[@"name"] = skimmedName;
-                    }
-                }
             }
 
             BOOL meteringLive = NO;
@@ -18124,16 +18077,8 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                             usedLayerFallback = YES;
                             layerFallbackPeak = maxPeak;
                             if (!transportPlaying && toolSkimming) {
-                                BOOL matchedSpecificSkimTarget = NO;
                                 for (NSMutableDictionary *f in indexed) {
-                                    BOOL roleMatches = NO;
-                                    if (skimmedRole.length > 0) {
-                                        roleMatches = [f[@"role"] isEqualToString:skimmedRole];
-                                    } else if (skimmedName.length > 0) {
-                                        roleMatches = [f[@"name"] isEqualToString:skimmedName];
-                                    }
-                                    if (roleMatches) matchedSpecificSkimTarget = YES;
-                                    if (roleMatches) {
+                                    if (skimmedItem && SpliceKit_resolveHandle(f[@"clipHandle"]) == skimmedItem) {
                                         f[@"meterPeak"] = @(maxPeak);
                                         f[@"meterLinear"] = @(maxPeak);
                                         f[@"meterDB"] = @((20.0 * log10(fmax(maxPeak, 0.000001))));
@@ -18143,22 +18088,6 @@ static NSDictionary *SpliceKit_mixerGetState(SKMixerSession *session, NSDictiona
                                         f[@"meterLinear"] = @(0.0);
                                         f[@"meterDB"] = @(-96.0);
                                         f[@"meterClipping"] = @NO;
-                                    }
-                                }
-                                if (!matchedSpecificSkimTarget) {
-                                    double totalVol = 0;
-                                    for (NSMutableDictionary *f in indexed) {
-                                        if ([f[@"playing"] boolValue]) totalVol += [f[@"volumeLinear"] doubleValue];
-                                    }
-                                    for (NSMutableDictionary *f in indexed) {
-                                        if ([f[@"playing"] boolValue]) {
-                                            double share = (totalVol > 0) ? [f[@"volumeLinear"] doubleValue] / totalVol : 1.0;
-                                            double ratio = maxPeak * fmin(share * 1.5, 1.0);
-                                            f[@"meterPeak"] = @(ratio);
-                                            f[@"meterLinear"] = @(maxPeak);
-                                            f[@"meterDB"] = @(ratio * 102.0 - 96.0);
-                                            f[@"meterClipping"] = @(maxPeak >= 0.98);
-                                        }
                                     }
                                 }
                             } else {
@@ -18352,7 +18281,7 @@ static NSDictionary *SpliceKit_gainFailure(NSArray *entries, NSString *reason, N
         id entry = entries[i];
         id handle = [entry isKindOfClass:NSDictionary.class] ? entry[@"handle"] : nil;
         BOOL uncertain = [unrestored containsObject:@(i)];
-        if (i >= attempted) [skipped addObject:@(i)];
+        if (i >= attempted && !uncertain) [skipped addObject:@(i)];
         NSString *state = uncertain ? @"unconfirmed" : i < attempted ? @"restored" : @"skipped";
         [results addObject:@{@"handle": [handle isKindOfClass:NSString.class] ? handle : @"",
                              @"ok": @NO, @"status": state,
@@ -18440,7 +18369,8 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
             ![channel respondsToSelector:NSSelectorFromString(@"configureWithChannelState:")] ||
             ![channel respondsToSelector:NSSelectorFromString(@"removeAllKeyframes:")])
             return SpliceKit_gainError(@"Cannot verify and recover an automation pass on this channel", NO);
-        if (!SpliceKit_mixerLocalWriteTime(timeline, root, targets.firstObject.clip, &time))
+        if (!SpliceKit_mixerFaderIsLive(targets.firstObject.fader, clips, roles, YES) ||
+            !SpliceKit_mixerLocalWriteTime(timeline, root, targets.firstObject.clip, &time))
             return SpliceKit_gainError(@"Cannot confirm a clip-local time for automation", NO);
     }
     id owner = batch ? sequence : targets.firstObject.stack;
@@ -18448,24 +18378,46 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
         return SpliceKit_gainFailure(entries, @"Unable to start the volume action", 0, 0, nil);
 
     NSUInteger attempted = 0, failedIndex = NSNotFound;
+    __block BOOL displaced = NO;
     NSMutableArray *results = [NSMutableArray array], *completed = [NSMutableArray array];
     @try {
         for (SKGainTarget *target in targets) {
             failedIndex = attempted;
             if (!SpliceKit_gainProjectIsActive(sequence, root) ||
                 !SpliceKit_mixerScopeMatches(session, params, sequence, root) ||
-                !SpliceKit_gainTargetAttached(target) ||
-                !SpliceKit_gainMatchesSnapshot(target.channel, target.before)) {
-                error = @"Mixer target changed before the write";
+                !SpliceKit_gainTargetAttached(target)) {
+                displaced = YES;
+                error = @"Mixer target changed before the channel operation";
                 break;
             }
-            attempted++;
-            gesture.attempted = YES;
+            // Both the action and the channel operation can run host code.
+            // Re-resolve the live strip before removing even the first key.
+            __block BOOL touched = NO;
+            BOOL (^current)(void) = ^BOOL{
+                displaced = YES;
+                id liveSequence = nil, liveRoot = nil;
+                NSMutableArray *liveClips = nil;
+                NSMutableOrderedSet *liveRoles = nil;
+                if (SpliceKit_getActiveTimelineModule() != timeline ||
+                    !SpliceKit_mixerBuildRoleSnapshot(timeline, &liveSequence, &liveRoot, &liveClips, &liveRoles, NULL) ||
+                    liveSequence != sequence || liveRoot != root ||
+                    !SpliceKit_mixerScopeMatches(session, params, sequence, root) ||
+                    !SpliceKit_mixerFaderIsLive(target.fader, liveClips, liveRoles, timed) ||
+                    !SpliceKit_gainTargetAttached(target) ||
+                    !SpliceKit_gainMatchesSnapshot(target.channel, target.before)) return NO;
+                displaced = NO;
+                touched = YES;
+                gesture.attempted = YES;
+                return YES;
+            };
             // Only the first armed sample replaces a curve. Subsequent
             // samples must retain the preceding points from this pass.
             BOOL replace = !timed || !gesture.target.after;
-            if (!SpliceKit_writeGain(target.channel, target.requested, time, timed, replace, target.before, nil)) {
-                error = timed ? @"Automation point unconfirmed" : @"Static gain or key removal unconfirmed";
+            BOOL wrote = SpliceKit_writeGain(target.channel, target.requested, time, timed, replace, target.before, current);
+            if (touched) attempted++;
+            if (!wrote) {
+                error = displaced ? @"Mixer target changed before the write" :
+                        timed ? @"Automation point unconfirmed" : @"Static gain or key removal unconfirmed";
                 break;
             }
             target.after = SpliceKit_captureGain(target.channel);
@@ -18505,7 +18457,7 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
     if (error) {
         NSMutableSet *unrestored = [NSMutableSet set];
         if (gesture) {
-            if ([SpliceKit_finishMixerGesture(NO)[@"partial"] boolValue]) [unrestored addObject:@0];
+            if ([SpliceKit_finishMixerGesture(displaced)[@"partial"] boolValue]) [unrestored addObject:@0];
         } else {
             for (NSUInteger i = attempted; i > 0; i--) {
                 SKGainTarget *target = targets[i-1];

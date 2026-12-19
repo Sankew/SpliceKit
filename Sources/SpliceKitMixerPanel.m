@@ -1317,6 +1317,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
                            ![fv.state.role isEqual:next[@"role"]] || ![fv.state.roleUIDs isEqual:next[@"roleUIDs"]];
         if (changedRole) fv.state.isAutomationArmed = NO;
         if (fv.state.gainGesture && (changedRole || ![fv.state.clipHandle isEqual:next[@"clipHandle"]] ||
+            ![fv.state.gainGesture[@"lane"] isEqual:next[@"lane"]] ||
             ![fv.state.volumeChannelHandle isEqual:next[@"volumeChannelHandle"]] ||
             ![fv.state.gainGesture[@"effectStackHandle"] isEqual:(next[@"audioEffectStackHandle"] ?: next[@"effectStackHandle"])])) {
             [self finishUndoTransactionsForFader:fv];
@@ -1328,7 +1329,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
             BOOL meterFlowing = self.transportPlaying || self.meteringLive;
             CFTimeInterval deltaTime = fv.state.lastMeterSampleTime > 0 ? now - fv.state.lastMeterSampleTime : 0.05;
             double livePeak = [info[@"meterPeak"] doubleValue];
-            fv.state.isActive = YES; // All role faders are always active
+            fv.state.isActive = ![info[@"targetAmbiguous"] boolValue];
             fv.state.isSoloed = [info[@"soloed"] boolValue];
             fv.state.isSoloMuted = [info[@"soloMuted"] boolValue];
             fv.state.isMuted = [info[@"muted"] boolValue];
@@ -1518,6 +1519,8 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     extern NSDictionary *SpliceKit_handleMixerSetSolo(NSDictionary *params);
     NSDictionary *result = SpliceKit_handleMixerSetSolo(@{
         @"index": @(faderIndex),
+        @"lane": @(target.state.lane),
+        @"clipHandle": target.state.clipHandle ?: @"",
         @"sequenceHandle": target.state.sequenceHandle ?: @"",
         @"role": target.state.role ?: @"",
         @"roleUIDs": target.state.roleUIDs ?: @[],
@@ -1538,6 +1541,8 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     extern NSDictionary *SpliceKit_handleMixerSetMute(NSDictionary *params);
     NSDictionary *result = SpliceKit_handleMixerSetMute(@{
         @"index": @(faderIndex),
+        @"lane": @(target.state.lane),
+        @"clipHandle": target.state.clipHandle ?: @"",
         @"sequenceHandle": target.state.sequenceHandle ?: @"",
         @"role": target.state.role ?: @"",
         @"roleUIDs": target.state.roleUIDs ?: @[],
@@ -1984,6 +1989,7 @@ static double SKMixerDisplayedPeakForUpdate(double currentPeak,
     if (!stack || !fv.state.clipHandle || !fv.state.volumeChannelHandle || !fv.state.sequenceHandle) return;
     NSDictionary *gesture = @{@"gestureID": NSUUID.UUID.UUIDString, @"sequenceHandle": fv.state.sequenceHandle,
                               @"role": fv.state.role ?: @"", @"index": @(faderIndex), @"roleUIDs": fv.state.roleUIDs ?: @[],
+                              @"lane": @(fv.state.lane),
                               @"clipHandle": fv.state.clipHandle, @"handle": fv.state.volumeChannelHandle,
                               @"effectStackHandle": stack};
     NSDictionary *result = SpliceKit_handleMixerVolumeBegin(gesture);

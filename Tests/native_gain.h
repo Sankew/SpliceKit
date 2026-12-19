@@ -188,7 +188,7 @@ static NSMutableDictionary *gainGesture(NSDictionary *snapshot) {
               @"handle": strip[@"volumeChannelHandle"], @"clipHandle": strip[@"clipHandle"],
               @"sessionID": snapshot[@"sessionID"], @"sequenceHandle": snapshot[@"sequenceHandle"],
               @"role": strip[@"role"], @"roleUIDs": strip[@"roleUIDs"], @"index": strip[@"index"],
-              @"gestureID": NSUUID.UUID.UUIDString, @"volumeLinear": @0.125} mutableCopy];
+              @"lane": strip[@"lane"], @"gestureID": NSUUID.UUID.UUIDString, @"volumeLinear": @0.125} mutableCopy];
 }
 
 static void checkGainPreservation(void) {
@@ -404,6 +404,118 @@ static void checkDuckingGuards(void) {
     CHECK(SpliceKit_handleRequest(request)[@"error"] && [music.points[@5] isEqual:@0.75]);
     CHECK(music.timedWrites == 3 && !music.staticWrites && !music.operationDepth);
     puts("PASS confirmed points advance only their own gain baseline and survive stale later writes");
+}
+
+@interface GainSkimTimeline : GainTimeline
+@property BOOL isToolSkimming, isPlaying;
+@property SpliceKit_CMTime skimmingTime;
+@property (strong) id skimmingItem, skimmingItemComponent;
+@end
+@implementation GainSkimTimeline @end
+
+static void checkAmbiguousStrip(void) {
+    NSDictionary *strip = SpliceKit_handleMixerGetState(@{})[@"faders"][0];
+    CHECK([strip[@"targetAmbiguous"] isEqual:@YES] && [strip[@"playing"] isEqual:@NO]);
+    CHECK([strip[@"volumeAvailable"] isEqual:@NO] && [strip[@"name"] isEqual:@""]);
+    for (NSString *key in @[@"clipHandle", @"effectStackHandle", @"audioEffectStackHandle",
+                            @"volumeChannelHandle", @"volumeLinear", @"volumeDB"]) CHECK(!strip[key]);
+}
+
+static void checkMixerSkim(void) {
+    GainLaneClip *a = gainLaneClip(-1, 0), *b = gainLaneClip(-2, 0);
+    a.displayName = @"Take A";
+    b.displayName = @"Take B";
+    a.audio = gainClip(@"Music");
+    GainLaneClip *audio = gainLaneClip(-2, 0);
+    audio.points[@7] = @0.25;
+    b.audio = audio;
+    NSDictionary *beforeA = a.audio.channelState, *beforeB = audio.channelState;
+    GainSkimTimeline *project = [GainSkimTimeline new];
+    project.clips = @[a,b];
+    project.playhead = (SpliceKit_CMTime){1,1,1,0};
+    project.skimmingTime = (SpliceKit_CMTime){2,1,1,0};
+    project.isToolSkimming = YES;
+    project.skimmingItem = b;
+    timeline = project;
+
+    NSDictionary *snapshot = SpliceKit_handleMixerGetState(@{});
+    NSDictionary *strip = snapshot[@"faders"][0];
+    CHECK([snapshot[@"count"] isEqual:@1] && [strip[@"name"] isEqual:@"Take B"]);
+    CHECK([strip[@"lane"] isEqual:@(-2)] && [strip[@"playing"] isEqual:@YES]);
+    CHECK([strip[@"class"] isEqual:NSStringFromClass(b.class)] && [strip[@"volumeLinear"] isEqual:@0.25]);
+    CHECK(SpliceKit_resolveHandle(strip[@"clipHandle"]) == b && SpliceKit_resolveHandle(strip[@"effectStackHandle"]) == b);
+    CHECK(SpliceKit_resolveHandle(strip[@"audioEffectStackHandle"]) == audio &&
+          SpliceKit_resolveHandle(strip[@"volumeChannelHandle"]) == audio);
+    NSDictionary *drag = gainGesture(snapshot);
+    NSDictionary *single = @{@"handle":drag[@"handle"], @"volumeLinear":@0.5};
+    project.skimmingItem = a;
+    CHECK(SpliceKit_handleMixerVolumeBegin(drag)[@"error"]);
+    CHECK(SpliceKit_handleMixerSetVolume(single)[@"error"]);
+    CHECK(SpliceKit_handleMixerSetAllVolumes(@{@"volumes":@[single]})[@"error"]);
+    CHECK(SpliceKit_handleMixerSetMute(drag)[@"error"] && SpliceKit_handleMixerSetSolo(drag)[@"error"]);
+    CHECK(!project.begins && !project.soloedObjects && !project.muted && !audio.begins && !a.audio.begins);
+    puts("PASS skim name, lane, sample and handles refer to one clip and stale strip actions are refused");
+
+    project.skimmingItem = b;
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    project.skimmingItem = a;
+    CHECK(SpliceKit_handleMixerSetVolume(drag)[@"error"] && !sMixerGesture && audio.begins == audio.ends);
+    project.skimmingItem = b;
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    __weak GainSkimTimeline *weakProject = project;
+    audio.duringBegin = ^{ weakProject.skimmingItem = a; };
+    CHECK(SpliceKit_handleMixerSetVolume(drag)[@"error"] && !sMixerGesture && audio.begins == audio.ends);
+    audio.duringBegin = nil;
+    CHECK(!audio.operationDepth && !audio.removals && !audio.staticWrites && !a.audio.removals);
+    CHECK([audio.channelState isEqual:beforeB] && [a.audio.channelState isEqual:beforeA]);
+    project.skimmingItem = b;
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    CHECK(SpliceKit_mixerRecordGain(drag)[@"error"] && !sMixerGesture && !audio.removals);
+    b.anchoredLane = -3;
+    CHECK(SpliceKit_handleMixerVolumeBegin(drag)[@"error"]);
+    b.anchoredLane = -2;
+    puts("PASS a changed skim during a gesture or channel operation preserves both curves and closes undo");
+
+    project.skimmingItemComponent = a;
+    checkAmbiguousStrip();
+    project.skimmingItemComponent = nil;
+    project.skimmingItem = gainLaneClip(-2, 0);
+    [project.skimmingItem setDisplayName:@"Take B"];
+    checkAmbiguousStrip();
+    project.skimmingItem = nil;
+    checkAmbiguousStrip();
+    project.skimmingItemComponent = b;
+    project.skimmingTime = (SpliceKit_CMTime){3,1,1,0};
+    checkAmbiguousStrip();
+    project.skimmingTime = (SpliceKit_CMTime){2,1,1,0};
+    b.invalidTime = YES;
+    CHECK([SpliceKit_handleMixerGetState(@{})[@"faders"][0][@"volumeAvailable"] isEqual:@NO]);
+    b.invalidTime = NO;
+    drag = gainGesture(SpliceKit_handleMixerGetState(@{}));
+    CHECK(SpliceKit_resolveHandle(drag[@"clipHandle"]) == b);
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    CHECK([SpliceKit_handleMixerSetVolume(drag)[@"ok"] boolValue]);
+    CHECK([SpliceKit_handleMixerVolumeEnd(drag)[@"ok"] boolValue]);
+    CHECK(audio.begins == audio.ends && !audio.points.count && audio.gain == 0.125 && audio.staticWrites == 1);
+    CHECK([a.audio.channelState isEqual:beforeA] && !a.audio.removals && !a.audio.staticWrites);
+    puts("PASS ambiguous or out-of-range skims expose no target and a unique component edits only its own stack");
+
+    project.isToolSkimming = NO;
+    checkAmbiguousStrip();
+    b.start = 3;
+    drag = gainGesture(SpliceKit_handleMixerGetState(@{}));
+    CHECK(SpliceKit_resolveHandle(drag[@"clipHandle"]) == a);
+    project.playhead = (SpliceKit_CMTime){3,1,1,0};
+    CHECK(SpliceKit_handleMixerVolumeBegin(drag)[@"error"]);
+    strip = SpliceKit_handleMixerGetState(@{})[@"faders"][0];
+    CHECK(SpliceKit_resolveHandle(strip[@"clipHandle"]) == b && [strip[@"playing"] isEqual:@YES]);
+    project.playhead = (SpliceKit_CMTime){6,1,1,0};
+    checkAmbiguousStrip();
+    project.clips = @[a];
+    strip = SpliceKit_handleMixerGetState(@{})[@"faders"][0];
+    CHECK(SpliceKit_resolveHandle(strip[@"clipHandle"]) == a && [strip[@"playing"] isEqual:@NO]);
+    CHECK([strip[@"volumeAvailable"] isEqual:@YES] && [a.audio.channelState isEqual:beforeA]);
+    puts("PASS live cut boundaries and overlapping roles reject stale controls while a sole static clip stays usable");
 }
 
 static void checkMixerGain(void) {
