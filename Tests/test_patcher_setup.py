@@ -1,5 +1,5 @@
 """Test the patcher's production setup code using disposable bundles only."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -33,7 +33,19 @@ class PatcherSetupTests(unittest.TestCase):
                         MODELS / "PatchInstallation.swift", MODELS / "PatchRecovery.swift",
                         ROOT / "Tests/PatcherSetupProbe.swift", "-o", cls.probe], check=True)
         source = directory / "fixture.c"
-        source.write_text("int main(void) { return 0; }\n")
+        source.write_text(r"""
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--consumer-fixture") == 0) {
+        puts("ready");
+        fflush(stdout);
+        char line[32];
+        return !fgets(line, sizeof line, stdin) || strcmp(line, "resume\n") != 0;
+    }
+    return 0;
+}
+""")
         cls.library = directory / "SpliceKit"
         cls.linked = directory / "linked"
         cls.stock = directory / "stock"
@@ -41,7 +53,8 @@ class PatcherSetupTests(unittest.TestCase):
                  "-mmacosx-version-min=14.0", source]
         subprocess.run(clang + ["-dynamiclib", "-install_name", DEPENDENCY, "-o", cls.library], check=True)
         subprocess.run(clang + ["-o", cls.stock], check=True)
-        subprocess.run(clang + ["-Wl,-needed_library," + str(cls.library), "-o", cls.linked], check=True)
+        subprocess.run(clang + ["-Wl,-needed_library," + str(cls.library),
+                                "-Wl,-rpath,@executable_path/../Frameworks", "-o", cls.linked], check=True)
 
     def setUp(self):
         # Move just the disposable home between filesystems. Keep the compiled
@@ -500,6 +513,61 @@ class PatcherSetupTests(unittest.TestCase):
         self.assertEqual(self.invoke("pending"), "false")
         self.invoke("update", "ok")
         self.assertEqual(tool.read_bytes(), self.stock.read_bytes())
+
+    def test_real_standalone_companion_blocks_publication_then_offline_retry_succeeds(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.original.rename(self.root / "Disconnected.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        helper = self.destination.parent / "tools/parakeet-transcriber"
+        with self.paused([helper, "--consumer-fixture"]):
+            before = self.snapshot()
+            for action in ("update", "access"):
+                self.assertIn("shared SpliceKit tool", self.invoke(action, "consumer", success=False))
+            self.assertEqual(self.snapshot(), before)
+        self.invoke("update", "consumer")
+        self.invoke("access", "consumer")
+
+    def test_moved_enhanced_editor_blocks_setup_but_stock_editor_does_not(self):
+        self.fixture()
+        executable = "Contents/MacOS/Final Cut Pro"
+        with self.paused([self.original / executable, "--consumer-fixture"]):
+            self.invoke("install", "consumer")
+            self.invoke("update", "consumer")
+        # Relocate a real linked fixture executable and its mock dylib. This
+        # binary has no editor code and only waits for the test pipe.
+        moved = self.root / "Elsewhere/Renamed.app"
+        shutil.copytree(self.original, moved)
+        (moved / executable).unlink()
+        shutil.copy2(self.linked, moved / executable)
+        library = moved / "Contents/Frameworks/SpliceKit.framework/Versions/A/SpliceKit"
+        library.parent.mkdir(parents=True)
+        shutil.copy2(self.library, library)
+        with self.paused([moved / executable, "--consumer-fixture"]):
+            before = self.snapshot()
+            self.assertIn("Renamed.app", self.invoke("rebuild", "consumer", success=False))
+            self.assertIn("Renamed.app", self.invoke("access", "consumer", success=False))
+            self.assertEqual(self.snapshot(), before)
+        self.invoke("rebuild", "consumer")
+
+    def test_real_helper_starting_after_last_companion_prevents_app_promotion(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        app = self.destination.stat()
+        tools = self.destination.parent / "tools"
+        previous = tools / "silence-detector"
+        previous.write_text("previous revision")
+        (self.payload / "Scripts/lua/last.lua").write_text("added")
+        with ExitStack() as consumers:
+            with self.paused([self.probe, "update", self.root, "hold-consumer"], "shared SpliceKit tool"):
+                self.assertTrue((self.root / "Library/Application Support/SpliceKit/lua/last.lua").is_file())
+                self.assertEqual(previous.read_bytes(), self.stock.read_bytes())
+                consumers.enter_context(self.paused([tools / "whisper-transcriber", "--consumer-fixture"]))
+            self.assertTrue(os.path.samestat(app, self.destination.stat()))
+            self.assertEqual(previous.read_text(), "previous revision")
+            self.assertFalse((self.root / "Library/Application Support/SpliceKit/lua/last.lua").exists())
+        self.invoke("update", "consumer")
+        self.assertEqual(previous.read_bytes(), self.stock.read_bytes())
 
     def test_deployment_lock_excludes_swift_across_editions_until_release(self):
         self.fixture()

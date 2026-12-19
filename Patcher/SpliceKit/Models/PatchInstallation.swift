@@ -102,7 +102,8 @@ final class InstallationLock: Sendable {
     }
 
     /// Launch and Trash cannot repair or retire any pending installation.
-    func checkAccess(to app: URL, source: URL, confirmed: ManagedCopy) throws {
+    func checkAccess(to app: URL, source: URL, confirmed: ManagedCopy,
+                     executables: PatchConsumers.Paths = PatchConsumers.executablePaths) throws {
         try verify()
         guard app.deletingLastPathComponent().path == parent.path,
               try PatchTransaction.pending(in: parent) == nil,
@@ -110,6 +111,8 @@ final class InstallationLock: Sendable {
             throw PatchError.msg("Finish repairing this copy in SpliceKit before launching it or moving it to the Trash.")
         }
         _ = try ManagedCopy.selected(at: app, source: source, edition: confirmed.edition, matching: confirmed)
+        try PatchConsumers.requireIdle(in: parent.deletingLastPathComponent().deletingLastPathComponent(),
+                                       paths: executables())
     }
 }
 
@@ -276,7 +279,8 @@ struct PatchTransaction {
     }
 
     mutating func publish(using move: Move = PatchTransaction.move, app: ManagedCopy? = nil,
-                          prior: PatchRecovery? = nil, beforeLast: () throws -> Void = {}) throws {
+                          prior: PatchRecovery? = nil, beforeLast: () throws -> Void = {},
+                          checkConsumers: () throws -> Void = {}) throws {
         try lock.verify()
         let parent = lock.parent
         try Self.checkPending(in: parent, matching: selectedPending)
@@ -303,16 +307,21 @@ struct PatchTransaction {
         }
 
         let transaction = identifier
+        let tools = parent.appendingPathComponent("tools").path
         var created: PatchRecovery?
         for (index, change) in changes.enumerated() {
             let last = index == changes.count - 1
             do {
                 if last { try beforeLast() }
+                if index == 0 || last || change.target.deletingLastPathComponent().path == tools {
+                    try checkConsumers()
+                }
                 try transfer(change.source, to: change.target, replacing: change.replacing,
                              stagingDirectory: change.source.deletingLastPathComponent(), using: move) {
                     // The app is always last. The old copy is still live here.
                     // Only the non-atomic fallback needs a recovery record.
                     guard last, let app else { return nil }
+                    try checkConsumers()
                     let record = PatchRecovery(name: change.target.lastPathComponent, edition: app.edition,
                                                transaction: transaction, incomingInode: app.inode)
                     try prior?.clear(in: parent)
@@ -374,6 +383,7 @@ struct PatchInstallation: Sendable {
     var locateTool: @Sendable (String) -> String? = resolveExecutable(named:)
     var move: PatchTransaction.Move = PatchTransaction.move
     var volume: PatchTransaction.Volume = PatchTransaction.device
+    var executables: PatchConsumers.Paths = PatchConsumers.executablePaths
 
     static func folder(in home: URL) -> URL { home.appendingPathComponent("Applications/SpliceKit") }
     private var folder: URL { Self.folder(in: home) }
@@ -451,7 +461,11 @@ struct PatchInstallation: Sendable {
         }
         let lock = try InstallationLock(in: folder)
         defer { withExtendedLifetime(lock) {} }
+        func checkConsumers() throws {
+            try PatchConsumers.requireIdle(in: home, paths: executables())
+        }
         try await checkRunning()
+        try checkConsumers()
         try PatchTransaction.checkPending(in: folder, matching: selectedPending)
         let selection = try validate()
         let input = selection.input
@@ -521,7 +535,8 @@ struct PatchInstallation: Sendable {
         }
         try checkSelection()
         transaction.add(app, to: destination, replacing: operation.replacesCopy)
-        try transaction.publish(using: move, app: prepared, prior: selection.recovery, beforeLast: checkSelection)
+        try transaction.publish(using: move, app: prepared, prior: selection.recovery,
+                                beforeLast: checkSelection, checkConsumers: checkConsumers)
         await log("Installed SpliceKit \(version) (build \(build)) for Final Cut Pro \(readBundleVersion(destination.path)).")
         await step(.done)
     }

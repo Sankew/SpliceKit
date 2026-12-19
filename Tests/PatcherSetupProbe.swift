@@ -16,6 +16,12 @@ struct PatcherSetupProbe {
         let sourceApp = root.appendingPathComponent("Original/" + name)
         let parent = root.appendingPathComponent("Applications/SpliceKit")
         let destination = parent.appendingPathComponent(name)
+        let executables: PatchConsumers.Paths = {
+            guard args.last?.contains("consumer") == true else { return [] }
+            let prefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+            // Use the real process list, but inspect only our disposable apps.
+            return try PatchConsumers.executablePaths().filter { $0.hasPrefix(prefix) }
+        }
         do {
             switch args[1] {
             case "inspect":
@@ -45,7 +51,7 @@ struct PatcherSetupProbe {
                     // Exercise the launch and removal gate without opening or trashing an app.
                     let lock = try InstallationLock(in: parent)
                     defer { withExtendedLifetime(lock) {} }
-                    try lock.checkAccess(to: destination, source: sourceApp, confirmed: copy)
+                    try lock.checkAccess(to: destination, source: sourceApp, confirmed: copy, executables: executables)
                     if args.last == "hold-access" { awaitResume() }
                 }
                 print(copy.edition)
@@ -145,6 +151,9 @@ struct PatcherSetupProbe {
                             return -1
                         }
                         let status = PatchTransaction.move(source, target, flags)
+                        if status == 0 && scenario == "hold-consumer" && target.lastPathComponent == "last.lua" {
+                            awaitResume()
+                        }
                         if status == 0 && scenario == "interrupt-fallback-incoming" &&
                             inStaging && target.lastPathComponent.hasPrefix("Replacement-") {
                             _exit(86) // The original enhanced copy is still live.
@@ -168,7 +177,7 @@ struct PatcherSetupProbe {
                     volume: { folder in
                         if scenario.hasPrefix("split-") { return folder.path.hasPrefix(library) ? 2 : 1 }
                         return try PatchTransaction.device(folder)
-                    })
+                    }, executables: executables)
                 try await installation.install(step: { step in
                     if (scenario == "hold-staging" && step == .copyApp) ||
                        (scenario == "hold-publish" && step == .publish) ||

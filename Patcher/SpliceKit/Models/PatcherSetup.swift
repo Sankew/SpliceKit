@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import MachO
 
@@ -173,6 +174,59 @@ enum FinalCutBundle {
             offset = next
         }
         return offset == end ? result : .invalid
+    }
+}
+
+/// A workspace notification alone misses unbundled helpers and an enhanced
+/// editor started directly from a renamed or relocated copy. Query executable
+/// paths without launching a shell, reading command arguments or invoking CLT.
+enum PatchConsumers {
+    typealias Paths = @Sendable () throws -> [String]
+
+    static func executablePaths() throws -> [String] {
+        let unavailable = PatchError.msg("Can’t check running SpliceKit tools. Close the enhanced editor and its tools, then retry.")
+        for _ in 0..<3 {
+            let estimate = proc_listallpids(nil, 0)
+            guard estimate > 0 else { throw unavailable }
+            var pids = [pid_t](repeating: 0, count: Int(estimate) + 64)
+            let count = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+            guard count > 0 else { throw unavailable }
+            if Int(count) >= pids.count { continue }
+
+            var paths = [String]()
+            var buffer = [CChar](repeating: 0, count: Int(PROC_PIDPATHINFO_MAXSIZE))
+            var sawSelf = false
+            for pid in pids.prefix(Int(count)) where pid > 0 {
+                let length = buffer.withUnsafeMutableBytes { proc_pidpath(pid, $0.baseAddress, UInt32($0.count)) }
+                // A process can exit mid-scan. macOS also hides some system executables.
+                guard length > 0 else { continue }
+                if pid == getpid() { sawSelf = true }
+                paths.append(buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) })
+            }
+            guard sawSelf else { throw unavailable }
+            return paths
+        }
+        throw unavailable
+    }
+
+    static func requireIdle(in home: URL, paths: [String]) throws {
+        let parent = PatchInstallation.folder(in: home)
+        let directory = parent.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let tools = [parent.appendingPathComponent("tools"),
+                     home.appendingPathComponent("Library/Caches/SpliceKit/tools"),
+                     home.appendingPathComponent("Library/Application Support/SpliceKit/tools")]
+            .map { $0.resolvingSymlinksInPath().standardizedFileURL.path + "/" }
+        let suffix = "/" + FinalCutBundle.executable
+        for path in paths {
+            if tools.contains(where: { path.hasPrefix($0) }) {
+                throw PatchError.msg("A shared SpliceKit tool is running at \(path). Let it finish, then retry.")
+            }
+            guard path.hasSuffix(suffix) else { continue }
+            let app = URL(fileURLWithPath: String(path.dropLast(suffix.count)), isDirectory: true)
+            if path.hasPrefix(directory) || ManagedCopy(app) != nil {
+                throw PatchError.msg("Quit the enhanced Final Cut Pro copy at \(app.path), then retry.")
+            }
+        }
     }
 }
 
