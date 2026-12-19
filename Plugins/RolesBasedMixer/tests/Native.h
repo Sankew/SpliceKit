@@ -583,7 +583,7 @@ static void nativeTests(void) {
         NSXMLElement *sq = rbn_el(@"sequence", @{@"format":@"v", @"duration":@"10s"});
         NSXMLElement *spine = rbn_el(@"spine", @{});
         NSXMLElement *source = [clip copy]; [spine addChild:source]; [sq addChild:spine]; [nested addChild:sq]; [res addChild:nested];
-        NSXMLElement *old = [[gRBN2OrigSeq nodesForXPath:@".//asset-clip" error:nil] firstObject];
+        NSXMLElement *old = rbn_descendants(gRBN2OrigSeq, @"asset-clip", nil).firstObject;
         for (NSXMLElement *item in @[clip, old]) {
             [item setName:@"ref-clip"]; [item setChildren:@[]]; rbn_set(item, @"ref", @"n");
         }

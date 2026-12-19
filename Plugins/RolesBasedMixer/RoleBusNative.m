@@ -30,6 +30,28 @@ static NSString *rbn_attr(NSXMLElement *e, NSString *a) { return [[e attributeFo
 static RBNTime rbn_attrT(NSXMLElement *e, NSString *a) { return rbn_parse(rbn_attr(e, a)); }
 static void rbn_set(NSXMLElement *e, NSString *a, NSString *v) { [e removeAttributeForName:a]; if (v) [e addAttribute:[NSXMLNode attributeWithName:a stringValue:v]]; }
 static NSXMLElement *rbn_child(NSXMLElement *e, NSString *name) { return [[e elementsForName:name] firstObject]; }
+// macOS 27 NSXML can return nodes outside the context element for the
+// descendant axis (".//" and "descendant::"). Walk the children instead.
+static void rbn_walk(NSXMLElement *e, NSMutableArray *out) {
+    for (NSXMLNode *c in e.children)
+        if (c.kind == NSXMLElementKind) { [out addObject:c]; rbn_walk((NSXMLElement *)c, out); }
+}
+static NSArray<NSXMLElement *> *rbn_descendants(NSXMLElement *e, NSString *name, NSString *attr) {
+    NSMutableArray *all = [NSMutableArray array], *out = [NSMutableArray array];
+    rbn_walk(e, all);
+    for (NSXMLElement *c in all)
+        if ((!name || [c.name isEqual:name]) && (!attr || [c attributeForName:attr])) [out addObject:c];
+    return out;
+}
+// The element's own and its descendants' resource references, in document order.
+static NSArray<NSXMLNode *> *rbn_resourceRefs(NSXMLElement *e) {
+    NSMutableArray *nodes = [NSMutableArray arrayWithObject:e], *out = [NSMutableArray array];
+    rbn_walk(e, nodes);
+    for (NSXMLElement *c in nodes)
+        for (NSXMLNode *a in c.attributes)
+            if ([@[@"ref", @"format", @"dataLocator"] containsObject:a.name]) [out addObject:a];
+    return out;
+}
 static NSXMLElement *rbn_el(NSString *name, NSDictionary *attrs) {
     NSXMLElement *e = [NSXMLElement elementWithName:name];
     for (NSString *k in attrs) rbn_set(e, k, attrs[k]);
@@ -94,9 +116,7 @@ static BOOL rbn_resolveResource(NSString *uid, NSDictionary *resources, NSMutabl
     NSXMLElement *resource = resources[uid];
     if (!resource || path.count >= 64 || [path containsObject:uid]) return NO;
     [path addObject:uid];
-    NSError *error = nil;
-    NSArray *refs = [resource nodesForXPath:@".//@ref | .//@format | .//@dataLocator" error:&error];
-    if (!refs || error) return NO;
+    NSArray *refs = rbn_resourceRefs(resource);
     for (NSXMLNode *ref in refs) if (!ref.stringValue.length ||
         !rbn_resolveResource(ref.stringValue, resources, sig, path)) return NO;
     NSXMLElement *copy = [resource copy];
@@ -220,7 +240,7 @@ static NSString *rbn_compare(NSXMLElement *seqA, NSDictionary *sigA, NSXMLElemen
     if (!sigA || !sigB) return @"Could not verify every referenced resource in both exports.";
     for (NSXMLElement *sequence in @[seqA, seqB]) {
         NSDictionary *sig = sequence == seqA ? sigA : sigB;
-        for (NSXMLNode *ref in [sequence nodesForXPath:@".//@ref | .//@format | .//@dataLocator" error:nil])
+        for (NSXMLNode *ref in rbn_resourceRefs(sequence))
             if (!sig[ref.stringValue]) return @"The edit references an unavailable resource.";
     }
     NSMutableDictionary *a = rbn_itemsOf(seqA, sigA), *b = rbn_itemsOf(seqB, sigB);
@@ -258,7 +278,7 @@ static NSString *rbn_compare(NSXMLElement *seqA, NSDictionary *sigA, NSXMLElemen
 static NSArray *rbn_payloadOrder(void) { return @[@"adjust-loudness", @"adjust-noiseReduction", @"adjust-humReduction", @"adjust-EQ", @"adjust-matchEQ", @"adjust-voiceIsolation", @"adjust-volume", @"adjust-panner", @"filter-audio", @"mute"]; }
 static void rbn_shiftKeys(NSXMLElement *e, RBNTime delta) {
     if (!delta.n) return;
-    for (NSXMLElement *k in [e nodesForXPath:@".//keyframe" error:nil]) { NSString *t = rbn_attr(k, @"time"); if (t) rbn_set(k, @"time", rbn_fmt(rbn_tadd(rbn_parse(t), delta))); }
+    for (NSXMLElement *k in rbn_descendants(e, @"keyframe", nil)) { NSString *t = rbn_attr(k, @"time"); if (t) rbn_set(k, @"time", rbn_fmt(rbn_tadd(rbn_parse(t), delta))); }
 }
 static BOOL rbn_isSilentAsset(NSXMLElement *r) {
     if (![r.name isEqualToString:@"asset"]) return NO;
@@ -283,7 +303,7 @@ static NSString *rbn_transform(NSXMLDocument *doc, NSString *newName, NSXMLDocum
 
     // 1. collect the mix clips
     NSMutableArray *mixes = [NSMutableArray array];
-    for (NSXMLElement *e in [seq nodesForXPath:@".//*[@ref]" error:nil]) if ([silent containsObject:rbn_attr(e, @"ref")] && rbn_mixElement(e)) [mixes addObject:e];
+    for (NSXMLElement *e in rbn_descendants(seq, nil, @"ref")) if ([silent containsObject:rbn_attr(e, @"ref")] && rbn_mixElement(e)) [mixes addObject:e];
     NSXMLElement *masterKids = nil; BOOL masterOff = NO;
     NSMutableArray *roleSrc = [NSMutableArray array], *subSrc = [NSMutableArray array];
     NSMutableSet *seenRoles = [NSMutableSet set];
@@ -1048,7 +1068,7 @@ static BOOL rbn2_wrapper(NSXMLElement *ref, NSDictionary *busses, BOOL sub, NSDi
         [seen addObject:uid];
     }
     for (NSString *uid in busses) if (![seen containsObject:uid]) return NO;
-    for (NSXMLElement *child in [ref nodesForXPath:@".//*" error:nil]) {
+    for (NSXMLElement *child in rbn_descendants(ref, nil, nil)) {
         if (rbn_isItem(child) || [@[@"spine", @"audio", @"video", @"clip", @"asset-clip", @"ref-clip",
             @"sync-clip", @"mc-clip", @"gap", @"title", @"audition", @"timeMap"] containsObject:child.name]) return NO;
     }
@@ -1126,7 +1146,7 @@ static NSString *rbn2_captureOriginal(id seq) {
     NSArray *live = scanBusClips(msg0(seq, "primaryObject"));
     if (!live) return @"could not inspect the original";
     for (NSDictionary *record in live) [names addObject:msg0(record[@"clip"], "displayName")];
-    for (NSXMLElement *e in [sq nodesForXPath:@".//*[@ref]" error:nil]) {
+    for (NSXMLElement *e in rbn_descendants(sq, nil, @"ref")) {
         if (![silent containsObject:rbn_attr(e, @"ref")] || !rbn_mixElement(e)) continue;
         NSString *name = rbn_attr(e, @"name");
         if (![names countForObject:name]) return @"ambiguous silent edit in the original";

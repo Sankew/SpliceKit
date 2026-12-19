@@ -15,8 +15,13 @@ if [ "${1:-}" = --check-tools ]; then exec /bin/bash "$check" mixer; fi
 DEST="$HOME/Library/Application Support/SpliceKit/plugins/com.innerparakeet.rolebus"
 
 check_editor() {
-  local status=0
-  pgrep -x "Final Cut Pro" >/dev/null || status=$?
+  # macOS bash 3.2 reports a missing command as 1, pgrep's "no matches",
+  # inside || or if under errexit. Read the real status with errexit off.
+  local status flags=$-
+  set +e
+  pgrep -x "Final Cut Pro" >/dev/null
+  status=$?
+  [[ "$flags" == *e* ]] && set -e
   # A first install cannot replace a loaded binary. An upgrade requires
   # pgrep's specific "no matches" result, even when the command is missing.
   [[ -e "$DEST/RoleBus.dylib" || -L "$DEST/RoleBus.dylib" ]] || return 0
