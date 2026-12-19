@@ -1,5 +1,7 @@
 """Exercise the publisher on disposable trees, with fake host and signing commands."""
 import argparse
+from contextlib import contextmanager
+import ctypes
 import errno
 import json
 import os
@@ -7,14 +9,16 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 if __package__:
+    from . import publisher_witness
     from .deploy_support import ROOT, deploy, fixture, universal
     from .mcp_support import load_server_module
 else:
+    import publisher_witness
     from deploy_support import ROOT, deploy, fixture, universal
     from mcp_support import load_server_module
 
@@ -24,7 +28,7 @@ RUN = subprocess.run
 
 class DeveloperDeploymentTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="SpliceKit publisher 東京 ")
+        tmp = publisher_witness.fixture_directory(publisher_witness.DEPLOY, "SpliceKit publisher 東京 ")
         self.addCleanup(tmp.cleanup)
         self.home = Path(tmp.name)
         self.parent = self.home / "Applications/SpliceKit"
@@ -303,6 +307,35 @@ class DeveloperDeploymentTests(unittest.TestCase):
     def test_nested_atomic_save_after_copy_preserves_signed_and_live_trees(self):
         self.check_app_revision("prepare", atomic=True)
 
+    @contextmanager
+    def observe_native_retry(self):
+        if publisher_witness.FILESYSTEM not in os.environ:
+            yield
+            return
+        witness = publisher_witness.PublisherWitness(self, "deploy", self.home, b"new payload")
+        live = os.fsencode(self.tool)
+
+        def observe(result, function, args):
+            saved = ctypes.get_errno()
+            try:
+                if live in args[:2] and witness.record(*args, result, saved if result else 0):
+                    witness.report()
+                return result
+            finally:
+                ctypes.set_errno(saved)
+
+        def load(*args, **kwargs):
+            library = ctypes.CDLL(*args, **kwargs)
+            library.renamex_np.errcheck = observe
+            return library
+
+        # Only this publisher's library lookup changes. The original move
+        # calls the real symbol and receives its unchanged result and errno.
+        tracked = SimpleNamespace(CDLL=load, get_errno=ctypes.get_errno)
+        with patch.object(deploy, "ctypes", tracked):
+            yield
+        witness.check_result()
+
     def test_added_resource_after_copy_survives_clean_retry(self):
         added = self.app / "Contents/Resources/local"
 
@@ -317,7 +350,7 @@ class DeveloperDeploymentTests(unittest.TestCase):
         self.assertEqual(added.read_bytes(), b"unrelated")
         retained, = self.parent.glob(".SpliceKit-deploy-*")
         self.assertFalse((retained / self.app.name / added.relative_to(self.app)).exists())
-        with patch.object(deploy, "sign_app"):
+        with patch.object(deploy, "sign_app"), self.observe_native_retry():
             deploy.deploy(self.parent, self.args)
         self.assertEqual(added.read_bytes(), b"unrelated")
         self.assertEqual(self.tool.read_text(), "new payload")
