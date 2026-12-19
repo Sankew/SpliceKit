@@ -156,7 +156,7 @@ BODY = f"""
 <h3>Mix components are protected</h3>
 <p>Mix components always start at the beginning of the project and end at its end, and grow or shrink with it. They cannot be moved, trimmed, bladed, deleted or given another role: those commands simply leave the mix components alone and act on the other clips you selected. A clip you add to a role lands below that role's mix.</p>
 <h3>Hiding the mixes</h3>
-<p><b>Hide Role Mixes</b> saves verified buses and takes their components out of the timeline. Audio Lanes and Focus return to their pre-Show settings as Final Cut makes the lanes available. Hidden buses remain active while the mixer is enabled. Show the mixes again to edit them.</p>
+<p><b>Hide Role Mixes</b> saves verified buses and takes their components out of the timeline. Audio Lanes and Focus return to their pre-Show settings as Final Cut makes the lanes available. Hidden buses remain active while the mixer is enabled. If a lane takes longer to load, the mixer keeps trying to restore it while the clips stay hidden. Wait for the previous layout to return before you use Show again.</p>
 
 <h2 id="roles">Controls in the Roles list</h2>
 {F['roles']}
@@ -249,9 +249,9 @@ BODY = f"""
 
 <h2 id="export">Export, duplicates and where settings live</h2>
 <ul>
-<li><b>Share</b> uses the Master bus for a full mix. Each role stem uses its own buses. If Final Cut supplies an export copy without a library identity, only mix clips present on that copy are available. Listen for missing effects, mutes and automation in the exported file.</li>
+<li><b>Share</b> uses the Master bus for a full mix. Each role stem uses its own buses. Finish fader and effect adjustments before sharing. If the mixer cannot confirm a current mix or build the requested audio, check playback and retry the export. If Final Cut supplies an export copy without a library identity, only mix clips present on that copy are available. Listen for missing effects, mutes and automation in the exported file.</li>
 <li>Tip for role stems: in Share &gt; Roles, if you remove a role, also remove the empty file row it leaves, or Final Cut's export never finishes.</li>
-<li>The mixer transfers saved settings on <b>Duplicate Project</b>, <b>Snapshot Project</b> and cross-library transfers when Final Cut confirms completion and identifies the exact new project. If that information is unavailable, hidden settings can stay behind. Check the destination before removing the original.</li>
+<li>The mixer captures saved settings when you start <b>Duplicate Project</b>, <b>Snapshot Project</b> or a cross-library transfer. It applies them to the copy when Final Cut confirms completion and identifies the exact new project. If that information is unavailable, hidden settings can stay behind. Check the destination before removing the original.</li>
 <li>When you change project start timecode, the mixer moves saved level and pan keys together. If it cannot verify the whole change, it keeps the previous saved timing. Check the rides after the change.</li>
 <li>Bus settings are saved inside the library, in a folder called <code>__RoleBus</code>. Move or copy the library and they go with it.</li>
 <li>Without the plugin, mix components are just silent clips in the timeline and the busses do nothing. Use Convert to Native Mix to hand a project to someone who does not have the plugin.</li>
@@ -260,12 +260,13 @@ BODY = f"""
 <h2 id="native">Convert to Native Mix</h2>
 <p>Open the source project and choose <b>Splices &gt; Roles Based Mixer &gt; Convert to Native Mix…</b>. The plugin duplicates the project as "<i>name</i> Native Mix" and works on that copy. It puts subrole busses on the inner compound’s subrole components, role busses on the outer compound’s role components and the Master bus on the outer clip.</p>
 <p>Final Cut must identify the exact Duplicate task and its result. If the plugin stops because it cannot verify that link, check the browser for a copy. Unused role settings remain saved in the original. If a bus is unreadable, check its effects and the library, reopen the project and retry.</p>
-<p>Read the report for the saved components, mutes and effects. It also checks the outer project’s duration, start, video format and compound placement before comparing cuts. Treat a failed or unavailable check as an incomplete conversion. Keep the original and audition the copy, especially at cuts and around automation. An edit comparison cannot verify the sound.</p>
+<p>Read the report for the saved components, mutes and effects. It also checks the outer project’s duration, start, video format, compound placement, cuts and clip settings. It compares the audio layout and sample rate of the project and each compound with the original. If the result says <b>UNVERIFIED</b>, do not deliver that copy. The Native Mix marker stays in the converted project to prevent the mixer from applying the effects twice. Keep the original and audition the copy, especially at cuts and around automation. An edit comparison cannot verify the sound.</p>
 
 <h2 id="off">Switching it off</h2>
 <ul>
 <li>Click the sliders button or untick <b>Roles Based Mixer Enabled</b>. The mixer closes and playback and export bypass the mixer. The switch stays off across launches.</li>
-<li>Each time you open a project with the switch off, the mixer saves verified mix components in the library before removing them. Keep <code>~/Library/Application Support/RoleBus/BusSilence.m4a</code> for the mixer alone. A relink, extra source, attached edit or uncertain role can leave a clip in place.</li>
+<li>Each time you open a project with the switch off, the mixer saves verified mix components in the library before removing them. Keep <code>~/Library/Application Support/RoleBus/BusSilence.m4a</code> for the mixer alone. Leave its <code>BusSilence.m4a.identity</code> file beside it. A replaced or linked file, an extra source, an attached edit or an uncertain role can leave a clip in place.</li>
+<li>While the mixer is on, a recognized mix with a marker keeps its live gain and mute. The mixer protects the clip from removal and blocks changes through the mixer controls. Move any markers you want to keep to your edit before trying Hide or Convert to Native Mix again.</li>
 <li>Automatic cleanup and restore do not add an undo step. The mixer waits for the saved lanes and checks the layout and focus changes as Final Cut applies them.</li>
 <li>If the project is still loading, the library cannot be written or Final Cut only completes part of a change, the plugin retries while the project is open. Leave any remaining mix components in place and check that the library is writable.</li>
 <li>Switch on to restore the mixes as you open each affected project. Existing components keep your edits. Projects where you already chose <b>Hide Role Mixes</b> stay hidden. With the switch on, hidden mixes still affect playback and export.</li>
