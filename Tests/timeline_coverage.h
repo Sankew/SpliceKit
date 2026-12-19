@@ -128,6 +128,12 @@ static BOOL unknownRangesNear(NSArray *ranges, NSArray *expected) {
 static void checkConnectedUnknownCoverage(void) {
     for (NSNumber *panel in @[@NO, @YES]) {
         FixtureTimeline *host = wordCoverageMedia(@"known", nil);
+        // A saved transcript binds only to its library, as in the linked case.
+        FixtureLibraryIdentity *library = [FixtureLibraryIdentity new];
+        library.URL = timelineMedia.URLByDeletingLastPathComponent;
+        host.library = library;
+        fixturePanel.editSession = [FixtureEdit capture];
+        fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
         NSDictionary *still = @{@"path":@"/Volumes/Fixture/still.png", @"name":@"still.png", @"sourceStart":@0,
                                 @"sourceEnd":@1, @"timelineStart":@10, @"timelineEnd":@11};
         NSDictionary *pathless = @{@"path":@"", @"name":@"", @"sourceStart":@0, @"sourceEnd":@0.5,
