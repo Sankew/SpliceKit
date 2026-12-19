@@ -88,7 +88,14 @@ Describe the editing workflow you want and give your coding assistant the projec
 The enhanced copy includes the built-in editing panels. Some features need extra software, a model download or a separate source install.
 
 ### Text-Based Editor
-Use on-device speech recognition to transcribe timeline clips. The release build includes Parakeet and Whisper helpers. They download missing models on first use, and performance and model support depend on your Mac. Click a word to jump there. Select a sentence and hit Delete to cut the video to match. Export as SRT or plain text.
+Choose **Splices → Transcript Editor** to transcribe timeline clips. Click a word to jump there. Select a sentence and press Delete to cut the video to match. The release build includes Parakeet and Whisper helpers. They download missing models on first use, and performance and model support depend on your Mac.
+
+**Upgrading a saved transcript.** You can still read format 4 transcripts from any engine. Before deleting or moving words, deleting search results or removing pauses, transcribe the current timeline again. Changing engines or reopening a saved transcript won’t refresh it.
+
+1. Save a separate copy of any custom text and speaker labels you want to keep. A new transcription can replace them.
+2. Check that the intended project is open and click **Transcribe**. With MCP, call `open_transcript(force_retranscribe=True)` without a file URL.
+3. Wait for transcription to finish. Check the status for clips that couldn’t be transcribed. Gaps in the text may contain speech. Listen to those sections and leave them intact until you’ve checked the [source media](#before-applying-an-edit).
+4. Review the new words and select the intended passage again. With MCP, read the new transcript or search results and pass that `revision` as `expected_revision`. Read again after each edit.
 
 [![Text-Based Editor Demo](https://img.youtube.com/vi/JxxDSH4Ly0I/maxresdefault.jpg)](https://www.youtube.com/watch?v=JxxDSH4Ly0I)
 
@@ -106,7 +113,7 @@ A color-coded section bar above the timeline that shows the shape of your edit a
 Find quiet passages in an interview or podcast recording. Adjust the threshold, minimum duration and padding before choosing **Remove**. Check the reported removals and any skipped clips before trying again.
 
 ### Social Media Captions
-Generate word-by-word highlighted, animated captions in 13 built-in styles (Bold Pop, Neon Glow, Karaoke, Typewriter, Bounce, and more). Captions land directly on your timeline as editable Motion titles.
+Generate word-by-word highlighted, animated captions in 13 built-in styles (Bold Pop, Neon Glow, Karaoke, Typewriter, Bounce, and more). Captions land directly on your timeline as editable Motion titles. In **Splices → Social Captions**, use **SRT** or **TXT** to export captions.
 
 ### Scene Detection
 Find likely shot changes using vImage histogram comparison. Add markers, blade the timeline, or both.
@@ -122,6 +129,14 @@ Paste a YouTube, Vimeo, or Twitter link and pull it into your library as a real 
 
 ### Batch Export
 Submit separate exports for clips using your default share destination. The exported count measures submissions. If `queueConfirmed` is missing or false, check Background Tasks and the output files before retrying. A queue acknowledgement alone cannot confirm completion.
+
+### Recovering a replaced export
+
+When you approve replacing an existing XML or FlexMusic file, SpliceKit keeps the displaced file in a hidden `.splicekit-<UUID>` folder beside the output. For an FCPXML package, only `Info.fcpxml` is replaced. Its previous version is saved beside the entire `.fcpxmld` package. These files take up space until you remove them, even after a successful export.
+
+Look for `recoveryPath` in the export result. For **File → Export OpenTimelineIO...**, look for `Previous file retained at` in `~/Library/Logs/SpliceKit/splicekit.log`. A local converter can use a separate `.splicekit-recovery-…` folder.
+
+If the exchange is uncertain, keep both files. Compare the destination (`path`) and the retained file (`recoveryPath`) named in the error. A lost reply can follow a completed replacement. Check the destination and nearby hidden folders before doing anything else. Never replay the export or swap files back automatically. Finish any pending saves and close the apps writing to either file. Copy the version you want to a new name and verify it before removing a retained copy.
 
 ### Native VP9 and MKV/WebM Support
 The source checkout includes a VP9 decoder and an MKV/WebM format reader for development. Developers can install these prototypes into an existing enhanced copy with [the developer deployment workflow](#developer-deployment-and-recovery).
@@ -165,11 +180,15 @@ For a **new installation** or **Rebuild**, the release patcher downloads the sou
 
 **Update SpliceKit**, **Repair SpliceKit**, **Restore SpliceKit**, launching an installed copy and setting up the bundled MCP server work without a compiler.
 
+If the standalone Command Line Tools are missing or incomplete, follow these steps.
+
 1. In SpliceKit, click **Open Installer…**. When installing a plug-in in Terminal, type **y** and press Return if asked. To start the same Apple installer manually, open **Terminal** with Spotlight and enter `/usr/bin/xcode-select --install`.
 2. In Apple’s window, click **Install**. Review the license and agree if you accept it. Wait for the installation to finish and click **Done**. A message that installation was requested only means macOS received the request.
 3. Return to SpliceKit and click **Retry**. For a plug-in, run the same command again. Both check that the tools can build a program before proceeding. If you cancel Apple’s installer, use **Retry** or rerun the plug-in command when you’re ready to resume.
 
-If the installer is already open, finish it first. If no window appears or macOS says the tools are already installed, check **System Settings → General → Software Update**. If you use Xcode, open it to finish setup and check **Xcode → Settings → Locations → Command Line Tools**. See [Apple’s installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools) for other download options and [Apple’s selection guide](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings) for an incorrect or missing developer directory.
+If the installer is already open, finish it first. If no window appears, macOS says the tools are already installed or the SDK needs repair, check **System Settings → General → Software Update**. See [Apple’s installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools) for other download options.
+
+**If the selected Xcode has moved or was deleted**, check the path in the message. Open your current Xcode, finish setup and choose the installed tools in **Xcode → Settings → Locations → Command Line Tools**. If you removed Xcode, ask your Mac administrator to reset the [developer selection](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings). Then click **Retry** or rerun the same command. SpliceKit leaves that system setting unchanged.
 
 If the check can’t create temporary files, check free space and write access to the temporary folder shown in the error. Click **Retry** or rerun the plug-in command once the folder is writable. Reinstalling Command Line Tools won’t fix a storage error.
 
@@ -267,9 +286,9 @@ In the patcher, choose **Set Up MCP for a Project…** to create a `.mcp.json` p
 
 **Building in Xcode.** Build the `SpliceKit` scheme in `Patcher/SpliceKit.xcodeproj`. The build also writes `build/mcp/splicekit-mcp` in the checkout. The included `.mcp.json` uses that executable. For clients started elsewhere, set `command` to its absolute path. From Terminal, `make -f Scripts/Makefile mcp-setup` builds the same server and `make -f Scripts/Makefile mcp-doctor` checks the executable, client configuration, and bridge.
 
-**Editing with MCP.** Update the enhanced editor and client together. For transcript changes, read the current transcript and pass its `revision` as `expected_revision`. Read it again after every edit. For a batch, check the receipts for each action before retrying. Blade and marker times are offsets from project start. Seek and range times use the absolute timeline clock.
+**Editing with MCP.** Update the enhanced editor and client together. [Refresh older transcripts and use the current revision](#text-based-editor) before editing. For a batch, check the receipts for each action before retrying. Blade and marker times are offsets from project start. Seek and range times use the absolute timeline clock.
 
-**Import and export.** An `accepted` import has been handed off. Check the library before trying again. XML and FlexMusic exports create a new file by default. Replacing a supported existing file requires a compatible bridge and `replace_existing=true`. If a reply is missing or incomplete, inspect the destination first.
+**Import and export.** An `accepted` import has been handed off. Check the library before trying again. XML and FlexMusic exports create a new file by default. Replacing a supported existing file requires a compatible bridge and `replace_existing=true`. If a reply is missing or incomplete, [check both versions](#recovering-a-replaced-export).
 
 **Optional OpenTimelineIO adapters.** FCPXML import and export and supported single-timeline OTIO JSON imports run natively with a matching bridge. Other interchange operations, including OTIO export, EDL, and AAF, use an external adapter. The checkout includes `MCP/otio-adapter`. Install OpenTimelineIO and the format adapters in `~/.venvs/splicekit-otio`, or set `SPLICEKIT_OTIO_PYTHON` to the interpreter for an existing environment. To use it from the installed app and Final Cut Pro’s menus, link the checkout executable at `~/.local/bin/splicekit-otio-adapter`. An MCP client can also set `SPLICEKIT_OTIO_ADAPTER` to the executable’s absolute path. Older MCP client configurations that point to `server.py` inside the app should use `splicekit-mcp` as shown above.
 
