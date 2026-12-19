@@ -140,6 +140,72 @@ static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
         ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
 }
 static void nativeTests(void) {
+    test("Duplicate and move keep pending audio through an empty destination journal, reopen and confirmed retry", ^BOOL{
+        for (int move = 0; move < 2; ++move) {
+            FixtureProject *source = project(YES);
+            toggle();
+            rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
+            if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+            source.rejectToggle = YES; source.removalLimit = 0; toggle();
+            NSString *src = storeFile();
+            NSData *original = [NSData dataWithContentsOfFile:src];
+            if (!original || !file()[kOffRecovery] || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
+                !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, nil)) return NO;
+            FixtureProject *dst = project(YES);
+            if (!move) { dst.URL = source.URL; dst.mediaIdentifier = @"view-copy"; }
+            FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = dst.URL;
+            lib.projects = move ? @[] : @[source];
+            NSMutableDictionary *ticket = [rbdup_capture(source, lib, !move) mutableCopy];
+            FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
+            task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+            [task.oldMediaPersistentIDToNewClipMap setObject:dst forKey:source.persistentID];
+            lib.projects = [lib.projects arrayByAddingObject:dst];
+            NSString *key = storeFile();
+            NSDictionary *focus = @{@"focusBefore":@{@"dialogue":@2}};
+            NSDictionary *view = @{@"id":key, @"busses":@{}, kVerifyAnchors:@[], @"focus":focus,
+                                   @"ui":@{@"hiddenSubs":@[@"alice"]}, @"startTC":@77};
+            if (![NSFileManager.defaultManager createDirectoryAtPath:key.stringByDeletingLastPathComponent
+                withIntermediateDirectories:YES attributes:nil error:nil] || ![view writeToFile:key atomically:YES] ||
+                !rb_validStore(view, key) || rbdup_completed(ticket)[src] != dst) return NO;
+            rbdup_finishTransfer(ticket, 7);
+            if (!!file()[kOffRecovery] != move || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
+                ![file()[@"focus"] isEqual:focus] || ![file()[@"ui"][@"hiddenSubs"] isEqual:@[@"alice"]] ||
+                [file()[@"startTC"] isEqual:@77]) return NO;
+            FixtureProject *share = project(YES); share.URL = dst.URL; share.mediaIdentifier = dst.mediaIdentifier;
+            host = dst; ++gRBGen;
+            if (!fixtureOnlyMusic(dst, share) || [doHideUser() hasPrefix:@"hidden"] || rbx_setMuted(@"dialogue", NO)) return NO;
+            FixtureProject *fresh = project(YES); fresh.URL = dst.URL; fresh.mediaIdentifier = dst.mediaIdentifier;
+            [gStore removeAllObjects]; rb_restoreOnOpen();
+            id refused = rbm_clipFor(rbm_root(), @"dialogue");
+            if (!refused || !clipOn(refused) || !fixtureOnlyMusic(fresh, share) ||
+                ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return NO;
+            [fresh.primaryObject.anchoredItems removeObjectIdenticalTo:refused]; ++gRBGen;
+            if (move) rb_restoreOnOpen();
+            else if (![doShowUser() hasPrefix:@"shown:"]) return NO;
+            if (file()[kVerifyAnchors] || file()[kOffRecovery] || !intact(0.5) ||
+                clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(fresh, share) ||
+                !rbx_setMuted(@"dialogue", NO) || ![original isEqual:[NSData dataWithContentsOfFile:src]]) return NO;
+        }
+        return YES;
+    });
+    test("an inconsistent destination recovery record or occupied mix is never replaced by a transfer", ^BOOL{
+        project(YES); doHideUser();
+        NSString *src = storeFile(); NSDictionary *snapshot = file();
+        project(YES); doHideUser();
+        NSString *dst = storeFile(); NSDictionary *occupied = file();
+        for (NSDictionary *target in @[occupied, @{@"busses":@{}, kVerifyAnchors:@[@"dialogue"]},
+              @{@"busses":@{}, kVerifyAnchors:@"dialogue"}, @{@"busses":@{}, kOffRecovery:@[@"dialogue"]},
+              @{@"busses":@{}, kPendingNative:@"pending"}]) {
+            if (![target writeToFile:dst atomically:YES]) return NO;
+            NSData *bytes = [NSData dataWithContentsOfFile:dst];
+            for (int move = 0; move < 2; ++move) {
+                BOOL copied = YES;
+                rbdup_transferFile(src, snapshot, dst, host, move, &copied);
+                if (copied || ![bytes isEqual:[NSData dataWithContentsOfFile:dst]]) return NO;
+            }
+        }
+        return YES;
+    });
     test("Duplicate keeps the saved mute of a copied unconfirmed anchor without copying the Off action", ^BOOL{
         FixtureProject *source = project(YES);
         toggle();

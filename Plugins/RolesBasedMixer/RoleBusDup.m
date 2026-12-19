@@ -76,20 +76,22 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
     if (!move) [d removeObjectForKey:kOffRecovery];
     NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:dst];
     if (existing) {
-        if (existing[kPendingNative] || (existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
-            [existing[@"busses"] count] || existing[kOffRecovery] || [existing[@"native"] boolValue]) return @"target occupied, kept";
-        // Keep the copy's own view preferences. The stack timebase must
-        // travel with the stacks, even when the destination has been opened.
-        for (NSString *field in existing) {
-            if ([field isEqual:@"ui"]) {
-                if (![existing[field] isKindOfClass:NSDictionary.class] ||
-                    (d[field] && ![d[field] isKindOfClass:NSDictionary.class])) return @"unreadable view preferences";
-                NSMutableDictionary *ui = [existing[field] mutableCopy];
-                if (d[field][@"bypass"]) ui[@"bypass"] = d[field][@"bypass"];
-                else [ui removeObjectForKey:@"bypass"];
-                d[field] = ui;
-            } else if (![@[@"busses", @"startTime", @"startTC", @"id", @"project", @"version", @"native"] containsObject:field])
-                d[field] = existing[field];
+        // Older presentation-only files omitted the bus dictionary.
+        // Reject contradictory recovery even if the target has no buses.
+        NSMutableDictionary *view = [existing mutableCopy];
+        if (!view[@"busses"]) view[@"busses"] = @{};
+        if (!rb_validStore(view, dst) || [view[@"busses"] count] || view[kOffRecovery] || [view[@"native"] boolValue])
+            return @"target occupied or inconsistent, kept";
+        // Only presentation belongs to the destination. Verification,
+        // effect masks and the timebase travel with the captured audio.
+        if (view[@"focus"]) d[@"focus"] = view[@"focus"];
+        if (view[@"ui"]) {
+            if (![view[@"ui"] isKindOfClass:NSDictionary.class] ||
+                (d[@"ui"] && ![d[@"ui"] isKindOfClass:NSDictionary.class])) return @"unreadable view preferences";
+            NSMutableDictionary *ui = [view[@"ui"] mutableCopy];
+            if (d[@"ui"][@"bypass"]) ui[@"bypass"] = d[@"ui"][@"bypass"];
+            else [ui removeObjectForKey:@"bypass"];
+            d[@"ui"] = ui;
         }
     }
     NSString *nm = str(msg0(newSeq, "displayName")); if (nm.length) d[@"project"] = nm;
