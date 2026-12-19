@@ -74,6 +74,12 @@ static BOOL SKIndependentMenu(NSArray *path) {
         ([path[0] isEqual:@"File"] && [@[@"New", @"Open Library", @"Import"] containsObject:path[1]]);
 }
 
+// A standalone tool has no batch repeat, type or selection override.
+static BOOL SKAgentEffectArguments(NSDictionary *params) {
+    return SKOnlyKeys(params, @[@"name", @"effectID"]) && params.count == 1 &&
+        SKActionName(params[@"name"] ?: params[@"effectID"]);
+}
+
 static NSString *SKAgentStepType(NSString *method) {
     return (@{@"timeline.action":@"timeline", @"playback.action":@"playback",
               @"playback.seekToTime":@"seek", @"transitions.apply":@"transition"})[method];
@@ -113,6 +119,8 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
         return selection;
     }
     if ([method isEqual:@"effects.apply"] || [method isEqual:@"inspector.set"]) {
+        if ([method isEqual:@"effects.apply"] && !SKAgentEffectArguments(params))
+            return @{@"error":@"Supply only one effect name or effectID"};
         if (target.needsSelection || target.items.count != 1 ||
             SpliceKit_getSelectedTimelineItem(edit.timeline) != target.items.firstObject || ![target matches])
             return @{@"error":@"Select one verified timeline clip before editing"};
@@ -325,6 +333,54 @@ id SKParseActionJSON(NSData *output) {
     return parsed && SKPlanMembersPreserved(output, parsed) ? parsed : nil;
 }
 
+// Static mapping from Gemma tool names to bridge methods
+NSDictionary *SpliceKit_gemmaToolBridgeMap(void) {
+    static NSDictionary *map = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        map = @{
+            @"timeline_action":          @"timeline.action",
+            @"playback_action":          @"playback.action",
+            @"seek_to_time":             @"playback.seekToTime",
+            @"get_timeline_clips":       @"timeline.getDetailedState",
+            @"get_playhead_position":    @"playback.getPosition",
+            @"get_selected_clips":       @"timeline.getSelectedClips",
+            @"apply_transition":         @"transitions.apply",
+            @"list_transitions":         @"transitions.list",
+            @"apply_effect":             @"effects.apply",
+            @"list_effects":             @"effects.list",
+            @"get_clip_effects":         @"effects.getClipEffects",
+            @"get_inspector_properties": @"inspector.get",
+            @"set_inspector_property":   @"inspector.set",
+            @"execute_menu_command":      @"menu.execute",
+            @"open_project":             @"project.open",
+            @"open_transcript":          @"transcript.open",
+            @"get_transcript":           @"transcript.getState",
+            @"delete_transcript_silences": @"transcript.deleteSilences",
+            @"generate_captions":        @"captions.generate",
+            @"generate_fcpxml":          @"fcpxml.generate",
+            @"import_fcpxml":            @"fcpxml.import",
+            @"import_url":               @"urlImport.import",
+            @"export_xml":               @"fcpxml.export",
+            @"detect_scene_changes":     @"scene.detect",
+            @"toggle_panel":             @"view.toggle",
+            @"capture_viewer":           @"viewer.capture",
+            @"capture_timeline":         @"timeline.capture",
+            @"background_render_status": @"backgroundRender.status",
+            @"background_render_control": @"backgroundRender.control",
+            @"batch_timeline_actions":   @"timeline.batchActions",
+            @"blade_at_times":           @"timeline.bladeAtTimes",
+            @"select_clip_in_lane":      @"timeline.selectClipInLane",
+            @"assign_role":              @"roles.assign",
+            @"share_project":            @"share.export",
+            @"set_timeline_range":       @"timeline.setRange",
+            @"add_markers_at_times":     @"timeline.addMarkers",
+            @"analyze_timeline":         @"timeline.analyze",
+        };
+    });
+    return map;
+}
+
 // A model can return multiple tool calls at once, with JSON inside a
 // string inside another JSON string. Validate every action before call 1.
 NSArray *SKPreflightToolArguments(NSArray *calls, NSDictionary *methods) {
@@ -337,14 +393,17 @@ NSArray *SKPreflightToolArguments(NSArray *calls, NSDictionary *methods) {
         NSString *method = methods[function[@"name"]];
         if (!method) return nil;
         NSString *type = SKAgentStepType(method);
-        if ((type || [method isEqual:@"timeline.batchActions"]) &&
+        BOOL effect = [method isEqual:@"effects.apply"];
+        if ((type || effect || [method isEqual:@"timeline.batchActions"]) &&
             (!SKOnlyKeys(function, @[@"name", @"arguments"]) ||
              !SKOnlyKeys(call, @[@"id", @"index", @"type", @"function"]))) return nil;
         id raw = function[@"arguments"] ?: @{};
         NSDictionary *params = [raw isKindOfClass:NSString.class] ?
             SKParseActionJSON([raw dataUsingEncoding:NSUTF8StringEncoding]) : raw;
         if (![params isKindOfClass:NSDictionary.class]) return nil;
-        if ([method isEqual:@"timeline.batchActions"]) {
+        if (effect) {
+            if (!SKAgentEffectArguments(params)) return nil;
+        } else if ([method isEqual:@"timeline.batchActions"]) {
             if (!SKOnlyKeys(params, @[@"actions", @"clipCount"])) return nil;
             id actions = params[@"actions"];
             if ([actions isKindOfClass:NSString.class])

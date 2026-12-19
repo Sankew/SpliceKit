@@ -58,6 +58,7 @@ NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params);
 NSString *SKActionFailureSummary(NSDictionary *result);
 NSArray *SKParseStandardPlan(NSData *output, NSString *query, NSString **failure);
 id SKParseActionJSON(NSData *output);
+NSDictionary *SpliceKit_gemmaToolBridgeMap(void);
 NSArray *SKPreflightToolArguments(NSArray *calls, NSDictionary *methods);
 NSString *SKValidateStandardPlan(NSArray *actions);
 NSDictionary *SKIntervalRequest(NSString *query);

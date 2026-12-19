@@ -345,6 +345,46 @@ static void checkBatchFields(void) {
     puts("PASS full action preflight, nested and duplicate fields, both agent transports and ordinary selection deletion");
 }
 
+static void checkGemmaEffectList(void) {
+    NSDictionary *methods = SpliceKit_gemmaToolBridgeMap();
+    CHECK([methods[@"apply_effect"] isEqual:@"effects.apply"]);
+    NSDictionary *marker = @{@"function":@{@"name":@"timeline_action", @"arguments":@{@"action":@"addMarker"}}};
+    NSArray *bad = @[@{@"name":@"Other", @"effectID":@".../Fixture"}, @{}, @{@"effectID":@42},
+                     @{@"name":@" "}, @{@"name":NSNull.null}, @{@"name":@"Fixture", @"repeat":@2},
+                     @{@"name":@"Fixture", @"target":@"other"}, @{@"effectID":@".../Fixture", @"type":@"effect"}];
+    for (NSNumber *external in @[@NO, @YES]) {
+        for (NSDictionary *params in bad) {
+            FixtureTimeline *host = twoTargets();
+            NSDictionary *tail = @{@"function":@{@"name":@"apply_effect", @"arguments":params}};
+            CHECK(!SKPreflightToolArguments(@[marker, tail], methods));
+            NSString *token = SpliceKit_beginAgentActions();
+            CHECK(agentCall(external.boolValue, token, @"effects.apply", params)[@"error"]);
+            CHECK(SpliceKit_endAgentActions(token) && !host.markers.count && !host.targets.count);
+        }
+        for (id valid in @[@{@"name":@"Fixture"}, @"{\"effectID\":\".../Fixture\"}"]) {
+            FixtureTimeline *host = twoTargets();
+            id selected = host.selectedItems.firstObject;
+            NSDictionary *tail = @{@"function":@{@"name":@"apply_effect", @"arguments":valid}};
+            NSArray *calls = @[marker, tail];
+            NSArray *arguments = SKPreflightToolArguments(calls, methods);
+            CHECK(arguments.count == 2);
+            NSString *token = SpliceKit_beginAgentActions();
+            for (NSUInteger i = 0; i < calls.count; ++i) {
+                NSString *method = methods[calls[i][@"function"][@"name"]];
+                CHECK([agentCall(external.boolValue, token, method, arguments[i])[@"result"][@"status"] isEqual:@"ok"]);
+            }
+            CHECK(!SpliceKit_endAgentActions(token) && host.markers.count == 1 && host.targets.count == 2);
+            CHECK(host.targets.lastObject == selected && host.selectedItems.firstObject == selected);
+        }
+    }
+    for (NSDictionary *tail in @[
+            @{@"function":@{@"name":@"apply_effect", @"arguments":@"{\"name\":\"A\",\"name\":\"Fixture\"}"}},
+            @{@"function":@{@"name":@"apply_effect", @"arguments":@{@"name":@"Fixture"}, @"effectID":@"other"}},
+            @{@"function":@{@"name":@"apply_effect", @"arguments":@{@"name":@"Fixture"}}, @"target":@"other"}])
+        CHECK(!SKPreflightToolArguments(@[marker, tail], methods));
+    puts("PASS Gemma effect tails validate before a marker and both agent routes preserve a verified selection");
+}
+
 static void checkBypassActions(void) {
     NSDictionary *seek = @{@"type":@"seek", @"seconds":@4}, *skim = @{@"action":@"toggleSkimming"};
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
@@ -620,6 +660,7 @@ static void checkIntervalConfirmation(void) {
 static void checkAgentActions(void) {
     checkCommandAlias();
     checkBatchFields();
+    checkGemmaEffectList();
     checkBypassActions();
     checkTransitionDecisions();
     checkNavigationBeforeWrite();

@@ -5431,54 +5431,6 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     return tools;
 }
 
-// Static mapping from Gemma tool names to bridge methods
-static NSDictionary *SpliceKit_gemmaToolBridgeMap(void) {
-    static NSDictionary *map = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        map = @{
-            @"timeline_action":          @"timeline.action",
-            @"playback_action":          @"playback.action",
-            @"seek_to_time":             @"playback.seekToTime",
-            @"get_timeline_clips":       @"timeline.getDetailedState",
-            @"get_playhead_position":    @"playback.getPosition",
-            @"get_selected_clips":       @"timeline.getSelectedClips",
-            @"apply_transition":         @"transitions.apply",
-            @"list_transitions":         @"transitions.list",
-            @"apply_effect":             @"effects.apply",
-            @"list_effects":             @"effects.list",
-            @"get_clip_effects":         @"effects.getClipEffects",
-            @"get_inspector_properties": @"inspector.get",
-            @"set_inspector_property":   @"inspector.set",
-            @"execute_menu_command":      @"menu.execute",
-            @"open_project":             @"project.open",
-            @"open_transcript":          @"transcript.open",
-            @"get_transcript":           @"transcript.getState",
-            @"delete_transcript_silences": @"transcript.deleteSilences",
-            @"generate_captions":        @"captions.generate",
-            @"generate_fcpxml":          @"fcpxml.generate",
-            @"import_fcpxml":            @"fcpxml.import",
-            @"import_url":               @"urlImport.import",
-            @"export_xml":               @"fcpxml.export",
-            @"detect_scene_changes":     @"scene.detect",
-            @"toggle_panel":             @"view.toggle",
-            @"capture_viewer":           @"viewer.capture",
-            @"capture_timeline":         @"timeline.capture",
-            @"background_render_status": @"backgroundRender.status",
-            @"background_render_control": @"backgroundRender.control",
-            @"batch_timeline_actions":   @"timeline.batchActions",
-            @"blade_at_times":           @"timeline.bladeAtTimes",
-            @"select_clip_in_lane":      @"timeline.selectClipInLane",
-            @"assign_role":              @"roles.assign",
-            @"share_project":            @"share.export",
-            @"set_timeline_range":       @"timeline.setRange",
-            @"add_markers_at_times":     @"timeline.addMarkers",
-            @"analyze_timeline":         @"timeline.analyze",
-        };
-    });
-    return map;
-}
-
 // Map Gemma tool arguments to bridge params (some need key remapping)
 static NSDictionary *SpliceKit_gemmaMapArgs(NSString *toolName, NSDictionary *args) {
     if (!args) return @{};
