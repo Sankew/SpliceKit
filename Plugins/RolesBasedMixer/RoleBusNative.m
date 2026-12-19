@@ -652,21 +652,21 @@ static NSString *rbn2_busName(id root, NSString *u, BOOL sub) {
     }
     return u;
 }
-// Enumerate real content even when the host's root.roles still contains
-// roles belonging solely to a mix anchor. A clip's explicit assignment wins
-// over its internal audio components. Always follow connected edits.
-static BOOL rbn2_content(id item, int depth, NSMutableDictionary *roles) {
+// root.roles alone can include silent anchors or dormant roles. Follow
+// real edits through collections, including those assigned only picture
+// or captions. An explicit clip assignment may override an internal
+// default audio component, never an independent connected edit.
+static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *audible, NSDictionary *cover) {
     if (!item || depth > 64) return NO;
     if (depth && isBusClip(item)) return YES;
-    BOOL own = NO;
+    NSMutableDictionary *own = [NSMutableDictionary dictionary];
     if (depth && [item respondsToSelector:SEL_("roles")]) {
         id assigned = [msg0(item, "roles") copy];
-        if (!assigned || (![assigned count] && [msg0(item, "assetRefs") count] &&
-            ![msg0(item, "containedItems") count])) return NO;
+        if (![assigned conformsToProtocol:@protocol(NSFastEnumeration)] ||
+            (![assigned count] && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count])) return NO;
         for (id role in assigned) {
             NSString *uid = uidOfRole(role);
             if (!uid.length) return NO;
-            own = YES;
             if (!isAudioRole(role)) {
                 if ([[role description] rangeOfString:@">: V: "].location == NSNotFound &&
                     [[role description] rangeOfString:@">: C: "].location == NSNotFound) return NO;
@@ -675,17 +675,40 @@ static BOOL rbn2_content(id item, int depth, NSMutableDictionary *roles) {
             NSString *main = mainUUIDOfRole(role);
             if (!main.length || (isSubRoleObj(role) && [uid isEqual:main]) ||
                 (roles[main] && ![roles[main] isEqual:main]) || (roles[uid] && ![roles[uid] isEqual:main])) return NO;
+            if (cover && ![cover[uid] isEqual:main]) {
+                // A second advertised subrole can be audible. Decline
+                // ambiguous component routing before requesting Duplicate.
+                if (!cover[main] || !bool0(role, "isSystemGeneratedSubRole") || [audible containsObject:uid]) return NO;
+                continue;
+            }
+            own[main] = main; own[uid] = main;
             roles[main] = main; roles[uid] = main;
         }
-    }
+    } else if (depth && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count]) return NO;
     for (NSString *field in @[@"containedItems", @"anchoredItems"]) {
-        if (own && [field isEqual:@"containedItems"]) continue;
         if (![item respondsToSelector:SEL_(field.UTF8String)]) continue;
         id children = [msg0(item, field.UTF8String) copy];
-        if (!children) return NO;
-        for (id child in children) if (!rbn2_content(child, depth + 1, roles)) return NO;
+        if (![children conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+        for (id child in children) {
+            BOOL component = own.count && [field isEqual:@"containedItems"] &&
+                ![item isKindOfClass:objc_getClass("FFAnchoredCollection")] &&
+                [child isKindOfClass:objc_getClass("FFAnchoredMediaComponent")];
+            if (!rbn2_collect(child, depth + 1, roles, audible, component ? own : nil)) return NO;
+        }
     }
     return YES;
+}
+static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles) {
+    id advertised = [msg0(root, "roles") copy];
+    if (![advertised conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+    NSMutableSet *audible = [NSMutableSet set];
+    for (id role in advertised) {
+        if (!isAudioRole(role) || rbIsMixSubrole(role)) continue;
+        NSString *uid = uidOfRole(role);
+        if (!uid.length) return NO;
+        [audible addObject:uid];
+    }
+    return rbn2_collect(root, depth, roles, audible, nil);
 }
 static NSDictionary *rbn2_liveState(NSDictionary *live) {
     if (!live) return nil;
@@ -1017,7 +1040,9 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     @try { int fc = rbfm_put(@{}); rb_log(@"native2: lane focus cleared in the copy (%d lane(s))", fc); } @catch (id e) { rb_log(@"native2: focus clear threw %@", e); }
     @try {
         NSArray *mix = [scanBusClips(root) valueForKey:@"clip"];
+        [used removeAllObjects];
         if (!mix || activeSequence() != seq || msg0(seq, "primaryObject") != root ||
+            !rbn2_content(root, 0, used) || ![gRBNPlan[@"used"] isEqual:used] ||
             ![gRBNPlan[@"anchors"] isEqual:rbn2_liveState(rb_liveByKey(scanBusClips(root)))])
             why = @"could not inspect the duplicate";
         else if (mix.count) {

@@ -657,8 +657,22 @@ static NSDictionary *subRoleMap(id root) {     // cached per (root, generation, 
 static void rbSubCollect(id it, NSMutableSet *used, int depth) {      // v234: subrole uids used by real content (the Role Mix / Master Mix clips carry "<Role>-1" and must not count)
     if (!it || depth > 6) return;
     if (depth > 0 && isBusClip(it)) return;
-    BOOL own = NO; for (id r in [msg0(it, "roles") copy]) { NSString *u = uidOfRole(r); if (u) { [used addObject:u]; own = YES; } }
-    for (NSString *k in @[@"containedItems", @"anchoredItems"]) { if (own && [k isEqual:@"containedItems"]) continue;      /* a clip's inner audio components keep the default "-1" role; the clip's own roles win */ id c = msg0(it, k.UTF8String); if ([c respondsToSelector:@selector(countByEnumeratingWithState:objects:count:)]) for (id x in [c copy]) rbSubCollect(x, used, depth + 1); }
+    BOOL assigned = NO;
+    for (id r in [msg0(it, "roles") copy]) {
+        NSString *u = uidOfRole(r);
+        if (u && isAudioRole(r)) { [used addObject:u]; assigned = YES; }
+    }
+    for (NSString *k in @[@"containedItems", @"anchoredItems"]) {
+        id children = msg0(it, k.UTF8String);
+        if (![children conformsToProtocol:@protocol(NSFastEnumeration)]) continue;
+        for (id child in [children copy]) {
+            // A clip can override the default -1 on its own audio components.
+            // Video/caption assignments and collections provide no such proof.
+            if (assigned && [k isEqual:@"containedItems"] && ![it isKindOfClass:objc_getClass("FFAnchoredCollection")] &&
+                [child isKindOfClass:objc_getClass("FFAnchoredMediaComponent")]) continue;
+            rbSubCollect(child, used, depth + 1);
+        }
+    }
 }
 static NSDictionary *subRoleMapRaw(id root) {
     NSMutableDictionary *m = [NSMutableDictionary dictionary];

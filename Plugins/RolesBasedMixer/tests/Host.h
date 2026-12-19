@@ -32,9 +32,11 @@ static NSString *fixtureHome;
 @interface FixtureRole : NSObject
 @property NSString *displayName, *uuid;
 @property FixtureRole *mainRole;
+@property NSString *kind;
+@property BOOL isSystemGeneratedSubRole;
 @end
 @implementation FixtureRole
-- (NSString *)description { return [@">: A: " stringByAppendingString:self.displayName]; }
+- (NSString *)description { return [NSString stringWithFormat:@">: %@: %@", self.kind ?: @"A", self.displayName]; }
 - (BOOL)isSubRole { return self.mainRole != nil; }
 @end
 

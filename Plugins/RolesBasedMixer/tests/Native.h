@@ -165,6 +165,46 @@ static void nativeTests(void) {
         gRBNTransfer = nil; gRBN2Orig = nil; fixtureTask = nil;
         return safe && !backup.removeCalls && !copy.removeCalls;
     });
+    test("nested audio beneath a video or caption role remains in the native mute plan", ^BOOL{
+        project(YES);
+        FixtureRoot *root = host.primaryObject;
+        FixtureRole *picture = role(@"picture", @"Picture", nil), *music = role(@"music", @"Music", nil);
+        FFAnchoredCollection *parent = [FFAnchoredCollection new];
+        parent.roles = [NSSet setWithObject:picture]; parent.anchoredItems = @[];
+        FFAnchoredMediaComponent *audio = [FFAnchoredMediaComponent new];
+        audio.roles = [NSSet setWithObject:host.roleMap[@"alice"]]; audio.containedItems = audio.anchoredItems = @[];
+        parent.containedItems = @[audio];
+        FFAnchoredClip *second = makeClip(@"Score", nil, 1); second.roles = [NSSet setWithObject:music];
+        root.containedItems = @[parent, second];
+        root.roles = [NSSet setWithObjects:host.roleMap[@"alice"], music, picture, host.roleMap[@"master"], nil];
+        for (NSString *kind in @[@"V", @"C"]) {
+            picture.kind = kind;
+            NSString *failure = nil;
+            NSDictionary *plan = rbn2_plan(root, &failure);
+            if (failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] || !plan[@"roles"][@"dialogue"] ||
+                !plan[@"used"][@"music"] || !subRoleMapRaw(root)[@"alice"]) return NO;
+        }
+        parent.containedItems = nil;
+        NSString *failure = nil;
+        return !rbn2_plan(root, &failure) && failure && !host.removeCalls;
+    });
+    test("only a covered internal default may be omitted while connected audio is still visited", ^BOOL{
+        project(YES);
+        FixtureRoot *root = host.primaryObject;
+        FFAnchoredClip *parent = root.containedItems.firstObject;
+        FFAnchoredMediaComponent *child = [FFAnchoredMediaComponent new];
+        FixtureRole *other = role(@"other", @"Dialogue-1", host.roleMap[@"dialogue"]);
+        child.roles = [NSSet setWithObject:other]; child.containedItems = @[];
+        child.anchoredItems = @[makeClip(@"Connected", @"alice", 1)];
+        parent.containedItems = @[child];
+        NSString *failure = nil;
+        if (rbn2_plan(root, &failure) || !failure) return NO;
+        other.isSystemGeneratedSubRole = YES; failure = nil;
+        NSDictionary *plan = rbn2_plan(root, &failure);
+        if (!plan || failure || plan[@"used"][@"other"] || !plan[@"subs"][@"alice"]) return NO;
+        root.roles = [root.roles setByAddingObject:other];
+        return !rbn2_plan(root, &failure) && failure && !host.removeCalls;
+    });
     test("native preflight skips a dormant muted subrole and resumes it on reintroduction", ^BOOL{
         project(YES); doHideUser();
         FixtureRoot *root = host.primaryObject; NSString *failure = nil;
