@@ -401,11 +401,11 @@ static void checkNativeOTIO(void) {
         return nil;
     };
     CHECK([unsupported writeToFile:input atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-    CHECK([SpliceKit_importTimelineFile(input, adapter)[@"status"] isEqual:@"accepted"]);
+    CHECK([SpliceKit_importTimelineFile(input, SpliceKit_captureTimelineImport(input), adapter)[@"status"] isEqual:@"accepted"]);
     CHECK(fallback == 1 && imports == before + 1 && [importedXML isEqual:projectXML]);
     CHECK([testTimelineJSON(@[picture, sound]) writeToFile:input atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     acceptImport = NO;
-    CHECK(SpliceKit_importTimelineFile(input, adapter)[@"error"]);
+    CHECK(SpliceKit_importTimelineFile(input, SpliceKit_captureTimelineImport(input), adapter)[@"error"]);
     CHECK(imports == before + 2 && clipImports == beforeClips && fallback == 1);
     acceptImport = YES;
     CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
@@ -425,14 +425,14 @@ static void checkNativeOTIO(void) {
         NSString *path = [xmlFolder stringByAppendingPathComponent:name];
         NSDictionary *exported = SpliceKit_handleFCPXMLExport(@{@"path": path});
         CHECK(!exported[@"error"] && [readExport(exported[@"path"]) isEqual:projectXML]);
-        NSDictionary *opened = SpliceKit_importTimelineFile(path, adapter);
+        NSDictionary *opened = SpliceKit_importTimelineFile(path, SpliceKit_captureTimelineImport(path), adapter);
         CHECK([opened[@"status"] isEqual:@"accepted"] && [opened[@"importKind"] isEqual:@"project"]);
         CHECK(imports == ++submittedXML && [importedXML isEqual:projectXML]);
     }
     NSString *other = [xmlFolder stringByAppendingPathComponent:@"Other.XML"];
     for (NSString *body in @[@"<other/>", @"<project/>", @"<fcpxml>", @"<fcpxml><unknown/></fcpxml>"]) {
         CHECK([body writeToFile:other atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-        CHECK(SpliceKit_importTimelineFile(other, adapter)[@"error"]);
+        CHECK(SpliceKit_importTimelineFile(other, SpliceKit_captureTimelineImport(other), adapter)[@"error"]);
         CHECK(imports == submittedXML && clipImports == beforeClips && !lastImportURL && fallback == 1);
     }
     xmlWriter = nil;
@@ -480,7 +480,7 @@ static void checkNativeOTIO(void) {
         __block NSString *late = nil;
         __block NSDictionary *identity = nil;
         NSUInteger submitted = imports;
-        NSDictionary *response = SpliceKit_importTimelineFile(adapterInput,
+        NSDictionary *response = SpliceKit_importTimelineFile(adapterInput, SpliceKit_captureTimelineImport(adapterInput),
             ^NSString *(NSString *source, NSString *destination, NSString **converted) {
                 late = destination;
                 if (success.boolValue) CHECK([projectXML writeToFile:late atomically:YES encoding:NSUTF8StringEncoding error:nil]);
@@ -496,7 +496,7 @@ static void checkNativeOTIO(void) {
         CHECK([NSFileManager.defaultManager removeItemAtPath:late.stringByDeletingLastPathComponent error:nil]);
     }
     __block NSString *legacyPath = nil;
-    NSDictionary *legacyReply = SpliceKit_importTimelineFile(adapterInput,
+    NSDictionary *legacyReply = SpliceKit_importTimelineFile(adapterInput, SpliceKit_captureTimelineImport(adapterInput),
         ^NSString *(NSString *source, NSString *destination, NSString **converted) {
             legacyPath = destination;
             CHECK([projectXML writeToFile:destination atomically:YES encoding:NSUTF8StringEncoding error:nil]);

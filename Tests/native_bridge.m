@@ -499,9 +499,17 @@ static void checkImportEvidence(NSDictionary *request) {
     a.library = b.library = edit.library;
     a.displayName = b.displayName = @"Identical event names";
     edit.event = active.event = a;
-    first = SpliceKit_handleFCPXMLImport(request);
+    NSDictionary *captureRequest = @{@"method": @"fcpxml.captureImportDestination", @"params": @{}};
+    NSUInteger boards = releases, reads = generalReads;
+    NSDictionary *capture = SpliceKit_handleRequest(captureRequest)[@"result"];
+    CHECK([capture[@"status"] isEqual:@"ok"] && [capture[@"destinationToken"] length] && capture.count == 2);
+    CHECK([capture isEqual:SpliceKit_captureImportDestination()]);
+    CHECK(imports == before && clipImports == clips && generalReads == reads && releases == boards && !lastImportURL);
+    next[@"expectedDestinationToken"] = capture[@"destinationToken"];
+    next[@"allowFileFallback"] = @NO;
+    first = SpliceKit_handleFCPXMLImport(next);
     CHECK([first[@"status"] isEqual:@"imported"] && imports == ++before);
-    next[@"expectedDestinationToken"] = first[@"destinationToken"];
+    CHECK([first[@"destinationToken"] isEqual:capture[@"destinationToken"]]);
     FFAnchoredSequence *another = [FFAnchoredSequence new];
     another.displayName = @"Edit";
     another.library = edit.library;
@@ -533,10 +541,70 @@ static void checkImportEvidence(NSDictionary *request) {
     CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
     CHECK(imports == before && clipImports == clips && !lastImportURL);
     CHECK([first[@"verifiedProjectCount"] isEqual:@1] && [second[@"verifiedProjectCount"] isEqual:@1]);
-    timeline = saved;
+    puts("PASS collection receipts bind the library and event and stop a switched target before any further submission");
+
     importReceipt = nil;
     importResults = nil;
-    puts("PASS collection receipts bind the library and event and stop a switched target before any further submission");
+    next[@"requireProject"] = @0;
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"] && clipImports == clips);
+    next[@"requireProject"] = @NO;
+    active.event = b;
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"] && clipImports == clips);
+    active.event = a;
+    NSDictionary *browser = SpliceKit_handleFCPXMLImport(next);
+    CHECK([browser[@"status"] isEqual:@"accepted"] && [browser[@"importKind"] isEqual:@"clips"]);
+    CHECK([browser[@"destinationToken"] isEqual:capture[@"destinationToken"]] && clipImports == ++clips);
+    CHECK(imports == before && !lastImportURL);
+    puts("PASS read-only capture binds document one and permits browser XML only with explicit project opt-out");
+
+    NSString *folder = testExportFolder();
+    NSString *input = [folder stringByAppendingPathComponent:@"Edit.otio"];
+    CHECK([@"{}" writeToFile:input atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    __block NSUInteger conversions = 0;
+    __block BOOL switched = YES, cancel = NO;
+    NSString *(^adapter)(NSString *, NSString *, NSString **) = ^NSString *(NSString *source, NSString *stage, NSString **xml) {
+        conversions++;
+        if (switched) active.event = b;
+        *xml = projectXML;
+        return cancel ? @"Conversion cancelled" : nil;
+    };
+    NSDictionary *menuCapture = SpliceKit_captureTimelineImport(input);
+    CHECK([menuCapture isEqual:capture]);
+    CHECK(SpliceKit_importTimelineFile(input, menuCapture, adapter)[@"error"]);
+    CHECK(conversions == 1 && imports == before && clipImports == clips && !lastImportURL);
+    switched = NO;
+    active.event = a;
+    cancel = YES;
+    CHECK(SpliceKit_importTimelineFile(input, menuCapture, adapter)[@"error"]);
+    CHECK(conversions == 2 && imports == before && !lastImportURL);
+    cancel = NO;
+    NSDictionary *pending = SpliceKit_importTimelineFile(input, menuCapture, adapter);
+    CHECK([pending[@"status"] isEqual:@"accepted"] && [pending[@"imported"] isEqual:@NO]);
+    CHECK([pending[@"destinationToken"] isEqual:capture[@"destinationToken"]] && !pending[@"verifiedProjectCount"]);
+    CHECK(imports == ++before && conversions == 3);
+    active.event = b;
+    next[@"xml"] = request[@"xml"];
+    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"] && imports == before);
+    CHECK([pending[@"status"] isEqual:@"accepted"] && !pending[@"verifiedProjectCount"]);
+    b.library = otherLibrary;
+    CHECK(SpliceKit_handleRequest(captureRequest)[@"error"]);
+    CHECK(SpliceKit_importTimelineFile(input, SpliceKit_captureTimelineImport(input), adapter)[@"error"]);
+    CHECK(SpliceKit_importTimelineFile(input, nil, adapter)[@"error"]);
+    active.event = a;
+    timeoutMain = YES;
+    NSDictionary *timeout = SpliceKit_captureTimelineImport(input);
+    timeoutMain = NO;
+    CHECK(timeout[@"error"] && deferredMain);
+    deferredMain();
+    deferredMain = nil;
+    CHECK(SpliceKit_importTimelineFile(input, timeout, adapter)[@"error"] && conversions == 3);
+    importReceipt = @{@"cancelled": @YES};
+    CHECK(SpliceKit_importTimelineFile(input, menuCapture, adapter)[@"error"]);
+    CHECK(imports == ++before && conversions == 4 && clipImports == clips && !lastImportURL);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
+    timeline = saved;
+    importReceipt = nil;
+    puts("PASS menu binds before conversion, rejects a switch, absence or cancellation and never replays a pending import");
 }
 
 static void checkImports(void) {
@@ -750,7 +818,8 @@ static void checkGain(void) {
     // absent feature marker must fail even if the server's gate defaults to NO.
     for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified", @"volumeCurveVerified",
                              @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"fcpxmlProjectReceiptVerified",
-                             @"fcpxmlImportDestinationVerified", @"flexMusicSafePublication", @"flexMusicVerifiedDuration",
+                             @"fcpxmlImportDestinationVerified", @"fcpxmlImportDestinationCapture",
+                             @"flexMusicSafePublication", @"flexMusicVerifiedDuration",
                              @"fcpxmlVerifiedPublication", @"fcpxmlStructureVerified", @"fileRevisionVerified",
                              @"otioTimelineConversionV3", @"otioTimelineConversionV4"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);

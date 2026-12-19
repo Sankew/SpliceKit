@@ -729,6 +729,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"fcpxmlImportAcknowledgement": @YES,
             @"fcpxmlProjectReceiptVerified": @YES,
             @"fcpxmlImportDestinationVerified": @YES,
+            @"fcpxmlImportDestinationCapture": @YES,
 #else
             @"fcpxmlImportAcknowledgement": @NO,
 #endif
@@ -2141,14 +2142,21 @@ static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSDictionary *> **r
     return clips ? @"clips" : nil;
 }
 
+// Existing bound requests are project-only unless the caller explicitly
+// allows a direct browser document. Never infer permission from a missing key.
+static BOOL SpliceKit_requiresXMLProject(NSDictionary *params) {
+    if (params[@"expectedDestinationToken"]) return params[@"requireProject"] != (__bridge id)kCFBooleanFalse;
+    return [params[@"requireProject"] boolValue];
+}
+
 NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
     NSString *xml = params[@"xml"];
     if (![xml isKindOfClass:NSString.class] || !xml.length) return @{@"error": @"xml parameter required"};
     BOOL useInternal = [params[@"internal"] boolValue];
     id expected = params[@"expectedDestinationToken"];
     if (expected && (!useInternal || ![expected isKindOfClass:NSString.class] || ![expected length]))
-        return @{@"error": @"A destination token requires an internal project import", @"importOK": @NO};
-    if ((expected || [params[@"requireProject"] boolValue]) && ![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
+        return @{@"error": @"A destination token requires an internal import", @"importOK": @NO};
+    if (SpliceKit_requiresXMLProject(params) && ![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
         return @{@"error": @"The converter did not produce an FCPXML project", @"importOK": @NO};
     BOOL allowFileFallback = params[@"allowFileFallback"] ?
         [params[@"allowFileFallback"] boolValue] : !useInternal;
@@ -2268,6 +2276,28 @@ static NSDictionary *SpliceKit_resolveXMLDestination(NSArray *libraries, id sequ
                  : @{@"library": library, @"destinationToken": token};
 }
 
+static NSDictionary *SpliceKit_currentXMLDestination(void) {
+    id libraries = SpliceKit_XMLObject(objc_getClass("FFLibraryDocument"), @"copyActiveLibraries");
+    id sequence = SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence");
+    return SpliceKit_resolveXMLDestination(libraries, sequence);
+}
+
+// Obtain only a weakly keyed identity. No import options, pasteboard, handles
+// or library selection are created as a side effect of this read.
+NSDictionary *SpliceKit_captureImportDestination(void) {
+    __block NSString *token = nil;
+    BOOL finished = SpliceKit_interchangeOnMain(^{
+        @try {
+            token = SpliceKit_currentXMLDestination()[@"destinationToken"];
+        } @catch (NSException *exception) {
+            token = nil;
+        }
+    });
+    if (!finished) return @{@"error": @"Timed out reading the import destination. No import was sent."};
+    if (!token.length) return @{@"error": @"Cannot identify the import destination. Select a project or open just the intended library."};
+    return @{@"status": @"ok", @"destinationToken": token};
+}
+
 static NSDictionary *SpliceKit_configureXMLDestination(id options, NSArray *libraries, id sequence) {
     NSDictionary *destination = SpliceKit_resolveXMLDestination(libraries, sequence);
     if (!destination) return nil;
@@ -2340,9 +2370,7 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
     }
     // Options setters and importer discovery can call back into the editor.
     // Confirm the same target once more at the single mutation boundary.
-    id libraries = SpliceKit_XMLObject(objc_getClass("FFLibraryDocument"), @"copyActiveLibraries");
-    id activeSequence = SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence");
-    NSDictionary *current = SpliceKit_resolveXMLDestination(libraries, activeSequence);
+    NSDictionary *current = SpliceKit_currentXMLDestination();
     if (![destination[@"destinationToken"] isEqual:current[@"destinationToken"]])
         return @{@"error": @"The active library or event changed before submission. No import was sent.",
                  @"importOK": @NO, @"importKind": kind};
@@ -2438,6 +2466,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
         return @{@"error": @"xml must be a nonempty string"};
 
     __block NSDictionary *result = nil;
+    __block NSString *kind = nil;
     BOOL finished = SpliceKit_interchangeOnMain(^{
         NSPasteboard *privateBoard = nil;
         @try {
@@ -2453,8 +2482,8 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
                 if (!document && currentType) document = [general stringForType:currentType];
             }
             NSArray *requests = nil;
-            NSString *kind = SpliceKit_FCPXMLKind(document, &requests);
-            if (expected && ![kind isEqual:@"project"]) {
+            kind = SpliceKit_FCPXMLKind(document, &requests);
+            if (SpliceKit_requiresXMLProject(params) && ![kind isEqual:@"project"]) {
                 result = @{@"error": @"Expected a project for the selected destination", @"importOK": @NO};
                 return;
             }
@@ -2532,7 +2561,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
             id sequence = SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence");
             NSDictionary *destination = SpliceKit_configureXMLDestination(options, libraries, sequence);
             if (expected && ![expected isEqual:destination[@"destinationToken"]]) {
-                result = @{@"error": @"The import library or event changed. This project was not submitted.",
+                result = @{@"error": @"The import library or event changed. No import was sent.",
                            @"importOK": @NO, @"importKind": kind};
                 return;
             }
@@ -2552,7 +2581,7 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
     if (!finished || !result) return @{@"error": @"FCPXML import timed out. Check the library before retrying.", @"importOK": @NO};
     if (expected && [result[@"canUseFile"] boolValue]) {
         return @{@"error": result[@"error"] ?: @"The selected import destination is unavailable",
-                 @"importOK": @NO, @"importKind": @"project", @"canUseFile": @NO};
+                 @"importOK": @NO, @"importKind": kind, @"canUseFile": @NO};
     }
     return result;
 }
@@ -27273,6 +27302,10 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     // Capture is read-only and must not dismiss a prompt during analysis setup.
     if ([method isEqual:@"timeline.captureBladeTarget"]) {
         NSDictionary *capture = SKCaptureBladeTarget();
+        return capture[@"error"] ? @{@"error":@{@"code":@(-32000), @"message":capture[@"error"]}} : @{@"result":capture};
+    }
+    if ([method isEqual:@"fcpxml.captureImportDestination"]) {
+        NSDictionary *capture = SpliceKit_captureImportDestination();
         return capture[@"error"] ? @{@"error":@{@"code":@(-32000), @"message":capture[@"error"]}} : @{@"result":capture};
     }
 

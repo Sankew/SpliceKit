@@ -42,6 +42,7 @@ extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
 extern NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path);
 extern NSDictionary *SpliceKit_publishFCPXMLCopy(NSDictionary *snapshot, NSString *path, NSDictionary *approval);
 extern void SpliceKit_removeXMLCapture(NSDictionary *snapshot);
+extern NSDictionary *SpliceKit_captureImportDestination(void);
 extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 extern BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document);
 extern CMTime SpliceKit_FCPXMLTime(NSString *value);
@@ -1697,13 +1698,30 @@ NSString *SpliceKit_otioToFCPXML(NSString *path) {
     return SpliceKit_otioToFCPXMLWithError(path, NULL);
 }
 
+static BOOL SpliceKit_directTimelineXML(NSString *ext) {
+    return [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
+}
+
+// Capture on acceptance of the open panel, before even scheduling conversion.
+// Other formats use the existing file handoff with its own destination choice.
+static NSDictionary *SpliceKit_captureTimelineImport(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    return (SpliceKit_directTimelineXML(ext) || [ext isEqual:@"otio"]) ? SpliceKit_captureImportDestination() : nil;
+}
+
 // Resolve all conversion choices before the single import call. In particular
 // a missing acknowledgment is never a reason to launch another converter.
-static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
+static NSDictionary *SpliceKit_importTimelineFile(NSString *path, NSDictionary *capture,
     NSString *(^adapter)(NSString *source, NSString *destination, NSString **convertedXML)) {
     NSString *ext = path.pathExtension.lowercaseString;
-    BOOL direct = [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
+    BOOL direct = SpliceKit_directTimelineXML(ext);
     BOOL otio = [ext isEqual:@"otio"];
+    NSString *token = capture[@"destinationToken"];
+    if (capture[@"error"]) return capture;
+    if ((direct || otio) && (![capture[@"status"] isEqual:@"ok"] ||
+        ![token isKindOfClass:NSString.class] || !token.length))
+        return @{@"error": @"Missing import destination. No import was sent."};
+    if (NSThread.currentThread.isCancelled) return @{@"error": @"Import cancelled before conversion"};
     NSString *xml = nil;
     if (direct) {
         NSString *input = [ext isEqual:@"fcpxmld"] ? [path stringByAppendingPathComponent:@"Info.fcpxml"] : path;
@@ -1736,8 +1754,16 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
             }
         }
     }
-    return SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @(direct || otio),
-                                         @"requireProject": @(!direct)});
+    if (NSThread.currentThread.isCancelled) return @{@"error": @"Import cancelled before submission"};
+    if (!direct && !otio)
+        return SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @NO, @"requireProject": @YES});
+    NSDictionary *receipt = SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @YES,
+        @"expectedDestinationToken": token, @"allowFileFallback": @NO, @"requireProject": @(!direct)});
+    if (receipt[@"error"]) return receipt;
+    if (![receipt[@"importOK"] isEqual:@YES] || ![receipt[@"destinationToken"] isEqual:token] ||
+        !([receipt[@"status"] isEqual:@"accepted"] || [receipt[@"status"] isEqual:@"imported"]))
+        return @{@"error": @"Unconfirmed import destination. Inspect the library before retrying.", @"importOK": @NO};
+    return receipt;
 }
 
 // Preserve the save panel's decision across conversion, including when the
@@ -1892,7 +1918,7 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
 
             NSString *outPath = panel.URL.path;
             NSString *ext = outPath.pathExtension.lowercaseString;
-            BOOL xml = [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
+            BOOL xml = SpliceKit_directTimelineXML(ext);
             NSDictionary *approval = SpliceKit_XMLApprovedDestination(outPath);
 
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1941,8 +1967,9 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
     if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
 
     NSString *inPath = panel.URL.path;
+    NSDictionary *destinationCapture = SpliceKit_captureTimelineImport(inPath);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *reply = SpliceKit_importTimelineFile(inPath, ^NSString *(NSString *source, NSString *destination, NSString **xml) {
+        NSDictionary *reply = SpliceKit_importTimelineFile(inPath, destinationCapture, ^NSString *(NSString *source, NSString *destination, NSString **xml) {
             return SpliceKit_convertTimelineFile(@"import", source, destination, xml);
         });
         if (![reply[@"importOK"] boolValue]) {
