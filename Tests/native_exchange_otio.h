@@ -328,6 +328,109 @@ static void checkMenuGenerators(void) {
     puts("PASS a marked generator cannot reach a lossy menu adapter while an unmarked gap and a native title import once");
 }
 
+static void checkMenuInputSnapshot(void) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *folder = testExportFolder();
+    NSString *parent = [folder stringByAppendingPathComponent:@"Episode One"];
+    NSString *selected = [parent stringByAppendingPathComponent:@"Cut A.otio"];
+    NSString *camera = [parent stringByAppendingPathComponent:@"Camera Originals/Take A.mov"];
+    CHECK([files createDirectoryAtPath:camera.stringByDeletingLastPathComponent
+          withIntermediateDirectories:YES attributes:nil error:nil]);
+    CHECK([@"footage" writeToFile:camera atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    NSDictionary *media = existingOutput(camera);
+    NSDictionary *capture = SpliceKit_captureTimelineImport(selected);
+    NSUInteger submitted = imports, clips = clipImports;
+    for (NSNumber *legacyFile in @[@NO, @YES]) {
+        NSString *target = legacyFile.boolValue ? @"Camera%20Originals/Take%20A.mov" : @"Camera Originals/Take A.mov";
+        NSDictionary *shot = testClip(target, 0, 24, 24);
+        NSMutableDictionary *generator = [@{@"OTIO_SCHEMA": @"Clip.1", @"source_range": testRange(0, 24, 24),
+            @"media_reference": @{@"OTIO_SCHEMA": @"GeneratorReference.1", @"generator_kind": @"color"}} mutableCopy];
+        NSString *clean = [NSString stringWithFormat:@" \n%@\n", testTimelineJSON(@[testTrack(@"Video", @[shot, generator])])];
+        generator[@"markers"] = @[@{@"name": @"Keep my edit", @"marked_range": testRange(6, 1, 24)}];
+        generator[@"source_range"] = testRange(0, 48, 24);
+        NSString *changed = testTimelineJSON(@[testTrack(@"Video", @[testClip(@"Other.mov", 0, 24, 24), generator])]);
+        CHECK([clean writeToFile:selected atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        NSDictionary *initial = existingOutput(selected);
+        __block NSString *input = nil, *output = nil;
+        __block NSDictionary *newEdit = nil;
+        __block NSUInteger calls = 0;
+        NSDictionary *reply = SpliceKit_importTimelineFile(selected, capture,
+            ^NSString *(NSString *source, NSString *destination, NSString **xml) {
+                calls++;
+                input = source;
+                output = destination;
+                // Save between the native refusal and the positional reader's actual open.
+                CHECK([changed writeToFile:selected atomically:legacyFile.boolValue encoding:NSUTF8StringEncoding error:nil]);
+                newEdit = existingOutput(selected);
+                NSData *actual = [NSData dataWithContentsOfFile:source];
+                CHECK([actual isEqual:[clean dataUsingEncoding:NSUTF8StringEncoding]]);
+                CHECK(![source isEqual:selected] && [source.pathExtension isEqual:@"otio"]);
+                CHECK([source.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath
+                       isEqual:parent.stringByResolvingSymlinksInPath]);
+                struct stat snapshot;
+                CHECK(!lstat(source.fileSystemRepresentation, &snapshot) && S_ISREG(snapshot.st_mode));
+                CHECK((snapshot.st_mode & 0777) == 0400 && snapshot.st_nlink == 1);
+                CHECK(![initial[@"inode"] isEqual:@(snapshot.st_ino)]);
+                NSDictionary *root = [NSJSONSerialization JSONObjectWithData:actual options:0 error:nil];
+                NSArray *children = root[@"tracks"][@"children"][0][@"children"];
+                NSString *relative = children[0][@"media_references"][@"A"][@"target_url"];
+                CHECK([readExport([source.stringByDeletingLastPathComponent
+                    stringByAppendingPathComponent:relative.stringByRemovingPercentEncoding]) isEqual:@"footage"]);
+                // Model the legacy substitution using only what the adapter read.
+                NSDictionary *gap = @{@"OTIO_SCHEMA": @"Gap.1", @"source_range": children[1][@"source_range"]};
+                NSString *json = testTimelineJSON(@[testTrack(@"Video", @[children[0], gap])]);
+                NSString *converted = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": json})[@"fcpxml"];
+                CHECK(converted.length);
+                if (legacyFile.boolValue)
+                    CHECK([converted writeToFile:destination atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+                else *xml = converted;
+                return nil;
+            });
+        CHECK(calls == 1 && imports == ++submitted && clipImports == clips && !lastImportURL);
+        CHECK([reply[@"status"] isEqual:@"accepted"] && [reply[@"destinationToken"] isEqual:capture[@"destinationToken"]]);
+        NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:importedXML options:0 error:nil];
+        checkXMLTime(onlyElement(doc, @"//sequence"), @"duration", 2, 1);
+        checkXMLTime(onlyElement(doc, @"//spine/gap"), @"duration", 1, 1);
+        NSString *src = [onlyElement(doc, @"//asset/media-rep") attributeForName:@"src"].stringValue;
+        CHECK([src containsString:@"%20"] && [[NSURL URLWithString:src].path.stringByResolvingSymlinksInPath
+              isEqual:camera.stringByResolvingSymlinksInPath]);
+        CHECK([readExport(selected) isEqual:changed] && [newEdit isEqual:existingOutput(selected)]);
+        CHECK([media isEqual:existingOutput(camera)] && ![files fileExistsAtPath:input]);
+        if (legacyFile.boolValue) {
+            CHECK([readExport(output) containsString:target]);
+            CHECK([files removeItemAtPath:output.stringByDeletingLastPathComponent error:nil]);
+        } else CHECK(![files fileExistsAtPath:output.stringByDeletingLastPathComponent]);
+    }
+    puts("PASS positional and stdout fallback consume checked OTIO bytes across atomic and in-place saves with relative media");
+
+    // A foreign entry at the private name may never be submitted or erased.
+    CHECK([@"{}" writeToFile:selected atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    for (NSNumber *replace in @[@NO, @YES]) {
+        __block NSString *privateInput = nil;
+        __block NSString *unrelated = nil;
+        NSDictionary *failure = SpliceKit_importTimelineFile(selected, capture,
+            ^NSString *(NSString *source, NSString *destination, NSString **xml) {
+                privateInput = source;
+                CHECK(![source isEqual:selected] && [readExport(source) isEqual:@"{}"]);
+                unrelated = [source.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Keep me"];
+                CHECK([@"untouched" writeToFile:unrelated atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+                *xml = projectXML;
+                if (!replace.boolValue) return @"Conversion cancelled";
+                NSString *replacement = [source.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"other.otio"];
+                CHECK([@"independent" writeToFile:replacement atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+                CHECK(!rename(replacement.fileSystemRepresentation, source.fileSystemRepresentation));
+                return nil;
+            });
+        CHECK(failure[@"error"] && imports == submitted && clipImports == clips && !lastImportURL);
+        CHECK([readExport(selected) isEqual:@"{}"] && [readExport(unrelated) isEqual:@"untouched"]);
+        if (replace.boolValue) CHECK([readExport(privateInput) isEqual:@"independent"]);
+        else CHECK(![files fileExistsAtPath:privateInput]);
+        CHECK([files removeItemAtPath:unrelated.stringByDeletingLastPathComponent error:nil]);
+    }
+    CHECK([files removeItemAtPath:folder error:nil]);
+    puts("PASS cancelled or changed adapter inputs stop before submission and preserve competing entries");
+}
+
 static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSString *(^writer)(NSString *, NSString *)) {
     NSFileManager *files = NSFileManager.defaultManager;
     for (NSString *name in @[@"New.otio", @"New.edl", @"New.aaf", @"New.otioz"]) {
@@ -362,8 +465,11 @@ static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSStr
     for (NSNumber *linkOnly in @[@NO, @YES]) {
         CHECK([files removeItemAtPath:path error:nil]);
         refuseExportExclusive = linkOnly.boolValue;
+        __block BOOL saved = NO;
         beforeExportRename = ^(unsigned int flags) {
             CHECK(flags == RENAME_EXCL);
+            if (saved) return; // An owned stage can later be withdrawn for cleanup.
+            saved = YES;
             CHECK([@"late file" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
         };
         CHECK(SpliceKit_publishAdapterExport(capture, path, nil, writer)[@"error"]);
@@ -372,6 +478,29 @@ static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSStr
     }
     refuseExportExclusive = NO;
     puts("PASS fresh menu saves preserve late files with either primitive and explain unsupported volumes");
+
+    // Keep even the inode, size and recorded timestamps identical. Only the
+    // digest distinguishes the competing write made after publication.
+    for (NSNumber *linkOnly in @[@NO, @YES]) {
+        NSString *target = [folder stringByAppendingPathComponent:linkOnly.boolValue ? @"Link.otio" : @"Rename.otio"];
+        refuseExportExclusive = linkOnly.boolValue;
+        dispatch_block_t edit = ^{
+            CHECK(!lstat(target.fileSystemRepresentation, &fixedExportStamp));
+            freezeExportClock = YES;
+            CHECK([readExport(target) isEqual:@"converted"]);
+            changeExportBytes(target, [@"late edit" dataUsingEncoding:NSUTF8StringEncoding], existingOutput(target));
+        };
+        if (linkOnly.boolValue) afterExportLink = edit;
+        else afterExportRename = edit;
+        NSDictionary *changed = SpliceKit_publishAdapterExport(capture, target, nil, writer);
+        afterExportRename = afterExportLink = nil;
+        refuseExportExclusive = freezeExportClock = NO;
+        CHECK([changed[@"uncertain"] isEqual:@YES] && changed[@"error"] && !changed[@"fileIdentity"]);
+        CHECK([changed[@"path"] isEqual:target] && [readExport(target) isEqual:@"late edit"]);
+        if (linkOnly.boolValue) CHECK([readExport(changed[@"stagingPath"]) isEqual:@"late edit"]);
+        else CHECK(!changed[@"stagingPath"]);
+    }
+    puts("PASS fresh menu files reject a same-inode edit after exclusive rename or link without removing it");
 
     NSString *bundle = [folder stringByAppendingPathComponent:@"New.otiod"];
     __block NSString *unowned = nil;
@@ -385,13 +514,47 @@ static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSStr
         CHECK([@"untouched" writeToFile:unowned atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         return @"adapter stopped";
     };
-    CHECK(SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"error"]);
+    NSDictionary *failedBundle = SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter);
+    NSString *retained = failedBundle[@"stagingPath"];
+    CHECK(retained.length && [failedBundle[@"error"] containsString:retained]);
+    CHECK([readExport([retained stringByAppendingPathComponent:@"content.otio"]) isEqual:@"converted"]);
     CHECK([readExport(unowned) isEqual:@"untouched"] && ![files fileExistsAtPath:bundle]);
+    NSDictionary *missing = SpliceKit_publishAdapterExport(capture, bundle, nil,
+        ^NSString *(NSString *source, NSString *stage) { return @"cancelled"; });
+    CHECK([missing[@"error"] isEqual:@"cancelled"] && !missing[@"stagingPath"]);
     failing = NO;
     CHECK([SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"status"] isEqual:@"ok"]);
     CHECK(SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"error"]);
     CHECK([readExport([bundle stringByAppendingPathComponent:@"content.otio"]) isEqual:@"converted"]);
     puts("PASS menu bundles remain exclusive and a failed adapter cannot erase unowned files");
+    for (NSString *mode in @[@"empty", @"unrelated", @"replaced"]) {
+        NSString *target = [folder stringByAppendingPathComponent:[mode stringByAppendingPathExtension:@"otiod"]];
+        NSString *member = [target stringByAppendingPathComponent:@"content.otio"];
+        NSString *aside = [folder stringByAppendingPathComponent:@"moved.otiod"];
+        NSString *other = [target stringByAppendingPathComponent:@"other"];
+        afterBundleRename = ^{
+            CHECK([readExport(member) isEqual:@"converted"]);
+            if ([mode isEqual:@"replaced"]) {
+                CHECK([files moveItemAtPath:target toPath:aside error:nil]);
+                CHECK([files createDirectoryAtPath:target withIntermediateDirectories:NO attributes:nil error:nil]);
+                CHECK([@"another save" writeToFile:member atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            } else {
+                CHECK([files removeItemAtPath:member error:nil]);
+                if ([mode isEqual:@"unrelated"])
+                    CHECK([@"keep me" writeToFile:other atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            }
+        };
+        NSDictionary *reply = SpliceKit_publishAdapterExport(capture, target, nil, bundleWriter);
+        afterBundleRename = nil;
+        CHECK([reply[@"uncertain"] isEqual:@YES] && [reply[@"path"] isEqual:target] && reply[@"error"]);
+        CHECK([files fileExistsAtPath:target] && !reply[@"stagingPath"]);
+        if ([mode isEqual:@"replaced"]) {
+            CHECK([readExport(member) isEqual:@"another save"]);
+            CHECK([readExport([aside stringByAppendingPathComponent:@"content.otio"]) isEqual:@"converted"]);
+        } else if ([mode isEqual:@"unrelated"]) CHECK([readExport(other) isEqual:@"keep me"]);
+        else CHECK(![files contentsOfDirectoryAtPath:target error:nil].count);
+    }
+    puts("PASS menu bundles must still own the published root and contain the staged members after rename");
 }
 
 static void checkNativeOTIO(void) {
@@ -401,6 +564,7 @@ static void checkNativeOTIO(void) {
     checkContainerMarkers();
     checkConnectedMarkers();
     checkMenuGenerators();
+    checkMenuInputSnapshot();
     convertedDocument = nil;
     NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[testGap(24,24), testGap(30,30)])]);
     checkXMLTime(sequence, @"duration", 2, 1);
@@ -513,7 +677,8 @@ static void checkNativeOTIO(void) {
     NSString *input = [folder stringByAppendingPathComponent:@"cut.otio"];
     __block NSUInteger fallback = 0;
     NSString *(^adapter)(NSString *, NSString *, NSString **) = ^NSString *(NSString *source, NSString *dest, NSString **xml) {
-        CHECK(imports == before && clipImports == beforeClips && [source isEqual:input]);
+        CHECK(imports == before && clipImports == beforeClips && ![source isEqual:input]);
+        CHECK([source.lastPathComponent isEqual:input.lastPathComponent] && [readExport(source) isEqual:unsupported]);
         fallback++;
         *xml = projectXML;
         return nil;

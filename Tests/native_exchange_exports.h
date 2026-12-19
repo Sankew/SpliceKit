@@ -4,6 +4,7 @@
 // This substitution cannot test kernel atomicity and is never in the dylib.
 static void (^beforeExportRename)(unsigned int flags);
 static dispatch_block_t afterExportRename;
+static dispatch_block_t afterExportLink;
 static BOOL refuseExportSwap, refuseExportExclusive;
 static int refuseExportLink;
 static NSUInteger refusedLinks;
@@ -34,7 +35,9 @@ static int fixtureExportLink(int fromFD, const char *from, int toFD, const char 
         errno = refuseExportLink;
         return -1;
     }
-    return linkat(fromFD, from, toFD, to, flags);
+    int result = linkat(fromFD, from, toFD, to, flags);
+    if (!result && afterExportLink) afterExportLink();
+    return result;
 }
 
 static NSString *testExportFolder(void) {
@@ -52,7 +55,7 @@ static NSString *checkExchangeConflict(NSDictionary *reply, NSString *path) {
     NSString *recovery = reply[@"recoveryPath"];
     CHECK([reply[@"status"] isEqual:@"error"] && [reply[@"path"] isEqual:path]);
     CHECK([reply[@"uncertain"] isEqual:@YES] && [reply[@"fileExchangeVerified"] isEqual:@NO]);
-    CHECK(recovery.length && ![recovery isEqual:path] && !reply[@"fileIdentity"]);
+    CHECK(recovery.length && ![recovery isEqual:path] && !reply[@"fileIdentity"] && !reply[@"stagingPath"]);
     CHECK([reply[@"error"] containsString:path] && [reply[@"error"] containsString:recovery]);
     return recovery;
 }
@@ -256,6 +259,7 @@ static void checkXMLRevision(NSString *info, NSString *sidecar) {
         });
     freezeExportClock = NO;
     CHECK([tampered[@"error"] containsString:@"staged output changed"]);
+    CHECK([tampered[@"stagingPath"] isEqual:changedStage] && [tampered[@"error"] containsString:changedStage]);
     CHECK([[NSData dataWithContentsOfFile:changedStage] isEqual:different]);
     CHECK([readExport(info) isEqual:second] && [readExport(sidecar) isEqual:@"untouched"]);
     xmlWriter = nil;
@@ -335,7 +339,8 @@ static void checkXMLExchange(NSString *info, NSString *sidecar) {
     CHECK(writer);
     NSDictionary *success = SpliceKit_handleRequest(decodedExport(plain, approved))[@"result"];
     NSString *recovery = success[@"recoveryPath"];
-    CHECK([success[@"fileExchangeVerified"] isEqual:@YES] && [success[@"fileIdentity"] isEqual:existingOutput(plain)]);
+    CHECK([success[@"fileExchangeVerified"] isEqual:@YES] && !success[@"stagingPath"]);
+    CHECK([success[@"fileIdentity"] isEqual:existingOutput(plain)]);
     CHECK([existingOutput(recovery)[@"inode"] isEqual:approved[@"inode"]]);
     [writer truncateFileAtOffset:0];
     [writer writeData:[latest dataUsingEncoding:NSUTF8StringEncoding]];
@@ -343,6 +348,82 @@ static void checkXMLExchange(NSString *info, NSString *sidecar) {
     CHECK([readExport(recovery) isEqual:latest] && [readExport(plain) isEqual:projectXML]);
     xmlWriter = nil;
     puts("PASS unavailable swaps require a fresh name and successful replacements keep a late descriptor write");
+}
+
+static NSString *checkRetainedStage(NSDictionary *response) {
+    NSDictionary *error = response[@"error"];
+    NSDictionary *failure = error[@"data"];
+    NSString *stage = failure[@"stagingPath"];
+    CHECK(!response[@"result"] && [error[@"code"] isEqual:@(-32000)]);
+    CHECK(stage.length && [error[@"message"] isEqual:failure[@"error"]] && [failure[@"error"] containsString:stage]);
+    CHECK(!failure[@"recoveryPath"] && !failure[@"fileExchangeVerified"] && !failure[@"fileIdentity"]);
+    return stage;
+}
+
+static void checkRetainedXML(NSString *info, NSString *sidecar) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    NSString *package = info.stringByDeletingLastPathComponent;
+    NSDictionary *previous = existingOutput(info);
+    for (NSString *mode in @[@"empty", @"expired", @"invalid", @"changed", @"occupied", @"moved"]) {
+        __block NSString *stage = nil, *moved = nil;
+        __block NSUInteger writes = 0, withdrawals = 0;
+        NSString *payload = [mode isEqual:@"empty"] ? @"" : [mode isEqual:@"expired"] ? projectXML : @"<other/>";
+        xmlWriter = ^BOOL(NSURL *url) {
+            writes++;
+            stage = url.path;
+            CHECK([payload writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            if ([mode isEqual:@"moved"]) {
+                NSString *folder = stage.stringByDeletingLastPathComponent;
+                NSString *other = [folder stringByAppendingString:@"-moved"];
+                CHECK([files moveItemAtPath:folder toPath:other error:nil]);
+                moved = [other stringByAppendingPathComponent:stage.lastPathComponent];
+                CHECK([files createDirectoryAtPath:folder withIntermediateDirectories:NO attributes:nil error:nil]);
+                CHECK([@"unrelated" writeToFile:stage atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            }
+            expireExportVerification = [mode isEqual:@"expired"];
+            return YES;
+        };
+        BOOL race = [mode isEqual:@"changed"] || [mode isEqual:@"occupied"];
+        if (race) {
+            beforeExportRename = ^(unsigned int flags) {
+                CHECK(flags == RENAME_EXCL);
+                if (withdrawals++ == 0)
+                    CHECK([@"first save" writeToFile:stage atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            };
+            afterExportRename = ^{
+                if (withdrawals == 1 && [mode isEqual:@"occupied"])
+                    CHECK([@"second save" writeToFile:stage atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+            };
+        }
+        NSDictionary *response = SpliceKit_handleRequest(decodedExport(package, previous));
+        expireExportVerification = NO;
+        beforeExportRename = nil;
+        afterExportRename = nil;
+        CHECK(writes == 1 && stage && !response[@"result"] && response[@"error"]);
+        CHECK([existingOutput(info) isEqual:previous] && [readExport(sidecar) isEqual:@"untouched"]);
+        CHECK([files contentsOfDirectoryAtPath:package error:nil].count == 2);
+        if ([mode isEqual:@"invalid"]) {
+            CHECK(!response[@"error"][@"data"] && ![response[@"error"][@"message"] containsString:stage]);
+            CHECK(![files fileExistsAtPath:stage.stringByDeletingLastPathComponent]);
+            continue;
+        }
+        NSString *retained = checkRetainedStage(response);
+        CHECK(![retained.stringByResolvingSymlinksInPath hasPrefix:package.stringByResolvingSymlinksInPath]);
+        if (moved) {
+            CHECK([retained.stringByResolvingSymlinksInPath isEqual:moved.stringByResolvingSymlinksInPath]);
+            CHECK([readExport(retained) isEqual:payload] && [readExport(stage) isEqual:@"unrelated"]);
+            continue;
+        }
+        CHECK([readExport(retained) isEqual:(race ? @"first save" : payload)]);
+        if (race) CHECK(withdrawals == 2);
+        else CHECK([response[@"error"][@"message"] containsString:
+                    [mode isEqual:@"empty"] ? @"nonempty regular file" : @"Cannot verify the staged output"]);
+        if ([mode isEqual:@"occupied"]) {
+            CHECK(![retained isEqual:stage] && [readExport(stage) isEqual:@"second save"]);
+        } else CHECK([retained isEqual:stage]);
+    }
+    xmlWriter = nil;
+    puts("PASS XML RPC locates empty and expired stages, removes only verified output and preserves saves racing cleanup");
 }
 
 static void checkXMLExports(void) {
@@ -363,6 +444,7 @@ static void checkXMLExports(void) {
     checkXMLStructure(info, sidecar);
     checkXMLRevision(info, sidecar);
     checkXMLExchange(info, sidecar);
+    checkRetainedXML(info, sidecar);
     NSDictionary *identity = existingOutput(info);
     NSDictionary *replace = @{@"path": info, @"replaceExisting": @YES, @"expectedDestination": identity};
     NSString *dangling = [projectXML stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>"
@@ -605,10 +687,8 @@ static NSString *musicMode;
 static dispatch_block_t lateCompletion;
 static BOOL cancelledMusic;
 static NSUInteger musicSessions;
-@interface TestMusicSession : NSObject
-@property (copy) NSURL *outputURL;
-@property (copy) AVFileType outputFileType;
-@end
+static NSString *expiredMusicPath;
+static NSData *expiredMusicBytes;
 @implementation TestMusicSession
 + (instancetype)exportSessionWithAsset:(AVAsset *)asset presetName:(NSString *)preset {
     musicSessions++;
@@ -622,7 +702,7 @@ static NSUInteger musicSessions;
 - (void)cancelExport { cancelledMusic = YES; }
 - (void)exportAsynchronouslyWithCompletionHandler:(dispatch_block_t)completion {
     CHECK(![NSFileManager.defaultManager fileExistsAtPath:self.outputURL.path]);
-    if ([musicMode isEqual:@"valid"]) {
+    if ([musicMode isEqual:@"valid"] || [musicMode isEqual:@"expired"]) {
         // One second of unsigned PCM at 8000 Hz. Exercise the real decoder.
         const uint8_t header[] = {
             'R','I','F','F', 0x64,0x1f,0,0, 'W','A','V','E', 'f','m','t',' ', 16,0,0,0,
@@ -632,6 +712,11 @@ static NSUInteger musicSessions;
         memcpy(wav.mutableBytes, header, sizeof(header));
         memset((uint8_t *)wav.mutableBytes + sizeof(header), 128, 8000);
         CHECK([wav writeToURL:self.outputURL atomically:NO]);
+        if ([musicMode isEqual:@"expired"]) {
+            expiredMusicPath = self.outputURL.path;
+            expiredMusicBytes = wav;
+            expireExportVerification = YES;
+        }
     } else if (![musicMode isEqual:@"missing"]) {
         CHECK([@"partial" writeToURL:self.outputURL atomically:NO encoding:NSUTF8StringEncoding error:nil]);
     }
@@ -719,11 +804,27 @@ static void checkMusicExports(void) {
             lateCompletion();
             lateCompletion = nil;
         }
-        if ([mode isEqual:@"failed"] || [mode isEqual:@"late"])
+        if ([mode isEqual:@"failed"] || [mode isEqual:@"late"]) {
+            CHECK([failure[@"error"] containsString:failure[@"stagingPath"]]);
             removeMusicFixture(folder, failure[@"stagingPath"], [@"partial" dataUsingEncoding:NSUTF8StringEncoding]);
+        } else CHECK(!failure[@"stagingPath"]);
         CHECK([readExport(path) isEqual:@"old"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 2);
     }
-    CHECK([readExport(path) isEqual:@"old"]);
+    musicMode = @"expired";
+    cancelledMusic = NO;
+    NSUInteger previousSessions = musicSessions;
+    NSDictionary *expired = SpliceKit_handleRequest(@{@"method": @"flexmusic.renderToFile", @"params": params});
+    expireExportVerification = NO;
+    NSString *retained = checkRetainedStage(expired);
+    CHECK(musicSessions == previousSessions + 1 && !cancelledMusic);
+    CHECK([expired[@"error"][@"message"] containsString:@"Cannot verify the staged output"]);
+    CHECK([retained isEqual:expiredMusicPath] && expiredMusicBytes.length == 8044);
+    CHECK([existingOutput(path) isEqual:params[@"expectedDestination"]] && [readExport(path) isEqual:@"old"]);
+    CHECK([readExport(alias) isEqual:@"original"]);
+    removeMusicFixture(folder, retained, expiredMusicBytes);
+    expiredMusicBytes = nil;
+    expiredMusicPath = nil;
+    puts("PASS music RPC reports a completed WAV whose verification expired and keeps destination and source intact");
     musicMode = @"valid";
     for (NSArray *pair in @[@[@1.16, @1080], @[@1.08, @1160]]) {
         params[@"durationSeconds"] = pair[0];

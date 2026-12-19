@@ -10,6 +10,8 @@
 
 #import <AVFoundation/AVFoundation.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -40,6 +42,7 @@
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
 extern NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path);
+extern NSDictionary *SpliceKit_reportRetainedStage(NSDictionary *result, NSString *stage);
 extern NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
                                           NSDictionary *expectedDestination, NSTimeInterval deadline,
                                           NSString *(^prepare)(const struct stat *),
@@ -1278,8 +1281,8 @@ static NSArray *otio_timedChildren(NSDictionary *track, BOOL primary, CMTime *to
 
 /// Parse a .otio JSON file and convert to FCPXML 1.14 string.
 /// Handles multi-track, transitions, titles, markers, source trimming, connected clips.
-static NSString *otio_convert(NSString *otioPath, NSString **error, BOOL *allowAdapter) {
-    NSData *data = [NSData dataWithContentsOfFile:otioPath];
+static NSString *otio_convert(NSString *otioPath, NSString **error, NSDictionary **adapterInput) {
+    NSData *data = [NSData dataWithContentsOfFile:otioPath options:0 error:NULL];
     if (!data) return otio_reject(error, @"Could not read OTIO input");
 
     NSError *jsonErr = nil;
@@ -1287,7 +1290,9 @@ static NSString *otio_convert(NSString *otioPath, NSString **error, BOOL *allowA
     if (!otio_dict(root) || jsonErr) return otio_reject(error, @"Invalid OTIO JSON");
     if (otio_wouldLoseGeneratorMarker(root))
         return otio_reject(error, @"Cannot preserve a marker on a non-title generator. Move the marker before importing.");
-    if (allowAdapter) *allowAdapter = YES;
+    // Only a successful scan authorizes fallback. Keep its exact bytes, even
+    // when a later native check declines the timeline or the user saves again.
+    if (adapterInput) *adapterInput = @{@"bytes": data, @"document": root};
     if (![root[@"OTIO_SCHEMA"] hasPrefix:@"Timeline."]) return otio_reject(error, @"Expected a single OTIO Timeline");
 
     NSString *projectName = root[@"name"] ?: @"";
@@ -1713,10 +1718,10 @@ static NSString *otio_convert(NSString *otioPath, NSString **error, BOOL *allowA
     return xml;
 }
 
-static NSString *otio_convertSafely(NSString *path, NSString **error, BOOL *allowAdapter) {
-    if (allowAdapter) *allowAdapter = NO;
+static NSString *otio_convertSafely(NSString *path, NSString **error, NSDictionary **adapterInput) {
+    if (adapterInput) *adapterInput = nil;
     @try {
-        return otio_convert(path, error, allowAdapter);
+        return otio_convert(path, error, adapterInput);
     } @catch (NSException *exception) {
         SpliceKit_log(@"[OTIO] Cannot convert input: %@", exception.reason);
         return otio_reject(error, @"Malformed or unsupported OTIO timeline");
@@ -1742,6 +1747,108 @@ static NSDictionary *SpliceKit_captureTimelineImport(NSString *path) {
     return (SpliceKit_directTimelineXML(ext) || [ext isEqual:@"otio"]) ? SpliceKit_captureImportDestination() : nil;
 }
 
+static BOOL otio_relativePath(NSString *value) {
+    if (![value isKindOfClass:NSString.class] || !value.length || [value hasPrefix:@"/"]) return NO;
+    return ![NSURL URLWithString:[value stringByReplacingOccurrencesOfString:@" " withString:@"%20"]].scheme.length;
+}
+
+// A positional reader may resolve media against the directory of its input.
+// Include inactive references, image sequences and preserved FCPXML metadata.
+static BOOL otio_needsMediaDirectory(id node) {
+    if (otio_dict(node)) {
+        if (otio_relativePath(node[@"target_url"]) || otio_relativePath(node[@"target_url_base"]) ||
+            otio_relativePath(node[@"src"])) return YES;
+        for (id key in node) if (otio_needsMediaDirectory(node[key])) return YES;
+    } else {
+        for (id child in otio_array(node)) if (otio_needsMediaDirectory(child)) return YES;
+    }
+    return NO;
+}
+
+// Some readers pass relative URLs through to XML. A pasteboard has no base
+// URL, so anchor those references before releasing the temporary input.
+static NSString *otio_resolveAdapterMedia(NSString *xml, NSString *parent) {
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    NSArray *sources = [doc nodesForXPath:@"//asset/@src | //media-rep/@src" error:nil];
+    if (!sources) return nil;
+    NSURL *base = [NSURL fileURLWithPath:parent isDirectory:YES];
+    BOOL changed = NO;
+    for (NSXMLNode *src in sources) {
+        if (!otio_relativePath(src.stringValue)) continue;
+        NSString *encoded = [src.stringValue stringByReplacingOccurrencesOfString:@" " withString:@"%20"];
+        NSURL *resolved = [NSURL URLWithString:encoded relativeToURL:base].absoluteURL;
+        if (!resolved.isFileURL || !resolved.path.length) return nil;
+        src.stringValue = resolved.absoluteString;
+        changed = YES;
+    }
+    return changed ? doc.XMLString : xml;
+}
+
+// Check the actual descriptor against the scanned bytes. A failed write can
+// authorize cleanup of only the exact prefix this call created.
+static NSDictionary *otio_inputIdentity(NSString *path, int fd, NSData *data, NSUInteger written) {
+    struct stat file;
+    if (fstat(fd, &file) || !S_ISREG(file.st_mode) || file.st_nlink != 1 || file.st_size != (off_t)written)
+        return nil;
+    NSDictionary *identity = SpliceKit_XMLApprovedDestination(path);
+    if (![identity[@"device"] isEqual:@(file.st_dev)] || ![identity[@"inode"] isEqual:@(file.st_ino)] ||
+        ![identity[@"size"] isEqual:@(written)]) return nil;
+    unsigned char buffer[32768];
+    const unsigned char *bytes = data.bytes;
+    for (NSUInteger offset = 0; offset < written;) {
+        ssize_t count = pread(fd, buffer, MIN(sizeof(buffer), written - offset), (off_t)offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0 || memcmp(buffer, bytes + offset, (size_t)count)) return nil;
+        offset += (NSUInteger)count;
+    }
+    return identity;
+}
+
+static NSString *otio_runCheckedAdapter(NSDictionary *input, NSString *path, NSString *stage,
+    NSString *(^adapter)(NSString *, NSString *, NSString **), NSString **xml) {
+    NSData *data = input[@"bytes"];
+    BOOL relative = otio_needsMediaDirectory(input[@"document"]);
+    NSString *parent = [NSURL fileURLWithPath:path isDirectory:NO].path.stringByDeletingLastPathComponent;
+    NSString *source = relative ?
+        [parent stringByAppendingPathComponent:[NSString stringWithFormat:@".splicekit-%@.otio", NSUUID.UUID.UUIDString]] :
+        [stage.stringByDeletingLastPathComponent stringByAppendingPathComponent:path.lastPathComponent];
+    int fd = open(source.fileSystemRepresentation, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0400);
+    if (fd < 0) return relative ?
+        @"Cannot create a private OTIO copy beside the relative media. Use a writable folder or absolute media URLs." :
+        @"Cannot create a private OTIO input";
+    NSDictionary *identity = nil;
+    @try {
+        struct stat file;
+        BOOL privateFile = !fstat(fd, &file) && S_ISREG(file.st_mode) && file.st_nlink == 1 &&
+                           file.st_uid == geteuid() && (file.st_mode & 0777) == 0400;
+        NSUInteger written = 0;
+        const unsigned char *bytes = data.bytes;
+        while (privateFile && written < data.length && !NSThread.currentThread.isCancelled) {
+            ssize_t count = write(fd, bytes + written, MIN((NSUInteger)65536, data.length - written));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) break;
+            written += (NSUInteger)count;
+        }
+        identity = otio_inputIdentity(source, fd, data, written);
+        if (NSThread.currentThread.isCancelled) return @"Import cancelled before adapter conversion";
+        if (!privateFile || !identity || written != data.length)
+            return @"Cannot verify a private copy of the checked OTIO input. No import was sent.";
+        NSString *failure = adapter(source, stage, xml);
+        if (failure) return failure;
+        if (![identity isEqual:SpliceKit_XMLApprovedDestination(source)])
+            return @"The adapter input changed during conversion. No import was sent.";
+        if (!*xml) *xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
+        if (relative && [*xml length]) {
+            *xml = otio_resolveAdapterMedia(*xml, parent);
+            if (!*xml) return @"Cannot resolve a relative media reference in the converted timeline";
+        }
+        return nil;
+    } @finally {
+        if (identity) SpliceKit_removeXMLCapture(@{@"path": source, @"fileIdentity": identity});
+        close(fd);
+    }
+}
+
 // Resolve all conversion choices before the single import call. In particular
 // a missing acknowledgment is never a reason to launch another converter.
 static NSDictionary *SpliceKit_importTimelineFile(NSString *path, NSDictionary *capture,
@@ -1763,10 +1870,10 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path, NSDictionary *
         if (!xml) return @{@"error": readError.localizedDescription ?: @"Cannot read FCPXML"};
     } else {
         NSString *reason = nil;
+        NSDictionary *checked = nil;
         if (otio) {
-            BOOL allowAdapter = NO;
-            xml = otio_convertSafely(path, &reason, &allowAdapter);
-            if (!xml && !allowAdapter) return @{@"error": reason ?: @"Cannot verify OTIO input before conversion"};
+            xml = otio_convertSafely(path, &reason, &checked);
+            if (!xml && !checked) return @{@"error": reason ?: @"Cannot verify OTIO input before conversion"};
         } else if (![@[@"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext])
             return @{@"error": @"Unsupported timeline format"};
         if (!xml) {
@@ -1776,9 +1883,10 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path, NSDictionary *
                 return @{@"error": @"Cannot stage the import"};
             NSString *stage = [folder stringByAppendingPathComponent:@"timeline.fcpxml"];
             @try {
-                NSString *failure = adapter(path, stage, &xml);
+                NSString *failure = otio ? otio_runCheckedAdapter(checked, path, stage, adapter, &xml) :
+                                           adapter(path, stage, &xml);
                 if (failure) return @{@"error": reason ? [NSString stringWithFormat:@"%@. %@", reason, failure] : failure};
-                if (!xml) xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
+                if (!otio && !xml) xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
                 if (!xml.length) return @{@"error": @"The adapter produced no FCPXML"};
             } @finally {
                 // Current adapters return XML on stdout. A legacy file has no
@@ -1844,21 +1952,27 @@ static NSDictionary *SpliceKit_publishAdapterExport(NSDictionary *capture, NSStr
         return @{@"error": @"Cannot stage the conversion"};
     @try {
         NSString *failure = adapter(source, stage);
-        if (failure) return @{@"error": failure, @"stagingPath": stage};
+        if (failure) return SpliceKit_reportRetainedStage(@{@"error": failure}, stage);
         struct stat generated, current;
-        if (lstat(stage.fileSystemRepresentation, &generated) || !S_ISDIR(generated.st_mode) ||
-            ![NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil].count)
-            return @{@"error": @"The adapter did not produce a complete timeline bundle", @"stagingPath": stage};
+        NSArray *members = !lstat(stage.fileSystemRepresentation, &generated) && S_ISDIR(generated.st_mode) ?
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil] : nil;
+        if (!members.count)
+            return SpliceKit_reportRetainedStage(@{@"error": @"The adapter did not produce a complete timeline bundle"}, stage);
         if (![SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ||
             stat(parent.fileSystemRepresentation, &current) || current.st_dev != directory.st_dev || current.st_ino != directory.st_ino ||
             lstat(folder.fileSystemRepresentation, &current) || current.st_dev != privateDirectory.st_dev || current.st_ino != privateDirectory.st_ino)
-            return @{@"error": @"Source or directory changed during conversion", @"stagingPath": stage};
+            return SpliceKit_reportRetainedStage(@{@"error": @"Source or directory changed during conversion"}, stage);
         if (renamex_np(stage.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL))
-            return @{@"error": @"Choose a fresh bundle name on a writable volume supporting exclusive rename.",
-                     @"stagingPath": stage};
-        if (lstat(path.fileSystemRepresentation, &current) || !S_ISDIR(current.st_mode) ||
-            current.st_dev != generated.st_dev || current.st_ino != generated.st_ino)
-            return @{@"error": @"The published bundle changed. Inspect the destination before retrying.", @"uncertain": @YES};
+            return SpliceKit_reportRetainedStage(
+                @{@"error": @"Choose a fresh bundle name on a writable volume supporting exclusive rename."}, stage);
+        // A competing edit can empty the published directory without changing
+        // its inode. Allow additional entries while checking the original names.
+        NSArray *published = !lstat(path.fileSystemRepresentation, &current) && S_ISDIR(current.st_mode) &&
+            current.st_dev == generated.st_dev && current.st_ino == generated.st_ino ?
+            [NSFileManager.defaultManager contentsOfDirectoryAtPath:path error:nil] : nil;
+        if (!published.count || ![[NSSet setWithArray:members] isSubsetOfSet:[NSSet setWithArray:published]])
+            return @{@"error": @"The published bundle changed. Inspect the destination before retrying.",
+                     @"path": path, @"uncertain": @YES};
         return @{@"status": @"ok", @"path": path};
     } @finally {
         struct stat current;

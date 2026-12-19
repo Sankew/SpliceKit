@@ -1,6 +1,7 @@
 // Exercise production handlers in a standalone process, with in-memory stand-ins
 // for editor objects. Never access the real pasteboard or start the bridge.
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <sys/stat.h>
 #import <stdio.h>
 #import <unistd.h>
@@ -22,6 +23,26 @@ static int exportLstat(const char *path, struct stat *item) { return applyExport
 static int exportFstat(int fd, struct stat *item) { return applyExportClock(fstat(fd, item), item); }
 static int fixtureExportRename(int fromFD, const char *from, int toFD, const char *to, unsigned int flags);
 static int fixtureExportLink(int fromFD, const char *from, int toFD, const char *to, int flags);
+// Advance the verifier's clock only after a successful writer callback. The
+// actual deadline calculation and dispatch through both RPCs remain in use.
+static BOOL expireExportVerification;
+@interface NSProcessInfo (FixtureExportClock)
+- (NSTimeInterval)fixtureExportUptime;
+@end
+@implementation NSProcessInfo (FixtureExportClock)
+- (NSTimeInterval)fixtureExportUptime { return expireExportVerification ? DBL_MAX : self.systemUptime; }
+@end
+@interface TestMusicSession : NSObject
+@property (copy) NSURL *outputURL;
+@property (copy) AVFileType outputFileType;
+@property (strong) AVAudioMix *audioMix;
++ (instancetype)exportSessionWithAsset:(AVAsset *)asset presetName:(NSString *)preset;
+- (NSArray *)supportedFileTypes;
+- (NSError *)error;
+- (AVAssetExportSessionStatus)status;
+- (void)cancelExport;
+- (void)exportAsynchronouslyWithCompletionHandler:(dispatch_block_t)completion;
+@end
 static NSUInteger generalReads, releases, imports, clipImports;
 static BOOL acceptImport, importPartially, missingDocumentSelector;
 static id importReceipt, importResults;
@@ -76,7 +97,11 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #define fstat exportFstat
 #define renameatx_np fixtureExportRename
 #define linkat fixtureExportLink
+#define systemUptime fixtureExportUptime
+#define AVAssetExportSession TestMusicSession
 #import "../Sources/SpliceKitServer.m"
+#undef AVAssetExportSession
+#undef systemUptime
 #undef linkat
 #undef renameatx_np
 #undef fstat
@@ -276,10 +301,18 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block) {
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block) {}
 BOOL SpliceKit_isDualTimelineInstalled(void) { return YES; }
 id SpliceKit_dualTimelineFocusedEditorContainer(void) { return timeline; }
+static dispatch_block_t afterBundleRename;
+static int fixtureBundleRename(const char *from, const char *to, unsigned int flags) {
+    int result = renamex_np(from, to, flags);
+    if (!result && afterBundleRename) afterBundleRename();
+    return result;
+}
 // Observe path ownership without replacing conversion with a JSON echo.
 #define SPLICEKIT_OTIO_CONVERTER_ONLY 1
 #define SpliceKit_otioToFCPXMLWithError TestProductionOTIOToFCPXML
+#define renamex_np fixtureBundleRename
 #import "../Sources/SpliceKit.m"
+#undef renamex_np
 #undef SpliceKit_otioToFCPXMLWithError
 #undef SPLICEKIT_OTIO_CONVERTER_ONLY
 NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
@@ -570,6 +603,41 @@ static void checkImportEvidence(NSDictionary *request) {
     CHECK([browser[@"destinationToken"] isEqual:capture[@"destinationToken"]] && clipImports == ++clips);
     CHECK(imports == before && !lastImportURL);
     puts("PASS read-only capture binds document one and permits browser XML only with explicit project opt-out");
+
+    // The raw import and pasteboard routes must agree for one captured target.
+    for (NSString *method in @[@"fcpxml.import", @"fcpxml.pasteImport"]) {
+        for (NSString *kind in @[@"project", @"clips"]) {
+            BOOL project = [kind isEqual:@"project"];
+            NSMutableDictionary *bound = [@{@"internal": @YES, @"allowFileFallback": @NO,
+                @"expectedDestinationToken": capture[@"destinationToken"],
+                @"xml": project ? request[@"xml"] : next[@"xml"]} mutableCopy];
+            for (NSDictionary *option in @[@{}, @{@"requireProject": @YES}, @{@"requireProject": @NO}]) {
+                [bound addEntriesFromDictionary:option];
+                NSDictionary *reply = SpliceKit_handleRequest(@{@"method": method, @"params": bound});
+                if (project || [option[@"requireProject"] isEqual:@NO]) {
+                    NSDictionary *result = reply[@"result"];
+                    CHECK([result[@"importOK"] isEqual:@YES] && [result[@"status"] isEqual:@"accepted"]);
+                    CHECK([result[@"imported"] isEqual:@NO] && [result[@"importKind"] isEqual:kind]);
+                    CHECK([result[@"destinationToken"] isEqual:capture[@"destinationToken"]]);
+                    if (project) before++;
+                    else clips++;
+                } else {
+                    CHECK(!reply[@"result"] && [reply[@"error"][@"data"][@"importOK"] isEqual:@NO]);
+                }
+                CHECK(imports == before && clipImports == clips && !lastImportURL);
+            }
+            NSUInteger privateBoards = releases;
+            for (id invalid in @[@0, @1, @"false", NSNull.null]) {
+                bound[@"requireProject"] = invalid;
+                NSDictionary *reply = SpliceKit_handleRequest(@{@"method": method, @"params": bound});
+                CHECK(!reply[@"result"] && [reply[@"error"][@"data"][@"importOK"] isEqual:@NO]);
+                CHECK([reply[@"error"][@"message"] containsString:@"requireProject"]);
+                CHECK(imports == before && clipImports == clips && releases == privateBoards && !lastImportURL);
+            }
+        }
+    }
+    CHECK(SpliceKit_handlePasteboardImportXML(@{@"requireProject": NSNull.null})[@"error"] && generalReads == reads);
+    puts("PASS bound import and pasteboard agree on omitted, true and false project flags and refuse malformed flags before dispatch");
 
     NSString *folder = testExportFolder();
     NSString *input = [folder stringByAppendingPathComponent:@"Edit.otio"];
