@@ -408,13 +408,38 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return found;
 }
 
+// Only a file whose analysis drives the edit needs a precise change time.
+// matches and sourceRevision still cover the entire captured storyline.
+- (NSString *)analysisIssueForRow:(NSDictionary *)row {
+    NSDictionary *source = row[@"source"];
+    NSArray *stamp = source[@"file"];
+    if (!stamp || source[@"unavailable"]) return @"Cannot identify the original media for this edit";
+    if (stamp.count != 8 || ![stamp[6] longLongValue] || ![stamp[7] boolValue])
+        return [NSString stringWithFormat:@"Cannot verify changes to “%@”. Relink to a fresh local APFS copy and analyze again",
+                [source[@"path"] lastPathComponent] ?: @"this file"];
+    return nil;
+}
+
 - (NSString *)analysisIssue {
     for (NSDictionary *row in _rows) {
-        NSArray *stamp = row[@"source"][@"file"];
-        if (stamp && (stamp.count != 8 || ![stamp[6] longLongValue] || ![stamp[7] boolValue]))
-            return @"Cannot verify changes to media on this volume. Use original media on local APFS and analyze again";
+        NSString *issue = [self analysisIssueForRow:row];
+        if (issue) return issue;
     }
     return nil;
+}
+
+// Check both the segment to be removed and any source which will receive
+// a split or insertion. A move to the end has no incoming row.
+- (NSString *)analysisIssueFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    NSDictionary *row = [self rowAt:start];
+    if (!row || !isfinite(start) || !isfinite(end) || end <= start || end > [row[@"end"] doubleValue] + SKEditEpsilon ||
+        !SKEditClose(start, [self align:start direction:0]) || !SKEditClose(end, [self align:end direction:0]))
+        return @"Select at least one whole frame inside a single primary clip";
+    NSString *issue = [self analysisIssueForRow:row];
+    if (issue || !destination) return issue;
+    double at = destination.doubleValue;
+    NSDictionary *target = SKEditClose(at, [_rows.lastObject[@"end"] doubleValue]) ? _rows.lastObject : [self rowAt:at];
+    return [self analysisIssueForRow:target];
 }
 
 - (NSArray *)sourceRevision {
@@ -594,12 +619,9 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 }
 
 - (NSString *)checkFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
-    NSString *issue = self.analysisIssue;
+    NSString *issue = [self analysisIssueFrom:start to:end moveTo:destination];
     if (issue) return issue;
     NSDictionary *row = [self rowAt:start];
-    if (!row || !isfinite(start) || !isfinite(end) || end <= start || end > [row[@"end"] doubleValue] + SKEditEpsilon ||
-        !SKEditClose(start, [self align:start direction:0]) || !SKEditClose(end, [self align:end direction:0]))
-        return @"Select at least one whole frame inside a single primary clip";
     if (![self matches] || ![self hasSingleAudioSource:row] || !SKEditNoChildren(_primary, @"anchoredItems", NO))
         return @"Need unchanged, online, normal-speed media with one aligned audio track and no connected items";
     for (NSDictionary *other in _rows) {
@@ -736,12 +758,13 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         @"skippedCount":@(skipped), @"deletedCount":@0, @"status":@"error"} mutableCopy];
     if (skipped || !inventory.count || analyzed != inventory.count) {
         report[@"lastError"] = @"Incomplete audio coverage. Resolve skipped items and scan again. No cuts made";
-    } else if (self.analysisIssue) {
-        report[@"lastError"] = self.analysisIssue;
     } else if (_rows != inventory || ![self matches] || ![revision isEqual:self.sourceRevision]) {
         report[@"lastError"] = @"Project or source changed during the scan. No cuts made";
     } else {
-        [report addEntriesFromDictionary:[self removePauses:ranges]];
+        // Even a file producing no proposals is part of a full-project scan.
+        NSString *issue = self.analysisIssue;
+        if (issue) report[@"lastError"] = issue;
+        else [report addEntriesFromDictionary:[self removePauses:ranges]];
     }
     return report;
 }
@@ -752,17 +775,25 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     double total = 0;
     NSString *failure = nil;
     if (!plan) return @{@"error":@"Invalid silence interval"};
+    // Round inward and verify every input before the first descending
+    // ripple. An ambiguous earlier source must leave later clips intact.
+    NSMutableArray *prepared = [NSMutableArray arrayWithCapacity:plan.count];
     for (NSDictionary *range in plan) {
-        // Never round outwards onto neighbouring speech.
         double start = [self align:[range[@"start"] doubleValue] direction:1];
         double end = [self align:[range[@"end"] doubleValue] direction:-1];
+        NSString *issue = [self analysisIssueFrom:start to:end moveTo:nil];
+        if (issue) return @{@"error":issue, @"deletedCount":@0};
+        [prepared addObject:@{@"start":@(start), @"end":@(end)}];
+    }
+    for (NSDictionary *range in prepared) {
+        double start = [range[@"start"] doubleValue], end = [range[@"end"] doubleValue];
         @try { failure = [self editFrom:start to:end moveTo:nil]; }
         @catch (NSException *e) { failure = e.reason ?: @"Removal unconfirmed. Inspect the timeline"; }
         NSMutableDictionary *entry = [@{@"index":@(entries.count), @"success":failure ? @NO : @YES} mutableCopy];
-        entry[@"range"] = @{@"start":@(start), @"end":@(end)};
+        entry[@"range"] = range;
         [entries addObject:entry];
         if (failure) { entry[@"error"] = failure; break; }
-        [removed addObject:@{@"start":@(start), @"end":@(end)}];
+        [removed addObject:range];
         total += end - start;
         if (_selectionWarning) { entry[@"warning"] = _selectionWarning; break; }
     }

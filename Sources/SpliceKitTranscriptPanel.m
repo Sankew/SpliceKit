@@ -1439,8 +1439,22 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return [b compare:a];
     }];
 
+    // Preflight every hit before removing a later one. A refusal on an
+    // earlier clip must leave the original search result set intact.
+    NSOrderedSet *hits = [NSOrderedSet orderedSetWithArray:wordIndicesToDelete];
+    for (NSNumber *idx in hits) {
+        if (idx.unsignedIntegerValue >= self.mutableWords.count) {
+            [self updateStatusUI:@"Search results changed. Refresh the transcript"];
+            return;
+        }
+        SpliceKitTranscriptWord *word = self.mutableWords[idx.unsignedIntegerValue];
+        double start = [self.editSession align:word.startTime direction:-1];
+        double end = [self.editSession align:word.endTime direction:1];
+        NSString *issue = [self.editSession analysisIssueFrom:start to:end moveTo:nil];
+        if (issue) { [self updateStatusUI:issue]; return; }
+    }
     [self updateStatusUI:@"Deleting search results..."];
-    for (NSNumber *idx in [NSOrderedSet orderedSetWithArray:wordIndicesToDelete]) {
+    for (NSNumber *idx in hits) {
         NSDictionary *step = [self deleteWordsFromIndex:idx.unsignedIntegerValue count:1];
         if (![step[@"status"] isEqual:@"ok"]) return;
     }
@@ -4604,7 +4618,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     if (self.status != SpliceKitTranscriptStatusReady || !self.mutableWords.count ||
         ![self.editSession matches] || ![self.editRevision isEqual:self.editSession.sourceRevision])
         return @"Timeline or media changed, or transcript is unbound. Refresh the timeline transcript first";
-    return self.editSession.analysisIssue;
+    return nil;
 }
 
 - (BOOL)wordMatchesSource:(SpliceKitTranscriptWord *)word {
@@ -4661,6 +4675,15 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     double dest = destIndex == 0 ? self.editSession.origin :
         (destIndex == n ? self.mutableWords.lastObject.endTime : self.mutableWords[destIndex].startTime);
     dest = [self.editSession align:dest direction:destIndex == n ? 1 : -1];
+    failure = [self.editSession analysisIssueFrom:start to:end moveTo:destination ? @(dest) : nil];
+    if (!failure && destination && destIndex) {
+        // Index zero uses the project origin. Otherwise the destination
+        // word can end exactly where the incoming clip starts, so verify
+        // both the word that supplied the time and the cut.
+        SpliceKitTranscriptWord *anchor = self.mutableWords[MIN(destIndex, n - 1)];
+        failure = [self.editSession analysisIssueForRow:[self.editSession rowAt:anchor.startTime]];
+    }
+    if (failure) return @{@"error":failure};
     for (SpliceKitTranscriptWord *word in self.mutableWords) {
         BOOL inside = word.wordIndex >= startIndex && word.wordIndex < startIndex + count;
         if (![self wordMatchesSource:word] ||
@@ -4724,10 +4747,18 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             silence.startTime < self.mutableWords[silence.afterWordIndex].endTime ||
             silence.endTime > self.mutableWords[silence.afterWordIndex + 1].startTime)
             return @{@"error":@"Pause is outside a known gap. Refresh the transcript"};
+        // The words bounding a pause can be in different source files
+        // from the actual gap. An earlier overlapping word can end last.
+        SpliceKitTranscriptWord *left = self.mutableWords[silence.afterWordIndex];
+        SpliceKitTranscriptWord *right = self.mutableWords[silence.afterWordIndex + 1];
         for (SpliceKitTranscriptWord *word in self.mutableWords) {
             if (word.startTime < silence.endTime && word.endTime > silence.startTime)
                 return @{@"error":@"Pause overlaps a spoken word. Refresh the transcript"};
+            if (word.endTime <= silence.startTime && word.endTime > left.endTime) left = word;
         }
+        failure = [self.editSession analysisIssueForRow:[self.editSession rowAt:left.startTime]] ?:
+                  [self.editSession analysisIssueForRow:[self.editSession rowAt:right.startTime]];
+        if (failure) return @{@"error":failure};
         [ranges addObject:@{@"start":@(silence.startTime), @"end":@(silence.endTime)}];
     }
     if (!ranges.count) return @{@"status":@"ok", @"deletedCount":@0, @"totalSilences":@0,
@@ -4744,6 +4775,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     }
     self.readRevision = nil;
     NSMutableDictionary *response = [[self.editSession removePauses:ranges] mutableCopy];
+    if (response[@"error"]) return response; // Preflight stopped before any edit.
     NSArray *removed = response[@"removed"];
     if (removed.count) {
         @synchronized (self.mutableWords) {

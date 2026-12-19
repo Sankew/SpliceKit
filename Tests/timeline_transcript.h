@@ -58,11 +58,12 @@ static NSDictionary *runPauseEdit(BOOL selected) {
 // Keep all normal clip, selection and revision checks in the production path.
 @interface FixtureCoarseEdit : FixtureEdit @end
 @implementation FixtureCoarseEdit
+- (NSArray *)stampForPath:(NSString *)path { return @[@1, @2, @6, @12345, @0, @12345, @0, @NO]; }
 - (NSArray *)readRows {
     NSMutableArray *rows = [NSMutableArray array];
     for (NSDictionary *row in [super readRows]) {
         NSMutableDictionary *copy = [row mutableCopy], *source = [row[@"source"] mutableCopy];
-        source[@"file"] = @[@1, @2, @6, @12345, @0, @12345, @0, @NO];
+        source[@"file"] = [self stampForPath:source[@"path"]];
         copy[@"source"] = source;
         [rows addObject:copy];
     }
@@ -70,7 +71,10 @@ static NSDictionary *runPauseEdit(BOOL selected) {
 }
 @end
 
+#import "timeline_analysis.h"
+
 static void checkOriginalMedia(void) {
+    checkAnalysisScope();
     FixtureTimeline *coarseHost = transcriptHost();
     CHECK([@"quiet!" writeToURL:timelineMedia atomically:NO encoding:NSUTF8StringEncoding error:nil]);
     FixtureCoarseEdit *coarse = [FixtureCoarseEdit capture];
@@ -86,7 +90,9 @@ static void checkOriginalMedia(void) {
         revision:coarse.sourceRevision analyzed:2 skipped:0][@"lastError"]);
     CHECK(SpliceKit_applyScenes(coarse, coarse.sourceRevision, coarse.rows.firstObject,
         @[@{@"time":@2, @"score":@1}], @"blade")[@"error"]);
-    CHECK(!coarseHost.blades && !coarseHost.deletions.count && ![FixtureEdit capture].analysisIssue);
+    FixtureEdit *ordinary = [FixtureEdit capture];
+    CHECK(!coarseHost.blades && !coarseHost.deletions.count && ![ordinary analysisIssueForRow:ordinary.rows.firstObject]);
+    CHECK([coarse seek:1] && ![coarse bladeAt:2] && [coarseHost.splits isEqual:@[@2]]);
     struct stat original = {0};
     original.st_size = 7;
     original.st_mtimespec.tv_sec = 12345;
