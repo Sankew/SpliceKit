@@ -2172,6 +2172,8 @@ def batch_timeline_actions(actions: str) -> str:
     Check completed and uncertain repetitions before continuing after a partial result.
     Use guardedTimelineActionsV2 for dependent edits after navigation. Select the intended clip again.
     Set freezeExtend to a Boolean for a transition and inspect any trim or timing changes.
+    Delete acts on the selection. Unsupported fields such as start and end, or duplicate
+    keys anywhere in the batch, reject the whole request. Use exactly one name or effectID.
 
     actions: JSON array of action objects. Each action:
       {"type": "timeline", "action": "blade"}
@@ -4878,7 +4880,9 @@ def export_xml(path: str = "", replace_existing: StrictBool = False) -> str:
         path: Output file path for the FCPXML.
               Omit for a unique temporary file.
         replace_existing: Set true only to replace an existing FCPXML project.
-            Requires fcpxmlVerifiedPublication, fcpxmlStructureVerified and fileRevisionVerified.
+            Requires fcpxmlVerifiedPublication, fcpxmlStructureVerified, fileRevisionVerified
+            and fileExchangeVerified. The previous version remains at recoveryPath.
+            Inspect both paths on uncertainty. Use a fresh name if exchange is unavailable.
 
     The exported FCPXML contains the full project structure including clips,
     effects, titles, markers, and timing. Useful for:
@@ -4929,7 +4933,9 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
         path: Output file path. Extension determines format.
               Omit for a unique temporary .otio file.
         replace_existing: Allow replacement of an existing .otio, .edl or .aaf file,
-            or an existing XML project on a verified bridge. Bundles need a new name.
+            or an existing XML project on a bridge with fileExchangeVerified. Bundles need a new name.
+            The previous version remains at recoveryPath. Inspect both paths on uncertainty.
+            Choose a fresh name if the volume lacks atomic exchange.
         rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).
               A value of 0 uses the timeline's frame rate.
 
@@ -4985,9 +4991,12 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     Enables importing timelines from DaVinci Resolve, Premiere Pro, Avid Media
     Composer, and any NLE that exports OTIO or FCPXML.
 
-    Native conversion requires otioTimelineConversionV4. Collections require
-    fcpxmlImportDestinationVerified and keep one destination. Check details for
-    completed or accepted projects after a failure. Never replay the collection.
+    Requires fcpxmlImportAcknowledgement, fcpxmlProjectReceiptVerified,
+    fcpxmlImportDestinationVerified and fcpxmlImportDestinationCapture. The library
+    and event are captured before conversion for every document, including the first.
+    Native conversion requires otioTimelineConversionV4. Move markers off non-title
+    generators before import. Check details for completed or accepted projects
+    after a failure. Never replay the collection.
 
     Supported input formats (determined by file extension):
       .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)
@@ -6005,8 +6014,9 @@ def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path
         output_path: Where to save the rendered audio file.
         format: Audio format - "m4a" (AAC, default) or "wav".
         replace_existing: Set true to replace an existing regular file after successful rendering.
-            Requires flexMusicSafePublication, flexMusicVerifiedDuration and fileRevisionVerified.
-            Older bridges can create new files only.
+            Requires flexMusicSafePublication, flexMusicVerifiedDuration, fileRevisionVerified
+            and fileExchangeVerified. The previous version remains at recoveryPath.
+            Inspect both paths on uncertainty. Use a fresh name if exchange is unavailable.
     """
     if not output_path or format not in ("m4a", "wav") or not _finite(duration_seconds) or duration_seconds <= 0:
         return "Error: provide an output file, m4a or wav format and a positive duration"

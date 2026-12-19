@@ -92,6 +92,11 @@ request. This requires `guardedTimelineActions`. Separate tool calls cannot keep
 same project and selection. Check `completedIndices`, `failedRepetition` and per-entry
 `receipts` after a failure. A lost reply can mean the edit already happened.
 
+Use unique keys and only the supported fields for each action. A batch delete
+acts on the selection. Passing `start`, `end` or another unsupported field rejects
+the entire batch before the first action. For an effect or transition, supply
+exactly one of `name` and `effectID`. The same checks apply inside `repeat_pattern`.
+
 For navigation followed by an edit, select the intended clip again. Dependent
 batches, transitions, AI commands and live beat cuts require
 `guardedTimelineActionsV2`. A beat edit captures the project, frame rate and
@@ -448,11 +453,11 @@ XML and music exports create a new file by default. Use `.fcpxml`, `.xml` or
 `.fcpxmld` for a project. Only the exact `Info.fcpxml` entry may change in a
 package. To update an existing FCPXML project with `export_xml` or `export_otio`,
 set `replace_existing=True` on a bridge with `fcpxmlVerifiedPublication`,
-`fcpxmlStructureVerified` and `fileRevisionVerified`. The bridge checks the
+`fcpxmlStructureVerified`, `fileRevisionVerified` and `fileExchangeVerified`. The bridge checks the
 original media, project identity, child times and reachable media references.
 
 Audio replacement needs `replace_existing=True`, `flexMusicSafePublication`,
-`flexMusicVerifiedDuration` and `fileRevisionVerified`. Both clients check the
+`flexMusicVerifiedDuration`, `fileRevisionVerified` and `fileExchangeVerified`. Both clients check the
 published XML or audio against the bridge's exact file metadata and SHA-256
 digest. Check `requestedDurationSeconds`,
 `fittedDurationSeconds` and `actualDurationSeconds`. They must agree within
@@ -492,15 +497,36 @@ The checkout adapter accepts `replaceExisting` in a JSON export or a trailing
 `--replace-existing` on positional import and export. The clients give external
 converters a private destination and verify the original approval before publishing.
 
-Internal project import requires both `fcpxmlImportAcknowledgement` and
-`fcpxmlProjectReceiptVerified`. Confirmed completion and collections also need
-`fcpxmlImportDestinationVerified`. Later documents must use the first destination.
+### Finding a previous version
+
+An approved replacement needs a volume with atomic file exchange. On success
+the reply includes `fileExchangeVerified=true` and `recoveryPath`. That path
+holds the displaced file in a hidden folder beside the output or beside the
+entire FCPXML package. The positional adapter prints this receipt on standard
+output and reports conflicts on standard error. Paste the absolute
+`recoveryPath` into Finder’s Go to Folder to locate the retained version.
+
+If `uncertain=true`, inspect both `path` and `recoveryPath`. Another editor may
+still save to either file. Keep both and copy the version you want to a fresh
+name after writers finish. Never replay the export or swap the files back
+automatically. A missing reply can leave a hidden `.splicekit-*` folder
+beside the output. Use a fresh name if exchange is unavailable. New files
+require exclusive rename or hard-link support. If both fail, use another volume.
+
+### Import destination
+
+`import_otio` requires `fcpxmlImportAcknowledgement`,
+`fcpxmlProjectReceiptVerified`, `fcpxmlImportDestinationVerified` and
+`fcpxmlImportDestinationCapture`. It captures the active library and event
+before conversion. Every document, including the first, must match that
+destination. The standalone adapter can convert files without an editor.
 After a failure or cancellation check `details`, `timelines_imported` and
 `timelines_accepted`. Treat `accepted` as handoff only. For older hosts, `import_fcpxml`
 with `internal=False` requests a file handoff and may show a library picker.
 Check Final Cut Pro after any lost reply. Do not replay the request.
 Native OTIO conversion requires `capabilities.otioTimelineConversionV4`. Move
-Track or Stack notes to clips before conversion to avoid losing those markers.
+Track, Stack or non-title generator notes to ordinary clips before conversion.
+The adapter keeps titles and converts unmarked non-title generators to gaps.
 For other conversions,
 the Swift MCP server can call the checkout’s optional `MCP/otio-adapter`. Set
 `SPLICEKIT_OTIO_ADAPTER` to its absolute path in the MCP client, or link it at
