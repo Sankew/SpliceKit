@@ -164,6 +164,7 @@ struct PatchTransaction {
     private var folders = [String: PatchContents.Identity]()
     private var privateItems = [URL: PatchContents]()
     private var payloadCopies = [URL: URL]()
+    private var preparingApp: (url: URL, identity: PatchContents.Identity)?
     var recoveryPaths: String { staging.values.map(\.path).sorted().joined(separator: "\n") }
 
     static func move(_ source: URL, _ target: URL, _ flags: UInt32) -> Int32 {
@@ -250,6 +251,16 @@ struct PatchTransaction {
         privateItems[item] = try PatchContents(item)
     }
 
+    mutating func copyApp(from input: URL, as name: String) throws -> URL {
+        let app = directory.appendingPathComponent(name)
+        guard try !hasInstallationEntry(app) else { throw PatchContents.changed(app) }
+        try FileManager.default.copyItem(at: input, to: app)
+        // The files inside are about to change. Until the prepared copy is
+        // registered, cancellation may only claim this exact scratch directory.
+        preparingApp = (app, try PatchContents.Identity.directory(app))
+        return app
+    }
+
     mutating func add(_ source: URL, to target: URL, previous: PatchContents?, keepPayload: Bool = false) throws {
         // A new script may be edited in place immediately after the move.
         // An independent copy survives even when the original inode changes.
@@ -262,7 +273,12 @@ struct PatchTransaction {
             try registerPrivateItem(backup)
             payloadCopies[source] = backup
         }
-        changes.append(try PatchChange(source, to: target, previous: previous))
+        let change = try PatchChange(source, to: target, previous: previous)
+        if let preparingApp, preparingApp.url.path == source.path {
+            guard change.incoming.identity == preparingApp.identity else { throw PatchContents.changed(source) }
+            self.preparingApp = nil
+        }
+        changes.append(change)
     }
 
     private mutating func checkOwnership(_ check: () throws -> Void) throws {
@@ -515,20 +531,17 @@ struct PatchTransaction {
     }
 
     /// Only pre-publication errors reach here with disposable scratch data.
-    func cleanUp(unfinishedApp: String? = nil) throws {
+    func cleanUp() throws {
         guard !staging.isEmpty, !needsRecovery, !keptBackups else { return }
         var disposable = privateItems
         for change in changes { disposable[change.source] = change.incoming }
-        // A cancellation or helper failure can precede registration. Never
-        // recursively remove the staging root, even in this earlier phase.
-        if let unfinishedApp {
+        // Never infer ownership from predictable filenames. An interrupted
+        // copy or helper download may have left unverified files in staging.
+        if let preparingApp {
             try verifyFolder(directory)
-            for name in [unfinishedApp, "main.c", "insert_dylib"] {
-                let path = directory.appendingPathComponent(name)
-                if !disposable.keys.contains(where: { $0.path == path.path }), try hasInstallationEntry(path) {
-                    disposable[path] = try PatchContents(path)
-                }
-            }
+            let app = try PatchContents(preparingApp.url)
+            guard app.identity == preparingApp.identity else { throw PatchContents.changed(preparingApp.url) }
+            disposable[preparingApp.url] = app
         }
         try verifyInventory(disposable)
         for (item, contents) in disposable { try PatchContents.require(contents, at: item) }
@@ -643,7 +656,7 @@ struct PatchInstallation: Sendable {
         var transaction = try PatchTransaction(lock: lock, pending: selectedPending, volume: volume)
         defer {
             let path = transaction.recoveryPaths
-            do { try transaction.cleanUp(unfinishedApp: destination.lastPathComponent) } catch {
+            do { try transaction.cleanUp() } catch {
                 Task { @MainActor in log("Couldn’t remove temporary files at \(path).") }
             }
         }
@@ -656,9 +669,8 @@ struct PatchInstallation: Sendable {
         }
         try Task.checkCancellation()
         await step(.copyApp)
-        let app = transaction.directory.appendingPathComponent(destination.lastPathComponent)
         await log("Preparing \(input.path) for \(destination.path)")
-        try files.copyItem(at: input, to: app)
+        let app = try transaction.copyApp(from: input, as: destination.lastPathComponent)
         try Task.checkCancellation()
         // Only mutate ordinary files and directories in the disposable copy.
         for path in ["", "Contents", "Contents/MacOS", "Contents/Frameworks"] {

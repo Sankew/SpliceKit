@@ -1048,6 +1048,29 @@ int main(int argc, char **argv) {
         self.invoke("update", "ok")
         self.assertEqual(personal.read_bytes(), b"inspect before removing")
 
+    def test_prepublication_cleanup_cannot_claim_scratch_names_it_did_not_create(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        parent = self.destination.parent
+        original = self.destination.stat()
+        running = self.root / "running"
+        with self.paused([self.probe, "update", self.root, "hold-staging"], "copy is running"):
+            first, = parent.glob(".SpliceKit-*")
+            for name in ("main.c", "insert_dylib"):
+                (first / name).write_text("unrelated")
+            running.touch()
+        running.unlink()
+        with self.paused([self.probe, "update", self.root, "hold-staging"], "FCP.app"):
+            second, = [p for p in parent.glob(".SpliceKit-*") if p != first]
+            (second / "FCP.app").mkdir()
+            (second / "FCP.app/notes").write_text("personal")
+        self.assertTrue(os.path.samestat(original, self.destination.stat()))
+        self.assertEqual(self.invoke("pending"), "false")
+        self.invoke("update", "ok")
+        for name in ("main.c", "insert_dylib"):
+            self.assertEqual((first / name).read_text(), "unrelated")
+        self.assertEqual((second / "FCP.app/notes").read_text(), "personal")
+
     def test_in_place_edit_to_pending_marker_after_last_move_stops_cleanup(self):
         self.fixture()
         self.invoke("install", "ok")
