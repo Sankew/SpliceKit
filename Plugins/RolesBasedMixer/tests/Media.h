@@ -21,7 +21,7 @@ static void mediaTest(const char *name, BOOL (^body)(NSFileManager *, NSString *
         NSArray *old = gSilenceProof; gSilenceProof = nil;
         @try {
             rb_makeSilence();
-            if (!rb_verifiedSilence(YES)) return NO;
+            if (!rb_verifiedSilence(YES)) return FAILED;
             project(YES);
             return body(NSFileManager.defaultManager, silenceFile());
         } @finally { fixtureHome = nil; gSilenceProof = old; }
@@ -36,12 +36,12 @@ static void mediaTest(const char *name, BOOL (^body)(NSFileManager *, NSString *
 static void mediaTests(void) {
     mediaTest("a genuine generated template reopens and survives another Off and On", ^BOOL(NSFileManager *fm, NSString *p){
         gSilenceProof = nil; rb_makeSilence();
-        if (!rb_verifiedSilence(YES)) return NO;
-        toggle(); if (countMixes() || !host.sawSnapshot) return NO;
+        if (!rb_verifiedSilence(YES)) return FAILED;
+        toggle(); if (countMixes() || !host.sawSnapshot) return FAILED;
         toggle(); return intact(0.5);
     });
     mediaTest("an audible last sample prevents legacy enrollment and quiet cleanup", ^BOOL(NSFileManager *fm, NSString *p){
-        if (![fm removeItemAtPath:rb_receiptPath() error:nil] || ![fm removeItemAtPath:p error:nil] || !fixtureRecording(p)) return NO;
+        if (![fm removeItemAtPath:rb_receiptPath() error:nil] || ![fm removeItemAtPath:p error:nil] || !fixtureRecording(p)) return FAILED;
         NSData *recording = [NSData dataWithContentsOfFile:p];
         gSilenceProof = nil; rb_makeSilence(); toggle(); rb_sweepWhileOff();
         return !host.removeCalls && !file() && !silencePath() && ![fm fileExistsAtPath:rb_receiptPath()] &&
@@ -49,7 +49,7 @@ static void mediaTests(void) {
     });
     mediaTest("same-path replacement during archive and on reopen never authorizes removal", ^BOOL(NSFileManager *fm, NSString *p){
         NSString *other = [p stringByAppendingString:@".take.m4a"];
-        if (!fixtureRecording(other)) return NO;
+        if (!fixtureRecording(other)) return FAILED;
         NSData *bytes = [NSData dataWithContentsOfFile:other];
         host.primaryObject.anchoredItems[1].onCopy = ^{ [bytes writeToFile:p atomically:YES]; };
         toggle(); gSilenceProof = nil; rb_makeSilence(); rb_sweepWhileOff();
@@ -58,13 +58,13 @@ static void mediaTests(void) {
     });
     mediaTest("missing, hard-linked, symbolic and byte-identical replaced sources stay protected", ^BOOL(NSFileManager *fm, NSString *p){
         NSString *other = [p stringByAppendingString:@".original"];
-        if (![fm linkItemAtPath:p toPath:other error:nil]) return NO;
+        if (![fm linkItemAtPath:p toPath:other error:nil]) return FAILED;
         toggle();
-        if (![fm removeItemAtPath:p error:nil]) return NO;
+        if (![fm removeItemAtPath:p error:nil]) return FAILED;
         rb_makeSilence(); rb_sweepWhileOff();
-        if ([fm fileExistsAtPath:p] || ![fm createSymbolicLinkAtPath:p withDestinationPath:other error:nil]) return NO;
+        if ([fm fileExistsAtPath:p] || ![fm createSymbolicLinkAtPath:p withDestinationPath:other error:nil]) return FAILED;
         rb_sweepWhileOff();
-        if (![fm removeItemAtPath:p error:nil] || ![fm copyItemAtPath:other toPath:p error:nil]) return NO;
+        if (![fm removeItemAtPath:p error:nil] || ![fm copyItemAtPath:other toPath:p error:nil]) return FAILED;
         gSilenceProof = nil; rb_makeSilence(); rb_sweepWhileOff();
         return !host.removeCalls && !file() && !rb_verifiedSilence(YES);
     });
@@ -76,7 +76,7 @@ static void mediaTests(void) {
         mix.containedItems = @[child]; toggle();
         child.containedItems = @[]; child.markers = nil; rb_sweepWhileOff();
         child.markers = @[]; mix.markers = nil; rb_sweepWhileOff();
-        if (host.removeCalls) return NO;
+        if (host.removeCalls) return FAILED;
         mix.markers = @[]; rb_sweepWhileOff();
         return host.removeCalls == 1 && !countMixes() && host.sawSnapshot;
     });
@@ -85,11 +85,11 @@ static void mediaTests(void) {
         FFAnchoredClip *mix = host.primaryObject.anchoredItems[1];
         FixtureMarker *marker = [FixtureMarker new];
         mix.markers = mix.anchoredItems = @[marker];
-        if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.5 || rbMediaIsSilence(mix)) return NO;
+        if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.5 || rbMediaIsSilence(mix)) return FAILED;
         toggle();
-        if (host.removeCalls || ![host.primaryObject.anchoredItems containsObject:mix]) return NO;
+        if (host.removeCalls || ![host.primaryObject.anchoredItems containsObject:mix]) return FAILED;
         mix.markers = @[[FixtureMarker new]];
-        if (isBusClip(mix) || rb_removable(mix, host)) return NO;
+        if (isBusClip(mix) || rb_removable(mix, host)) return FAILED;
         FFAnchoredMediaComponent *component = [FFAnchoredMediaComponent new];
         component.mediaIdentifier = mix.mediaIdentifier; component.fileURL = mix.fileURL;
         component.containedItems = @[]; component.anchoredItems = component.markers = @[marker];
@@ -110,16 +110,16 @@ static void mediaTests(void) {
         project(YES); doHideUser(); doShowUser();
         FFAnchoredClip *mix = rbm_clipFor(rbm_root(), @"dialogue");
         mix.markers = @[@"note"]; mix.localAudioEffects.gain = 0.67;
-        if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.67) return NO;
+        if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.67) return FAILED;
         mix.isPlaybackEnabled = NO; gRBGen++;
-        if (playDialogue(rbPlaybackPlan(rbm_root()))) return NO;
+        if (playDialogue(rbPlaybackPlan(rbm_root()))) return FAILED;
         BOOL silent = NO;
         for (NSDictionary *bus in rbPlaybackPlan(rbm_root())[@"busses"])
             if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"]) silent = [bus[@"silent"] boolValue];
         NSString *error = nil;
-        if (!silent || rbn2_plan(rbm_root(), &error) || ![error containsString:@"marker"]) return NO;
+        if (!silent || rbn2_plan(rbm_root(), &error) || ![error containsString:@"marker"]) return FAILED;
         rbrm_reconcile(); rbrm_reconcile(); rbsm_reconcile(); toggle(); rb_sweepWhileOff();
-        if (host.removeCalls != 1 || countMixes() != 3 || ![host.primaryObject.anchoredItems containsObject:mix]) return NO;
+        if (host.removeCalls != 1 || countMixes() != 3 || ![host.primaryObject.anchoredItems containsObject:mix]) return FAILED;
         mix.markers = @[]; rb_sweepWhileOff();
         return !countMixes() && ![file()[@"busses"][@"dialogue"][@"enabled"] boolValue];
     });

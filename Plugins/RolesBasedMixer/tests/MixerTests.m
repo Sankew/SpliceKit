@@ -1,3 +1,9 @@
+// Each failing case names the checks that refused it, innermost first.
+#define RB_TEST_STR2(x) #x
+#define RB_TEST_STR(x) RB_TEST_STR2(x)
+static const char *gFailedAt[4];
+static int gFailedCount;
+#define FAILED ({ if (gFailedCount < 4) gFailedAt[gFailedCount] = __FILE_NAME__ ":" RB_TEST_STR(__LINE__); gFailedCount++; NO; })
 #include "Host.h"
 
 static int total, failures;
@@ -11,17 +17,27 @@ static void test(const char *name, BOOL (^body)(void)) {
         gSMExpandedAt = 0; gSWOn = 0;
         host = nil;
         BOOL ok = NO;
+        NSString *thrown = nil;
+        gFailedCount = 0;
         @try { ok = body(); }
-        @catch (NSException *e) { fprintf(stderr, "%s: %s\n", name, e.reason.UTF8String); }
+        @catch (NSException *e) { thrown = e.reason ?: e.name; fprintf(stderr, "%s: %s\n", name, thrown.UTF8String); }
         if (!ok) failures++;
         printf("%s %d - %s\n", ok ? "ok" : "not ok", total, name);
+        if (ok) return;
+        if (thrown) printf("# threw: %s\n", thrown.UTF8String);
+        else if (!gFailedCount) printf("# the final check was false\n");
+        else {
+            printf("# refused at");
+            for (int i = 0; i < gFailedCount && i < 4; i++) printf("%s %s", i ? "," : "", gFailedAt[i]);
+            printf("%s\n", gFailedCount > 4 ? ", ..." : "");
+        }
     }
 }
 
 static void switchTests(void) {
     test("Single Window Option-switch reports a refused write and leaves the shown layout alone", ^BOOL{
         gSWOn = 1; project(YES); host.focus = 2;
-        if (![NSFileManager.defaultManager createDirectoryAtPath:storeFile() withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+        if (![NSFileManager.defaultManager createDirectoryAtPath:storeFile() withIntermediateDirectories:YES attributes:nil error:nil]) return FAILED;
         NSString *result = doShowSubsOnlyUser();
         BOOL directory = NO;
         return [result hasPrefix:@"Layout switch refused"] && !host.expanded && !host.allAudioLanes &&
@@ -30,13 +46,13 @@ static void switchTests(void) {
     test("Single Window Option-switch distinguishes a saved partial layout from both successful directions", ^BOOL{
         gSWOn = 1; project(YES); host.focus = 2;
         rbui_state(storeFile())[@"swHidden"] = @[@"dialogue"];
-        if (!rbui_save(storeFile())) return NO;
+        if (!rbui_save(storeFile())) return FAILED;
         host.rejectComponents = YES;
         if (![doShowSubsOnlyUser() hasPrefix:@"Settings saved"] || host.expanded ||
-            ![file()[@"ui"][@"swShown"] containsObject:@"alice"]) return NO;
+            ![file()[@"ui"][@"swShown"] containsObject:@"alice"]) return FAILED;
         host.rejectComponents = NO;
         if (![doShowSubsOnlyUser() isEqual:@"subrole mixes on"] || !host.expanded || !host.allAudioLanes ||
-            ![file()[@"ui"][@"swShown"] containsObject:@"alice"] || !rbsw_subVisible(rbm_root(), @"alice")) return NO;
+            ![file()[@"ui"][@"swShown"] containsObject:@"alice"] || !rbsw_subVisible(rbm_root(), @"alice")) return FAILED;
         return [doShowSubsOnlyUser() isEqual:@"subrole mixes off"] && !host.expanded &&
             !file()[@"ui"][@"swShown"] && [file()[@"ui"][@"swHidden"] containsObject:@"dialogue"] &&
             host.focus == 2 && intact(0.5);
@@ -45,12 +61,12 @@ static void switchTests(void) {
         project(YES); doHideUser();
         host.expanded = YES; host.focus = 2; host.delayChild = YES;
         for (int i = 0; i < 2; ++i)
-            if ([doShowUser() hasPrefix:@"shown:"] || countMixes() || host.anchorCalls || host.focus != 2) return NO;
+            if ([doShowUser() hasPrefix:@"shown:"] || countMixes() || host.anchorCalls || host.focus != 2) return FAILED;
         host.delayChild = NO;
         host.childLane = [FixtureProject new]; host.childLane.laneUID = @"alice";
         host.childLane.allAudioLanes = YES; host.childLane.focus = 1;
         if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5) ||
-            ![file()[@"focus"][@"focusBefore"][@"alice"] isEqual:@1]) return NO;
+            ![file()[@"focus"][@"focusBefore"][@"alice"] isEqual:@1]) return FAILED;
         host.childLane.allAudioLanes = NO; host.childLane.focus = 0;
         doHideUser();
         return !countMixes() && host.expanded && host.focus == 2 && host.childLane.allAudioLanes &&
@@ -59,13 +75,13 @@ static void switchTests(void) {
     test("a genuinely collapsed Dialogue lane can still Show and Hide with no child rows", ^BOOL{
         project(YES); doHideUser();
         host.expanded = NO; host.delayChild = YES;
-        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return FAILED;
         doHideUser();
         return !countMixes() && !host.expanded && !file()[@"focus"][@"restorePending"];
     });
     test("a nested connection sets the full fitted duration and start through extension and shortening", ^BOOL{
         project(YES); host.start = CMTimeMake(3600, 1);
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         FFAnchoredClip *spine = host.primaryObject.containedItems.firstObject;
         FFAnchoredClip *parent = makeClip(@"Connected", @"alice", 1), *tail = makeClip(@"Tail", @"alice", 1);
         FixtureAnnotation *marker = [FixtureAnnotation new];
@@ -74,20 +90,20 @@ static void switchTests(void) {
         tail.clippedRange = CMTimeRangeMake(CMTimeMake(11, 1), CMTimeMake(4, 1));
         marker.clippedRange = CMTimeRangeMake(CMTimeMake(90000, 1), CMTimeMake(1, 1));
         spine.anchoredItems = @[parent, marker]; parent.anchoredItems = @[tail];
-        if (marker.assetRefs.count || ![rb_usage(rbm_root())[@"alice"] isEqual:@"dialogue"]) return NO;
-        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        if (marker.assetRefs.count || ![rb_usage(rbm_root())[@"alice"] isEqual:@"dialogue"]) return FAILED;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return FAILED;
         for (int length = 15; length >= 10; length -= 5) {
-            if (length == 10) { spine.anchoredItems = @[]; if (!rbg_extendInPlace(rbm_root())) return NO; }
-            if (host.primaryObject.anchoredItems.count != 3 || !intact(0.5)) return NO;
+            if (length == 10) { spine.anchoredItems = @[]; if (!rbg_extendInPlace(rbm_root())) return FAILED; }
+            if (host.primaryObject.anchoredItems.count != 3 || !intact(0.5)) return FAILED;
             for (FFAnchoredClip *clip in host.primaryObject.anchoredItems)
                 if (!rb_clipFits(clip, rbm_root(), CMTimeMake(length, 1)) ||
-                    CMTimeCompare(clip.clippedRangeInGlobalSpace.start, host.start)) return NO;
+                    CMTimeCompare(clip.clippedRangeInGlobalSpace.start, host.start)) return FAILED;
         }
         return YES;
     });
     test("a role-less media leaf on lane zero still blocks Show even when the duration is clear", ^BOOL{
         project(YES);
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         FFAnchoredClip *spine = host.primaryObject.containedItems.firstObject;
         FFAnchoredClip *unknown = makeClip(@"Marker", nil, 1);
         unknown.mediaIdentifier = @"recording";
@@ -95,7 +111,7 @@ static void switchTests(void) {
         spine.anchoredItems = @[unknown];
         NSDictionary *saved = file()[@"busses"];
         if (!unknown.assetRefs.count || rb_usage(rbm_root()) || CMTimeCompare(rb_projectEnd(rbm_root()), CMTimeMake(10, 1)) ||
-            [doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || ![saved isEqual:file()[@"busses"]]) return NO;
+            [doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || ![saved isEqual:file()[@"busses"]]) return FAILED;
         spine.anchoredItems = @[[FixtureAnnotation new]]; ++gRBGen;
         return [doShowUser() hasPrefix:@"shown:"] && intact(0.5);
     });
@@ -112,7 +128,7 @@ static void switchTests(void) {
             tail.throwLane = i == 0;
             tail.clippedRange = i == 1 ? kCMTimeRangeInvalid :
                 CMTimeRangeMake(CMTimeMake(7198, 1), CMTimeMake(i == 0 ? 1 : 3, 1));
-            if ([doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || ![saved isEqual:file()[@"busses"]]) return NO;
+            if ([doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || ![saved isEqual:file()[@"busses"]]) return FAILED;
         }
         tail.clippedRange = CMTimeRangeMake(CMTimeMake(7198, 1), CMTimeMake(2, 1));
         return [doShowUser() hasPrefix:@"shown:"] && intact(0.5) && rb_clipFits(host.primaryObject.anchoredItems[0], rbm_root(), CMTimeMake(7200, 1));
@@ -121,16 +137,16 @@ static void switchTests(void) {
         project(YES); doHideUser();
         FFAnchoredClip *content = host.primaryObject.containedItems.firstObject;
         content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(7050, 1));
-        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return FAILED;
         for (id clip in host.primaryObject.anchoredItems)
-            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(7050, 1))) return NO;
+            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(7050, 1))) return FAILED;
         content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(7200, 1));
-        if (!rbg_extendInPlace(rbm_root())) return NO;
+        if (!rbg_extendInPlace(rbm_root())) return FAILED;
         doHideUser();
         content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(181, 60));
-        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return FAILED;
         for (id clip in host.primaryObject.anchoredItems)
-            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(181, 60))) return NO;
+            if (!rb_clipFits(clip, rbm_root(), CMTimeMake(181, 60))) return FAILED;
         return YES;
     });
     test("an overlong project and an ignored range setter never anchor a wrong-length template", ^BOOL{
@@ -142,7 +158,7 @@ static void switchTests(void) {
         for (NSNumber *length in @[@7201, @5]) {
             content.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(length.intValue, 1));
             if ([doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || countMixes() ||
-                ![saved isEqual:file()[@"busses"]]) return NO;
+                ![saved isEqual:file()[@"busses"]]) return FAILED;
         }
         return saved.count == 3;
     });
@@ -159,7 +175,7 @@ static void switchTests(void) {
         project(YES); doHideUser();
         host.focus = 2; host.expanded = YES; host.allAudioLanes = NO;
         host.missingManager = YES;
-        if ([doShowUser() hasPrefix:@"shown"] || countMixes() || !host.expanded || host.allAudioLanes) return NO;
+        if ([doShowUser() hasPrefix:@"shown"] || countMixes() || !host.expanded || host.allAudioLanes) return FAILED;
         host.missingManager = NO;
         __block BOOL conflicted = NO;
         host.readingFocus = ^{
@@ -170,17 +186,17 @@ static void switchTests(void) {
         };
         NSString *r = doShowUser(); host.readingFocus = nil;
         if (!conflicted || [r hasPrefix:@"shown"] || countMixes() || !host.expanded ||
-            host.focus != 2 || host.allAudioLanes || ![file()[@"focus"][@"newer"] boolValue]) return NO;
-        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+            host.focus != 2 || host.allAudioLanes || ![file()[@"focus"][@"newer"] boolValue]) return FAILED;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return FAILED;
         host.focus = 0; host.expanded = NO; doHideUser();
         return host.expanded && host.focus == 2 && !host.allAudioLanes && !countMixes();
     });
     test("a late UID blocks recovery while a confirmed deleted role can retire", ^BOOL{
         project(NO);
         NSDictionary *pending = @{@"restorePending":@YES, @"lanesBefore":@{@"alice":@3}, @"focusBefore":@{@"alice":@2}};
-        if (!rbfm_write(rbm_root(), @{}, pending) || rbfm_finishPending(rbm_root(), YES)) return NO;
+        if (!rbfm_write(rbm_root(), @{}, pending) || rbfm_finishPending(rbm_root(), YES)) return FAILED;
         NSDictionary *removed = @{@"restorePending":@YES, @"lanesBefore":@{@"gone":@3}, @"focusBefore":@{@"gone":@2}};
-        if (!rbfm_write(rbm_root(), pending, removed)) return NO;
+        if (!rbfm_write(rbm_root(), pending, removed)) return FAILED;
         return rbfm_finishPending(rbm_root(), YES) && !file()[@"focus"][@"restorePending"] &&
                !file()[@"focus"][@"lanesBefore"] && !file()[@"focus"][@"focusBefore"];
     });
@@ -189,26 +205,26 @@ static void switchTests(void) {
         FixtureProject *other = project(YES);
         other.expanded = NO; other.focus = 2;
         rbui_state(storeFile())[@"swHidden"] = @[@"dialogue"];
-        if (!rbui_save(storeFile())) return NO;
+        if (!rbui_save(storeFile())) return FAILED;
         NSDictionary *otherState = file();
         FixtureProject *source = project(YES); doHideUser();
         source.afterSave = ^{ host = other; };
         NSString *switched = doShowSubsOnlyUser();
         if (host != other || [switched hasPrefix:@"shown"] || ![otherState isEqual:file()] ||
-            other.expanded || other.focus != 2 || !intact(0.5)) return NO;
+            other.expanded || other.focus != 2 || !intact(0.5)) return FAILED;
         project(YES); doHideUser();
         rbui_state(storeFile())[@"swHidden"] = @[@"dialogue"];
-        if (!rbui_save(storeFile())) return NO;
+        if (!rbui_save(storeFile())) return FAILED;
         NSDictionary *before = file()[@"ui"];
         host.rejectSave = YES;
-        if ([doShowSubsOnlyUser() hasPrefix:@"shown"] || ![before isEqual:file()[@"ui"]] || host.expanded) return NO;
+        if ([doShowSubsOnlyUser() hasPrefix:@"shown"] || ![before isEqual:file()[@"ui"]] || host.expanded) return FAILED;
         project(YES); doHideUser();
         return [doShowSubsOnlyUser() hasPrefix:@"shown:"] && intact(0.5) &&
             [file()[@"ui"][@"swShown"] containsObject:@"alice"];
     });
     test("the installed plug-in identity and logged version match the release manifest", ^BOOL{
         NSData *data = [NSData dataWithContentsOfFile:@"plugin-release.json"];
-        if (!data) return NO;
+        if (!data) return FAILED;
         NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         return [manifest[@"version"] isEqual:kRBPluginVersion] && [manifest[@"id"] isEqual:@"com.innerparakeet.rolebus"] &&
             [manifest[@"apiVersion"] isEqual:@1] && [manifest[@"entry"][@"native"] isEqual:@"RoleBus.dylib"];
@@ -216,7 +232,7 @@ static void switchTests(void) {
     test("toolbar/menu off persists every bus before removal and restores without undo", ^BOOL{
         project(YES);
         toggle();
-        if (gEnabled || !host.sawSnapshot || countMixes() || !rb_flagged(storeFile())) return NO;
+        if (gEnabled || !host.sawSnapshot || countMixes() || !rb_flagged(storeFile())) return FAILED;
         toggle();
         return gEnabled && intact(0.5) && !rb_flagged(storeFile()) && !file()[@"offRecovery"] &&
                !host.editsWithUndo && host.undoManager.undoRegistrationEnabled && !host.openEdits;
@@ -226,9 +242,9 @@ static void switchTests(void) {
         NSArray *spine = host.primaryObject.containedItems;
         for (int i = 0; i < 4; i++) {
             toggle(); rb_sweepWhileOff();
-            if (countMixes()) return NO;
+            if (countMixes()) return FAILED;
             toggle(); rb_restoreOnOpen();
-            if (!intact(0.5)) return NO;
+            if (!intact(0.5)) return FAILED;
         }
         return host.primaryObject.containedItems == spine && !host.editsWithUndo && !host.selectionDeletes;
     });
@@ -274,7 +290,7 @@ static void switchTests(void) {
         project(YES);
         FFAnchoredClip *bad = makeClip(@"Mix", nil, 0.1);
         [host.primaryObject.anchoredItems addObject:bad]; toggle();
-        if (countMixes() != 4) return NO;
+        if (countMixes() != 4) return FAILED;
         bad.roles = [NSSet setWithObject:host.roleMap[@"mix"]]; gRBGen++; rb_sweepWhileOff();
         return countMixes() == 4 && !host.removeCalls;
     });
@@ -298,34 +314,34 @@ static void switchTests(void) {
     });
     test("failed removal retries with edit and undo guards balanced", ^BOOL{
         project(YES); host.throwOnRemove = YES; toggle();
-        if (gEnabled || gOwnEdit || !host.undoManager.undoRegistrationEnabled || rb_flagged(storeFile())) return NO;
+        if (gEnabled || gOwnEdit || !host.undoManager.undoRegistrationEnabled || rb_flagged(storeFile())) return FAILED;
         host.throwOnRemove = NO; rb_sweepWhileOff();
         return countMixes() == 0 && rb_flagged(storeFile()) && !host.editsWithUndo;
     });
     test("restore retries failed main anchors without duplicating existing clips", ^BOOL{
         project(YES); toggle(); host.rejectAnchor = kRoleMixName; toggle();
-        if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
+        if (countMixes() != 2 || !rb_flagged(storeFile())) return FAILED;
         host.rejectAnchor = nil; rb_restoreOnOpen(); rb_restoreOnOpen();
         return intact(0.5) && !rb_flagged(storeFile()) && !host.editsWithUndo;
     });
     test("a refused restore save keeps recovery through a delayed rollback", ^BOOL{
         project(YES); toggle(); host.rejectSave = YES; toggle();
         rb_restoreOnOpen();
-        if (!rb_flagged(storeFile()) || !file()[@"offRecovery"] || host.openEdits) return NO;
+        if (!rb_flagged(storeFile()) || !file()[@"offRecovery"] || host.openEdits) return FAILED;
         [host.primaryObject.anchoredItems removeAllObjects]; gRBGen++; host.rejectSave = NO;
         rb_restoreOnOpen();
         return intact(0.5) && !rb_flagged(storeFile()) && !host.editsWithUndo;
     });
     test("restore retries a missing subrole even when all mains succeeded", ^BOOL{
         project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
-        if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
+        if (countMixes() != 2 || !rb_flagged(storeFile())) return FAILED;
         host.rejectAnchor = nil; rb_restoreOnOpen();
         return intact(0.5) && !rb_flagged(storeFile());
     });
     test("a confirmed main can be edited while its subrole waits for a retry", ^BOOL{
         project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
         FFAnchoredClip *main = rbm_clipFor(rbm_root(), @"dialogue");
-        if (!main || countMixes() != 2 || !file()[kOffRecovery]) return NO;
+        if (!main || countMixes() != 2 || !file()[kOffRecovery]) return FAILED;
         main.localAudioEffects.gain = 0.7;
         host.rejectAnchor = nil; rb_restoreOnOpen();
         return intact(0.7) && !file()[kOffRecovery];
@@ -334,11 +350,11 @@ static void switchTests(void) {
         project(YES); toggle(); host.hideDedicatedRole = YES; toggle();
         FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
         if (!master || rbm_clipFor(rbm_root(), @"dialogue") || !file()[kOffRecovery] ||
-            [file()[kVerifyAnchors] containsObject:kMasterUID] || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return NO;
-        for (FFAnchoredClip *clip in host.primaryObject.anchoredItems) if ([clip.displayName isEqual:kRoleMixName]) return NO;
+            [file()[kVerifyAnchors] containsObject:kMasterUID] || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return FAILED;
+        for (FFAnchoredClip *clip in host.primaryObject.anchoredItems) if ([clip.displayName isEqual:kRoleMixName]) return FAILED;
         master.localAudioEffects.gain = 0.65;
         host.hideDedicatedRole = NO; rb_restoreOnOpen(); rb_restoreOnOpen();
-        if (file()[kOffRecovery] || master != rbm_clipFor(rbm_root(), kMasterUID) || countMixes() != 3) return NO;
+        if (file()[kOffRecovery] || master != rbm_clipFor(rbm_root(), kMasterUID) || countMixes() != 3) return FAILED;
         doHideUser();
         return !countMixes() && stackVolume(unarchive(file()[@"busses"][kMasterUID][@"stackData"])) == 0.65;
     });
@@ -355,9 +371,9 @@ static void switchTests(void) {
         toggle(); host.afterSave = nil;
         FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
         if (!unavailable || !master || !objc_getAssociatedObject(rbm_root(), &rbConfirmedAnchors) ||
-            objc_getAssociatedObject(rbm_root(), &rbShowBaseline)) return NO;
+            objc_getAssociatedObject(rbm_root(), &rbShowBaseline)) return FAILED;
         master.localAudioEffects.gain = 0.62;
-        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return NO;
+        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return FAILED;
         host.hideDedicatedRole = NO;
         rb_restoreOnOpen(); rb_restoreOnOpen();
         return countMixes() == 3 && rbm_clipFor(rbm_root(), kMasterUID) == master &&
@@ -365,13 +381,13 @@ static void switchTests(void) {
     });
     test("refused, incomplete and misdirected Show cannot authorize a dimmed control", ^BOOL{
         project(YES); doHideUser(); host.rejectSave = YES;
-        if (rbx_ensureShown(@"dialogue", @"mute") || !countMixes() || rbx_setMuted(@"dialogue", YES)) return NO;
+        if (rbx_ensureShown(@"dialogue", @"mute") || !countMixes() || rbx_setMuted(@"dialogue", YES)) return FAILED;
         project(YES); doHideUser(); host.rejectAnchor = kSubMixName;
-        if (rbx_ensureShown(@"dialogue", @"mute") || countMixes() != 2) return NO;
+        if (rbx_ensureShown(@"dialogue", @"mute") || countMixes() != 2) return FAILED;
         FixtureProject *other = project(YES);
         FixtureProject *source = project(YES); doHideUser();
         source.afterSave = ^{ host = other; };
-        if (rbx_ensureShown(@"dialogue", @"mute") || host != other || !intact(0.5)) return NO;
+        if (rbx_ensureShown(@"dialogue", @"mute") || host != other || !intact(0.5)) return FAILED;
         project(YES); doHideUser();
         return rbx_ensureShown(@"dialogue", @"mute") && rbx_setMuted(@"dialogue", YES) &&
             !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && !rbx_ensureShown(@"missing", @"mute");
@@ -380,30 +396,30 @@ static void switchTests(void) {
         project(YES); doHideUser(); doShowUser();
         FFAnchoredClip *mix = rbm_clipFor(rbm_root(), @"dialogue");
         NSDictionary *saved = file()[@"busses"];
-        if (!mix) return NO;
+        if (!mix) return FAILED;
         mix.roles = [NSSet setWithObject:host.roleMap[@"alice"]];
-        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return NO;
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return FAILED;
         mix.roles = [NSSet setWithObject:host.roleMap[@"mix"]];
         mix.markers = @[@"note"];
-        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return NO;
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return FAILED;
         mix.markers = @[];
         FFAnchoredClip *other = makeClip(kRoleMixName, @"mix", 0.9);
         [host.primaryObject.anchoredItems addObject:other];
         if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
             ![saved isEqual:file()[@"busses"]] || !clipOn(mix) || !clipOn(other) ||
-            mix.localAudioEffects.gain != 0.5 || other.localAudioEffects.gain != 0.9) return NO;
+            mix.localAudioEffects.gain != 0.5 || other.localAudioEffects.gain != 0.9) return FAILED;
         [host.primaryObject.anchoredItems removeObjectIdenticalTo:other];
         return rbx_setMuted(@"dialogue", YES) && !clipOn(mix);
     });
     test("failed role assignment rolls back only its own new clip", ^BOOL{
         project(YES); toggle(); host.rejectRole = @"mix"; toggle();
-        if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;
+        if (countMixes() != 2 || !rb_flagged(storeFile())) return FAILED;
         host.rejectRole = nil; rb_restoreOnOpen();
         return intact(0.5) && !rb_flagged(storeFile());
     });
     test("missing undo manager keeps recovery pending for another attempt", ^BOOL{
         project(YES); toggle(); host.undoManager = nil; toggle();
-        if (countMixes() || !rb_flagged(storeFile())) return NO;
+        if (countMixes() || !rb_flagged(storeFile())) return FAILED;
         host.undoManager = [NSUndoManager new]; rb_restoreOnOpen();
         return intact(0.5) && !host.editsWithUndo;
     });
@@ -412,9 +428,9 @@ static void switchTests(void) {
         // Restore a hidden mute added after the enabled clip was archived.
         NSMutableDictionary *entry = rbm_entries(rbm_root(), NO)[@"dialogue"];
         entry[@"enabled"] = @NO;
-        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return FAILED;
         host.rejectToggle = YES; host.removalLimit = 0; toggle();
-        if (!file()[@"offRecovery"] || countMixes() != 3 || !rb_flagged(storeFile())) return NO;
+        if (!file()[@"offRecovery"] || countMixes() != 3 || !rb_flagged(storeFile())) return FAILED;
         [gUnconfirmedShows removeAllObjects]; [gStore removeAllObjects];
         rb_restoreOnOpen(); toggle();
         return file()[@"offRecovery"] && ![file()[@"busses"][@"dialogue"][@"enabled"] boolValue] &&
@@ -428,9 +444,9 @@ static void switchTests(void) {
         project(YES); toggle(); host.rejectAnchor = kSubMixName; toggle();
         host.rejectAnchor = nil; host.rejectSave = YES;
         rbsm_reconcile();
-        if (countMixes() != 2) return NO;
+        if (countMixes() != 2) return FAILED;
         rb_restoreOnOpen(); rb_restoreOnOpen();
-        if (!file()[@"offRecovery"] || countMixes() != 3 || host.openEdits) return NO;
+        if (!file()[@"offRecovery"] || countMixes() != 3 || host.openEdits) return FAILED;
         [host.primaryObject.anchoredItems removeLastObject]; gRBGen++; host.rejectSave = NO;
         rb_restoreOnOpen();
         return !file()[@"offRecovery"] && intact(0.5);
@@ -439,10 +455,10 @@ static void switchTests(void) {
         project(YES);
         FFAnchoredClip *sub = host.primaryObject.anchoredItems.lastObject;
         sub.throwPlayback = YES; toggle();
-        if (host.removeCalls || !countMixes()) return NO;
+        if (host.removeCalls || !countMixes()) return FAILED;
         sub.throwPlayback = NO; host.removalLimit = 0; rb_sweepWhileOff();
         FixtureStack *stack = sub.localAudioEffects; sub.localAudioEffects = nil;
-        toggle(); if (!file()[@"offRecovery"]) return NO;
+        toggle(); if (!file()[@"offRecovery"]) return FAILED;
         sub.localAudioEffects = stack; rb_restoreOnOpen();
         return !file()[@"offRecovery"] && intact(0.5);
     });
@@ -453,17 +469,17 @@ static void switchTests(void) {
     });
     test("already hidden projects and empty timelines stay hidden", ^BOOL{
         project(YES); doHideUser(); toggle(); toggle();
-        if (countMixes() || rb_flagged(storeFile())) return NO;
+        if (countMixes() || rb_flagged(storeFile())) return FAILED;
         project(NO); host.primaryObject.containedItems = @[]; toggle(); toggle();
         return !countMixes() && !host.removeCalls && !file();
     });
     test("project switches keep same-name and same-ID libraries independent", ^BOOL{
         FixtureProject *a = project(YES); toggle();
         FixtureProject *b = project(NO); showFixture(0.75); rb_sweepWhileOff();
-        if (countMixes()) return NO;
+        if (countMixes()) return FAILED;
         toggle();
-        if (!intactLevels(0.75, 0.375)) return NO;
-        host = a; rb_restoreOnOpen(); if (!intact(0.5)) return NO;
+        if (!intactLevels(0.75, 0.375)) return FAILED;
+        host = a; rb_restoreOnOpen(); if (!intact(0.5)) return FAILED;
         host = b; rb_restoreOnOpen(); return intactLevels(0.75, 0.375);
     });
     test("an explicit copy keeps the mix but leaves the source recovery journal behind", ^BOOL{
@@ -471,7 +487,7 @@ static void switchTests(void) {
         NSString *source = storeFile();
         NSDictionary *saved = file()[@"busses"];
         project(NO);
-        if (file()) return NO;
+        if (file()) return FAILED;
         rbdup_copyFile(source, storeFile(), host);
         return saved.count == 3 && [saved isEqual:file()[@"busses"]] && !file()[@"offRecovery"];
     });
@@ -481,7 +497,7 @@ static void switchTests(void) {
         project(NO); showFixture(0.75); rb_sweepWhileOff();
         NSDictionary *saved = file();
         rbdup_copyFile(source, storeFile(), host);
-        if (![saved isEqual:file()]) return NO;
+        if (![saved isEqual:file()]) return FAILED;
         NSData *invalid = [@"invalid" dataUsingEncoding:NSUTF8StringEncoding];
         [invalid writeToFile:storeFile() atomically:YES];
         rbdup_copyFile(source, storeFile(), host);
@@ -489,7 +505,7 @@ static void switchTests(void) {
     });
     test("no host or undo manager defers cleanup", ^BOOL{
         toggle(); rb_sweepWhileOff(); project(YES); host.undoManager = nil; rb_sweepWhileOff();
-        if (!intact(0.5) || host.removeCalls) return NO;
+        if (!intact(0.5) || host.removeCalls) return FAILED;
         host.undoManager = [NSUndoManager new]; rb_sweepWhileOff();
         return !countMixes() && !host.editsWithUndo;
     });
@@ -500,9 +516,9 @@ static void switchTests(void) {
     });
     test("a compound, Native Mix or busy conversion is never swept", ^BOOL{
         project(YES); host.isProject = NO; gEnabled = NO; rb_sweepWhileOff();
-        if (!intact(0.5)) return NO;
+        if (!intact(0.5)) return FAILED;
         host.isProject = YES; gRBNBusy = YES; rb_sweepWhileOff(); gRBNBusy = NO;
-        if (!intact(0.5)) return NO;
+        if (!intact(0.5)) return FAILED;
         project(YES);
         [NSFileManager.defaultManager createDirectoryAtPath:storeFile().stringByDeletingLastPathComponent
                                withIntermediateDirectories:YES attributes:nil error:nil];
@@ -512,30 +528,30 @@ static void switchTests(void) {
     });
     test("off restores pre-Show lanes and extended focus, on remembers them again", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        if (!rbfm_beforeShow()) return NO;
+        if (!rbfm_beforeShow()) return FAILED;
         showFixture(0.5); rbfm_onShow(rbm_root());
         host.focus = 0; host.expanded = NO; host.allAudioLanes = YES;
         toggle();
-        if (host.allAudioLanes || !host.expanded || host.focus != 2) return NO;
+        if (host.allAudioLanes || !host.expanded || host.focus != 2) return FAILED;
         toggle();
-        if (!host.allAudioLanes || host.expanded || !intact(0.5)) return NO;
+        if (!host.allAudioLanes || host.expanded || !intact(0.5)) return FAILED;
         toggle();
         return !host.allAudioLanes && host.expanded && host.focus == 2;
     });
     test("empty lanes, ignored settings and thrown focus keep only pending fields", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        if (!rbfm_beforeShow()) return NO;
+        if (!rbfm_beforeShow()) return FAILED;
         showFixture(0.5); rbfm_onShow(rbm_root());
         host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.delayLanes = YES;
         toggle();
-        if (!file()[@"focus"][@"focusBefore"] || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return NO;
+        if (!file()[@"focus"][@"focusBefore"] || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return FAILED;
         host.delayLanes = NO; host.rejectComponents = YES; rb_sweepWhileOff();
-        if (host.allAudioLanes || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return NO;
+        if (host.allAudioLanes || !file()[@"focus"][@"lanesBefore"] || rb_flagged(storeFile())) return FAILED;
         host.allAudioLanes = YES; // user changed a confirmed field
         host.rejectComponents = NO; host.throwFocus = YES; rb_sweepWhileOff();
-        if (!host.allAudioLanes || !host.expanded || !file()[@"focus"][@"focusBefore"]) return NO;
+        if (!host.allAudioLanes || !host.expanded || !file()[@"focus"][@"focusBefore"]) return FAILED;
         host.throwFocus = NO; host.rejectFocus = YES; rb_sweepWhileOff();
-        if (rb_flagged(storeFile()) || !file()[@"focus"][@"focusBefore"]) return NO;
+        if (rb_flagged(storeFile()) || !file()[@"focus"][@"focusBefore"]) return FAILED;
         host.rejectFocus = NO; rb_sweepWhileOff();
         return rb_flagged(storeFile()) && host.focus == 2 && host.allAudioLanes && host.expanded;
     });
@@ -558,7 +574,7 @@ static void switchTests(void) {
             [host setValue:@YES forKey:key];
             if (rbl_moveInPlace(rbm_root(), moves) || !intactLevels(0.91, 0.25) || host.openEdits ||
                 host.anchorCalls || host.removeCalls || host.undoManager.undoRegistrationEnabled || gOFBusy || gOwnEdit ||
-                mix.actualAnchoredLane != -3 || (host.lastSave && !host.rejectSave)) return NO;
+                mix.actualAnchoredLane != -3 || (host.lastSave && !host.rejectSave)) return FAILED;
             [host setValue:@NO forKey:key];
         }
         [host.undoManager enableUndoRegistration];
@@ -567,20 +583,20 @@ static void switchTests(void) {
     });
     test("manual Hide retries only refused fields before Show and the second Hide restores every field", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        if (!rbfm_beforeShow()) return NO;
+        if (!rbfm_beforeShow()) return FAILED;
         showFixture(0.5); rbfm_onShow(rbm_root());
         host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.rejectComponents = YES;
         doHideUser();
         NSDictionary *d = file()[@"focus"];
         if (countMixes() || host.allAudioLanes || ![d[@"restorePending"] boolValue] ||
-            ![d[@"laneRetry"][@"dialogue"] isEqual:@1] || rb_flagged(storeFile())) return NO;
+            ![d[@"laneRetry"][@"dialogue"] isEqual:@1] || rb_flagged(storeFile())) return FAILED;
         host.allAudioLanes = YES; // a new user choice on a field that already succeeded
-        if (![doShowUser() isEqual:kRBLayoutWaiting] || countMixes() || !host.allAudioLanes) return NO;
+        if (![doShowUser() isEqual:kRBLayoutWaiting] || countMixes() || !host.allAudioLanes) return FAILED;
         host.rejectComponents = NO;
         doShowUser();
         d = file()[@"focus"];
         if (!intact(0.5) || d[@"laneRetry"] || d[@"restorePending"] ||
-            ![d[@"lanesBefore"][@"dialogue"] isEqual:@3] || ![d[@"focusBefore"][@"dialogue"] isEqual:@2]) return NO;
+            ![d[@"lanesBefore"][@"dialogue"] isEqual:@3] || ![d[@"focusBefore"][@"dialogue"] isEqual:@2]) return FAILED;
         host.focus = 0; host.expanded = NO; host.allAudioLanes = NO;
         doHideUser();
         return !countMixes() && host.focus == 2 && host.expanded && host.allAudioLanes &&
@@ -588,18 +604,18 @@ static void switchTests(void) {
     });
     test("a delayed manual Hide survives Option-Show and retries focus without showing clips on reopen", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
-        if (!rbfm_beforeShow()) return NO;
+        if (!rbfm_beforeShow()) return FAILED;
         showFixture(0.5); rbfm_onShow(rbm_root());
         rb_restoreOnOpen(); // prime the normal no-work cache
         host.focus = 0; host.expanded = NO; host.delayLanes = YES;
         doHideUser();
-        if (![doShowSubsOnlyUser() isEqual:kRBLayoutWaiting] || countMixes()) return NO;
+        if (![doShowSubsOnlyUser() isEqual:kRBLayoutWaiting] || countMixes()) return FAILED;
         host.delayLanes = NO; host.rejectFocus = YES;
         rb_restoreOnOpen();
-        if (!host.expanded || file()[@"focus"][@"lanesBefore"] || !file()[@"focus"][@"focusBefore"]) return NO;
+        if (!host.expanded || file()[@"focus"][@"lanesBefore"] || !file()[@"focus"][@"focusBefore"]) return FAILED;
         host.expanded = NO; host.rejectFocus = NO; rb_restoreOnOpen(); rb_restoreOnOpen();
-        if (host.focus != 2 || host.expanded || countMixes() || file()[@"focus"][@"restorePending"]) return NO;
-        doShowUser(); if (!intact(0.5)) return NO;
+        if (host.focus != 2 || host.expanded || countMixes() || file()[@"focus"][@"restorePending"]) return FAILED;
+        doShowUser(); if (!intact(0.5)) return FAILED;
         host.focus = 0; host.expanded = YES; doHideUser();
         return !countMixes() && host.focus == 2 && !host.expanded;
     });
@@ -619,7 +635,7 @@ static void switchTests(void) {
         [host.primaryObject.anchoredItems addObject:clip];
         toggle();
         clip.fileURL = nil; rb_sweepWhileOff();
-        if (host.removeCalls || file()) return NO;
+        if (host.removeCalls || file()) return FAILED;
         clip.fileURL = [NSURL fileURLWithPath:silenceFile()]; rb_sweepWhileOff();
         return host.removeCalls == 1 && host.primaryObject.anchoredItems.count == 0;
     });
@@ -630,7 +646,7 @@ static void switchTests(void) {
         [host.primaryObject.anchoredItems addObject:mix];
         mix.sources = @[mix, real]; mix.refs = @[mix, real];
         toggle(); noteMedia(mix);
-        if ([gSilenceIDs containsObject:real.mediaIdentifier]) return NO;
+        if ([gSilenceIDs containsObject:real.mediaIdentifier]) return FAILED;
         mix.sources = nil; rb_sweepWhileOff();
         mix.refs = nil; mix.anchoredItems = @[real]; rb_sweepWhileOff();
         mix.anchoredItems = @[]; mix.containedItems = @[real]; rb_sweepWhileOff();
@@ -646,7 +662,7 @@ static void switchTests(void) {
         mix.mediaIdentifier = silent.mediaIdentifier; mix.fileURL = silent.fileURL; mix.isPlaybackEnabled = YES;
         mix.anchoredItems = @[]; mix.containedItems = @[real]; mix.refs = @[silent, real]; mix.sources = @[silent, real];
         [host.primaryObject.anchoredItems addObject:mix]; toggle();
-        if (host.removeCalls || [gSilenceIDs containsObject:@"recording"]) return NO;
+        if (host.removeCalls || [gSilenceIDs containsObject:@"recording"]) return FAILED;
         mix.refs = @[real]; mix.sources = @[silent]; rb_sweepWhileOff();
         mix.refs = @[silent]; rb_sweepWhileOff();
         FFAnchoredMediaComponent *component = [FFAnchoredMediaComponent new];
@@ -654,7 +670,7 @@ static void switchTests(void) {
         component.anchoredItems = @[real]; component.containedItems = @[];
         mix.containedItems = @[component]; rb_sweepWhileOff();
         component.anchoredItems = @[]; component.actualAnchoredLane = -1; rb_sweepWhileOff();
-        if (host.removeCalls || file()) return NO;
+        if (host.removeCalls || file()) return FAILED;
         component.actualAnchoredLane = 0; rb_sweepWhileOff();
         return host.removeCalls == 1 && !host.primaryObject.anchoredItems.count && host.sawSnapshot;
     });
@@ -665,10 +681,10 @@ static void switchTests(void) {
         [host.primaryObject.anchoredItems addObject:clip];
         clip.markers = @[@"keep"];
         rbrg_heal();
-        if (![clip.displayName isEqual:name] || rbFirstRole(clip) != host.roleMap[@"alice"]) return NO;
+        if (![clip.displayName isEqual:name] || rbFirstRole(clip) != host.roleMap[@"alice"]) return FAILED;
         clip.markers = @[]; host.rejectRole = @"mix";
         rbrg_heal();
-        if (![clip.displayName isEqual:name] || !rb_busRoleMatchesTitle(clip)) return NO;
+        if (![clip.displayName isEqual:name] || !rb_busRoleMatchesTitle(clip)) return FAILED;
         host.rejectRole = nil;
         rbrg_heal();
         return [clip.displayName isEqual:kRoleMixName] && rbFirstRole(clip) == host.roleMap[@"mix"] &&
@@ -685,12 +701,12 @@ static void switchTests(void) {
         project(NO);
         FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
         [host.primaryObject.anchoredItems addObject:mix];
-        if (!isBusClip(mix)) return NO;
+        if (!isBusClip(mix)) return FAILED;
         mix.mediaIdentifier = @"replacement"; toggle();
-        if (host.removeCalls || file()) return NO;
+        if (host.removeCalls || file()) return FAILED;
         mix.mediaIdentifier = @"silence"; mix.changeLevelOnCopy = YES;
         rb_sweepWhileOff();
-        if (host.removeCalls || file()) return NO;
+        if (host.removeCalls || file()) return FAILED;
         mix.changeLevelOnCopy = NO; rb_sweepWhileOff();
         return host.removeCalls == 1 && stackVolume(unarchive(file()[@"busses"][@"dialogue"][@"stackData"])) == 1.25;
     });
@@ -698,9 +714,9 @@ static void switchTests(void) {
         project(NO);
         FFAnchoredClip *mix = makeClip(@"Mix", @"mix", 1);
         [host.primaryObject.anchoredItems addObject:mix];
-        if (rbm_clipFor(rbm_root(), @"dialogue") != mix) return NO;
+        if (rbm_clipFor(rbm_root(), @"dialogue") != mix) return FAILED;
         mix.fileURL = [NSURL fileURLWithPath:@"/Rushes/live.wav"];
-        if (isBusClip(mix) || rbm_clipFor(rbm_root(), @"dialogue")) return NO;
+        if (isBusClip(mix) || rbm_clipFor(rbm_root(), @"dialogue")) return FAILED;
         mix.fileURL = [NSURL fileURLWithPath:silenceFile()];
         mix.relinkOnCopy = YES; toggle();
         return !host.removeCalls && host.primaryObject.anchoredItems.firstObject == mix;
@@ -711,7 +727,7 @@ static void switchTests(void) {
         NSArray *both = @[real, host.primaryObject.anchoredItems.firstObject];
         BOOL removed = NO;
         id filtered = rbg_filterItems(both, &removed);
-        if (!removed || ![filtered isEqual:@[real]]) return NO;
+        if (!removed || ![filtered isEqual:@[real]]) return FAILED;
         gOwnEdit = YES; BOOL ok = rbg_filterItems(both, &removed) == both; gOwnEdit = NO;
         return ok;
     });

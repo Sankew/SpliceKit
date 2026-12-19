@@ -1040,7 +1040,10 @@ static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
     if (!key) return rb_planSnapshot(root, exporting, nil, nil);
     // A writer publishes with atomic replacement. Retry the whole snapshot
     // on a racing revision, without ever using the editor's mutable stacks.
+    // An edit that bumps the role generation mid-snapshot is a racing
+    // revision too. Its refusal is retried rather than returned.
     for (int i = 0; i < 4; i++) {
+        long generation = gRBGen;
         NSArray *stamp = rb_fileStamp(key);
         if (stamp) rb_expectedStore(key, YES);
         else if (!rb_verifiedAbsent(key)) return nil;
@@ -1048,6 +1051,7 @@ static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
         if (stamp && !rb_validStore(disk, key)) return nil;
         NSDictionary *plan = [disk[@"native"] boolValue] ? @{} : rb_planSnapshot(root, exporting, key, disk);
         if (![key isEqual:seqKeyOf(root)]) return nil;
+        if (!plan && generation != gRBGen) continue;
         if (stamp ? [stamp isEqual:rb_fileStamp(key)] : rb_verifiedAbsent(key)) return plan;
     }
     return nil;
@@ -1260,7 +1264,9 @@ static void *rbConnectChildren(id src, SEL _cmd, void *ctx, id opts, NSArray *cf
 static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray *cfgs, NSString *tag, BOOL top, unsigned long epoch) {
     if (!plain) return NULL;
 #ifdef RB_GRAPH_FIXTURE
-    return rbConnectChildren(src, _cmd, ctx, opts, cfgs, tag, epoch, [NSObject new], NULL, NULL, 2, 48000);
+    // A nested submix is connected like any other child stream.
+    id mix = [NSClassFromString(@"FixtureMix") new] ?: [NSObject new];
+    return rbConnectChildren(src, _cmd, ctx, opts, cfgs, tag, epoch, mix, NULL, NULL, 2, 48000);
 #else
     id mix = ((id(*)(id,SEL,id,void *,id))objc_msgSend)([gMixClass alloc], SEL_("initWithSourceAudio:context:options:"), src, ctx, plain);
     if (!mix) { rb_log(@"mix init failed"); return NULL; }

@@ -148,12 +148,12 @@ static void nativeTests(void) {
             FixtureProject *source = project(YES);
             toggle();
             rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
-            if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+            if (![rbm_saveNow() isEqual:@"saved"]) return FAILED;
             source.rejectToggle = YES; source.removalLimit = 0; toggle();
             NSString *src = storeFile();
             NSData *original = [NSData dataWithContentsOfFile:src];
             if (!original || !file()[kOffRecovery] || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
-                !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, nil)) return NO;
+                !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, nil)) return FAILED;
             FixtureProject *dst = project(YES);
             if (!move) { dst.URL = source.URL; dst.mediaIdentifier = @"view-copy"; }
             FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = dst.URL;
@@ -169,25 +169,25 @@ static void nativeTests(void) {
                                    @"ui":@{@"hiddenSubs":@[@"alice"]}, @"startTC":@77};
             if (![NSFileManager.defaultManager createDirectoryAtPath:key.stringByDeletingLastPathComponent
                 withIntermediateDirectories:YES attributes:nil error:nil] || ![view writeToFile:key atomically:YES] ||
-                !rb_validStore(view, key) || rbdup_completed(ticket)[src] != dst) return NO;
+                !rb_validStore(view, key) || rbdup_completed(ticket)[src] != dst) return FAILED;
             rbdup_finishTransfer(ticket, 7);
             if (!!file()[kOffRecovery] != move || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
                 ![file()[@"focus"] isEqual:focus] || ![file()[@"ui"][@"hiddenSubs"] isEqual:@[@"alice"]] ||
-                [file()[@"startTC"] isEqual:@77]) return NO;
+                [file()[@"startTC"] isEqual:@77]) return FAILED;
             FixtureProject *share = project(YES); share.URL = dst.URL; share.mediaIdentifier = dst.mediaIdentifier;
             host = dst; ++gRBGen;
-            if (!fixtureOnlyMusic(dst, share) || [doHideUser() hasPrefix:@"hidden"] || rbx_setMuted(@"dialogue", NO)) return NO;
+            if (!fixtureOnlyMusic(dst, share) || [doHideUser() hasPrefix:@"hidden"] || rbx_setMuted(@"dialogue", NO)) return FAILED;
             FixtureProject *fresh = project(YES); fresh.URL = dst.URL; fresh.mediaIdentifier = dst.mediaIdentifier;
             [gStore removeAllObjects]; rb_restoreOnOpen();
             id refused = rbm_clipFor(rbm_root(), @"dialogue");
             if (!refused || !clipOn(refused) || !fixtureOnlyMusic(fresh, share) ||
-                ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return NO;
+                ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return FAILED;
             [fresh.primaryObject.anchoredItems removeObjectIdenticalTo:refused]; ++gRBGen;
             if (move) rb_restoreOnOpen();
-            else if (![doShowUser() hasPrefix:@"shown:"]) return NO;
+            else if (![doShowUser() hasPrefix:@"shown:"]) return FAILED;
             if (file()[kVerifyAnchors] || file()[kOffRecovery] || !intact(0.5) ||
                 clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(fresh, share) ||
-                !rbx_setMuted(@"dialogue", NO) || ![original isEqual:[NSData dataWithContentsOfFile:src]]) return NO;
+                !rbx_setMuted(@"dialogue", NO) || ![original isEqual:[NSData dataWithContentsOfFile:src]]) return FAILED;
         }
         return YES;
     });
@@ -199,12 +199,12 @@ static void nativeTests(void) {
         for (NSDictionary *target in @[occupied, @{@"busses":@{}, kVerifyAnchors:@[@"dialogue"]},
               @{@"busses":@{}, kVerifyAnchors:@"dialogue"}, @{@"busses":@{}, kOffRecovery:@[@"dialogue"]},
               @{@"busses":@{}, kPendingNative:@"pending"}]) {
-            if (![target writeToFile:dst atomically:YES]) return NO;
+            if (![target writeToFile:dst atomically:YES]) return FAILED;
             NSData *bytes = [NSData dataWithContentsOfFile:dst];
             for (int move = 0; move < 2; ++move) {
                 BOOL copied = YES;
                 rbdup_transferFile(src, snapshot, dst, host, move, &copied);
-                if (copied || ![bytes isEqual:[NSData dataWithContentsOfFile:dst]]) return NO;
+                if (copied || ![bytes isEqual:[NSData dataWithContentsOfFile:dst]]) return FAILED;
             }
         }
         return YES;
@@ -213,12 +213,12 @@ static void nativeTests(void) {
         FixtureProject *source = project(YES);
         toggle();
         rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
-        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return FAILED;
         source.rejectToggle = YES; source.removalLimit = 0;
         toggle();
         NSDictionary *original = file();
         if (!original[kOffRecovery] || ![original[kVerifyAnchors] containsObject:@"dialogue"] ||
-            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, nil)) return NO;
+            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, nil)) return FAILED;
         FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = source.URL; lib.projects = @[source];
         NSMutableDictionary *ticket = [rbdup_capture(source, lib, YES) mutableCopy];
         FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
@@ -226,15 +226,15 @@ static void nativeTests(void) {
         FixtureProject *copy = project(YES); copy.URL = lib.URL; copy.mediaIdentifier = @"copy";
         lib.projects = @[source, copy];
         [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:source.persistentID];
-        if (rbdup_completed(ticket)[rbdup_storeFile(source)] != copy) return NO;
+        if (rbdup_completed(ticket)[rbdup_storeFile(source)] != copy) return FAILED;
         rbdup_finishTransfer(ticket, 7);
         if (file()[kOffRecovery] || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
             !fixtureOnlyMusic(copy, nil) || rbm_controlTarget(rbm_root(), @"dialogue", NULL) ||
-            [doShow() hasPrefix:@"shown:"] || [doHideUser() hasPrefix:@"hidden"]) return NO;
+            [doShow() hasPrefix:@"shown:"] || [doHideUser() hasPrefix:@"hidden"]) return FAILED;
         // Simulate the host rolling back that one refused anchor. A new
         // confirmed Show retires only the duplicate's verification entry.
         id refused = rbm_clipFor(rbm_root(), @"dialogue");
-        if (!refused || !clipOn(refused)) return NO;
+        if (!refused || !clipOn(refused)) return FAILED;
         [copy.primaryObject.anchoredItems removeObjectIdenticalTo:refused]; ++gRBGen;
         return [doShowUser() hasPrefix:@"shown:"] && !file()[kVerifyAnchors] &&
             !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && fixtureOnlyMusic(copy, nil) &&
@@ -248,11 +248,11 @@ static void nativeTests(void) {
             source.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
             source.primaryObject.anchoredItems[2].isPlaybackEnabled = YES;
             source.primaryObject.anchoredItems[2].localAudioEffects.gain = 1;
-            if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+            if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
             NSDictionary *original = file();
             NSString *why = nil;
             NSDictionary *plan = rbn2_plan(rbm_root(), &why);
-            if (![plan[@"roles"][@"dialogue"][@"silent"] boolValue] || [plan[@"subs"] count]) return NO;
+            if (![plan[@"roles"][@"dialogue"][@"silent"] boolValue] || [plan[@"subs"] count]) return FAILED;
             FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = source.URL; lib.projects = @[source];
             NSMutableDictionary *ticket = [rbdup_capture(source, lib, YES) mutableCopy];
             FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
@@ -277,23 +277,23 @@ static void nativeTests(void) {
                 changed = [newer writeToFile:path atomically:YES];
             };
             @try {
-                if (!rbn2_reserveCopy(copy, editor) || rbPlaybackPlan(copy.primaryObject)) return NO;
+                if (!rbn2_reserveCopy(copy, editor) || rbPlaybackPlan(copy.primaryObject)) return FAILED;
                 if (stage == 5) {
                     // A verified completion can replace only this reservation.
                     NSDictionary *committed = rbn2_markCopy(copy, @"Native");
                     if (!committed || !rbIsNative(path) || ![rbPlaybackPlan(copy.primaryObject) isEqual:@{}] ||
-                        !rbn2_markerHolds(copy, copy, lib, path, committed)) return NO;
+                        !rbn2_markerHolds(copy, copy, lib, path, committed)) return FAILED;
                     // The delayed result must see the committed marker, not
                     // just its ID and flag, on the same mapped project.
                     NSMutableDictionary *reserved = [committed mutableCopy], *populated = [committed mutableCopy];
                     reserved[kPendingNative] = @"restored"; populated[@"busses"] = original[@"busses"];
                     for (NSDictionary *later in @[reserved, populated]) {
                         if (![later writeToFile:path atomically:YES] || rbn2_markerHolds(copy, copy, lib, path, committed) ||
-                            ![later isEqual:[NSDictionary dictionaryWithContentsOfFile:path]]) return NO;
+                            ![later isEqual:[NSDictionary dictionaryWithContentsOfFile:path]]) return FAILED;
                     }
-                    if (![committed writeToFile:path atomically:YES] || !rbn2_markerHolds(copy, copy, lib, path, committed)) return NO;
+                    if (![committed writeToFile:path atomically:YES] || !rbn2_markerHolds(copy, copy, lib, path, committed)) return FAILED;
                     lib.projects = @[source];
-                    if (rbn2_markerHolds(copy, copy, lib, path, committed)) return NO;
+                    if (rbn2_markerHolds(copy, copy, lib, path, committed)) return FAILED;
                     lib.projects = @[source, copy];
                     gRBNCopy = nil; rbn_finish(@"complete", NO);
                     // After cleanup a reopened copy plays and shares the
@@ -302,10 +302,10 @@ static void nativeTests(void) {
                     [gStore removeAllObjects]; rbNativeForget(path);
                     if (![rbPlaybackPlan(reopened.primaryObject) isEqual:@{}] ||
                         ![rbPlanForRequest(reopened.primaryObject, YES) isEqual:@{}] ||
-                        ![populated writeToFile:path atomically:YES]) return NO;
+                        ![populated writeToFile:path atomically:YES]) return FAILED;
                     [gStore removeAllObjects]; rbNativeForget(path);
                     if (rbPlaybackPlan(reopened.primaryObject) || rbPlanForRequest(reopened.primaryObject, YES) ||
-                        ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]]) return NO;
+                        ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]]) return FAILED;
                     host = source; continue;
                 }
                 rbn2_convertCopy(copy, lib, @"Original", @"Native", plan[@"roles"], plan[@"subs"], nil, NO, NO,
@@ -315,17 +315,17 @@ static void nativeTests(void) {
                     ![gRBNLast containsString:@"UNVERIFIED"] || ![gRBNLast containsString:path.lastPathComponent] ||
                     host != (stage == 3 ? other : source) || copy.removeCalls ||
                     ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]] ||
-                    rbPlaybackPlan(copy.primaryObject) || rbPlanForRequest(copy.primaryObject, YES)) return NO;
-                if (stage == 0 && copy.laneToggles != 2) return NO;
+                    rbPlaybackPlan(copy.primaryObject) || rbPlanForRequest(copy.primaryObject, YES)) return FAILED;
+                if (stage == 0 && copy.laneToggles != 2) return FAILED;
                 if (stage == 4 && (!changed || ![pending[kPendingNative] isEqual:@"outside change"] ||
                     ![copy.primaryObject.containedItems.firstObject isKindOfClass:FixtureCompound.class] ||
-                    ![gRBNLast containsString:@"marker"])) return NO;
+                    ![gRBNLast containsString:@"marker"])) return FAILED;
                 FixtureProject *reopened = project(NO); reopened.URL = source.URL; reopened.mediaIdentifier = @"mapped";
                 [gStore removeAllObjects];
-                if (rbPlaybackPlan(reopened.primaryObject) || rbPlanForRequest(reopened.primaryObject, YES)) return NO;
+                if (rbPlaybackPlan(reopened.primaryObject) || rbPlanForRequest(reopened.primaryObject, YES)) return FAILED;
                 host = source; ++gRBGen;
                 if (!fixtureOnlyMusic(source, nil) || ![doShowUser() hasPrefix:@"shown:"] ||
-                    clipOn(rbm_clipFor(rbm_root(), @"dialogue"))) return NO;
+                    clipOn(rbm_clipFor(rbm_root(), @"dialogue"))) return FAILED;
             } @finally {
                 copy.afterSave = nil; editor.opened = nil;
                 if (gRBNBusy) rbn_finish(@"fixture stopped", NO);
@@ -344,15 +344,15 @@ static void nativeTests(void) {
         item.anchoredItems = @[marker, tail]; host.primaryObject.anchoredItems = [@[top] mutableCopy];
         NSUInteger annotations = 0;
         NSArray *spine = @[item], *found = rbn2_connected(spine, host.primaryObject, &annotations);
-        if (!rbn2_sameItems(found, (@[tail, top])) || annotations != 1) return NO;
+        if (!rbn2_sameItems(found, (@[tail, top])) || annotations != 1) return FAILED;
         // An absent getter, a throwing getter and an unusable range are
         // unknown, never an annotation.
         item.anchoredItems = @[marker, tail, [NSObject new]];
-        if (rbn2_connected(spine, host.primaryObject, NULL)) return NO;
+        if (rbn2_connected(spine, host.primaryObject, NULL)) return FAILED;
         item.anchoredItems = @[marker, tail]; tail.throwLane = YES;
-        if (rbn2_connected(spine, host.primaryObject, NULL)) return NO;
+        if (rbn2_connected(spine, host.primaryObject, NULL)) return FAILED;
         tail.throwLane = NO; tail.clippedRange = CMTimeRangeMake(kCMTimeZero, kCMTimeZero);
-        if (rbn2_connected(spine, host.primaryObject, NULL)) return NO;
+        if (rbn2_connected(spine, host.primaryObject, NULL)) return FAILED;
         tail.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1));
         return rbn2_sameItems(rbn2_connected(spine, host.primaryObject, NULL), (@[tail, top]));
     });
@@ -363,11 +363,11 @@ static void nativeTests(void) {
             source.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
             source.primaryObject.anchoredItems[2].isPlaybackEnabled = YES;
             source.primaryObject.anchoredItems[2].localAudioEffects.gain = 1;
-            if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+            if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
             NSDictionary *original = file();
             NSString *why = nil;
             NSDictionary *plan = rbn2_plan(rbm_root(), &why);
-            if (!plan || [plan[@"subs"] count]) return NO;
+            if (!plan || [plan[@"subs"] count]) return FAILED;
             FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = source.URL; lib.projects = @[source];
             NSMutableDictionary *ticket = [rbdup_capture(source, lib, YES) mutableCopy];
             FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
@@ -398,18 +398,18 @@ static void nativeTests(void) {
             };
             fixtureCompoundSubmissions = [NSMutableArray array];
             @try {
-                if (!rbn2_reserveCopy(copy, editor)) return NO;
+                if (!rbn2_reserveCopy(copy, editor)) return FAILED;
                 rbn2_convertCopy(copy, lib, @"Original", @"Native", plan[@"roles"], plan[@"subs"], nil, NO, NO,
                     ^BOOL(NSString *step) { return YES; });
                 NSDictionary *pending = [NSDictionary dictionaryWithContentsOfFile:path];
                 if (gRBNBusy || gRBNCopy || ![gRBNLast containsString:@"UNVERIFIED"] || !pending[kPendingNative] ||
                     host != source || copy.removeCalls || rbPlaybackPlan(copy.primaryObject) ||
-                    ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]]) return NO;
+                    ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]]) return FAILED;
                 if (unreadable) {
                     if (fixtureCompoundSubmissions.count || ![gRBNLast containsString:@"could not inspect"] ||
-                        copy.primaryObject.containedItems.firstObject != item) return NO;
+                        copy.primaryObject.containedItems.firstObject != item) return FAILED;
                 } else if (fixtureCompoundSubmissions.count != 1 ||
-                           !rbn2_sameItems(fixtureCompoundSubmissions.firstObject, (@[item, tail]))) return NO;
+                           !rbn2_sameItems(fixtureCompoundSubmissions.firstObject, (@[item, tail]))) return FAILED;
             } @finally {
                 copy.afterSave = nil; editor.opened = nil; fixtureCompoundSubmissions = nil;
                 if (gRBNBusy) rbn_finish(@"fixture stopped", NO);
@@ -420,20 +420,20 @@ static void nativeTests(void) {
     test("neither compound may acquire gain or a filter, and neutral components must stay neutral", ^BOOL{
         project(YES);
         FFAnchoredClip *layer = makeClip(@"Compound", nil, 1);
-        if (!rbn2_localStack(layer, nil, NO)) return NO;
+        if (!rbn2_localStack(layer, nil, NO)) return FAILED;
         layer.localAudioEffects.gain = 0.5;
-        if (rbn2_localStack(layer, nil, NO) || !rbn2_localStack(layer, dialogue(), NO)) return NO;
+        if (rbn2_localStack(layer, nil, NO) || !rbn2_localStack(layer, dialogue(), NO)) return FAILED;
         NSXMLDocument *doc = fixtureNestedExport();
         for (NSXMLElement *ref in [doc nodesForXPath:@"//ref-clip" error:nil]) {
             for (NSXMLElement *extra in @[rbn_el(@"adjust-volume", @{@"amount":@"-30dB"}), rbn_el(@"filter-audio", @{@"ref":@"p"})]) {
-                [ref addChild:extra]; if (!fixtureExportStatus(doc, NO)) return NO; [extra detach];
+                [ref addChild:extra]; if (!fixtureExportStatus(doc, NO)) return FAILED; [extra detach];
             }
         }
         FixtureLayout *main = layout(@"dialogue"), *music = layout(@"music");
         main.extra = @[music]; main.layoutMode = 2;
-        if (!fixtureExportStatus(doc, YES) || !rbn2_verifyComponents(main, 2, @{})) return NO;
+        if (!fixtureExportStatus(doc, YES) || !rbn2_verifyComponents(main, 2, @{})) return FAILED;
         music.effectStack.gain = 0.7;
-        if (rbn2_verifyComponents(main, 2, @{})) return NO;
+        if (rbn2_verifyComponents(main, 2, @{})) return FAILED;
         music.effectStack.gain = 1; music.effectStack.noState = YES;
         return !rbn2_verifyComponents(main, 2, @{});
     });
@@ -448,14 +448,14 @@ static void nativeTests(void) {
         @try {
             NSXMLElement *gain = rbn_el(@"adjust-volume", @{@"amount":@"-6dB"});
             [outer addChild:gain];
-            if (!fixtureExportStatus(doc, NO)) return NO;
+            if (!fixtureExportStatus(doc, NO)) return FAILED;
             NSXMLElement *mute = rbn_el(@"audio-role-source", @{@"role":@"Music.Alice", @"active":@"0"});
-            [inner addChild:mute]; if (!fixtureExportStatus(doc, NO)) return NO;
-            rbn_set(mute, @"role", @"Dialogue.Alice"); if (!fixtureExportStatus(doc, YES)) return NO;
-            [inner addChild:[mute copy]]; if (!fixtureExportStatus(doc, NO)) return NO;
+            [inner addChild:mute]; if (!fixtureExportStatus(doc, NO)) return FAILED;
+            rbn_set(mute, @"role", @"Dialogue.Alice"); if (!fixtureExportStatus(doc, YES)) return FAILED;
+            [inner addChild:[mute copy]]; if (!fixtureExportStatus(doc, NO)) return FAILED;
             [[inner.children lastObject] detach];
-            rbn_set(mute, @"active", @"1"); if (!fixtureExportStatus(doc, NO)) return NO;
-            rbn_set(mute, @"active", @"0"); rbn_set(gain, @"amount", @"-30dB"); if (!fixtureExportStatus(doc, NO)) return NO;
+            rbn_set(mute, @"active", @"1"); if (!fixtureExportStatus(doc, NO)) return FAILED;
+            rbn_set(mute, @"active", @"0"); rbn_set(gain, @"amount", @"-30dB"); if (!fixtureExportStatus(doc, NO)) return FAILED;
             rbn_set(gain, @"amount", @"-6dB"); [mute addChild:rbn_el(@"filter-audio", @{@"ref":@"p"})];
             return fixtureExportStatus(doc, NO);
         } @finally { gRBNPlan = nil; }
@@ -478,14 +478,14 @@ static void nativeTests(void) {
             NSArray *expected = rbn2_audioXML(src, rbn_idsig(res), (RBNTime){0, 1});
             gRBNPlan = @{@"audioXML":@{uid:expected}};
             @try {
-                if (!rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return NO;
+                if (!rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return FAILED;
                 NSXMLElement *resource = [[res elementsForName:@"effect"] firstObject];
                 rbn_set(resource, @"id", @"new"); rbn_set(first, @"ref", @"new");
                 NSXMLElement *original = [[doc nodesForXPath:@"//asset-clip/filter-audio" error:nil] firstObject];
                 rbn_set(original, @"ref", @"new");
-                if (!rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return NO;
+                if (!rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return FAILED;
                 [first detach]; [src addChild:first];
-                if (rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return NO;
+                if (rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return FAILED;
                 rbn_set(resource, @"id", @"p"); rbn_set(original, @"ref", @"p");
             } @finally { gRBNPlan = nil; }
         }
@@ -507,57 +507,57 @@ static void nativeTests(void) {
         BOOL (^reload)(NSString *) = ^BOOL(NSString *why) { return YES; };
         @try {
             if (rbn2_copyCandidate(lib, before, original) != copy || rb_converting(original) ||
-                rb_converting(copy) || !rbPlaybackPlan(root)[@"master"]) return NO;
+                rb_converting(copy) || !rbPlaybackPlan(root)[@"master"]) return FAILED;
             rbn_beginCopy(copy, storeFile());
             if (!gEnabled || gStreamEpoch != epoch || !rb_converting(copy) || rb_converting(original) ||
-                ![rbPlaybackPlan(root) isEqual:@{}] || !rbPlaybackPlan(original.primaryObject)[@"master"]) return NO;
+                ![rbPlaybackPlan(root) isEqual:@{}] || !rbPlaybackPlan(original.primaryObject)[@"master"]) return FAILED;
             copy.allAudioLanes = YES; copy.focus = 2; copy.ignoreLaneToggle = YES;
-            if (rbn2_prepareLanes(copy, root, reload) || copy.laneToggles != 2 || copy.focus != 2) return NO;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.laneToggles != 2 || copy.focus != 2) return FAILED;
             NSString *why = nil;
             if (rb_removeClips(copy, root, [copy.primaryObject.anchoredItems copy]) ||
-                rbn2_compound(copy, root, @"No edit", &why) || ![why containsString:@"Audio Lanes"]) return NO;
+                rbn2_compound(copy, root, @"No edit", &why) || ![why containsString:@"Audio Lanes"]) return FAILED;
             copy.throwLaneToggle = YES;
-            if (rbn2_prepareLanes(copy, root, reload)) return NO;
+            if (rbn2_prepareLanes(copy, root, reload)) return FAILED;
             copy.throwLaneToggle = NO; copy.missingManager = YES;
-            if (rbn2_prepareLanes(copy, root, reload)) return NO;
+            if (rbn2_prepareLanes(copy, root, reload)) return FAILED;
             copy.missingManager = NO; copy.allAudioLanes = NO;
             copy.expanded = YES; copy.delayChild = YES;
             for (int i = 0; i < 2; ++i)
-                if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls) return NO;
+                if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls) return FAILED;
             copy.delayChild = NO;
             copy.childLane = [FixtureProject new]; copy.childLane.laneUID = @"alice";
             copy.childLane.allAudioLanes = YES; copy.childLane.focus = 2;
-            if (rbn2_prepareLanes(copy, root, reload) || copy.removeCalls || copy.childLane.focus != 2) return NO;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.removeCalls || copy.childLane.focus != 2) return FAILED;
             copy.expanded = NO; copy.childLane = nil;
             copy.extraLane = [FixtureProject new]; copy.extraLane.laneUID = @"music";
             copy.extraLane.allAudioLanes = YES;
-            if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls || !intact(0.5)) return NO;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls || !intact(0.5)) return FAILED;
             copy.ignoreLaneToggle = NO;
-            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { return NO; })) return NO;
-            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { host = original; return YES; })) return NO;
+            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { return NO; })) return FAILED;
+            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { host = original; return YES; })) return FAILED;
             host = copy;
             if (!rbn2_prepareLanes(copy, root, reload) || copy.focus || copy.allAudioLanes ||
-                copy.extraLane.allAudioLanes || !rbn2_editableCopy(copy, root)) return NO;
+                copy.extraLane.allAudioLanes || !rbn2_editableCopy(copy, root)) return FAILED;
             task.isCancelled = YES;
-            if (rbn2_editableCopy(copy, root) || copy.removeCalls || original.removeCalls || !intact(0.5)) return NO;
+            if (rbn2_editableCopy(copy, root) || copy.removeCalls || original.removeCalls || !intact(0.5)) return FAILED;
         } @finally { rbn_finish(@"fixture", NO); }
         return gEnabled && !gRBNBusy && gStreamEpoch == epoch && !rb_converting(copy) &&
             !rb_converting(original) && rbPlaybackPlan(root)[@"master"] && rbPlaybackPlan(original.primaryObject)[@"master"];
     });
     test("each wrapper must carry audio and video and cannot acquire another edit", ^BOOL{
         NSXMLDocument *doc = fixtureNestedExport();
-        if (!fixtureExportStatus(doc, YES)) return NO;
+        if (!fixtureExportStatus(doc, YES)) return FAILED;
         for (NSXMLElement *ref in [doc nodesForXPath:@"//ref-clip" error:nil]) {
             for (NSString *mode in @[@"video", @"audio"]) {
                 rbn_set(ref, @"srcEnable", mode);
-                if (!fixtureExportStatus(doc, NO)) return NO;
+                if (!fixtureExportStatus(doc, NO)) return FAILED;
             }
             rbn_set(ref, @"srcEnable", @"all");
             NSXMLElement *extra = rbn_el(@"asset-clip", @{@"ref":@"a", @"offset":@"2s", @"lane":@"-1"});
             [ref addChild:extra];
-            if (!fixtureExportStatus(doc, NO)) return NO;
+            if (!fixtureExportStatus(doc, NO)) return FAILED;
             [extra detach];
-            if (!fixtureExportStatus(doc, YES)) return NO;
+            if (!fixtureExportStatus(doc, YES)) return FAILED;
         }
         return YES;
     });
@@ -566,12 +566,12 @@ static void nativeTests(void) {
         NSXMLElement *asset = [[doc nodesForXPath:@"//asset" error:nil] firstObject];
         NSXMLElement *clip = [[doc nodesForXPath:@"//asset-clip" error:nil] firstObject];
         rbn_set(asset, @"id", @"renumbered"); rbn_set(clip, @"ref", @"renumbered");
-        if (!fixtureExportStatus(doc, YES)) return NO;
+        if (!fixtureExportStatus(doc, YES)) return FAILED;
         NSXMLElement *source = rbn_child(asset, @"media-rep");
         rbn_set(source, @"src", @"file:///Replacement.wav");
-        if (!fixtureExportStatus(doc, NO)) return NO;
+        if (!fixtureExportStatus(doc, NO)) return FAILED;
         rbn_set(source, @"src", @"file:///Tone.wav");
-        if (!fixtureExportStatus(doc, YES)) return NO;
+        if (!fixtureExportStatus(doc, YES)) return FAILED;
         NSXMLElement *first = rbn_child(clip, @"filter-audio"); [first detach]; [clip addChild:first];
         return fixtureExportStatus(doc, NO);
     });
@@ -588,19 +588,19 @@ static void nativeTests(void) {
             [item setName:@"ref-clip"]; [item setChildren:@[]]; rbn_set(item, @"ref", @"n");
         }
         gRBN2OrigSig = rbn_idsig(res);
-        if (!fixtureExportStatus(doc, YES)) return NO;
+        if (!fixtureExportStatus(doc, YES)) return FAILED;
         rbn_set(source, @"enabled", @"0");
-        if (!fixtureExportStatus(doc, NO)) return NO;
+        if (!fixtureExportStatus(doc, NO)) return FAILED;
         rbn_set(source, @"enabled", nil); rbn_set(source, @"ref", @"n");
         return fixtureExportStatus(doc, NO);
     });
     test("the committed layout must preserve the other channels and any explicit mute", ^BOOL{
         FixtureLayout *main = layout(@"dialogue"), *music = layout(@"music");
         main.layoutMode = 2; main.extra = @[music];
-        if (!rbn2_verifyComponents(main, 2, @{})) return NO;
+        if (!rbn2_verifyComponents(main, 2, @{})) return FAILED;
         music.enabled = NO;
         NSDictionary *silent = @{@"music":@{@"name":@"Music", @"silent":@YES}};
-        if (rbn2_verifyComponents(main, 2, @{}) || !rbn2_verifyComponents(main, 2, silent)) return NO;
+        if (rbn2_verifyComponents(main, 2, @{}) || !rbn2_verifyComponents(main, 2, silent)) return FAILED;
         NSXMLElement *ref = rbn_el(@"ref-clip", @{});
         [ref addChild:rbn_el(@"audio-role-source", @{@"role":@"Music", @"active":@"0"})];
         return !rbn2_wrapper(ref, @{}, NO, @{}) && rbn2_wrapper(ref, silent, NO, @{});
@@ -620,16 +620,16 @@ static void nativeTests(void) {
         task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
         [task.oldMediaPersistentIDToNewClipMap setObject:existing forKey:src.persistentID];
         task.isFinished = YES;
-        if (!ticket || rbdup_completed(ticket)) return NO;
+        if (!ticket || rbdup_completed(ticket)) return FAILED;
         FixtureProject *copy = project(NO); copy.URL = lib.URL; copy.mediaIdentifier = @"new-id";
         [view writeToFile:storeFile() atomically:YES];
         lib.projects = @[existing,copy];
         [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:src.persistentID];
         task.isFinished = NO;
-        if (rbdup_completed(ticket)) return NO;
+        if (rbdup_completed(ticket)) return FAILED;
         task.isFinished = YES; task.isCancelled = YES;
         rbdup_finishTransfer(ticket, 7);
-        if (![view isEqual:file()]) return NO;
+        if (![view isEqual:file()]) return FAILED;
         task.isCancelled = NO; rbdup_finishTransfer(ticket, 7);
         return saved.count == 3 && [saved isEqual:file()[@"busses"]] && [file()[@"focus"] isEqual:@"mine"] &&
             [view isEqual:[NSDictionary dictionaryWithContentsOfFile:existingKey]];
@@ -643,9 +643,9 @@ static void nativeTests(void) {
         FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
         task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
         host = src;
-        if (!ticket || !rbx_setMuted(@"dialogue", YES)) return NO;
+        if (!ticket || !rbx_setMuted(@"dialogue", YES)) return FAILED;
         src.start = CMTimeMake(3600, 1);
-        if (!rbs_sync(storeFile(), src) || [original[@"busses"] isEqual:file()[@"busses"]]) return NO;
+        if (!rbs_sync(storeFile(), src) || [original[@"busses"] isEqual:file()[@"busses"]]) return FAILED;
         host = dst; task.isFinished = YES; lib.projects = @[dst];
         [task.oldMediaPersistentIDToNewClipMap setObject:dst forKey:src.persistentID];
         rbdup_finishTransfer(ticket, 7);
@@ -658,7 +658,7 @@ static void nativeTests(void) {
         NSMutableDictionary *ticket = [rbdup_capture(src, lib, YES) mutableCopy];
         FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
         task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
-        host = src; doHideUser(); if (!file() || !ticket) return NO;
+        host = src; doHideUser(); if (!file() || !ticket) return FAILED;
         host = dst; task.isFinished = YES; lib.projects = @[dst];
         [task.oldMediaPersistentIDToNewClipMap setObject:dst forKey:src.persistentID];
         rbdup_finishTransfer(ticket, 7);
@@ -674,7 +674,7 @@ static void nativeTests(void) {
         task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
         [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:src.persistentID];
         task.isFinished = YES; lib.projects = nil;
-        if (rbdup_completed(ticket)) return NO;
+        if (rbdup_completed(ticket)) return FAILED;
         lib.projects = @[copy]; rbdup_finishTransfer(ticket, 7);
         return [saved isEqual:[NSDictionary dictionaryWithContentsOfFile:sourceKey]] &&
             [saved[@"busses"] isEqual:file()[@"busses"]] && file()[kOffRecovery];
@@ -718,7 +718,7 @@ static void nativeTests(void) {
             NSString *failure = nil;
             NSDictionary *plan = rbn2_plan(root, &failure);
             if (failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] || !plan[@"roles"][@"dialogue"] ||
-                !plan[@"used"][@"music"] || !subRoleMapRaw(root)[@"alice"]) return NO;
+                !plan[@"used"][@"music"] || !subRoleMapRaw(root)[@"alice"]) return FAILED;
         }
         parent.containedItems = nil;
         NSString *failure = nil;
@@ -734,10 +734,10 @@ static void nativeTests(void) {
         child.anchoredItems = @[makeClip(@"Connected", @"alice", 1)];
         parent.containedItems = @[child];
         NSString *failure = nil;
-        if (rbn2_plan(root, &failure) || !failure) return NO;
+        if (rbn2_plan(root, &failure) || !failure) return FAILED;
         other.isSystemGeneratedSubRole = YES; failure = nil;
         NSDictionary *plan = rbn2_plan(root, &failure);
-        if (!plan || failure || plan[@"used"][@"other"] || !plan[@"subs"][@"alice"]) return NO;
+        if (!plan || failure || plan[@"used"][@"other"] || !plan[@"subs"][@"alice"]) return FAILED;
         root.roles = [root.roles setByAddingObject:other];
         return !rbn2_plan(root, &failure) && failure && !host.removeCalls;
     });
@@ -748,18 +748,18 @@ static void nativeTests(void) {
         root.containedItems = @[makeClip(@"Real dialogue", @"dialogue", 1)];
         NSDictionary *plan = rbn2_plan(root, &failure);
         if (failure || !plan[@"roles"][@"dialogue"] || [plan[@"roles"] count] != 1 ||
-            [plan[@"subs"] count] || ![plan[@"notes"] count] || !file()[@"busses"][@"alice"]) return NO;
+            [plan[@"subs"] count] || ![plan[@"notes"] count] || !file()[@"busses"][@"alice"]) return FAILED;
         root.containedItems = content;
         plan = rbn2_plan(root, &failure);
         return !failure && [plan[@"subs"][@"alice"][@"silent"] boolValue] && plan[@"master"][@"stack"];
     });
     test("Native Mix refuses a hidden subrole whose saved parent contradicts its assignment, as playback does", ^BOOL{
         project(YES);
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         NSString *failure = nil;
         NSDictionary *matching = file(), *plan = rbn2_plan(rbm_root(), &failure);
         if (!plan || failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] ||
-            ![matching[@"busses"][@"alice"][@"subMix"] boolValue]) return NO;
+            ![matching[@"busses"][@"alice"][@"subMix"] boolValue]) return FAILED;
         for (int legacy = 0; legacy < 2; ++legacy) {
             // An explicit different parent, for example after restoring a
             // prior role layout, versus a legacy entry without one.
@@ -767,23 +767,25 @@ static void nativeTests(void) {
             NSMutableDictionary *alice = [buses[@"alice"] mutableCopy];
             if (legacy) [alice removeObjectForKey:@"main"]; else alice[@"main"] = @"music";
             buses[@"alice"] = alice; disk[@"busses"] = buses;
-            if (![disk writeToFile:storeFile() atomically:YES]) return NO;
+            if (![disk writeToFile:storeFile() atomically:YES]) return FAILED;
             [gStore removeAllObjects]; failure = nil;
             NSData *bytes = [NSData dataWithContentsOfFile:storeFile()];
             plan = rbn2_plan(rbm_root(), &failure);
             if (legacy) {
                 if (!plan || failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] ||
-                    !rbPlaybackPlan(rbm_root())) return NO;
+                    !rbPlaybackPlan(rbm_root())) return FAILED;
                 continue;
             }
             if (plan || ![failure containsString:@"parent role"] || rbPlaybackPlan(rbm_root()) ||
-                rbPlanForRequest(rbm_root(), YES)) return NO;
+                rbPlanForRequest(rbm_root(), YES)) return FAILED;
             // The controller stops before Duplicate, without a transfer or
             // a store write, and reports the reason.
+            // Hide above removed the mix clips. Conversion must remove nothing more.
+            NSUInteger removals = host.removeCalls;
             NSString *result = rbn2_run(NO);
             if (gRBNBusy || gRBNTransfer || gRBN2Orig || ![result containsString:@"parent role"] ||
-                ![result containsString:@"Nothing was converted"] || host.removeCalls ||
-                ![bytes isEqual:[NSData dataWithContentsOfFile:storeFile()]]) return NO;
+                ![result containsString:@"Nothing was converted"] || host.removeCalls != removals ||
+                ![bytes isEqual:[NSData dataWithContentsOfFile:storeFile()]]) return FAILED;
         }
         return YES;
     });
@@ -793,10 +795,10 @@ static void nativeTests(void) {
         NSString *failure = nil;
         bus.localAudioEffects.gain = 1;
         NSDictionary *plan = rbn2_plan(rbm_root(), &failure);
-        if (!plan || plan[@"roles"][@"dialogue"]) return NO;
+        if (!plan || plan[@"roles"][@"dialogue"]) return FAILED;
         bus.localAudioEffects.gain = 0.9999;
         plan = rbn2_plan(rbm_root(), &failure);
-        if (!plan[@"roles"][@"dialogue"]) return NO;
+        if (!plan[@"roles"][@"dialogue"]) return FAILED;
         FFAnchoredClip *real = host.primaryObject.containedItems.firstObject;
         real.roles = [NSSet set];
         return !rbn2_plan(rbm_root(), &failure) && failure && !host.removeCalls;
@@ -805,40 +807,40 @@ static void nativeTests(void) {
         project(YES); NSString *failure = nil;
         FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
         clip.throwPlayback = YES;
-        if (rbn2_plan(rbm_root(), &failure) || !failure) return NO;
+        if (rbn2_plan(rbm_root(), &failure) || !failure) return FAILED;
         clip.throwPlayback = NO; clip.localAudioEffects.noState = YES;
-        if (rbn2_plan(rbm_root(), &failure)) return NO;
+        if (rbn2_plan(rbm_root(), &failure)) return FAILED;
         clip.localAudioEffects.noState = NO; doHideUser();
         gStore[storeFile()][@"dialogue"][@"subMix"] = @YES;
         return !rbn2_plan(rbm_root(), &failure) && file()[@"busses"][@"dialogue"];
     });
     test("working item changes and post-save reversion cannot confirm a native bus", ^BOOL{
         FixtureLayout *map = layout(@"alice"); map.working = layout(@"alice");
-        if (apply(map, 1, @"alice", YES) || !map.enabled || map.working.enabled) return NO;
+        if (apply(map, 1, @"alice", YES) || !map.enabled || map.working.enabled) return FAILED;
         map.working = nil;
-        if (!apply(map, 1, @"alice", NO)) return NO;
+        if (!apply(map, 1, @"alice", NO)) return FAILED;
         FixtureStack *want = [FixtureStack new]; want.gain = 0.6;
         NSDictionary *buses = @{@"alice":@{@"stack":want}};
-        if (!rbn2_verifyComponents(map, 1, buses)) return NO;
+        if (!rbn2_verifyComponents(map, 1, buses)) return FAILED;
         map.effectStack.gain = 1;
         return !rbn2_verifyComponents(map, 1, buses);
     });
     test("Native Mix checks effective layout and rate on the output and both compound sequences", ^BOOL{
         NSXMLDocument *doc = fixtureNestedExport();
         NSArray *sequences = [doc nodesForXPath:@"//sequence" error:nil];
-        if (sequences.count != 3 || !fixtureExportStatus(doc, YES)) return NO;
+        if (sequences.count != 3 || !fixtureExportStatus(doc, YES)) return FAILED;
         for (NSXMLElement *sequence in sequences) {
             rbn_set(sequence, @"audioLayout", @"surround");
-            if (!fixtureExportStatus(doc, NO)) return NO;
+            if (!fixtureExportStatus(doc, NO)) return FAILED;
             rbn_set(sequence, @"audioLayout", @"stereo");
             rbn_set(sequence, @"audioRate", @"96k");
-            if (!fixtureExportStatus(doc, NO)) return NO;
+            if (!fixtureExportStatus(doc, NO)) return FAILED;
             rbn_set(sequence, @"audioRate", @"48k");
-            if (!fixtureExportStatus(doc, YES)) return NO;
+            if (!fixtureExportStatus(doc, YES)) return FAILED;
         }
         rbn_set(gRBN2OrigSeq, @"audioRate", @"96k");
         gRBN2Format = rbn2_format(gRBN2OrigSeq, rbn_child(doc.rootElement, @"resources"));
-        if (!fixtureExportStatus(doc, NO)) return NO;
+        if (!fixtureExportStatus(doc, NO)) return FAILED;
         for (NSXMLElement *sequence in sequences) rbn_set(sequence, @"audioRate", @"96k");
         return fixtureExportStatus(doc, YES);
     });
@@ -846,9 +848,9 @@ static void nativeTests(void) {
         NSXMLDocument *doc = fixtureNestedExport();
         NSXMLElement *level = [[doc nodesForXPath:@"//adjust-volume" error:nil] firstObject];
         rbn_set(level, @"amount", @"-6dB");
-        if (!fixtureExportStatus(doc, NO)) return NO;
+        if (!fixtureExportStatus(doc, NO)) return FAILED;
         rbn_set(level, @"amount", @"-3dB");
-        if (!fixtureExportStatus(doc, YES)) return NO;
+        if (!fixtureExportStatus(doc, YES)) return FAILED;
         [rbn_child(doc.rootElement, @"resources") addChild:rbn_el(@"media", @{@"id":@"m1"})];
         return fixtureExportStatus(doc, NO);
     });
@@ -858,7 +860,7 @@ static void nativeTests(void) {
         NSDictionary *marker = @{@"id":key, @"native":@YES, @"busses":@{}};
         [NSFileManager.defaultManager createDirectoryAtPath:key.stringByDeletingLastPathComponent withIntermediateDirectories:YES
             attributes:nil error:nil];
-        if (![marker writeToFile:key atomically:YES] || !fixtureExportStatus(nil, NO)) return NO;
+        if (![marker writeToFile:key atomically:YES] || !fixtureExportStatus(nil, NO)) return FAILED;
         NSDictionary *plan = rbPlanForRequest(host.primaryObject, YES);
         return plan && !plan.count && [file() isEqual:marker];
     });
@@ -869,24 +871,24 @@ static void nativeTests(void) {
         NSXMLElement *outer = [original copy], *inner = [original copy];
         NSXMLElement *ref = rbn_el(@"ref-clip", @{@"duration":@"240/24s", @"offset":@"5s", @"start":@"5s"});
         NSDictionary *fmt = rbn2_format(original, res);
-        if (rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        if (rbn2_placement(original, fmt, outer, res, ref, inner)) return FAILED;
         rbn_set(outer, @"duration", @"252/24s");
-        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return FAILED;
         rbn_set(outer, @"duration", @"10s"); rbn_set(ref, @"offset", @"6s");
-        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return FAILED;
         rbn_set(ref, @"offset", @"5s"); rbn_set(inner, @"format", @"missing");
-        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return NO;
+        if (!rbn2_placement(original, fmt, outer, res, ref, inner)) return FAILED;
         NSXMLElement *gap = rbn_el(@"gap", @{@"duration":@"1s", @"offset":@"14s"});
         NSXMLElement *last = rbn_el(@"asset-clip", @{@"duration":@"9s", @"offset":@"5s"});
-        if (!rbn2_padding(gap, last, original)) return NO;
+        if (!rbn2_padding(gap, last, original)) return FAILED;
         [gap addChild:rbn_el(@"marker", @{})];
         return !rbn2_padding(gap, last, original);
     });
     test("Native Mix requests subroles inside and roles outside by named flags", ^BOOL{
         FixtureLayout *inner = layout(@"alice"), *outer = layout(@"dialogue");
-        if (!apply(inner, 1, @"alice", NO) || !apply(outer, 2, @"dialogue", NO)) return NO;
+        if (!apply(inner, 1, @"alice", NO) || !apply(outer, 2, @"dialogue", NO)) return FAILED;
         for (FixtureLayout *map in @[inner, outer]) {
-            if (map.invalidFlags || map.begins != 2 || map.ends != 2 || map.effectStack.gain != 0.6) return NO;
+            if (map.invalidFlags || map.begins != 2 || map.ends != 2 || map.effectStack.gain != 0.6) return FAILED;
         }
         return inner.layoutMode == 1 && outer.layoutMode == 2;
     });
@@ -923,10 +925,10 @@ static void nativeTests(void) {
     test("a learned ID cannot exclude real media, another representation or a marker", ^BOOL{
         NSXMLElement *asset = rbn_el(@"asset", @{@"uid": @"silence"});
         [asset addChild:rbn_el(@"media-rep", @{@"src": @"file:///Rushes/BusSilence.m4a"})];
-        if (rbn_isSilentAsset(asset)) return NO;
+        if (rbn_isSilentAsset(asset)) return FAILED;
         [asset addChild:rbn_el(@"media-rep", @{@"src": [NSURL fileURLWithPath:silenceFile()].absoluteString})];
         NSXMLElement *item = rbn_el(@"asset-clip", @{@"name": @"Mix", @"lane": @"-1"});
-        if (rbn_isSilentAsset(asset) || !rbn_mixElement(item)) return NO;
+        if (rbn_isSilentAsset(asset) || !rbn_mixElement(item)) return FAILED;
         [item addChild:rbn_el(@"marker", @{})];
         return !rbn_mixElement(item);
     });
@@ -935,7 +937,7 @@ static void nativeTests(void) {
         FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = orig.URL; lib.projects = @[orig];
         NSSet *before = rbn2_projectSet(lib);
         NSMutableDictionary *ticket = [rbdup_capture(orig, lib, YES) mutableCopy];
-        if (!ticket) return NO;
+        if (!ticket) return FAILED;
         FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES;
         task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
         ticket[@"task"] = task;

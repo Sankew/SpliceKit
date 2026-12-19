@@ -25,6 +25,14 @@ static unsigned fixtureInnerCalls, fixtureInnerSuccess;
 - (void *)pullNode { return NULL; }
 - (unsigned)pullElem { return 0; }
 @end
+// An assembled mix, distinct from a source stream, that can itself be a child.
+@interface FixtureMix : NSObject
+@end
+@implementation FixtureMix
+- (void *)graph { return NULL; }
+- (void *)pullNode { return NULL; }
+- (unsigned)pullElem { return 0; }
+@end
 static NSMutableArray *fixtureChildren;
 static int fixtureFailAt;
 static void *fixtureAdjust(id src, SEL sel, id opts) { return (__bridge void *)opts; }
@@ -127,9 +135,9 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
                 opts.isForPlayback = playback;
                 opts.playRoles = nil;
                 [fixtureChildren removeAllObjects];
-                if (!fixtureRequest(src, opts) || fixtureChildren.count != 1) return NO;
+                if (!fixtureRequest(src, opts) || fixtureChildren.count != 1) return FAILED;
                 FixtureGraph *child = fixtureChildren.firstObject;
-                if (![child.playRoles isEqual:[NSSet setWithObject:music]]) return NO;
+                if (![child.playRoles isEqual:[NSSet setWithObject:music]]) return FAILED;
             }
             } @finally { root.roles = roles; root.containedItems = items; }
         }
@@ -140,7 +148,7 @@ static void audioTests(void) {
     test("a full split needs untreated Bob while an explicit Music stem and Bob solo keep their filters", ^BOOL{
         project(YES); dialogue().gain = 1;
         host.primaryObject.anchoredItems[0].localAudioEffects.gain = 1;
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         FixtureRoot *root = host.primaryObject;
         FixtureRole *alice = host.roleMap[@"alice"], *bob = role(@"bob", @"Bob", host.roleMap[@"dialogue"]);
         FixtureRole *music = role(@"music", @"Music", nil);
@@ -155,7 +163,7 @@ static void audioTests(void) {
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureSync = YES;
             for (int master = 0; master < 2; ++master) {
-                if (master && !publishGain(kMasterUID, 0.8)) return NO;
+                if (master && !publishGain(kMasterUID, 0.8)) return FAILED;
                 prefs[@"RBMasterBus"] = @(master);
                 for (int meters = 0; meters < 2; ++meters) {
                     gWantMeters = meters;
@@ -163,27 +171,27 @@ static void audioTests(void) {
                         [fixtureChildren removeAllObjects]; fixtureInnerCalls = fixtureInnerSuccess = 0;
                         opts.isForPlayback = playback; opts.playRoles = nil;
                         root.roles = partial; ++gRBGen;
-                        if (fixtureRequest(src, opts) || fixtureChildren.count || fixtureInnerCalls) return NO;
+                        if (fixtureRequest(src, opts) || fixtureChildren.count || fixtureInnerCalls) return FAILED;
                         root.roles = full; ++gRBGen;
                         if (!fixtureRequest(src, opts) || fixtureInnerCalls != master || fixtureInnerSuccess != master ||
-                            fixtureChildren.count != 2 + master) return NO;
+                            fixtureChildren.count != 2 + master) return FAILED;
                         int voices = 0, scores = 0, wrappers = 0;
                         for (FixtureGraph *child in fixtureChildren) {
                             if (child.audioEffects) {
-                                if (stackVolume(child.audioEffects) != 0.8 || ![child.playRoles isEqual:full]) return NO;
+                                if (stackVolume(child.audioEffects) != 0.8 || ![child.playRoles isEqual:full]) return FAILED;
                                 ++wrappers;
                             } else if ([child.playRoles isEqual:[NSSet setWithObject:bob]]) ++voices;
                             else if ([child.playRoles isEqual:[NSSet setWithObject:music]]) ++scores;
-                            else return NO; // including a child that would play Alice
+                            else return FAILED; // including a child that would play Alice
                         }
-                        if (voices != 1 || scores != 1 || wrappers != master) return NO;
+                        if (voices != 1 || scores != 1 || wrappers != master) return FAILED;
                         [fixtureChildren removeAllObjects]; fixtureInnerCalls = fixtureInnerSuccess = 0;
                         NSSet *requested = [NSSet setWithObject:playback ? bob : music];
                         opts.playRoles = requested;
                         if (!fixtureRequest(src, opts) || fixtureChildren.count != 1 + (master && playback) ||
-                            fixtureInnerCalls != (master && playback) || fixtureInnerSuccess != fixtureInnerCalls) return NO;
+                            fixtureInnerCalls != (master && playback) || fixtureInnerSuccess != fixtureInnerCalls) return FAILED;
                         for (FixtureGraph *child in fixtureChildren)
-                            if (![(child.playRoles ?: child.requestedRoles) isEqual:requested]) return NO;
+                            if (![(child.playRoles ?: child.requestedRoles) isEqual:requested]) return FAILED;
                     }
                 }
             }
@@ -200,10 +208,10 @@ static void audioTests(void) {
         host.primaryObject.roles = [NSSet setWithObject:music]; ++gRBGen;
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureSync = YES; prefs[@"RBMasterBus"] = @YES;
-            if (fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            if (fixtureRequest(src, opts) || fixtureChildren.count) return FAILED;
             NSSet *partial = host.primaryObject.roles;
             host.primaryObject.roles = [partial setByAddingObject:host.roleMap[@"alice"]]; ++gRBGen;
-            if (!fixtureRequest(src, opts) || fixtureInnerSuccess != 1) return NO;
+            if (!fixtureRequest(src, opts) || fixtureInnerSuccess != 1) return FAILED;
             [host.primaryObject.anchoredItems removeAllObjects]; host.primaryObject.roles = partial; ++gRBGen;
             [fixtureChildren removeAllObjects]; gWantMeters = YES;
             FixtureGraph *dry = fixtureRequest(src, opts);
@@ -214,7 +222,7 @@ static void audioTests(void) {
         for (int mute = 0; mute < 2; ++mute) {
             FixtureProject *share = project(YES), *source = project(YES);
             share.URL = source.URL;
-            if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+            if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
             __block NSData *newer = nil;
             source.afterSave = ^{
                 if (newer || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return;
@@ -228,28 +236,28 @@ static void audioTests(void) {
             };
             NSString *result = doShowUser(); source.afterSave = nil;
             if (!newer || [result hasPrefix:@"shown:"] || !intact(0.5) || !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
-                ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return NO;
+                ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return FAILED;
             for (int reopen = 0; reopen < 2; ++reopen) {
                 if (reopen) { FixtureProject *fresh = project(YES); fresh.URL = source.URL; [gStore removeAllObjects]; }
-                if (rbm_controlTarget(rbm_root(), @"dialogue", NULL) || [doHideUser() hasPrefix:@"hidden"]) return NO;
-                if (mute) { if (!fixtureOnlyMusic(host, share)) return NO; }
+                if (rbm_controlTarget(rbm_root(), @"dialogue", NULL) || [doHideUser() hasPrefix:@"hidden"]) return FAILED;
+                if (mute) { if (!fixtureOnlyMusic(host, share)) return FAILED; }
                 else if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.74 ||
-                         playDialogue(rbPlanForRequest(share.primaryObject, YES)).gain != 0.74) return NO;
-                if (![newer isEqual:[NSData dataWithContentsOfFile:storeFile()]]) return NO;
+                         playDialogue(rbPlanForRequest(share.primaryObject, YES)).gain != 0.74) return FAILED;
+                if (![newer isEqual:[NSData dataWithContentsOfFile:storeFile()]]) return FAILED;
             }
             id old = rbm_clipFor(rbm_root(), @"dialogue");
-            if (!old) return NO;
+            if (!old) return FAILED;
             [host.primaryObject.anchoredItems removeObjectIdenticalTo:old]; ++gRBGen;
             if (![doShowUser() hasPrefix:@"shown:"] || file()[kVerifyAnchors] ||
                 !intact(mute ? 0.5 : 0.74) || !rbm_controlTarget(rbm_root(), @"dialogue", NULL) ||
-                clipOn(rbm_clipFor(rbm_root(), @"dialogue")) == mute) return NO;
-            if (mute && !fixtureOnlyMusic(host, share)) return NO;
+                clipOn(rbm_clipFor(rbm_root(), @"dialogue")) == mute) return FAILED;
+            if (mute && !fixtureOnlyMusic(host, share)) return FAILED;
         }
         return YES;
     });
     test("a view-only save during Show preserves the new view and confirms the original audio", ^BOOL{
         project(YES);
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         __block BOOL changed = NO;
         host.afterSave = ^{
             if (changed || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return;
@@ -264,9 +272,9 @@ static void audioTests(void) {
     test("standalone subrole repair cannot retire the verification of a newer Alice level", ^BOOL{
         project(YES);
         host.primaryObject.anchoredItems[2].isPlaybackEnabled = YES;
-        if (![doHideUser() hasPrefix:@"hidden"] || ![doShowUser() hasPrefix:@"shown:"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"] || ![doShowUser() hasPrefix:@"shown:"]) return FAILED;
         id old = rbm_clipFor(rbm_root(), @"alice");
-        if (!old) return NO;
+        if (!old) return FAILED;
         [host.primaryObject.anchoredItems removeObjectIdenticalTo:old]; ++gRBGen;
         __block BOOL changed = NO;
         host.afterSave = ^{
@@ -274,15 +282,15 @@ static void audioTests(void) {
         };
         NSString *result = rbsm_show(rbsm_desired(rbm_root())); host.afterSave = nil;
         if (!changed || ![result containsString:@"1 failed"] || ![file()[kVerifyAnchors] containsObject:@"alice"] ||
-            rbm_controlTarget(rbm_root(), @"alice", NULL)) return NO;
+            rbm_controlTarget(rbm_root(), @"alice", NULL)) return FAILED;
         for (int exporting = 0; exporting < 2; ++exporting) {
             BOOL found = NO;
             for (NSDictionary *bus in rbPlanForRequest(rbm_root(), exporting)[@"busses"])
                 if ([bus[@"sub"] isEqual:@"alice"] && stackVolume(bus[@"stack"]) == 0.37) found = YES;
-            if (!found) return NO;
+            if (!found) return FAILED;
         }
         id refused = rbm_clipFor(rbm_root(), @"alice");
-        if (!refused) return NO;
+        if (!refused) return FAILED;
         [host.primaryObject.anchoredItems removeObjectIdenticalTo:refused]; ++gRBGen;
         result = rbsm_show(rbsm_desired(rbm_root()));
         return [result containsString:@"0 failed"] && !file()[kVerifyAnchors] &&
@@ -296,7 +304,7 @@ static void audioTests(void) {
         NSSet *onlyAlice = [NSSet setWithObject:alice];
         if (![rb_peakRoles(root, kMasterUID, NO) isEqual:onlyAlice] ||
             rbrg_canRename(mix, mix.mainRole) || rbrg_canRename(master, nil) ||
-            ![rbrg_masterUIDs(host) containsObject:@"master"] || ![rbrg_masterUIDs(host) containsObject:@"mix"]) return NO;
+            ![rbrg_masterUIDs(host) containsObject:@"master"] || ![rbrg_masterUIDs(host) containsObject:@"mix"]) return FAILED;
         FFAnchoredClip *voice = makeClip(@"Voice", @"mix", 1), *bed = makeClip(@"Bed", @"master", 1);
         voice.fileURL = [NSURL fileURLWithPath:@"/Rushes/voice.wav"]; bed.fileURL = [NSURL fileURLWithPath:@"/Rushes/bed.wav"];
         root.containedItems = [root.containedItems arrayByAddingObjectsFromArray:@[voice, bed]]; ++gRBGen;
@@ -305,7 +313,7 @@ static void audioTests(void) {
             ![rb_peakRoles(root, kMasterUID, NO) isEqual:root.roles] ||
             ![rb_peakRoles(root, @"dialogue", NO) isEqual:[NSSet setWithObjects:alice, mix, nil]] ||
             rb_masterRole(host) || !rbrg_canRename(mix, mix.mainRole) || !rbrg_canRename(master, nil) ||
-            [rbrg_masterUIDs(host) containsObject:@"master"] || [rbrg_masterUIDs(host) containsObject:@"mix"]) return NO;
+            [rbrg_masterUIDs(host) containsObject:@"master"] || [rbrg_masterUIDs(host) containsObject:@"mix"]) return FAILED;
         project(NO);
         return rbrg_canRename(host.roleMap[@"master"], nil) && rbrg_canRename(host.roleMap[@"mix"], host.roleMap[@"dialogue"]);
     });
@@ -313,7 +321,7 @@ static void audioTests(void) {
         project(YES);
         dialogue().gain = 1;
         host.primaryObject.anchoredItems[0].localAudioEffects.gain = 1;
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         FixtureRoot *root = host.primaryObject;
         FFAnchoredCollection *group = [FFAnchoredCollection new];
         group.roles = [NSSet set]; group.anchoredItems = @[]; group.containedItems = root.containedItems;
@@ -327,15 +335,15 @@ static void audioTests(void) {
                 NSMutableDictionary *disk = [file() mutableCopy], *buses = [disk[@"busses"] mutableCopy];
                 NSMutableDictionary *sub = [buses[@"alice"] mutableCopy]; [sub removeObjectForKey:@"main"];
                 buses[@"alice"] = sub; disk[@"busses"] = buses;
-                if (![disk writeToFile:storeFile() atomically:YES]) return NO;
+                if (![disk writeToFile:storeFile() atomically:YES]) return FAILED;
             }
             if (!fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
                 root.roles = partial; ++gRBGen;
-                for (int i = 0; i < 2; ++i) { opts.isForPlayback = i; if (fixtureRequest(src, opts)) return NO; }
+                for (int i = 0; i < 2; ++i) { opts.isForPlayback = i; if (fixtureRequest(src, opts)) return FAILED; }
                 opts.isForPlayback = NO; opts.playRoles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
-                if (fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+                if (fixtureRequest(src, opts) || fixtureChildren.count) return FAILED;
                 opts.playRoles = [NSSet setWithObject:music];
-                if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return NO;
+                if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return FAILED;
                 [fixtureChildren removeAllObjects];
                 opts.playRoles = nil; root.roles = [NSSet setWithObjects:host.roleMap[@"alice"], music, nil]; ++gRBGen;
                 fixtureSync = YES;
@@ -344,55 +352,55 @@ static void audioTests(void) {
                 id direct = fixtureRequest(src, opts);
                 FixtureGraph *musicOnly = fixtureChildren.firstObject;
                 if (!direct || [direct isKindOfClass:FixtureGraph.class] || fixtureInnerCalls || fixtureInnerSuccess ||
-                    fixtureChildren.count != 1 || ![musicOnly.playRoles isEqual:[NSSet setWithObject:music]]) return NO;
+                    fixtureChildren.count != 1 || ![musicOnly.playRoles isEqual:[NSSet setWithObject:music]]) return FAILED;
                 [fixtureChildren removeAllObjects];
                 root.containedItems = @[score]; root.roles = [NSSet setWithObject:music]; ++gRBGen;
                 if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] || fixtureChildren.count != 1 ||
-                    fixtureInnerCalls || fixtureInnerSuccess) return NO;
+                    fixtureInnerCalls || fixtureInnerSuccess) return FAILED;
                 root.containedItems = @[group, score]; root.roles = [NSSet setWithObjects:host.roleMap[@"alice"], music, nil]; ++gRBGen;
                 [fixtureChildren removeAllObjects];
                 if (!publishGain(@"dialogue", 0.5) || !fixtureRequest(src, opts) ||
-                    fixtureInnerCalls != 1 || fixtureInnerSuccess != 1 || fixtureChildren.count != 2) return NO;
+                    fixtureInnerCalls != 1 || fixtureInnerSuccess != 1 || fixtureChildren.count != 2) return FAILED;
                 FixtureGraph *main = fixtureChildren.firstObject, *remaining = fixtureChildren.lastObject;
                 return [main.playRoles isEqual:[NSSet setWithObject:host.roleMap[@"alice"]]] &&
                     stackVolume(main.audioEffects) == 0.5 && [remaining.playRoles isEqual:[NSSet setWithObject:music]] &&
                     publishGain(@"dialogue", 1);
-            })) return NO;
+            })) return FAILED;
         }
         return YES;
     });
     test("a foreign marker or populated mix cannot change live playback, Share, Duplicate or either file", ^BOOL{
         FixtureProject *foreign = project(YES);
         foreign.mediaIdentifier = @"other-id";
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         NSString *other = storeFile(); NSDictionary *populated = file();
         FixtureProject *p = project(YES); p.URL = foreign.URL;
         NSString *here = storeFile();
         NSDictionary *marker = @{@"native":@YES, @"id":other, @"busses":@{}};
-        if (![marker writeToFile:other atomically:YES]) return NO;
+        if (![marker writeToFile:other atomically:YES]) return FAILED;
         for (NSDictionary *wrong in @[marker, populated]) {
             if (![wrong writeToFile:here atomically:YES] || rbIsNative(here) || rbPlaybackPlan(rbm_root()) ||
                 rbPlanForRequest(rbm_root(), YES) || loadStoreFile(here) || rb_storeForUpdate(here, nil) ||
-                rb_publishStore(here, @{@"id":here, @"busses":@{}}, wrong)) return NO;
+                rb_publishStore(here, @{@"id":here, @"busses":@{}}, wrong)) return FAILED;
             if (!fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
-                for (int i = 0; i < 2; ++i) { opts.isForPlayback = i; if (fixtureRequest(src, opts)) return NO; }
+                for (int i = 0; i < 2; ++i) { opts.isForPlayback = i; if (fixtureRequest(src, opts)) return FAILED; }
                 return !fixtureChildren.count;
-            })) return NO;
+            })) return FAILED;
             rbdup_copyFile(other, here, p);
-            if (![file() isEqual:wrong] || ![[NSDictionary dictionaryWithContentsOfFile:other] isEqual:marker]) return NO;
+            if (![file() isEqual:wrong] || ![[NSDictionary dictionaryWithContentsOfFile:other] isEqual:marker]) return FAILED;
         }
         [p.primaryObject.anchoredItems removeAllObjects]; ++gRBGen;
-        if (rbPlaybackPlan(rbm_root()) || rbPlanForRequest(rbm_root(), YES)) return NO;
+        if (rbPlaybackPlan(rbm_root()) || rbPlanForRequest(rbm_root(), YES)) return FAILED;
         return rbIsNative(other) && [rbPlaybackPlan(foreign.primaryObject) isEqual:@{}];
     });
     test("moving a library preserves the project-specific path and absent legacy IDs remain readable", ^BOOL{
-        project(YES); if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        project(YES); if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         NSURL *from = host.URL, *to = [from.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Relocated.fcpbundle"];
-        if (![NSFileManager.defaultManager moveItemAtURL:from toURL:to error:nil]) return NO;
+        if (![NSFileManager.defaultManager moveItemAtURL:from toURL:to error:nil]) return FAILED;
         host.URL = to;
-        if (stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) != 0.5 || !loadStoreFile(storeFile())) return NO;
+        if (stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) != 0.5 || !loadStoreFile(storeFile())) return FAILED;
         NSMutableDictionary *legacy = [file() mutableCopy]; [legacy removeObjectForKey:@"id"];
-        if (![legacy writeToFile:storeFile() atomically:YES] || !loadStoreFile(storeFile())) return NO;
+        if (![legacy writeToFile:storeFile() atomically:YES] || !loadStoreFile(storeFile())) return FAILED;
         return stackVolume(playDialogue(rbPlanForRequest(rbm_root(), YES))) == 0.5;
     });
     test("Undo and Redo restore bypass masks across visible, hidden and family edits without losing other UI changes", ^BOOL{
@@ -403,24 +411,24 @@ static void audioTests(void) {
             limit.effectID = @"Limit"; limit.parameter = @2;
             dialogue().effects = @[eq, limit];
             if (family) ((FixtureStack *)rbm_stack(rbm_root(), @"alice", NO, NULL)).effects = @[[eq copy]];
-            if (hidden && ![doHideUser() hasPrefix:@"hidden"]) return NO;
-            if (![rbby_click(@"dialogue", family) hasPrefix:@"Bypass"]) return NO;
+            if (hidden && ![doHideUser() hasPrefix:@"hidden"]) return FAILED;
+            if (![rbby_click(@"dialogue", family) hasPrefix:@"Bypass"]) return FAILED;
             NSDictionary *first = file()[@"ui"][@"bypass"];
             if (![[RBBusModel setEffectAt:1 enabled:YES forRole:@"dialogue"] containsString:@" ok"] ||
-                ![rbby_click(@"dialogue", family) hasPrefix:@"Bypass"]) return NO;
+                ![rbby_click(@"dialogue", family) hasPrefix:@"Bypass"]) return FAILED;
             NSDictionary *second = file()[@"ui"][@"bypass"];
             rbui_state(storeFile())[@"hideClips"] = @YES;
-            if ([first isEqual:second] || !rbui_save(storeFile())) return NO;
+            if ([first isEqual:second] || !rbui_save(storeFile())) return FAILED;
             [um undo]; [um undo];
-            if (![first isEqual:file()[@"ui"][@"bypass"]] || rbby_stateOf(rbm_root(), @"dialogue") != 2) return NO;
+            if (![first isEqual:file()[@"ui"][@"bypass"]] || rbby_stateOf(rbm_root(), @"dialogue") != 2) return FAILED;
             [um redo]; [um redo];
-            if (![second isEqual:file()[@"ui"][@"bypass"]] || rbby_stateOf(rbm_root(), @"dialogue") != 2) return NO;
+            if (![second isEqual:file()[@"ui"][@"bypass"]] || rbby_stateOf(rbm_root(), @"dialogue") != 2) return FAILED;
             [um undo]; [um undo];
             [gStore removeAllObjects]; [gUIState removeAllObjects];
             if (![rbby_click(@"dialogue", family) hasPrefix:@"Turn On"] ||
-                ![file()[@"ui"][@"hideClips"] boolValue] || (family && rbby_stateOf(rbm_root(), @"alice") != 1)) return NO;
+                ![file()[@"ui"][@"hideClips"] boolValue] || (family && rbby_stateOf(rbm_root(), @"alice") != 1)) return FAILED;
             NSArray *fx = dialogue().effects;
-            if (fx.count != 2 || ![(FixtureEffect *)fx[0] enabled] || [(FixtureEffect *)fx[1] enabled]) return NO;
+            if (fx.count != 2 || ![(FixtureEffect *)fx[0] enabled] || [(FixtureEffect *)fx[1] enabled]) return FAILED;
         }
         return YES;
     });
@@ -428,9 +436,9 @@ static void audioTests(void) {
         project(YES); NSUndoManager *um = host.undoManager; um.groupsByEvent = NO;
         FixtureEffect *eq = [FixtureEffect new]; eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
         dialogue().effects = @[eq];
-        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"]) return NO;
+        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"]) return FAILED;
         rbui_state(storeFile())[@"bypass"] = @{@"dialogue":@{@"by":@"other", @"fx":@[]}};
-        if (!rbui_save(storeFile())) return NO;
+        if (!rbui_save(storeFile())) return FAILED;
         NSDictionary *changed = file();
         [um undo];
         return !eq.enabled && !um.canRedo && [file() isEqual:changed];
@@ -441,9 +449,9 @@ static void audioTests(void) {
             id root = rbm_root(); NSString *key = storeFile(), *meter = rbm_meterKey(root, @"dialogue");
             FFAnchoredClip *old = rbx_levelOwner(root, key, @"dialogue");
             uintptr_t cookie = rbm_reserveMeter(meter, gStreamEpoch);
-            if (!cookie) return NO;
+            if (!cookie) return FAILED;
             @try {
-                if (!rbm_trimBegin(@"dialogue")) return NO;
+                if (!rbm_trimBegin(@"dialogue")) return FAILED;
                 rbm_begin(@"Wheel");
                 BOOL accepted = rbx_liveLevel(root, key, @"dialogue", old, -12, -6, -6, meter);
                 FFAnchoredClip *clip = replace ? makeClip(kRoleMixName, @"mix", 0.91) : old;
@@ -460,7 +468,7 @@ static void audioTests(void) {
                 AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
                 rbm_meterNotify((void *)cookie, &flags, NULL, 0, 3, &list);
                 if (!accepted || ![result hasPrefix:@"ERR"] || host.undoManager.canUndo || clip.localAudioEffects.dirty ||
-                    ![edited isEqual:rbm_stackState(clip.localAudioEffects)] || x[0] != 1 || x[2] != 1) return NO;
+                    ![edited isEqual:rbm_stackState(clip.localAudioEffects)] || x[0] != 1 || x[2] != 1) return FAILED;
             } @finally { rbm_retire(cookie); }
         }
         return YES;
@@ -473,9 +481,9 @@ static void audioTests(void) {
         NSString *bad = [RBBusModel setLevelDB:NAN forRole:@"dialogue"];
         NSString *result = rbm_end();
         if (![first isEqual:@"edit pending"] || ![last isEqual:@"edit pending"] || ![bad hasPrefix:@"ERR"] ||
-            ![result hasPrefix:@"edit ended:"] || !um.canUndo || fabs(dialogue().gain - rbm_lin(-12)) > 1e-6) return NO;
+            ![result hasPrefix:@"edit ended:"] || !um.canUndo || fabs(dialogue().gain - rbm_lin(-12)) > 1e-6) return FAILED;
         [um undo];
-        if (um.canUndo || !um.canRedo || dialogue().gain != 0.5) return NO;
+        if (um.canUndo || !um.canRedo || dialogue().gain != 0.5) return FAILED;
         [um redo];
         return fabs(dialogue().gain - rbm_lin(-12)) < 1e-6;
     });
@@ -484,7 +492,7 @@ static void audioTests(void) {
         rbm_begin(@"Wheel");
         NSString *edit = [RBBusModel setLevelDB:-8 forRole:@"dialogue"];
         [um disableUndoRegistration]; NSString *end = rbm_end(); [um enableUndoRegistration];
-        if (![edit isEqual:@"edit pending"] || ![end hasPrefix:@"ERR"] || dialogue().gain != 0.5 || um.canUndo) return NO;
+        if (![edit isEqual:@"edit pending"] || ![end hasPrefix:@"ERR"] || dialogue().gain != 0.5 || um.canUndo) return FAILED;
         FixtureStack *previous = dialogue();
         rbm_begin(@"Wheel");
         edit = [RBBusModel setLevelDB:-8 forRole:@"dialogue"];
@@ -497,19 +505,19 @@ static void audioTests(void) {
         copy.URL = source.URL;
         toggle();
         rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
-        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return FAILED;
         source.rejectToggle = YES; source.removalLimit = 0;
         toggle();
         if (![file()[kVerifyAnchors] containsObject:@"dialogue"] || !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
-            !fixtureOnlyMusic(source, copy)) return NO;
+            !fixtureOnlyMusic(source, copy)) return FAILED;
         // Fresh objects at the same project path have no in-memory Show marks.
         FixtureProject *reopened = project(YES); reopened.URL = source.URL;
         rb_restoreOnOpen();
-        if (![file()[kVerifyAnchors] containsObject:@"dialogue"] || !fixtureOnlyMusic(reopened, copy)) return NO;
+        if (![file()[kVerifyAnchors] containsObject:@"dialogue"] || !fixtureOnlyMusic(reopened, copy)) return FAILED;
         [reopened.primaryObject.anchoredItems removeAllObjects]; ++gRBGen;
         rb_restoreOnOpen();
         if (file()[kOffRecovery] || file()[kVerifyAnchors] || !intact(0.5) ||
-            clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(reopened, copy)) return NO;
+            clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(reopened, copy)) return FAILED;
         return rbx_setMuted(@"dialogue", NO) &&
             stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.5 &&
             stackVolume(playDialogue(rbPlanForRequest(copy.primaryObject, YES))) == 0.5;
@@ -519,26 +527,26 @@ static void audioTests(void) {
         copy.URL = source.URL;
         toggle();
         rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
-        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return FAILED;
         source.rejectToggle = YES; source.removalLimit = 0;
         toggle();
         // The refused object is still enabled. The strip must follow the
         // saved mute that playback uses, flag the restore and keep the guard.
         if (![file()[kVerifyAnchors] containsObject:@"dialogue"] || !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
-            !stripMutes(1, 2, YES) || rbx_setMuted(@"dialogue", NO) || !fixtureOnlyMusic(source, copy)) return NO;
+            !stripMutes(1, 2, YES) || rbx_setMuted(@"dialogue", NO) || !fixtureOnlyMusic(source, copy)) return FAILED;
         FixtureProject *reopened = project(YES); reopened.URL = source.URL;
         rb_restoreOnOpen();
         if (!clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !stripMutes(1, 2, YES) ||
-            rbx_setMuted(@"dialogue", NO) || !fixtureOnlyMusic(reopened, copy)) return NO;
+            rbx_setMuted(@"dialogue", NO) || !fixtureOnlyMusic(reopened, copy)) return FAILED;
         // An unreadable mix is an unknown state, not the live clip's bit.
         NSDictionary *saved = file();
         if (![@{@"busses":@"unreadable"} writeToFile:storeFile() atomically:YES] || rb_muteSnapshot(rbm_root()) ||
             rbx_setMuted(@"dialogue", NO) || ![saved writeToFile:storeFile() atomically:YES] ||
-            !stripMutes(1, 2, YES)) return NO;
+            !stripMutes(1, 2, YES)) return FAILED;
         [reopened.primaryObject.anchoredItems removeAllObjects]; ++gRBGen;
         rb_restoreOnOpen();
         if (file()[kVerifyAnchors] || !intact(0.5) || clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
-            !stripMutes(1, 2, NO)) return NO;
+            !stripMutes(1, 2, NO)) return FAILED;
         return rbx_setMuted(@"dialogue", NO) && stripMutes(0, 0, NO) &&
             stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.5 &&
             stackVolume(playDialogue(rbPlanForRequest(copy.primaryObject, YES))) == 0.5;
@@ -546,14 +554,14 @@ static void audioTests(void) {
     test("manual Show cannot publish an enabled anchor over a hidden mute even inside actionEnd", ^BOOL{
         FixtureProject *copy = project(YES), *source = project(YES);
         copy.URL = source.URL;
-        if (![doHideUser() hasPrefix:@"hidden"] || !rbx_setMuted(@"dialogue", YES)) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"] || !rbx_setMuted(@"dialogue", YES)) return FAILED;
         source.rejectToggle = YES; source.removalLimit = 0;
         __block BOOL during = NO;
         source.afterSave = ^{ during = fixtureOnlyMusic(host, copy); };
         NSString *result = doShowUser();
         source.afterSave = nil;
         if (!during || [result hasPrefix:@"shown:"] || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
-            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, copy)) return NO;
+            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, copy)) return FAILED;
         FixtureProject *reopened = project(YES); reopened.URL = source.URL;
         return fixtureOnlyMusic(reopened, copy) && !rbm_controlTarget(rbm_root(), @"dialogue", NULL);
     });
@@ -565,12 +573,12 @@ static void audioTests(void) {
         };
         toggle(); host.afterSave = nil;
         if (dialogue().gain != 0.91 || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
-            [file()[kVerifyAnchors] containsObject:kMasterUID]) return NO;
+            [file()[kVerifyAnchors] containsObject:kMasterUID]) return FAILED;
         FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
         master.localAudioEffects.gain = 0.61;
         for (int exporting = 0; exporting < 2; exporting++) {
             NSDictionary *plan = rbPlanForRequest(rbm_root(), exporting);
-            if (stackVolume(playDialogue(plan)) != 0.5 || stackVolume(plan[@"master"]) != 0.61) return NO;
+            if (stackVolume(playDialogue(plan)) != 0.5 || stackVolume(plan[@"master"]) != 0.61) return FAILED;
         }
         return YES;
     });
@@ -584,7 +592,7 @@ static void audioTests(void) {
         // The confirmed survivor's own bit stays authoritative on the strip.
         // Only the pending Master marks it as awaiting restore.
         BOOL waiting = NO;
-        if (rbx_muteState(rbm_root(), @"dialogue", rb_muteSnapshot(rbm_root()), &waiting) != 0 || !waiting) return NO;
+        if (rbx_muteState(rbm_root(), @"dialogue", rb_muteSnapshot(rbm_root()), &waiting) != 0 || !waiting) return FAILED;
         return rbx_levelOwner(rbm_root(), storeFile(), @"dialogue") == live &&
             [file()[kVerifyAnchors] containsObject:kMasterUID] &&
             ![file()[kVerifyAnchors] containsObject:@"dialogue"] &&
@@ -598,7 +606,7 @@ static void audioTests(void) {
         for (id invalid in @[@"dialogue", @[@1], @[@"missing"]]) {
             NSMutableDictionary *bad = [original mutableCopy]; bad[kVerifyAnchors] = invalid;
             if (![bad writeToFile:storeFile() atomically:YES] || rbPlaybackPlan(rbm_root()) ||
-                rbPlanForRequest(rbm_root(), YES)) return NO;
+                rbPlanForRequest(rbm_root(), YES)) return FAILED;
         }
         return [original writeToFile:storeFile() atomically:YES] &&
             stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.5;
@@ -606,7 +614,7 @@ static void audioTests(void) {
     test("a racing store replacement preserves the new file and rolls back the live bypass", ^BOOL{
         project(YES);
         NSString *key = storeFile();
-        if (!rbui_state(key) || !rbui_save(key)) return NO;
+        if (!rbui_state(key) || !rbui_save(key)) return FAILED;
         FixtureEffect *eq = [FixtureEffect new];
         eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
         dialogue().effects = @[eq];
@@ -617,7 +625,7 @@ static void audioTests(void) {
         NSString *result = rbby_click(@"dialogue", NO);
         eq.onChange = nil;
         if (![result hasPrefix:@"ERR"] || !wrote || !eq.enabled || ![file() isEqual:newer] ||
-            host.undoManager.canUndo) return NO;
+            host.undoManager.canUndo) return FAILED;
         return [rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"] && !eq.enabled &&
             [file()[@"busses"] isEqual:newer[@"busses"]] && file()[@"ui"][@"bypass"][@"dialogue"];
     });
@@ -642,11 +650,11 @@ static void audioTests(void) {
     });
     test("Undo cannot target a replacement clip at the same level and an all-refused group reports failure", ^BOOL{
         project(YES); host.undoManager.groupsByEvent = NO;
-        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return FAILED;
         FFAnchoredClip *replacement = makeClip(kRoleMixName, @"mix", dialogue().gain);
         host.primaryObject.anchoredItems[1] = replacement; ++gRBGen;
         [host.undoManager undo];
-        if (fabs(replacement.localAudioEffects.gain - rbm_lin(-12)) > 1e-6) return NO;
+        if (fabs(replacement.localAudioEffects.gain - rbm_lin(-12)) > 1e-6) return FAILED;
         replacement.markers = @[@"protected"];
         rbm_begin(@"Protected edit");
         NSString *edit = [RBBusModel setLevelDB:-9 forRole:@"dialogue"];
@@ -659,7 +667,7 @@ static void audioTests(void) {
         rb_flagShown(key, YES);
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             if (rb_expectedStore(key, NO) || fixtureRequest(src, opts) || fixtureChildren.count ||
-                rb_storeForUpdate(key, nil)) return NO;
+                rb_storeForUpdate(key, nil)) return FAILED;
             rb_flagShown(key, NO);
             return [fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] && fixtureChildren.count == 1;
         });
@@ -668,9 +676,9 @@ static void audioTests(void) {
         project(YES); [dialogue().points addObject:@[@1,@24,@1]];
         doHideUser();
         NSMutableDictionary *saved = [file() mutableCopy]; [saved removeObjectForKey:@"startTC"];
-        if (!saved[@"startTime"] || ![saved writeToFile:storeFile() atomically:YES]) return NO;
+        if (!saved[@"startTime"] || ![saved writeToFile:storeFile() atomically:YES]) return FAILED;
         host.start = CMTimeMake(3600, 1);
-        if (rbPlaybackPlan(rbm_root()) || !rbs_sync(storeFile(), host)) return NO;
+        if (rbPlaybackPlan(rbm_root()) || !rbs_sync(storeFile(), host)) return FAILED;
         NSArray *points = rbm_points(playDialogue(rbPlaybackPlan(rbm_root())));
         return points.count == 1 && !CMTimeCompare(rbm_pointTime(points[0]), CMTimeMake(86401, 24));
     });
@@ -680,16 +688,16 @@ static void audioTests(void) {
         eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
         limit.effectID = @"Limit"; limit.parameter = @2; limit.enabled = NO;
         dialogue().effects = @[eq, limit];
-        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"] || eq.enabled || limit.enabled) return NO;
+        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"] || eq.enabled || limit.enabled) return FAILED;
         NSDictionary *saved = file();
         NSMutableDictionary *other = [saved mutableCopy];
         other[@"ui"] = @{@"hiddenSubs":@[@"alice"]};
-        if (![other writeToFile:k atomically:YES]) return NO;
+        if (![other writeToFile:k atomically:YES]) return FAILED;
         NSMutableDictionary *stale = rbui_state(k);
         stale[@"hideClips"] = @YES;
-        if (![saved writeToFile:k atomically:YES] || rbui_save(k) || ![saved isEqual:file()]) return NO;
+        if (![saved writeToFile:k atomically:YES] || rbui_save(k) || ![saved isEqual:file()]) return FAILED;
         rbui_state(k)[@"hideClips"] = @YES;
-        if (!rbui_save(k) || ![saved[@"ui"][@"bypass"] isEqual:file()[@"ui"][@"bypass"]]) return NO;
+        if (!rbui_save(k) || ![saved[@"ui"][@"bypass"] isEqual:file()[@"ui"][@"bypass"]]) return FAILED;
         return [rbby_click(@"dialogue", NO) hasPrefix:@"Turn On"] && eq.enabled && !limit.enabled;
     });
     test("group bypass preflights protected siblings and rolls back a later refused effect", ^BOOL{
@@ -700,10 +708,10 @@ static void audioTests(void) {
         limit.effectID = @"Limit"; limit.parameter = @2; limit.enabled = YES;
         dialogue().effects = @[eq]; child.localAudioEffects.effects = @[limit];
         child.markers = @[@"protected"];
-        if (![rbby_click(@"dialogue", YES) hasPrefix:@"ERR"] || !eq.enabled || file()[@"ui"][@"bypass"]) return NO;
+        if (![rbby_click(@"dialogue", YES) hasPrefix:@"ERR"] || !eq.enabled || file()[@"ui"][@"bypass"]) return FAILED;
         child.markers = @[]; limit.reject = YES;
         if (![rbby_click(@"dialogue", YES) hasPrefix:@"ERR"] || !eq.enabled || !limit.enabled ||
-            file()[@"ui"][@"bypass"] || host.undoManager.canUndo) return NO;
+            file()[@"ui"][@"bypass"] || host.undoManager.canUndo) return FAILED;
         limit.reject = NO;
         return [rbby_click(@"dialogue", YES) hasPrefix:@"Bypass"] && !eq.enabled && !limit.enabled &&
             [file()[@"ui"][@"bypass"] count] == 2;
@@ -712,12 +720,12 @@ static void audioTests(void) {
         project(YES);
         FixtureEffect *fx = [FixtureEffect new]; fx.effectID = @"EQ"; fx.parameter = @1; fx.enabled = YES;
         dialogue().effects = @[fx]; doHideUser();
-        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"]) return NO;
+        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"]) return FAILED;
         NSString *src = storeFile();
         NSDictionary *mask = file()[@"ui"][@"bypass"];
         project(NO); NSString *dst = storeFile();
         rbui_state(dst)[@"hiddenSubs"] = @[@"alice"];
-        if (!rbui_save(dst) || rbui_state(dst)[@"bypass"]) return NO;
+        if (!rbui_save(dst) || rbui_state(dst)[@"bypass"]) return FAILED;
         rbdup_copyFile(src, dst, host);
         FixtureEffect *copy = dialogue().effects.firstObject;
         return copy && !copy.enabled && [mask isEqual:rbui_state(dst)[@"bypass"]] &&
@@ -730,14 +738,14 @@ static void audioTests(void) {
         FFAnchoredClip *clip = rbx_levelOwner(root, key, @"dialogue");
         NSString *meter = rbm_meterKey(root, @"dialogue");
         uintptr_t cookie = rbm_reserveMeter(meter, gStreamEpoch);
-        if (!cookie) return NO;
+        if (!cookie) return FAILED;
         @try {
-            if (!clip || !rbm_trimBegin(@"dialogue")) return NO;
+            if (!clip || !rbm_trimBegin(@"dialogue")) return FAILED;
             clip.markers = @[@"protected"];
             NSNumber *readback = rbx_currentLevel(root, key, @"dialogue", nil);
             if (!readback || fabs(readback.doubleValue - rbm_dB(0.5)) > 1e-5 ||
                 rbx_currentLevel(root, @"other", @"dialogue", nil) ||
-                rbx_currentLevel(root, key, @"dialogue", [NSObject new])) return NO;
+                rbx_currentLevel(root, key, @"dialogue", [NSObject new])) return FAILED;
             rbm_begin(@"Wheel");
             BOOL changed = rbx_liveLevel(root, key, @"dialogue", clip, -12, -6, -6, meter);
             rbm_end();
@@ -746,9 +754,9 @@ static void audioTests(void) {
             AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
             rbm_meterNotify((void *)cookie, &flags, NULL, 0, 3, &list);
             if (changed || clip.localAudioEffects.gain != 0.5 || x[0] != 1 || x[2] != 1 ||
-                rbx_levelOwner(root, key, @"dialogue")) return NO;
+                rbx_levelOwner(root, key, @"dialogue")) return FAILED;
             clip.markers = @[];
-            if (!rbm_trimBegin(@"dialogue")) return NO;
+            if (!rbm_trimBegin(@"dialogue")) return FAILED;
             rbm_begin(@"Wheel");
             changed = rbx_liveLevel(root, key, @"dialogue", clip, -12, -6, -6, meter);
             rbm_meterNotify((void *)cookie, &flags, NULL, 0, 3, &list);
@@ -767,10 +775,10 @@ static void audioTests(void) {
             AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
             rbm_renderSamples(&ref, &flags, NULL, 0, 4, (AudioBufferList *)&group);
             for (UInt32 i = 0; i < 4 * nc; ++i) {
-                if (a[i] >= 1 || b[i] != -2 * a[i] || a[i] != a[i - i % nc]) return NO;
+                if (a[i] >= 1 || b[i] != -2 * a[i] || a[i] != a[i - i % nc]) return FAILED;
             }
             if (a[3 * nc] >= a[0] || ref.cur != a[3 * nc] || a[8] != 3 || b[8] != 4 ||
-                slot.pkR != slot.pkL * (nc == 1 ? 2 : 1) || !slot.pkL) return NO;
+                slot.pkR != slot.pkL * (nc == 1 ? 2 : 1) || !slot.pkL) return FAILED;
         }
         return YES;
     });
@@ -790,7 +798,7 @@ static void audioTests(void) {
         if (!ok || levels.count != 2 || pan.count != 2 || CMTimeCompare(rbm_pointTime(levels[1]), CMTimeMake(61,60)) ||
             fabs([levels[0][@"linear"] doubleValue] - rbm_lin(-4)) > 1e-6 ||
             fabs([levels[1][@"linear"] doubleValue] - rbm_lin(-3)) > 1e-6 ||
-            ![pan[0][@"linear"] isEqual:@12] || ![pan[1][@"linear"] isEqual:@11]) return NO;
+            ![pan[0][@"linear"] isEqual:@12] || ![pan[1][@"linear"] isEqual:@11]) return FAILED;
         [host.undoManager undo];
         return !dialogue().points.count && !dialogue().surroundPannerEffect.points.count;
     });
@@ -803,33 +811,33 @@ static void audioTests(void) {
             NSArray *before = [ch.points copy]; ch.dropInsert = 2;
             NSString *result = pan ? [RBBusModel panDragTo:10 currentPan:0 forRole:@"dialogue"] :
                                      [RBBusModel faderSetDB:1 currentDB:0 forRole:@"dialogue"];
-            if (![result hasPrefix:@"ERR"] || ![before isEqual:ch.points] || host.undoManager.canUndo) return NO;
+            if (![result hasPrefix:@"ERR"] || ![before isEqual:ch.points] || host.undoManager.canUndo) return FAILED;
             ch.dropInsert = 0;
             result = pan ? [RBBusModel panDragTo:10 currentPan:0 forRole:@"dialogue"] :
                            [RBBusModel faderSetDB:1 currentDB:0 forRole:@"dialogue"];
             if (![result containsString:@" ok"] || ch.points.count != 3 ||
-                fabs([ch.points[1][2] doubleValue] - (pan ? 10.4 : 0.4 * rbm_lin(1))) > 1e-6) return NO;
+                fabs([ch.points[1][2] doubleValue] - (pan ? 10.4 : 0.4 * rbm_lin(1))) > 1e-6) return FAILED;
         }
         return YES;
     });
     test("a newer hidden curve survives Undo and Redo on the same manager", ^BOOL{
         for (int redo = 0; redo < 2; ++redo) {
             project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
-            if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return NO;
+            if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return FAILED;
             if (redo) [host.undoManager undo];
-            if (!publishGain(@"dialogue", 0.8)) return NO;
+            if (!publishGain(@"dialogue", 0.8)) return FAILED;
             NSDictionary *newer = file();
             if (redo) [host.undoManager redo]; else [host.undoManager undo];
-            if (![newer isEqual:file()] || dialogue().gain != 0.8) return NO;
+            if (![newer isEqual:file()] || dialogue().gain != 0.8) return FAILED;
         }
         return YES;
     });
     test("unrelated hidden changes survive a successful Undo and Redo", ^BOOL{
         project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
         if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"] ||
-            !publishGain(kMasterUID, 0.43)) return NO;
+            !publishGain(kMasterUID, 0.43)) return FAILED;
         [host.undoManager undo];
-        if (dialogue().gain != 0.5) return NO;
+        if (dialogue().gain != 0.5) return FAILED;
         [host.undoManager redo];
         return fabs(dialogue().gain - rbm_lin(-12)) < 1e-6 && stackVolume(rbPlaybackPlan(rbm_root())[@"master"]) == 0.43;
     });
@@ -837,10 +845,10 @@ static void audioTests(void) {
         for (int live = 0; live < 2; ++live) {
             project(YES); host.undoManager.groupsByEvent = NO;
             NSData *d = archive(dialogue()); dialogue().gain = 0.6;
-            if (rbm_commit(@{@"dialogue":d}, @"Level", @"level")) return NO;
+            if (rbm_commit(@{@"dialogue":d}, @"Level", @"level")) return FAILED;
             if (live) dialogue().gain = 0.9; else host.start = CMTimeMake(3600, 1);
             [host.undoManager undo];
-            if (dialogue().gain != (live ? 0.9 : 0.6)) return NO;
+            if (dialogue().gain != (live ? 0.9 : 0.6)) return FAILED;
         }
         return YES;
     });
@@ -850,7 +858,7 @@ static void audioTests(void) {
         FixtureRole *used = host.roleMap[@"mix"], *music = role(@"music", @"Music", nil);
         [root.containedItems.firstObject setRoles:[NSSet setWithObject:used]];
         root.roles = [NSSet setWithObjects:used, music, nil];
-        if (rbrg_mixSubrole(host, host.roleMap[@"dialogue"], YES) || rbrg_isMasterRole(used)) return NO;
+        if (rbrg_mixSubrole(host, host.roleMap[@"dialogue"], YES) || rbrg_isMasterRole(used)) return FAILED;
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             FixtureStack *stack = [FixtureStack new]; stack.gain = 0.5;
             BOOL required = NO;
@@ -875,12 +883,12 @@ static void audioTests(void) {
         root.roles = [NSSet setWithObjects:music, host.roleMap[@"master"], host.roleMap[@"alice"], nil];
         root.containedItems = @[child, score]; ++gRBGen;
         rbsm_reconcile();
-        if (!intact(0.5) || host.removeCalls || ![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (!intact(0.5) || host.removeCalls || ![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         for (int i = 0; i < 2; ++i) {
             BOOL found = NO;
             for (NSDictionary *bus in rbPlanForRequest(root, i)[@"busses"])
                 if ([bus[@"sub"] isEqual:@"alice"] && [bus[@"main"] isEqual:@"dialogue"] && [bus[@"silent"] boolValue]) found = YES;
-            if (!found) return NO;
+            if (!found) return FAILED;
         }
         return [file()[@"busses"][@"alice"][@"main"] isEqual:@"dialogue"];
     });
@@ -888,7 +896,7 @@ static void audioTests(void) {
         project(YES); FixtureRoot *root = host.primaryObject;
         FFAnchoredClip *row = root.containedItems.firstObject;
         root.onRoles = ^{ ++gRBGen; };
-        if (subRoleMap(root)) return NO;
+        if (subRoleMap(root)) return FAILED;
         root.onRoles = nil; row.containedItems = @[row];
         BOOL complete = subRoleMap(root) != nil;
         rbsm_reconcile(); rbrm_reconcile(); rbrm_reconcile();
@@ -897,19 +905,19 @@ static void audioTests(void) {
     });
     test("hidden mute refuses missing, unreadable and malformed disk at the stream caller and recovers", ^BOOL{
         project(YES); host.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         NSString *key = storeFile();
         NSDictionary *saved = file();
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
-            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
-            if (![NSFileManager.defaultManager removeItemAtPath:key error:nil]) return NO;
-            if (fixtureRequest(src, opts) || rbPlaybackPlan(rbm_root()) || rb_storeForUpdate(key, nil)) return NO;
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return FAILED;
+            if (![NSFileManager.defaultManager removeItemAtPath:key error:nil]) return FAILED;
+            if (fixtureRequest(src, opts) || rbPlaybackPlan(rbm_root()) || rb_storeForUpdate(key, nil)) return FAILED;
             if (![[@"broken" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:key atomically:YES] ||
-                fixtureRequest(src, opts)) return NO;
+                fixtureRequest(src, opts)) return FAILED;
             for (id invalid in @[@"bad", @{@"dialogue":@{@"stackData":archive(@"wrong class")}},
                                   @{@"dialogue":@{@"stackData":archive([FixtureStack new]), @"enabled":@2}}]) {
                 if (![@{@"busses":invalid} writeToFile:key atomically:YES] ||
-                    fixtureRequest(src, opts) || rbPlaybackPlan(rbm_root())) return NO;
+                    fixtureRequest(src, opts) || rbPlaybackPlan(rbm_root())) return FAILED;
             }
             return [saved writeToFile:key atomically:YES] && fixtureRequest(src, opts) && !fixtureChildren.count;
         });
@@ -921,13 +929,13 @@ static void audioTests(void) {
         NSMutableArray *anchors = root.anchoredItems;
         root.anchoredItems = nil;
         if (rbPlaybackPlan(root) || rbPlanForRequest(copy.primaryObject, YES) ||
-            [doShow() hasPrefix:@"shown"]) return NO;
+            [doShow() hasPrefix:@"shown"]) return FAILED;
         root.anchoredItems = anchors; root.containedItems = nil;
-        if (rbPlaybackPlan(root)) return NO;
+        if (rbPlaybackPlan(root)) return FAILED;
         root.containedItems = spine;
         FFAnchoredClip *item = spine.firstObject;
         item.anchoredItems = nil;
-        if (rbPlanForRequest(copy.primaryObject, YES) || rbPlaybackPlan(root)) return NO;
+        if (rbPlanForRequest(copy.primaryObject, YES) || rbPlaybackPlan(root)) return FAILED;
         item.anchoredItems = @[];
         return playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain == 0.5 && countMixes() == 3;
     });
@@ -940,24 +948,24 @@ static void audioTests(void) {
             if (!fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
                 for (int i = 0; i < 2; ++i) {
                     opts.isForPlayback = i;
-                    if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+                    if (!fixtureRequest(src, opts) || fixtureChildren.count) return FAILED;
                 }
                 return YES;
-            })) return NO;
+            })) return FAILED;
             clip.throwPlayback = YES;
-            if (rbPlaybackPlan(rbm_root())) return NO;
+            if (rbPlaybackPlan(rbm_root())) return FAILED;
         }
         return YES;
     });
     test("hidden automation needs the current rational start before and after an unsuccessful shift", ^BOOL{
         project(YES); [dialogue().points addObject:@[@1,@24,@1]];
-        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
         host.start = CMTimeMake(3600, 1);
         NSDictionary *before = file();
-        if (rbPlaybackPlan(rbm_root()) || rbPlanForRequest(rbm_root(), YES)) return NO;
+        if (rbPlaybackPlan(rbm_root()) || rbPlanForRequest(rbm_root(), YES)) return FAILED;
         rbm_begin(@"block shift"); BOOL shifted = rbs_sync(storeFile(), host); rbm_end();
-        if (shifted || ![before isEqual:file()] || rbPlanForRequest(rbm_root(), YES)) return NO;
-        if (!rbs_sync(storeFile(), host)) return NO;
+        if (shifted || ![before isEqual:file()] || rbPlanForRequest(rbm_root(), YES)) return FAILED;
+        if (!rbs_sync(storeFile(), host)) return FAILED;
         return playDialogue(rbPlaybackPlan(rbm_root())).gain == 0.5 &&
             playDialogue(rbPlanForRequest(rbm_root(), YES)).points.count == 1;
     });
@@ -968,17 +976,17 @@ static void audioTests(void) {
         unsigned long epoch = gStreamEpoch;
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             gRBNBusy = YES; gRBN2Orig = host;
-            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return FAILED;
             rbn_finish(@"timeout", NO);
             gRBNBusy = YES; gRBN2Orig = host;
             rbn_beginCopy(copy, rbdup_storeFile(copy));
             BOOL removed = NO;
-            if ([rbg_filterItems(host.primaryObject.anchoredItems, &removed) count] || !removed) return NO;
-            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            if ([rbg_filterItems(host.primaryObject.anchoredItems, &removed) count] || !removed) return FAILED;
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return FAILED;
             src.anchoredObject = other.primaryObject;
-            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return FAILED;
             src.anchoredObject = copy.primaryObject;
-            if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] || fixtureChildren.count != 1) return NO;
+            if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] || fixtureChildren.count != 1) return FAILED;
             rbn_finish(@"complete", NO);
             src.anchoredObject = host.primaryObject;
             return fixtureRequest(src, opts) && fixtureChildren.count == 1 && gStreamEpoch == epoch && !rb_converting(copy);
@@ -992,7 +1000,7 @@ static void audioTests(void) {
         NSDictionary *plan = rbPlaybackPlan(copy.primaryObject);
         FixtureStack *stack = playDialogue(plan);
         host = src;
-        if (stack == dialogue() || stack.gain != 0.5) return NO;
+        if (stack == dialogue() || stack.gain != 0.5) return FAILED;
         dialogue().gain = 0.75;
         FixtureProject *other = project(NO); showFixture(0.9); rbRefreshLiveMix();
         return stack.gain == 0.5 && !playDialogue(rbPlaybackPlan(copy.primaryObject)) &&
@@ -1007,21 +1015,21 @@ static void audioTests(void) {
             stale = rbPlanForRequest(copy.primaryObject, YES);
         });
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
-        if (stale || playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain != 0.72) return NO;
-        if (!rbx_setMuted(@"dialogue", YES)) return NO;
+        if (stale || playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain != 0.72) return FAILED;
+        if (!rbx_setMuted(@"dialogue", YES)) return FAILED;
         dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
             stale = rbPlanForRequest(copy.primaryObject, YES);
         });
         dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
         for (NSDictionary *bus in stale[@"busses"]) if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"])
             return [bus[@"silent"] boolValue] && clipOn(copy.primaryObject.anchoredItems[1]);
-        return NO;
+        return FAILED;
     });
     test("hidden publication suppresses stale export anchors and an invalid refresh cannot reuse a mix", ^BOOL{
         FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
         dialogue().gain = 0.64; rbRefreshLiveMix();
         FFAnchoredClip *mix = src.primaryObject.anchoredItems[1]; mix.throwPlayback = YES;
-        if (rbPlanForRequest(copy.primaryObject, YES)) return NO;
+        if (rbPlanForRequest(copy.primaryObject, YES)) return FAILED;
         mix.throwPlayback = NO; doHideUser();
         return !countMixes() && playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain == 0.64;
     });
@@ -1030,7 +1038,7 @@ static void audioTests(void) {
         FixtureRoot *root = host.primaryObject; FixtureStack *editor = dialogue();
         NSDictionary *first = rbPlaybackPlan(root);
         FixtureStack *a = playDialogue(first), *b = playDialogue(rbPlaybackPlan(root));
-        if (!a || a == b || a == editor || b == editor || a.gain != 0.5) return NO;
+        if (!a || a == b || a == editor || b == editor || a.gain != 0.5) return FAILED;
         dispatch_group_t group = dispatch_group_create();
         dispatch_semaphore_t started = dispatch_semaphore_create(0);
         __block BOOL valid = YES;
@@ -1059,9 +1067,9 @@ static void audioTests(void) {
         NSString *key = storeFile();
         FixtureProject *b = project(YES); b.start = CMTimeMake(30, 1);
         rbRefreshLiveMix();
-        if (rbs_sync(key, a)) return NO;
+        if (rbs_sync(key, a)) return FAILED;
         a.URL = nil; a.start = kCMTimeInvalid;
-        if (seqKeyOf(a.primaryObject) || [rbPlaybackPlan(a.primaryObject)[@"busses"] count] || rbs_sync(storeFile(), a)) return NO;
+        if (seqKeyOf(a.primaryObject) || [rbPlaybackPlan(a.primaryObject)[@"busses"] count] || rbs_sync(storeFile(), a)) return FAILED;
         return !file() && [gStartRec[key] doubleValue] == 0;
     });
     test("failed timecode persistence never publishes the shifted cache", ^BOOL{
@@ -1071,9 +1079,9 @@ static void audioTests(void) {
         FixtureStack *old = dialogue(); host.start = CMTimeMake(1,24);
         NSFileManager *fm = NSFileManager.defaultManager;
         if (![fm moveItemAtPath:key toPath:backup error:nil] ||
-            ![fm createDirectoryAtPath:key withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
-        if (rbs_sync(key, host) || old != dialogue() || [gStartRec[key] doubleValue] != 0) return NO;
-        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return NO;
+            ![fm createDirectoryAtPath:key withIntermediateDirectories:NO attributes:nil error:nil]) return FAILED;
+        if (rbs_sync(key, host) || old != dialogue() || [gStartRec[key] doubleValue] != 0) return FAILED;
+        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return FAILED;
         return rbs_sync(key, host) && [dialogue().points.firstObject[0] intValue] == 1;
     });
     test("a rational one-frame start change keeps all 2001 keys and survives cache eviction", ^BOOL{
@@ -1082,12 +1090,12 @@ static void audioTests(void) {
         doHideUser();
         FixtureStack *old = dialogue();
         host.start = CMTimeMake(1, 24);
-        if (!rbs_sync(storeFile(), host) || dialogue() == old || [old.points.firstObject[0] intValue]) return NO;
+        if (!rbs_sync(storeFile(), host) || dialogue() == old || [old.points.firstObject[0] intValue]) return FAILED;
         [gStore removeAllObjects]; [gStartRec removeAllObjects];
         NSArray *points = rbm_points(dialogue());
-        if (points.count != 2001) return NO;
+        if (points.count != 2001) return FAILED;
         for (int i = 0; i <= 2000; i++) if (CMTimeCompare(rbm_pointTime(points[i]), CMTimeMake(i+1,24)) ||
-            [points[i][@"linear"] doubleValue] != i * 0.001) return NO;
+            [points[i][@"linear"] doubleValue] != i * 0.001) return FAILED;
         return CMTimeCompare(rbs_time(file()[@"startTime"]), host.start) == 0;
     });
     test("a missing start, refused removal, lost insert or throwing pan keeps both originals", ^BOOL{
@@ -1099,14 +1107,14 @@ static void audioTests(void) {
         doHideUser();
         FixtureStack *old = dialogue(); NSDictionary *before = file();
         host.start = kCMTimeInvalid;
-        if (rbs_sync(storeFile(), host)) return NO;
+        if (rbs_sync(storeFile(), host)) return FAILED;
         host.start = CMTimeMake(1,24); old.refuseRemoval = YES;
-        if (rbs_sync(storeFile(), host)) return NO;
+        if (rbs_sync(storeFile(), host)) return FAILED;
         old.refuseRemoval = NO; old.dropInsert = 2;
-        if (rbs_sync(storeFile(), host)) return NO;
+        if (rbs_sync(storeFile(), host)) return FAILED;
         old.dropInsert = 0; old.surroundPannerEffect.throwOnInsert = YES;
         if (rbs_sync(storeFile(), host) || ![file() isEqual:before] || dialogue() != old ||
-            !rbm_channelsMatch(old, source) || [gStartRec[storeFile()] doubleValue] != 0) return NO;
+            !rbm_channelsMatch(old, source) || [gStartRec[storeFile()] doubleValue] != 0) return FAILED;
         old.surroundPannerEffect.throwOnInsert = NO;
         return rbs_sync(storeFile(), host) && [dialogue().points.firstObject[0] intValue] == 2;
     });
@@ -1117,20 +1125,20 @@ static void audioTests(void) {
         @try {
             for (unsigned i = 0; i < RB_SLOTS; ++i) {
                 handles[i] = rbm_reserveMeter([NSString stringWithFormat:@"role-%u", i], gStreamEpoch);
-                if (!handles[i]) return NO;
+                if (!handles[i]) return FAILED;
             }
-            if (rbm_reserveMeter(@"extra", gStreamEpoch)) return NO;
+            if (rbm_reserveMeter(@"extra", gStreamEpoch)) return FAILED;
             RBMeterRef *old = rbm_enterRender(handles[0]);
-            if (!old) return NO;
+            if (!old) return FAILED;
             draining = YES;
             RBMeterSlot *slot = old->sl; slot->stamp = CFAbsoluteTimeGetCurrent() - 10;
             rbm_retire(handles[0]);
-            if (rbm_reserveMeter(@"while-draining", gStreamEpoch)) return NO;
+            if (rbm_reserveMeter(@"while-draining", gStreamEpoch)) return FAILED;
             rbm_retire(handles[1]); rbm_retire(handles[2]);
             first = rbm_reserveMeter(@"first-new", gStreamEpoch);
             second = rbm_reserveMeter(@"second-new", gStreamEpoch);
             if (!first || !second || rbm_registration(first)->ref.sl == rbm_registration(second)->ref.sl ||
-                rbm_registration(first)->ref.sl == slot || rbm_registration(second)->ref.sl == slot) return NO;
+                rbm_registration(first)->ref.sl == slot || rbm_registration(second)->ref.sl == slot) return FAILED;
             slot->pkL = 1; slot->stamp = CFAbsoluteTimeGetCurrent();
             rbm_registration(handles[0])->rendering = 0; draining = NO;
             uintptr_t next = rbm_reserveMeter(@"recycled", gStreamEpoch);
@@ -1153,27 +1161,27 @@ static void audioTests(void) {
         static char tag;
         for (int i = 0; i < RB_REGISTRATIONS + 1; ++i) {
             uintptr_t cookie = rbm_reserveMeter(@"same-role", gStreamEpoch);
-            if (!cookie) return NO;
+            if (!cookie) return FAILED;
             @autoreleasepool {
                 NSObject *stream = [NSObject new];
                 RBMeterLease *lease = [RBMeterLease new]; lease.cookie = cookie;
                 objc_setAssociatedObject(stream, &tag, lease, OBJC_ASSOCIATION_RETAIN);
                 if (i % 2) rbm_retire(cookie);
             }
-            if (rbm_enterRender(cookie)) return NO;
+            if (rbm_enterRender(cookie)) return FAILED;
         }
         return YES;
     });
     test("simultaneous same-project exports never receive the editor fader trim", ^BOOL{
         FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
         FixtureGraph *opts = [FixtureGraph new];
-        if (rb_meterForPlayback(src.primaryObject, opts, @"dialogue")) return NO;
+        if (rb_meterForPlayback(src.primaryObject, opts, @"dialogue")) return FAILED;
         opts.isForPlayback = YES;
         uintptr_t playing = rbm_reserveMeter(rb_meterForPlayback(src.primaryObject, opts, @"dialogue"), gStreamEpoch);
         // Even a mislabelled second playback root is isolated from this edit.
         uintptr_t exporting = rbm_reserveMeter(rb_meterForPlayback(copy.primaryObject, opts, @"dialogue"), gStreamEpoch);
         @try {
-            if (!playing || !exporting || !rbm_trimBegin(@"dialogue")) return NO;
+            if (!playing || !exporting || !rbm_trimBegin(@"dialogue")) return FAILED;
             rbm_trimSet(@"dialogue", 0.5);
             float a[] = {1,1,1}, b[] = {1,1,1};
             AudioBufferList list = {.mNumberBuffers=1, .mBuffers={{1,sizeof a,a}}};
@@ -1235,11 +1243,11 @@ static void audioTests(void) {
             NSSet *a = rbRequestRoles(src, roles, @{@"mute":@YES}, gStreamEpoch);
             NSSet *b = rbRequestRoles(src, roles, @{@"mute":@NO}, gStreamEpoch);
             if (!a || !b || a == b || rbTakeAnswer([NSObject new], a, gStreamEpoch) ||
-                rbTakeAnswer(src, roles, gStreamEpoch)) return NO;
+                rbTakeAnswer(src, roles, gStreamEpoch)) return FAILED;
             NSDictionary *first = rbTakeAnswer(src, [(reverse ? b : a) copy], gStreamEpoch);
             NSDictionary *last = rbTakeAnswer(src, [(reverse ? a : b) copy], gStreamEpoch);
             if (!first || !last || [first[@"mute"] boolValue] != !reverse ||
-                [last[@"mute"] boolValue] != reverse || rbTakeAnswer(src, a, gStreamEpoch)) return NO;
+                [last[@"mute"] boolValue] != reverse || rbTakeAnswer(src, a, gStreamEpoch)) return FAILED;
         }
         return YES;
     });
@@ -1249,9 +1257,9 @@ static void audioTests(void) {
                                     role(@"music", @"Music", nil), nil];
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureFailAt = 1;
-            if (fixtureRequest(src, opts) || fixtureChildren.count != 2) return NO;
+            if (fixtureRequest(src, opts) || fixtureChildren.count != 2) return FAILED;
             FixtureGraph *stale = fixtureChildren.firstObject;
-            if (fixtureRequest(src, stale) || fixtureChildren.count != 2) return NO;
+            if (fixtureRequest(src, stale) || fixtureChildren.count != 2) return FAILED;
             fixtureFailAt = -1;
             return fixtureRequest(src, opts) && fixtureChildren.count == 4;
         });
@@ -1262,9 +1270,9 @@ static void audioTests(void) {
         host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureRefuseRoles = YES;
-            if (fixtureRequest(src, opts)) return NO;
+            if (fixtureRequest(src, opts)) return FAILED;
             fixtureRefuseRoles = NO; fixtureRefuseEffects = YES;
-            if (fixtureRequest(src, opts)) return NO;
+            if (fixtureRequest(src, opts)) return FAILED;
             fixtureRefuseEffects = NO;
             return fixtureRequest(src, opts) && fixtureChildren.count == 3;
         });
@@ -1274,11 +1282,11 @@ static void audioTests(void) {
         host.primaryObject.roles = [NSSet setWithObjects:host.roleMap[@"alice"], host.roleMap[@"dialogue"], nil];
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureSync = fixtureCopyRoles = YES;
-            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return NO;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return FAILED;
             fixtureCopyRoles = NO; fixtureFailAt = 0;
-            if (fixtureRequest(src, opts) || fixtureInnerCalls != 2 || fixtureInnerSuccess) return NO;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 2 || fixtureInnerSuccess) return FAILED;
             fixtureFailAt = -1;
-            if (!fixtureRequest(src, opts) || fixtureInnerCalls != 3 || fixtureInnerSuccess != 1) return NO;
+            if (!fixtureRequest(src, opts) || fixtureInnerCalls != 3 || fixtureInnerSuccess != 1) return FAILED;
             FixtureGraph *rest = fixtureChildren.lastObject;
             return [rest.playRoles isEqual:[NSSet setWithObject:host.roleMap[@"dialogue"]]];
         });
@@ -1289,7 +1297,7 @@ static void audioTests(void) {
         host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureSync = YES; prefs[@"RBMasterBus"] = @YES; fixtureFailAt = 0;
-            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return NO;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return FAILED;
             [host.primaryObject.anchoredItems removeObjectsInRange:NSMakeRange(1, 2)]; ++gRBGen;
             FixtureGraph *result = fixtureRequest(src, opts);
             return result.audioEffects && fixtureInnerCalls == 2 && fixtureInnerSuccess == 1;
@@ -1299,7 +1307,7 @@ static void audioTests(void) {
         project(NO);
         return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
             fixtureFailAt = 0;
-            if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return NO;
+            if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return FAILED;
             showFixture(0.5); ++gRBGen;
             opts.playRoles = [NSSet setWithObject:role(@"music", @"Music", nil)];
             return [fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] && fixtureChildren.count == 2;
@@ -1318,10 +1326,10 @@ static void audioTests(void) {
                 id mix = (__bridge_transfer id)rbConnectChildren(src, NULL, NULL, nil, @[cfg, cfg], @"fixture",
                     gStreamEpoch, [NSObject new], NULL, NULL, 2, 48000);
                 BOOL success = fixtureFailAt == 2;
-                if (!!mix != success || fixtureChildren.count != MIN(fixtureFailAt + 1, 2)) return NO;
+                if (!!mix != success || fixtureChildren.count != MIN(fixtureFailAt + 1, 2)) return FAILED;
                 for (FixtureGraph *child in fixtureChildren) {
                     NSDictionary *answer = rbTakeAnswer(src, child.playRoles, gStreamEpoch);
-                    if (!child.playRoles || (success ? answer[@"sub"] != cfg : answer != nil)) return NO;
+                    if (!child.playRoles || (success ? answer[@"sub"] != cfg : answer != nil)) return FAILED;
                 }
             }
         } @finally {
@@ -1333,13 +1341,13 @@ static void audioTests(void) {
         FixtureStack *src = [FixtureStack new], *dst = [FixtureStack new];
         src.points = [@[@[@0,@24,@1], @[@120,@24,@0.6]] mutableCopy];
         dst.points = [@[@[@0,@24,@1], @[@120,@24,@0.7]] mutableCopy];
-        if (rbm_channelsMatch(dst, src)) return NO;
+        if (rbm_channelsMatch(dst, src)) return FAILED;
         dst.points[1] = @[@121,@24,@0.6];
-        if (rbm_channelsMatch(dst, src)) return NO;
+        if (rbm_channelsMatch(dst, src)) return FAILED;
         src.noState = YES;
-        if (rbm_syncStack(dst, src) || [dst.points[1][0] intValue] != 121) return NO;
+        if (rbm_syncStack(dst, src) || [dst.points[1][0] intValue] != 121) return FAILED;
         src.noState = NO; src.truncate = YES;
-        if (rbm_stackState(src)) return NO;
+        if (rbm_stackState(src)) return FAILED;
         src.truncate = NO;
         return rbm_syncStack(dst, src) && rbm_channelsMatch(dst, src);
     });
@@ -1352,9 +1360,9 @@ static void audioTests(void) {
         FixtureStack *dst = unarchive(archive(src));
         FixtureEffect *copy = dst.effects.firstObject;
         copy.parameter = @5; copy.reject = YES;
-        if (rbm_syncStack(dst, src)) return NO;
-        copy.reject = NO; if (!rbm_syncStack(dst, src)) return NO;
-        copy.enabled = NO; if (rbm_channelsMatch(dst, src)) return NO;
+        if (rbm_syncStack(dst, src)) return FAILED;
+        copy.reject = NO; if (!rbm_syncStack(dst, src)) return FAILED;
+        copy.enabled = NO; if (rbm_channelsMatch(dst, src)) return FAILED;
         copy.enabled = YES;
         dst.surroundPannerEffect.points[1] = @[@3,@1,@20];
         return !rbm_channelsMatch(dst, src) && rbm_syncStack(dst, src);
@@ -1366,7 +1374,7 @@ static void audioTests(void) {
         dialogue().surroundPannerEffect = pan;
         pan.dropInsert = 2;
         if (![[RBBusModel setPan:4 atSeconds:1 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
-            pan.points.count != 1 || host.undoManager.canUndo) return NO;
+            pan.points.count != 1 || host.undoManager.canUndo) return FAILED;
         pan.dropInsert = 0;
         return [[RBBusModel setPan:4 atSeconds:1 forRole:@"dialogue"] containsString:@" ok"] &&
             pan.points.count == 2 && [pan.points.firstObject[0] integerValue] == 23999;
@@ -1377,7 +1385,7 @@ static void audioTests(void) {
         fx.effectID = @"EQ"; fx.parameter = @3; fx.enabled = YES; fx.reject = YES;
         dialogue().effects = @[fx];
         if (![[RBBusModel setEffectAt:0 enabled:NO forRole:@"dialogue"] hasPrefix:@"ERR"] ||
-            !fx.enabled || host.undoManager.canUndo) return NO;
+            !fx.enabled || host.undoManager.canUndo) return FAILED;
         fx.reject = NO;
         return [[RBBusModel setEffectAt:0 enabled:NO forRole:@"dialogue"] containsString:@" ok"] && !fx.enabled;
     });
@@ -1394,7 +1402,7 @@ static void audioTests(void) {
         gRBSkipRebuild = YES;
         @try { rbm_afterChange(@[@"dialogue"], @"effects"); }
         @finally { gRBSkipRebuild = NO; }
-        if (!edited || edited.dirty) return NO;
+        if (!edited || edited.dirty) return FAILED;
         project(YES); rbm_flushDeferredDirty();
         return edited.dirty && !dialogue().dirty;
     });
@@ -1404,14 +1412,14 @@ static void audioTests(void) {
         NSString *library = host.URL.path, *moved = [library stringByAppendingString:@".moved"];
         NSFileManager *fm = NSFileManager.defaultManager;
         NSDictionary *disk = file();
-        if (![fm moveItemAtPath:library toPath:moved error:nil]) return NO;
+        if (![fm moveItemAtPath:library toPath:moved error:nil]) return FAILED;
         if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
-            dialogue().gain != 0.5 || rbx_setMuted(@"dialogue", YES) || !rbsm_busEnabled(rbm_root(), @"dialogue")) return NO;
+            dialogue().gain != 0.5 || rbx_setMuted(@"dialogue", YES) || !rbsm_busEnabled(rbm_root(), @"dialogue")) return FAILED;
         rbm_begin(@"Two buses");
         [RBBusModel setLevelDB:-9 forRole:@"dialogue"]; [RBBusModel setLevelDB:-11 forRole:kMasterUID];
         NSString *result = rbm_end();
         if (![result hasPrefix:@"ERR"] || dialogue().gain != 0.5 || host.undoManager.canUndo ||
-            ![fm moveItemAtPath:moved toPath:library error:nil]) return NO;
+            ![fm moveItemAtPath:moved toPath:library error:nil]) return FAILED;
         [gStore removeAllObjects]; [gStartRec removeAllObjects];
         return [disk isEqual:file()] && dialogue().gain == 0.5 &&
             stackVolume(rbm_stack(rbm_root(), kMasterUID, NO, NULL)) == 0.8 && rbsm_busEnabled(rbm_root(), @"dialogue");
@@ -1420,15 +1428,15 @@ static void audioTests(void) {
         project(YES); doHideUser();
         host.undoManager.groupsByEvent = NO;
         if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"] ||
-            !rbx_setMuted(@"dialogue", YES)) return NO;
+            !rbx_setMuted(@"dialogue", YES)) return FAILED;
         [gStore removeAllObjects]; [gStartRec removeAllObjects];
         double gain = dialogue().gain;
-        if (fabs(gain - rbm_lin(-12)) > 1e-6 || rbsm_busEnabled(rbm_root(), @"dialogue")) return NO;
+        if (fabs(gain - rbm_lin(-12)) > 1e-6 || rbsm_busEnabled(rbm_root(), @"dialogue")) return FAILED;
         NSString *library = host.URL.path, *moved = [library stringByAppendingString:@".moved"];
         NSFileManager *fm = NSFileManager.defaultManager;
-        if (![fm moveItemAtPath:library toPath:moved error:nil]) return NO;
+        if (![fm moveItemAtPath:library toPath:moved error:nil]) return FAILED;
         [host.undoManager undo];
-        if (dialogue().gain != gain || ![fm moveItemAtPath:moved toPath:library error:nil]) return NO;
+        if (dialogue().gain != gain || ![fm moveItemAtPath:moved toPath:library error:nil]) return FAILED;
         [gStore removeAllObjects]; [gStartRec removeAllObjects];
         return dialogue().gain == gain && !rbsm_busEnabled(rbm_root(), @"dialogue");
     });
@@ -1438,9 +1446,9 @@ static void audioTests(void) {
         NSMutableDictionary *changed = [file() mutableCopy], *b = [changed[@"busses"] mutableCopy];
         NSMutableDictionary *entry = [b[@"dialogue"] mutableCopy]; entry[@"enabled"] = @NO;
         b[@"dialogue"] = entry; changed[@"busses"] = b;
-        if (![changed writeToFile:storeFile() atomically:YES]) return NO;
+        if (![changed writeToFile:storeFile() atomically:YES]) return FAILED;
         FixtureProject *reopened = project(NO); reopened.URL = old.URL;
-        if (dialogue() == prior || !rbx_setMuted(kMasterUID, YES) || [file()[@"busses"][@"dialogue"][@"enabled"] boolValue]) return NO;
+        if (dialogue() == prior || !rbx_setMuted(kMasterUID, YES) || [file()[@"busses"][@"dialogue"][@"enabled"] boolValue]) return FAILED;
         doShowUser();
         return countMixes() == 3 && !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && !clipOn(rbm_clipFor(rbm_root(), kMasterUID));
     });
@@ -1469,7 +1477,7 @@ static void audioTests(void) {
     });
     test("effect edit snapshots cannot commit against another project", ^BOOL{
         project(YES); rbf_snapIfNone(@"dialogue");
-        if (!gFxSnap[@"dialogue"]) return NO;
+        if (!gFxSnap[@"dialogue"]) return FAILED;
         project(YES); dialogue().gain = 0.7;
         long before = gFxCommits; rbf_commit(@"dialogue");
         return gFxCommits == before && !gFxSnap[@"dialogue"] && !host.undoManager.canUndo && dialogue().gain == 0.7;
@@ -1480,7 +1488,7 @@ static void audioTests(void) {
         um.groupsByEvent = NO;
         NSData *d = archive(dialogue()); dialogue().gain = 0.6;
         rbm_commit(@{@"dialogue": d}, @"Level", @"level");
-        [um undo]; if (dialogue().gain != 0.5) return NO;
+        [um undo]; if (dialogue().gain != 0.5) return FAILED;
         [um redo]; return dialogue().gain == 0.6;
     });
     test("a stale undo callback never changes another project's stack", ^BOOL{

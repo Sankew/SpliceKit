@@ -617,6 +617,31 @@ static NSString *rbm_begin(NSString *name) {
     if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditKey = seqKeyOf(gEditRoot); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
+// A gesture cancelled because its project moved or lost focus saves
+// nothing. Return each edited stack the gesture still owns to its state
+// before the gesture, so no unsaved level stays live in memory.
+static void rbm_rollbackInactive(id root, NSString *key, NSDictionary *b, NSDictionary *receipts) {
+    // The clip comes from this root. A closed project may already have
+    // released its sequence, which the clip then no longer reports either.
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    id seq = msg0(root, "sequence");
+    for (NSString *u in b) {
+        NSArray *input = [receipts[u] lastObject][u];
+        if (![input isKindOfClass:NSArray.class] || ![b[u] isKindOfClass:NSData.class]) continue;
+        id clip = live[u];
+        if (input[2] == NSNull.null) {
+            id st = nil;
+            @synchronized (gStore) { st = key ? gStore[key][u][@"stack"] : nil; }
+            if (!clip && st && [input[0] isEqual:rbm_stackState(st)]) rbm_syncStack(st, unarchive(b[u]));
+            continue;
+        }
+        id st = msg0(clip, "localAudioEffects");
+        if (clip && msg0(clip, "sequence") == seq && (!seq || msg0(seq, "primaryObject") == root) &&
+            input[2] == rb_ownerToken(clip) && input[4] == rb_ownerToken(st) &&
+            [input[0] isEqual:rbm_stackState(st)] && [input[1] isEqual:rb_playback(clip)] &&
+            [input[3] isEqual:uidOfRole(rbFirstRole(clip))]) rbm_syncStack(st, unarchive(b[u]));
+    }
+}
 static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel, NSDictionary *receipts, NSArray *masks) {
     if (gEditDepth <= 0) return @"not in an edit";
     if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
@@ -630,23 +655,14 @@ static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel, NSDictionary *receipt
     if (receipts && ![accepted isEqual:receipts]) cancel = YES;
     receipts = accepted;
     if (b.count && ![seqKeyOf(root) isEqual:key]) {
+        rbm_rollbackInactive(root, key, b, receipts);
         @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
         return @"ERR Project location changed. Edit cancelled.";
     }
     if (b.count && root != rbm_root()) {
         // A late wheel timeout is never permission to save the inactive
         // project or register an action on the newly active manager.
-        NSDictionary *live = rb_liveByKey(scanBusClips(root));
-        id seq = msg0(root, "sequence");
-        for (NSString *u in b) {
-            id clip = live[u], st = msg0(clip, "localAudioEffects");
-            NSArray *input = [receipts[u] lastObject][u];
-            if (clip && msg0(clip, "sequence") == seq && msg0(seq, "primaryObject") == root &&
-                [input isKindOfClass:NSArray.class] && [b[u] isKindOfClass:NSData.class] &&
-                input[2] == rb_ownerToken(clip) && input[4] == rb_ownerToken(st) &&
-                [input[0] isEqual:rbm_stackState(st)] && [input[1] isEqual:rb_playback(clip)] &&
-                [input[3] isEqual:uidOfRole(rbFirstRole(clip))]) rbm_syncStack(st, unarchive(b[u]));
-        }
+        rbm_rollbackInactive(root, key, b, receipts);
         if (![key isEqual:seqKeyOf(rbm_root())]) [gStore removeObjectForKey:key];
         return @"ERR Project changed before saving. Check the previous project.";
     }
