@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import MCP
@@ -720,6 +721,8 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     for ext in ["otio", "edl", "aaf", "otioz"] {
         let target = folder.appendingPathComponent("Edit." + ext)
         try original.write(to: target)
+        let exchange = TimelineExchange(bridge: Bridge())
+        let before = try exchange.destinationStamp(target)
         let requests = try await recordedRequests(replies: []) { bridge in
             let flow = EditingWorkflows(bridge: bridge)
             let flags: [Value] = ext == "otioz" ? [.null, false, true] : [.null, false]
@@ -732,6 +735,7 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         }
         #expect(requests.isEmpty)
         #expect(try Data(contentsOf: target) == original)
+        #expect(try exchange.destinationStamp(target) == before)
     }
 }
 
@@ -898,15 +902,61 @@ private let exportedXML = """
     defer { try? FileManager.default.removeItem(at: url) }
     let data = Data(exportedXML.utf8)
     try data.write(to: url)
-    let receipt: Value = ["status": "ok", "path": .string(url.path), "bytes": .int(data.count),
-                          "projectName": "Cut", "durationValue": 24, "durationTimescale": 24, "durationSeconds": 1]
     let exchange = TimelineExchange(bridge: Bridge())
+    let stamp = try #require(try exchange.destinationStamp(url))
+    let receipt: Value = ["status": "ok", "path": .string(url.path), "bytes": .int(data.count), "fileIdentity": stamp,
+                          "projectName": "Cut", "durationValue": 24, "durationTimescale": 24, "durationSeconds": 1]
     #expect(try exchange.verifyOutput(receipt, url: url, audio: nil) == receipt)
     let incorrect: [[String: Value]] = [["projectName": "Other"], ["projectUID": "wrong"], ["durationValue": 25],
                                         ["durationTimescale": 0], ["durationSeconds": 0], ["status": "cancelled"]]
     for update in incorrect {
         let bad = Value.object(receipt.fields.merging(update) { _, new in new })
         #expect(throws: ToolFailure.self) { try exchange.verifyOutput(bad, url: url, audio: nil) }
+    }
+}
+
+@Test func fileRevisionsDetectChangedBytesAndSubstitutedXMLAndMusic() throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge()) { url in
+        guard var info = try TimelineExchange.readFileInfo(url) else { return nil }
+        info.st_mtimespec = timespec(tv_sec: 1_700_000_000, tv_nsec: 0)
+        info.st_ctimespec = info.st_mtimespec
+        return info
+    }
+    for audio in [false, true] {
+        let url = folder.appendingPathComponent(audio ? "Edit.wav" : "Edit.fcpxml")
+        let original = Data((audio ? "audio" : exportedXML).utf8)
+        let other = Data((audio ? "other" : exportedXML.replacingOccurrences(of: "25/25s", with: "24/24s")).utf8)
+        try original.write(to: url)
+        let stamp = try #require(try exchange.destinationStamp(url))
+        let params: [String: Value]? = audio ? ["format": "wav", "durationSeconds": 2] : nil
+        var reply: [String: Value] = ["status": "ok", "path": .string(url.path), "fileIdentity": stamp]
+        let fields: [String: Value] = audio
+            ? ["format": "wav", "durationSeconds": 2, "fileSizeBytes": .int(original.count), "durationToleranceSeconds": 0.1,
+               "requestedDurationSeconds": 2, "fittedDurationSeconds": 2, "actualDurationSeconds": 2]
+            : ["projectName": "Cut", "durationSeconds": 1, "durationValue": 1, "durationTimescale": 1, "bytes": .int(original.count)]
+        reply.merge(fields) { _, new in new }
+        let receipt = Value.object(reply)
+        #expect(try exchange.verifyOutput(receipt, url: url, audio: params) == receipt)
+        var changed = stamp.fields
+        changed["ctimeNS"] = .int(1_700_000_000_000_000_001)
+        for bad: Value in [.null, .object(changed)] {
+            reply["fileIdentity"] = bad
+            #expect(throws: ToolFailure.self) { try exchange.verifyOutput(.object(reply), url: url, audio: params) }
+        }
+        let writer = try FileHandle(forWritingTo: url)
+        try writer.write(contentsOf: other)
+        try writer.close()
+        let revised = try #require(try exchange.destinationStamp(url))
+        #expect(revised["sha256"] != stamp["sha256"])
+        #expect(revised.fields.filter { $0.key != "sha256" } == stamp.fields.filter { $0.key != "sha256" })
+        #expect(throws: ToolFailure.self) { try exchange.verifyOutput(receipt, url: url, audio: params) }
+        try original.write(to: url, options: .atomic)
+        #expect(throws: ToolFailure.self) { try exchange.verifyOutput(receipt, url: url, audio: params) }
+        #expect(try Data(contentsOf: url) == original)
     }
 }
 
@@ -945,9 +995,14 @@ private let exportedXML = """
     }
 }
 
-private func destinationOnWire(_ data: Data) throws -> [String: Int] {
+private struct WireDestination: Decodable {
+    let device, inode, size, mtimeNS, ctimeNS: Int
+    let sha256: String
+}
+
+private func destinationOnWire(_ data: Data) throws -> WireDestination {
     struct Envelope: Decodable {
-        struct Params: Decodable { let expectedDestination: [String: Int] }
+        struct Params: Decodable { let expectedDestination: WireDestination }
         let params: Params
     }
     let line = try #require(data.split(separator: 10).last)
@@ -970,10 +1025,14 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
     let expected = ["device": Int(info.st_dev), "inode": Int(info.st_ino), "size": Int(info.st_size),
                     "mtimeNS": info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec,
                     "ctimeNS": info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec]
-    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true, "fcpxmlStructureVerified": true,
+                                          "fileRevisionVerified": true]]
     let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
                                                inspectWire: { data in
-        #expect(try destinationOnWire(data) == expected)
+        let stamp = try destinationOnWire(data)
+        #expect(["device": stamp.device, "inode": stamp.inode, "size": stamp.size,
+                 "mtimeNS": stamp.mtimeNS, "ctimeNS": stamp.ctimeNS] == expected)
+        #expect(stamp.sha256 == SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined())
     }) { bridge in
         let args = try arguments("export_xml", ["path": .string(package.path), "replace_existing": true])
         await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("export_xml", args) }
@@ -1004,12 +1063,13 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
     let ctimeNS = 1_700_000_000_123_456_790
     #expect(Int(Double(mtimeNS)) != mtimeNS)
     #expect(Int(Double(ctimeNS)) != ctimeNS)
-    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true, "fcpxmlStructureVerified": true,
+                                          "fileRevisionVerified": true]]
     let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
                                                inspectWire: { data in
         let stamp = try destinationOnWire(data)
-        #expect(stamp["mtimeNS"] == mtimeNS)
-        #expect(stamp["ctimeNS"] == ctimeNS)
+        #expect(stamp.mtimeNS == mtimeNS)
+        #expect(stamp.ctimeNS == ctimeNS)
     }) { bridge in
         let exchange = TimelineExchange(bridge: bridge) { url in
             guard var info = try TimelineExchange.readFileInfo(url) else { return nil }
@@ -1074,7 +1134,8 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
         }
         #expect(requests.map { $0["method"].text } == ["system.version"])
     }
-    let protected: Value = ["capabilities": ["flexMusicSafePublication": true, "flexMusicVerifiedDuration": true]]
+    let protected: Value = ["capabilities": ["flexMusicSafePublication": true, "flexMusicVerifiedDuration": true,
+                                              "fileRevisionVerified": true]]
     let rejected: Value = ["error": "Cannot render over source media"]
     let outcomes: [[Value]] = [[reply(2, rejected)], []]
     for tail in outcomes {
@@ -1086,10 +1147,12 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
         #expect(requests.last?["params"]["outputPath"].text == output.path)
         #expect(try Data(contentsOf: output) == audio)
     }
+    let exchange = TimelineExchange(bridge: Bridge())
+    let stamp = try #require(try exchange.destinationStamp(output))
     let receipt: Value = ["status": "ok", "path": .string(output.path), "format": "wav", "durationSeconds": 2,
+                          "fileIdentity": stamp,
                           "requestedDurationSeconds": 2, "fittedDurationSeconds": 2, "actualDurationSeconds": 2.05,
                           "durationToleranceSeconds": 0.1, "fileSizeBytes": .int(audio.count)]
-    let exchange = TimelineExchange(bridge: Bridge())
     let params: [String: Value] = ["format": "wav", "durationSeconds": 2]
     #expect(try exchange.verifyOutput(receipt, url: output, audio: params) == receipt)
     let invalid: [[String: Value]] = [["requestedDurationSeconds": 1], ["fittedDurationSeconds": 1],
@@ -1105,7 +1168,6 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
         await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, explicit) }
     }
     #expect(requests.last?["params"]["outputPath"].text == output.path)
-    let stamp = try exchange.destinationStamp(output)
     #expect(requests.last?["params"]["expectedDestination"] == stamp)
 }
 

@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import MCP
@@ -193,8 +194,24 @@ struct TimelineExchange {
             guard !overflow, !additionOverflow else { throw ToolFailure("Cannot represent the destination timestamp.") }
             return .int(total)
         }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw ToolFailure("Cannot read the destination for verification.") }
+        defer { close(fd) }
+        var opened = stat()
+        guard fstat(fd, &opened) == 0, opened.st_dev == info.st_dev, opened.st_ino == info.st_ino,
+              opened.st_size == info.st_size else { throw ToolFailure("Destination changed before verification.") }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        var hash = SHA256()
+        while let block = try file.read(upToCount: 1_048_576), !block.isEmpty { hash.update(data: block) }
+        guard let current = try fileInfo(url), current.st_dev == info.st_dev, current.st_ino == info.st_ino,
+              current.st_nlink == 1, current.st_size == info.st_size,
+              try nanoseconds(current.st_mtimespec) == nanoseconds(info.st_mtimespec),
+              try nanoseconds(current.st_ctimespec) == nanoseconds(info.st_ctimespec) else {
+            throw ToolFailure("Destination changed during verification.")
+        }
         return ["device": .int(Int(info.st_dev)), "inode": .int(inode), "size": .int(Int(info.st_size)),
-                "mtimeNS": try nanoseconds(info.st_mtimespec), "ctimeNS": try nanoseconds(info.st_ctimespec)]
+                "mtimeNS": try nanoseconds(info.st_mtimespec), "ctimeNS": try nanoseconds(info.st_ctimespec),
+                "sha256": .string(hash.finalize().map { String(format: "%02x", $0) }.joined())]
     }
 
     private func parentIdentity(_ url: URL, xml: Bool) throws -> String {
@@ -247,11 +264,12 @@ struct TimelineExchange {
             params["expectedDestination"] = expected
             return BridgeRequest(audio == nil ? "fcpxml.export" : "flexmusic.renderToFile", params)
         }
-        let required = audio == nil ? ["fcpxmlVerifiedPublication"] : ["flexMusicSafePublication", "flexMusicVerifiedDuration"]
+        let required = audio == nil ? ["fcpxmlVerifiedPublication", "fcpxmlStructureVerified", "fileRevisionVerified"]
+                                    : ["flexMusicSafePublication", "flexMusicVerifiedDuration", "fileRevisionVerified"]
         if let receipt = try await bridge.exportIfSupported(request(destination, expected: before), requiring: required) {
             let result = try verifyOutput(receipt, url: destination, audio: audio)
             guard try parentIdentity(destination, xml: audio == nil) == parent,
-                  try destinationStamp(destination) != before else {
+                  receipt["fileIdentity"] != before, try destinationStamp(destination) == receipt["fileIdentity"] else {
                 throw ToolFailure("Unconfirmed publication. Inspect the destination before retrying.")
             }
             return result
@@ -327,6 +345,10 @@ struct TimelineExchange {
               let size = receipt[audio == nil ? "bytes" : "fileSizeBytes"].intValue, size > 0,
               let stamp = try destinationStamp(url), stamp["size"].intValue == size else {
             throw ToolFailure("Unconfirmed export to \(url.path): \(try receipt.json())")
+        }
+        guard legacy || (receipt["fileIdentity"] == stamp &&
+              ["device", "inode", "size", "mtimeNS", "ctimeNS"].allSatisfy({ receipt["fileIdentity"][$0].intValue != nil })) else {
+            throw ToolFailure("Unconfirmed export. The published file identity is missing or changed.")
         }
         var result = receipt.fields
         if let audio {

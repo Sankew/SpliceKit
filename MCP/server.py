@@ -2852,7 +2852,7 @@ def raw_call(method: str, params: str = "{}") -> str:
             if method == "fcpxml.export" and path.suffix.lower() == ".fcpxmld":
                 path = path / "Info.fcpxml"
             before = _destination_stamp(path)
-            if not before or before != p["expectedDestination"]:
+            if not _same_revision(p["expectedDestination"], before):
                 return "Error: Destination changed before export."
             if method == "fcpxml.export":
                 return _fmt(_native_output(path, True, expected=before))
@@ -4426,14 +4426,12 @@ def _output_path(path, suffix):
 
 def _destination_stamp(path):
     """Capture exactly the identity that the protected native publisher compares."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise ValueError(f"Expected a regular output file without aliases: {path}")
-    return {"device": info.st_dev, "inode": info.st_ino, "size": info.st_size,
-            "mtimeNS": info.st_mtime_ns, "ctimeNS": info.st_ctime_ns}
+    return otio_adapter.file_identity(path)
+
+
+def _same_revision(receipt, actual):
+    return (isinstance(receipt, dict) and actual is not None and receipt == actual
+            and all(type(receipt[key]) is type(value) for key, value in actual.items()))
 
 
 def _output_parent(path, *, xml):
@@ -4541,6 +4539,8 @@ def _validate_output(reply, actual, params, *, legacy=False, project=None):
     size = reply.get("fileSizeBytes" if audio else "bytes")
     if type(size) is not int or size <= 0 or not stamp or stamp["size"] != size:
         raise BridgeError(f"Missing or incomplete export to {actual}")
+    if not legacy and not _same_revision(reply.get("fileIdentity"), stamp):
+        raise BridgeError("Unconfirmed export. The published file identity is missing or changed.")
     result = dict(reply)
     if audio:
         requested = params["durationSeconds"]
@@ -4584,7 +4584,8 @@ def _native_output(destination, replace, *, expected=None, **params):
         raise FileExistsError(f"Output already exists: {destination}")
     if before and not audio and _xml_kind(destination.read_bytes()) != "project":
         raise ValueError("Only an existing FCPXML project can be replaced")
-    required = ("flexMusicSafePublication", "flexMusicVerifiedDuration") if audio else ("fcpxmlVerifiedPublication",)
+    required = (("flexMusicSafePublication", "flexMusicVerifiedDuration", "fileRevisionVerified") if audio else
+                ("fcpxmlVerifiedPublication", "fcpxmlStructureVerified", "fileRevisionVerified"))
     method = "flexmusic.renderToFile" if audio else "fcpxml.export"
     key = "outputPath" if audio else "path"
     with bridge._lock:
@@ -4600,7 +4601,8 @@ def _native_output(destination, replace, *, expected=None, **params):
                 publish["expectedDestination"] = before
             reply = bridge.call(method, **publish, **params)
             result = _validate_output(reply, destination, params)
-            if _output_parent(destination, xml=not audio) != parent or before == _destination_stamp(destination):
+            if (_output_parent(destination, xml=not audio) != parent or before == reply["fileIdentity"]
+                    or not _same_revision(reply["fileIdentity"], _destination_stamp(destination))):
                 raise BridgeError("Unconfirmed publication. Inspect the destination before retrying.")
             return result
 

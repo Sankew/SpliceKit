@@ -1,6 +1,7 @@
 """Optional OpenTimelineIO conversion for SpliceKit. Reads and writes JSON on standard I/O."""
 
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -242,14 +243,28 @@ def _otio_normalize_rate(rate):
     return rate_map.get(rate, rate)
 
 
-def _file_identity(path):
+def file_identity(path):
+    """Bind approval to bytes even when an in-place save keeps both file times."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"Expected a regular file without aliases: {path}")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not os.path.samestat(info, opened) or opened.st_size != info.st_size:
+            raise ValueError("Output changed before reading its contents")
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    current = path.lstat()
+    if (not os.path.samestat(info, current) or current.st_nlink != 1 or info.st_size != current.st_size
+            or info.st_mtime_ns != current.st_mtime_ns or info.st_ctime_ns != current.st_ctime_ns):
+        raise ValueError("Output changed while reading its contents")
+    return {"device": info.st_dev, "inode": info.st_ino, "size": info.st_size,
+            "mtimeNS": info.st_mtime_ns, "ctimeNS": info.st_ctime_ns, "sha256": digest.hexdigest()}
 
 
 def _publish_directory(staged, target):
@@ -280,7 +295,7 @@ def staged_output(path, replace_existing=False, *, source=None):
     parent = target.parent.stat()
     if any(p.suffix.lower() == ".fcpxmld" for p in (*target.parents, *target.resolve().parents)):
         raise ValueError("Cannot write an adapter output inside an FCPXML package")
-    before = _file_identity(target)
+    before = file_identity(target)
     if before is not None:
         if not replace_existing or suffix not in (".otio", ".edl", ".aaf", ".fcpxml", ".xml"):
             raise FileExistsError(f"Destination already exists: {target}")
@@ -298,12 +313,12 @@ def staged_output(path, replace_existing=False, *, source=None):
                 raise ValueError("The adapter produced no timeline bundle")
             _publish_directory(staged, target)
             return
-        generated = _file_identity(staged)
-        if not generated or not generated[2]:
+        generated = staged.lstat()
+        if not stat.S_ISREG(generated.st_mode) or generated.st_nlink != 1 or not generated.st_size:
             raise ValueError("The adapter produced an empty timeline")
         if before is None:
             os.link(staged, target, follow_symlinks=False)
-        elif _file_identity(target) == before:
+        elif file_identity(target) == before:
             staged.replace(target)
         else:
             raise ValueError("Destination changed during conversion")
