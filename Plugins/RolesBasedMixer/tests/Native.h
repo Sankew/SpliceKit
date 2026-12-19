@@ -501,18 +501,33 @@ static void nativeTests(void) {
         FixtureProject *orig = project(YES);
         FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = orig.URL; lib.projects = @[orig];
         NSSet *before = rbn2_projectSet(lib);
+        NSMutableDictionary *ticket = [rbdup_capture(orig, lib, YES) mutableCopy];
+        if (!ticket) return NO;
+        FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        ticket[@"task"] = task;
         FixtureProject *other = project(NO); other.URL = orig.URL; other.mediaIdentifier = @"unrelated";
         host = orig; lib.projects = @[orig, other];
         unsigned long epoch = gStreamEpoch;
-        gRBNTransfer = nil;
+        gRBNTransfer = ticket;
         gRBN2Orig = orig; gRBNBusy = YES;
         BOOL pending = gEnabled && !rb_converting(orig) && !rb_converting(other) &&
             !rbn2_copyCandidate(lib, before, orig) && rbPlaybackPlan(orig.primaryObject)[@"master"];
         rbn2_waitCopy(lib, before, @"original", @"copy", @{}, @{}, nil, NO, NO, 120);
-        return pending && !gRBNBusy && gEnabled && gStreamEpoch == epoch &&
+        return pending && !gRBNBusy && !gRBNTransfer && !gRBN2Orig && gEnabled && gStreamEpoch == epoch &&
             !rb_converting(orig) && !rb_converting(other) && !gRBNConvertingFile &&
             [gRBNLast containsString:@"Could not identify a unique duplicate"] &&
             !other.removeCalls && !orig.removeCalls && intact(0.5) && rbPlaybackPlan(orig.primaryObject)[@"master"];
+    });
+    test("duplicate cleanup preserves a disabled engine", ^BOOL{
+        FixtureProject *copy = project(YES);
+        rbSetEngineEnabled(NO);
+        unsigned long epoch = gStreamEpoch;
+        gRBNBusy = YES;
+        rbn_beginCopy(copy, storeFile());
+        rbn_finish(@"Stopped", NO);
+        return !gEnabled && !gRBNBusy && !gRBNConvertingFile && !rb_converting(copy) &&
+            !gRBNTransfer && gStreamEpoch == epoch && !copy.removeCalls;
     });
     test("unavailable host does not stay busy or disable the mixer", ^BOOL{
         rbn_run(NO);
