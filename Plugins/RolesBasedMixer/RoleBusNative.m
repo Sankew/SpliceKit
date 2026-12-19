@@ -531,20 +531,49 @@ static NSString *rbn2_itemUID(id item) {
     NSString *t = x.location == NSNotFound ? r : [r substringFromIndex:x.location + 2];
     return [t stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"<>"]];
 }
+// Connected items of the spine and root, in order. Only an observed zero
+// lane is an annotation that stays with its clip. A missing or throwing
+// lane getter, or a connection without a usable global range, is unknown.
+// Items connected to a connected clip follow their parent.
+static NSArray *rbn2_connected(NSArray *spine, id root, NSUInteger *annotations) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSUInteger zero = 0;
+    @try {
+        for (id it in (root ? [spine ?: @[] arrayByAddingObject:root] : spine)) {
+            id an = [msg0(it, "anchoredItems") copy];
+            if (!an) continue;
+            if (![an conformsToProtocol:@protocol(NSFastEnumeration)]) return nil;
+            for (id a in ([an respondsToSelector:@selector(allObjects)] ? [an allObjects] : an)) {
+                if (![a respondsToSelector:SEL_("actualAnchoredLane")]) return nil;
+                if (!((long(*)(id,SEL))objc_msgSend)(a, SEL_("actualAnchoredLane"))) { zero++; continue; }
+                if (![a respondsToSelector:SEL_("clippedRangeInGlobalSpace")]) return nil;
+                CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(a, SEL_("clippedRangeInGlobalSpace"));
+                if (!CMTIMERANGE_IS_VALID(r) || !CMTIME_IS_NUMERIC(r.start) || !CMTIME_IS_NUMERIC(r.duration) ||
+                    r.start.epoch || r.duration.epoch || r.duration.value <= 0) return nil;
+                if ([out indexOfObjectIdenticalTo:a] == NSNotFound) [out addObject:a];
+            }
+        }
+    } @catch (id e) { return nil; }
+    if (annotations) *annotations = zero;
+    return out;
+}
+static BOOL rbn2_sameItems(NSArray *a, NSArray *b) {
+    if (!a || !b || a.count != b.count) return NO;
+    for (NSUInteger i = 0; i < a.count; i++) if (a[i] != b[i]) return NO;
+    return YES;
+}
 // make the whole primary storyline of root one compound clip, with Final Cut's own New Compound Clip command
 // (FFStory makeCompoundClipWithName:clips:targetEvent:playheadTime:error:, run the way the timeline runs it: inside the story's write block).
 // The project must be the one open in the timeline.
 static id rbn2_compound(id seq, id root, NSString *name, NSString **why) {
     NSArray *spine = [msg0(root, "containedItems") copy];
     if (!spine.count) { *why = @"the timeline is empty"; return nil; }
-    NSMutableArray *all = [spine mutableCopy];
     // 2026-12-05: only connected clips (lane != 0). Lane-0 anchored items are markers / keyword ranges attached to their clip; keyword ranges
     // can report 10-day source ranges, and handing them to the compound command shifted the whole a long test project edit by ~82 days inside the compound.
     NSUInteger skipped = 0;
-    for (id it in [spine arrayByAddingObject:root]) { id an = msg0(it, "anchoredItems"); for (id a in ([an respondsToSelector:@selector(allObjects)] ? [an allObjects] : an)) {
-        long ln = 0; @try { ln = ((long(*)(id,SEL))objc_msgSend)(a, SEL_("actualAnchoredLane")); } @catch (id e) {}
-        if (ln == 0) { skipped++; continue; }
-        if (![all containsObject:a]) [all addObject:a]; } }
+    NSArray *connected = rbn2_connected(spine, root, &skipped);
+    if (!connected) { *why = @"a connected item has an unreadable lane or range. Nothing was put in a compound clip"; return nil; }
+    NSArray *all = [spine arrayByAddingObjectsFromArray:connected];
     rb_log(@"native2: compound '%@': %lu lane-0 item(s) (markers, keywords) left to their clips", name, (unsigned long)skipped);
     if (!rbn2_editableCopy(seq, root)) { *why = @"cannot verify the duplicate and its Audio Lanes"; return nil; }
     id tl = activeTimeline();
@@ -556,18 +585,26 @@ static id rbn2_compound(id seq, id root, NSString *name, NSString **why) {
         @try { NSError *e = nil; res = ((id(*)(id,SEL,id,id,id,CMTime,NSError **))objc_msgSend)(story, SEL_("makeCompoundClipWithName:clips:targetEvent:playheadTime:error:"), nm, clips, ev, kCMTimeZero, &e); err = e; }
         @catch (NSException *x) { exc = x.reason; }
     };
-    if (!rbn2_editableCopy(seq, root)) { *why = @"the duplicate changed before the compound edit"; return nil; }
+    if (!rbn2_editableCopy(seq, root) || !rbn2_sameItems([msg0(root, "containedItems") copy], spine) ||
+        !rbn2_sameItems(rbn2_connected(spine, root, NULL), connected)) {
+        *why = @"the duplicate changed before the compound edit"; return nil;
+    }
     @try { ((void(*)(id,SEL,id))objc_msgSend)(story, SEL_("writeAndWaitUsingBlock:"), blk); }
     @catch (NSException *x) { exc = x.reason; }
     NSArray *after = [msg0(root, "containedItems") copy];
     rb_log(@"native2: compound '%@' result=%@ err=%@ exc=%@ items %lu (spine %lu) -> %@", name, res, err, exc, (unsigned long)all.count, (unsigned long)spine.count, [after valueForKey:@"className"]);
     if (exc) { *why = [NSString stringWithFormat:@"compound exception %@", exc]; return nil; }
-    { id an = msg0(after.firstObject, "anchoredItems"); if ([an count]) rb_log(@"native2: WARNING %lu item(s) still connected outside the compound", (unsigned long)[an count]); }
     id compoundSequence = rbn2_innerSeq(after.firstObject);
     if (err || !rbn2_copyActive(seq, root) || after.count != 1 || [spine containsObject:after.firstObject] ||
         !compoundSequence || compoundSequence == seq || compoundSequence == gRBN2Orig) {
         *why = [NSString stringWithFormat:@"Final Cut did not make one new compound clip (%@)", err.localizedDescription ?: @"no error given"];
         return nil;
+    }
+    // A connection left outside would bypass the compound's processing.
+    NSArray *outside = rbn2_connected(after, root, NULL);
+    if (!outside || outside.count) {
+        rb_log(@"native2: %@ connected item(s) outside the compound", outside ? @(outside.count) : @"unreadable");
+        *why = @"connected audio remained outside the compound clip"; return nil;
     }
     id cmp = after[0];
     // Final Cut's command takes "automatic" settings from the first clip (audio or a gap gives no video format at all):
@@ -732,7 +769,7 @@ static NSString *rbn2_busName(id root, NSString *u, BOOL sub) {
 // real edits through collections, including those assigned only picture
 // or captions. An explicit clip assignment may override an internal
 // default audio component, never an independent connected edit.
-static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *audible, NSDictionary *cover, NSHashTable *path) {
+static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *audible, NSDictionary *cover, NSHashTable *path, NSMutableDictionary *leaves) {
     if (!item || depth > 64 || [path containsObject:item]) return NO;
     if (depth && isBusClip(item)) return YES;
     [path addObject:item];
@@ -760,6 +797,7 @@ static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *
             }
             own[main] = main; own[uid] = main;
             roles[main] = main; roles[uid] = main;
+            if (leaves) leaves[uid] = main;
         }
     } else if (depth && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count]) return NO;
     for (NSString *field in @[@"containedItems", @"anchoredItems"]) {
@@ -770,13 +808,13 @@ static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *
             BOOL component = own.count && [field isEqual:@"containedItems"] &&
                 ![item isKindOfClass:objc_getClass("FFAnchoredCollection")] &&
                 [child isKindOfClass:objc_getClass("FFAnchoredMediaComponent")];
-            if (!rbn2_collect(child, depth + 1, roles, audible, component ? own : nil, path)) return NO;
+            if (!rbn2_collect(child, depth + 1, roles, audible, component ? own : nil, path, leaves)) return NO;
         }
     }
     [path removeObject:item];
     return YES;
 }
-static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles) {
+static BOOL rbn2_membership(id root, int depth, NSMutableDictionary *roles, NSMutableDictionary *assigned) {
     id advertised = [msg0(root, "roles") copy];
     if (![advertised conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
     NSMutableSet *audible = [NSMutableSet set];
@@ -787,8 +825,9 @@ static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles) {
         [audible addObject:uid];
     }
     return rbn2_collect(root, depth, roles, audible, nil,
-                         [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality]);
+                         [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality], assigned);
 }
+static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles) { return rbn2_membership(root, depth, roles, nil); }
 static NSDictionary *rbn2_liveState(NSDictionary *live) {
     if (!live) return nil;
     NSMutableDictionary *state = [NSMutableDictionary dictionary];
@@ -838,6 +877,10 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
     NSMutableSet *keys = [NSMutableSet setWithArray:live.allKeys];
     if (saved) [keys addObjectsFromArray:saved.allKeys];
     NSDictionary *master = @{};
+    // Resolve parents as playback and Share do. Advertised and assigned
+    // parents must agree, and an explicit saved parent must match both.
+    NSDictionary *parents = keys.count ? rb_audioParents(root) : @{};
+    if (!parents) { *failure = @"Could not read every mix, audio role, effect stack and mute state"; return nil; }
     for (NSString *uid in keys) {
         id clip = live[uid], entry = saved[uid];
         id st = clip ? msg0(clip, "localAudioEffects") : entry[@"stack"];
@@ -856,6 +899,13 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
         }
         if (!isMaster && (sub == [main isEqual:uid] || (clip && ![main isEqual:mainUUIDOfClip(clip)]))) {
             *failure = [NSString stringWithFormat:@"Cannot resolve the role for %@", name]; return nil;
+        }
+        NSString *savedMain = entry[@"main"], *diskMain = disk[@"busses"][uid][@"main"];
+        if (!isMaster && ((parents[uid] && ![parents[uid] isEqual:main]) ||
+                          (savedMain && ![savedMain isEqual:main]) || (diskMain && ![diskMain isEqual:main]))) {
+            *failure = [NSString stringWithFormat:@"The saved parent role of %@ differs from its current assignment. "
+                        "Restore the role layout that matches the saved mix, then check playback before converting", name];
+            return nil;
         }
         // The playback fast path has a small display tolerance. For a
         // permanent conversion omit only a proven flat, unity bus.
@@ -1250,12 +1300,22 @@ static NSString *rbn2_closeCopy(NSString *text) {
     return [NSString stringWithFormat:@"%@\nUNVERIFIED copy “%@” (%@). %@ Do not use it for delivery.%@", text, name,
         [pending[@"id"] lastPathComponent], detail, returned ? @"" : @" Reopen the original before continuing."];
 }
-static BOOL rbn2_markCopy(id seq, NSString *name) {
+// Returns the committed marker. The delayed result must find exactly it.
+static NSDictionary *rbn2_markCopy(id seq, NSString *name) {
     NSString *key = rbdup_storeFile(seq), *src = rbdup_storeFile(gRBN2Orig);
-    if (!src || !rbn2_reserved(seq) || rbdup_completed(gRBNTransfer)[src] != gRBNCopy[@"project"]) return NO;
+    if (!src || !rbn2_reserved(seq) || rbdup_completed(gRBNTransfer)[src] != gRBNCopy[@"project"]) return nil;
     NSDictionary *marker = @{@"id":key, @"project":name, @"native":@YES, @"busses":@{}};
     return rb_publishStore(key, marker, gRBNCopy[@"pending"]) &&
-        [marker isEqual:[NSDictionary dictionaryWithContentsOfFile:key]];
+        [marker isEqual:[NSDictionary dictionaryWithContentsOfFile:key]] ? marker : nil;
+}
+// Success needs the same complete marker on the same mapped project after
+// the delay. A restored reservation or later buses would refuse the next
+// mix request, so either leaves the copy UNVERIFIED and the file untouched.
+static BOOL rbn2_markerHolds(id pr, id seq, id lib, NSString *key, NSDictionary *committed) {
+    NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:key];
+    return committed && marker && msg0(pr, "sequence") == seq && [key isEqual:rbdup_storeFile(seq)] &&
+        rbdup_projects(lib)[key] == pr && [marker isEqual:committed] &&
+        rb_validStore(marker, key) && [marker[@"native"] isEqual:@YES] && ![marker[@"busses"] count];
 }
 static BOOL rbn2_copyActive(id seq, id root) {
     NSString *src = rbdup_storeFile(gRBN2Orig);
@@ -1390,7 +1450,8 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     @try {
         NSArray *mix = [scanBusClips(root) valueForKey:@"clip"];
         [used removeAllObjects];
-        if (!mix || !rbn2_editableCopy(seq, root) ||
+        // Removal must not start while a connection's lane or range is unknown.
+        if (!mix || !rbn2_editableCopy(seq, root) || !rbn2_connected([msg0(root, "containedItems") copy], root, NULL) ||
             !rbn2_content(root, 0, used) || ![gRBNPlan[@"used"] isEqual:used] ||
             ![gRBNPlan[@"anchors"] isEqual:rbn2_liveState(rb_liveByKey(scanBusClips(root)))])
             why = @"could not inspect the duplicate";
@@ -1468,7 +1529,8 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     if (why) {
         rbn_finish([NSString stringWithFormat:@"Stopped: %@.\nThe copy \"%@\" was left as it is (you can delete it); the original was not changed.", why, newName], alert); return;
     }
-    if (!rbn2_markCopy(seq, newName)) {
+    NSDictionary *committed = rbn2_markCopy(seq, newName);
+    if (!committed) {
         rbn_finish(@"Could not confirm the Native Mix marker after the compound edit.", alert); return;
     }
     @synchronized (gStore) { [gStore removeObjectForKey:sf]; }
@@ -1486,9 +1548,7 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
             // Keep native=YES even on an inconclusive export. It protects
             // the copy from having the compound effects applied twice.
             check = rbn2_check(seq, innerName, &verified);
-            NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:sf];
-            if (msg0(pr, "sequence") != seq || ![sf isEqual:rbdup_storeFile(seq)] ||
-                ![marker[@"id"] isEqual:sf] || ![marker[@"native"] isEqual:@YES] ||
+            if (!rbn2_markerHolds(pr, seq, lib, sf, committed) ||
                 !rbn2_verifyMix(msg0(seq, "primaryObject"), roleB, subB, masterStack, masterSilent)) {
                 verified = NO;
                 check = @"The copy, its Native Mix marker or its committed mix could not be confirmed.";

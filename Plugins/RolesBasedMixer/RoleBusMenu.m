@@ -74,10 +74,11 @@ static NSString *rb_switchKey(id root) {
     NSString *key = rbdup_storeFile(seq); // no export-copy fallback or timecode edits
     return key.length && !rbIsNative(key) ? key : nil;
 }
-static BOOL rb_clearRecovery(NSString *key, BOOL manualHide) {
+static BOOL rb_clearRecovery(NSString *key, BOOL manualHide, NSDictionary *baseline) {
     if (!key.length) return NO;
     NSMutableDictionary *file = rb_storeForUpdate(key, nil);
     if (!file || ![NSFileManager.defaultManager fileExistsAtPath:key]) return NO;
+    if (!manualHide && !rb_sameShow(rbm_root(), baseline, file)) return NO;
     if (file[kOffRecovery] || manualHide) {
         if (manualHide) {
             gRestoreKey = nil;
@@ -159,6 +160,9 @@ static void rb_restoreIfFlagged(id root) {
     if (!rbs_sync(key, activeSequence())) return;
     NSDictionary *saved = savedBusses(seqKeyOf(root), seqNameOf(root));
     if (!saved.count) return;
+    NSDictionary *current = [NSDictionary dictionaryWithContentsOfFile:key];
+    if (!current || !rb_cacheMatches(key, current)) return;
+    NSDictionary *baseline = rb_showBaseline(key, current);
     for (NSString *uid in pending) if (!saved[uid][@"stack"]) return;
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
     if (!live || rb_showBlocked(root) || !rb_verifyRestored([NSDictionary dictionaryWithContentsOfFile:key], live, saved)) return;
@@ -179,20 +183,14 @@ static void rb_restoreIfFlagged(id root) {
                 // Persist the difference between an independent survivor and a
                 // newly restored anchor before the host can partially commit.
                 NSMutableDictionary *journal = rb_storeForUpdate(key, nil);
-                if (!journal || !rb_cacheMatches(key, journal)) return;
+                if (!journal || !rb_cacheMatches(key, journal) || !rb_sameShow(root, baseline, journal)) return;
                 NSMutableSet *verify = [NSMutableSet setWithArray:journal[kVerifyAnchors] ?: @[]];
                 for (NSString *uid in expected) if (!live[uid] && saved[uid]) [verify addObject:uid];
                 journal[kVerifyAnchors] = verify.allObjects;
                 if (!journal[kOffRecovery]) journal[kOffRecovery] = verify.allObjects;
                 if (!rb_saveUpdate(key, journal)) return;
-                objc_setAssociatedObject(root, &rbShowBaseline, @{@"key":key, @"file":[journal copy]},
-                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                @try {
-                    NSString *result = live.count ? doShow() : doShowUser();
-                    rb_log(@"on: %@", result);
-                } @finally {
-                    objc_setAssociatedObject(root, &rbShowBaseline, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                }
+                NSString *result = live.count ? doShow() : doShowUser();
+                rb_log(@"on: %@", result);
                 gRBGen++;
                 rbRefreshLiveMix();
             }
@@ -201,7 +199,7 @@ static void rb_restoreIfFlagged(id root) {
             if (!after || [gUnconfirmedShows containsObject:root] || objc_getAssociatedObject(root, &rbConfirmedAnchors) ||
                 !rb_verifyRestored([NSDictionary dictionaryWithContentsOfFile:key], after, saved) ||
                 ![expected isSubsetOfSet:[NSSet setWithArray:after.allKeys]]) return;
-            if (rb_clearRecovery(key, NO)) { gRestoreKey = key; gRestoredRoot = root; }
+            if (rb_clearRecovery(key, NO, baseline)) { gRestoreKey = key; gRestoredRoot = root; }
         });
     } @finally { gSwitchBusy = NO; }
 }

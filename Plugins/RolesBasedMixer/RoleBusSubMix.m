@@ -61,7 +61,12 @@ static BOOL rbsm_subMixMain(id role) {
 static BOOL rbsm_busExists(id root, NSString *uid) {      // v383: a subrole mix exists as a clip, or as a hidden one saved by Hide (subMix), or a legacy saved bus that does something
     if (rbm_clipFor(root, uid)) return YES;
     NSDictionary *e = savedBusses(seqKeyOf(root), seqNameOf(root))[uid]; return e && ([e[@"subMix"] boolValue] || stackActive(e[@"stack"])); }
-static BOOL rbsm_busEnabled(id root, NSString *uid) { id clip = rbm_clipFor(root, uid); if (clip) return clipOn(clip); return entryOn(savedBusses(seqKeyOf(root), seqNameOf(root))[uid]); }
+static BOOL rbsm_busEnabled(id root, NSString *uid) {
+    NSDictionary *snapshot = rb_muteSnapshot(root);
+    // The model retains its last saved setting while offline. The strip
+    // displays an unknown state until the live snapshot is readable.
+    return snapshot ? ![snapshot[@"muted"] containsObject:uid] : entryOn(savedBusses(seqKeyOf(root), nil)[uid]);
+}
 static BOOL rbsm_tileLit(id root, NSString *uid) { return root && uid && rbsm_busExists(root, uid); }
 static NSDictionary *rbsm_desired(id root) {      // v475: EVERY used Dialogue subrole has a mix clip while the role mixes are on (no M add/remove model); the view filter hides them while the Dialogue subrole lanes are collapsed or the Roles-row tile hid one
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
@@ -87,14 +92,15 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
     if (!live || !silencePath()) return @"Cannot verify the existing mixes or generated media.";
     for (NSString *uid in want) if (live[uid]) return @"A mix already occupies this role.";
     NSDictionary *saved = savedBusses(seqID, seqName);
+    NSDictionary *disk = seqID ? [NSDictionary dictionaryWithContentsOfFile:seqID] : nil;
     if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) ||
-        !rb_cacheMatches(seqID, [NSDictionary dictionaryWithContentsOfFile:seqID])) return @"saved busses unavailable";
+        !rb_cacheMatches(seqID, disk)) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];
     for (id p in parents) for (id a in [msg0(p, "anchoredItems") copy]) { SEL ls = SEL_("anchoredLane"); if ([a respondsToSelector:ls]) { long l = ((long(*)(id,SEL))objc_msgSend)(a, ls); if (l < lane) lane = l; } }
     int made = 0, restored = 0, failed = 0; NSString *actName = gSMActName ?: @"Show Subrole Mixes"; BOOL grouped = NO;
     if (!gSMInGroup) @try { grouped = rb_beginAction(seq, actName); } @catch (id e) {}      // v512: inside Show's own group no group of its own
     if (!grouped && !gSMInGroup) return @"could not start submix edit";
-    if (grouped) rb_beginShow(root);
+    if (grouped) rb_beginShow(root, seqID, disk);
     @try {
     for (NSString *u in want) {
         if (activeSequence() != seq) break;

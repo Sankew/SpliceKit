@@ -205,7 +205,7 @@ static BOOL rbx_setMuted(NSString *uuid, BOOL muted) {
     id root = rbm_root(), seq = activeSequence(); if (!root || !seq || !uuid) return NO;
     id clip = nil;
     NSString *key = seqKeyOf(root);
-    if (!rbm_controlTarget(root, uuid, &clip)) return NO;
+    if (!rb_muteSnapshot(root) || !rbm_controlTarget(root, uuid, &clip)) return NO;
     if (clip) {
         if (!rb_playback(clip)) return NO;
         rbsm_setClipOn(seq, clip, !muted);
@@ -228,10 +228,15 @@ static BOOL rbx_setMuted(NSString *uuid, BOOL muted) {
     rbm_rebuild();
     return YES;
 }
-static NSInteger rbx_muteState(id root, NSString *uuid) {
-    if (!rbsm_busEnabled(root, uuid)) return 1;
-    if (![uuid isEqual:kMasterUID] && !rbsm_busEnabled(root, kMasterUID)) return 2;
-    NSString *par = rbm_parentOf(root, uuid); if (par && !rbsm_busEnabled(root, par)) return 2;
+static NSInteger rbx_muteState(id root, NSString *uuid, NSDictionary *snapshot, BOOL *pending) {
+    *pending = NO;
+    if (!snapshot) return -1;
+    NSString *par = rbm_parentOf(root, uuid);
+    NSSet *muted = snapshot[@"muted"], *waiting = snapshot[@"pending"];
+    *pending = [waiting containsObject:uuid] || [waiting containsObject:kMasterUID] ||
+               (par && [waiting containsObject:par]);
+    if ([muted containsObject:uuid]) return 1;
+    if ([muted containsObject:kMasterUID] || (par && [muted containsObject:par])) return 2;
     return 0;
 }
 static NSSet *rbx_soloed(void) { id seq = activeSequence(); id s = msg0(seq, "soloedObjects"); return [s isKindOfClass:[NSSet class]] ? s : nil; }
@@ -603,6 +608,7 @@ static BOOL rbx_ensureShown(NSString *uid, NSString *what) {
 @property (copy) NSString *uid, *roleName; @property (strong) NSColor *color;
 @property (strong) RBBus *bus;
 @property double levelDB, pan; @property (readonly) BOOL panDragging; @property BOOL muted, soloed, fxActive, hover, isMaster, isSub, playing, muteImp, soloImp;
+@property BOOL mutePending, muteUnknown;
 @property BOOL hasKids, kidsOpen;      // v542: role with subrole strips: header band + disclosure triangle
 @property (copy) void (^onDisclose)(NSString *uid);
 @property NSInteger fxState;      // 0 no effects, 1 at least one effect on, 2 effects present but all bypassed
@@ -922,7 +928,8 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
         NSColor *off = rbx_rgb(58, 58, 60, 1), *offT = rbx_rgb(229, 229, 234, 1); NSFont *bf = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
         CGContextRef cgc = [[NSGraphicsContext currentContext] CGContext];
         if (_muteImp && !_muted) CGContextSetAlpha(cgc, 0.45);
-        [(_muted ? blue : _muteImp ? [blue colorWithAlphaComponent:0.35] : off) setFill]; [[NSBezierPath bezierPathWithRoundedRect:g.mute xRadius:5 yRadius:5] fill]; rbx_txt(@"M", g.mute, bf, (_muted || _muteImp) ? [NSColor whiteColor] : offT);
+        [(_muted ? blue : _muteImp ? [blue colorWithAlphaComponent:0.35] : off) setFill]; [[NSBezierPath bezierPathWithRoundedRect:g.mute xRadius:5 yRadius:5] fill];
+        rbx_txt(_muteUnknown ? @"?" : _mutePending ? @"M!" : @"M", g.mute, bf, (_muted || _muteImp) ? [NSColor whiteColor] : offT);
         CGContextSetAlpha(cgc, 1);
         if (!_isMaster) { [(_soloed ? rbx_rgb(255, 214, 10, 1) : _soloImp ? rbx_rgb(255, 214, 10, 0.35) : off) setFill]; [[NSBezierPath bezierPathWithRoundedRect:g.solo xRadius:5 yRadius:5] fill]; rbx_txt(@"S", g.solo, bf, _soloed ? rbx_rgb(28, 28, 30, 1) : offT); }
         BOOL armed = [RBBusModel isArmedForRole:_uid];
@@ -1041,7 +1048,10 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     if (NSIntersectsRect(dirty, g.btnPanel)) {
         CGContextRef cg = [[NSGraphicsContext currentContext] CGContext];
         if (_muteImp && !_muted) CGContextSetAlpha(cg, 0.45);
-        rbx_btn(g.mute, _muted || _muteImp, lit, 1, offFill, offEdge); rbx_drawImg(rbx_sym(@"speaker.fill", 11, _muted ? [NSColor whiteColor] : offGlyph), NSMakeRect(NSMidX(g.mute) - 7, NSMidY(g.mute) - 7, 14, 14));
+        rbx_btn(g.mute, _muted || _muteImp, lit, 1, offFill, offEdge);
+        if (_muteUnknown || _mutePending) rbx_txt(_muteUnknown ? @"?" : @"M!", g.mute,
+            [NSFont boldSystemFontOfSize:11], (_muted || _muteImp) ? NSColor.whiteColor : offGlyph);
+        else rbx_drawImg(rbx_sym(@"speaker.fill", 11, _muted ? [NSColor whiteColor] : offGlyph), NSMakeRect(NSMidX(g.mute) - 7, NSMidY(g.mute) - 7, 14, 14));
         CGContextSetAlpha(cg, 1.0);
         if (!_isMaster) { CGContextSetAlpha(cg, _soloImp && !_soloed ? 0.45 : 1.0); rbx_btn(g.solo, _soloed || _soloImp, lit, 1, offFill, offEdge); CGContextSetAlpha(cg, 1.0); rbx_drawImg(rbx_sym(@"headphones", 11, _soloed ? [NSColor whiteColor] : offGlyph), NSMakeRect(NSMidX(g.solo) - 7, NSMidY(g.solo) - 7, 14, 14)); }
         BOOL armed = [RBBusModel isArmedForRole:_uid];
@@ -1067,6 +1077,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     for (NSTrackingArea *t in [self.trackingAreas copy]) [self removeTrackingArea:t];
     [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:[self geom].fpanel options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInActiveApp owner:self userInfo:nil]];
     [self removeAllToolTips];
+    [self addToolTipRect:[self geom].mute owner:self userData:(void *)(intptr_t)51];
     if (rbx_A()) { for (NSDictionary *d in [self slotItems]) [self addToolTipRect:[d[@"r"] rectValue] owner:self userData:(void *)(intptr_t)([d[@"k"] integerValue] + 100)]; if (!NSIsEmptyRect([self geom].peak)) [self addToolTipRect:[self geom].peak owner:self userData:(void *)(intptr_t)50]; }
     else if (!_isMaster) [self addToolTipRect:[self geom].fx owner:self userData:NULL];
     [super updateTrackingAreas];
@@ -1075,6 +1086,11 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 - (NSString *)view:(NSView *)v stringForToolTip:(NSToolTipTag)tag point:(NSPoint)p userData:(void *)d {
     intptr_t u = (intptr_t)d;
     if (u == 50) return @"Peak level since the last reset. Click to reset.";
+    if (u == 51) {
+        if (_muteUnknown) return @"Mute state unavailable. Check the project and its saved mix.";
+        if (_mutePending) return @"Restore pending for this bus or its parent. The button shows the effective mute. Check the mix before sharing.";
+        return _muteImp ? @"Muted by the parent role or Master." : _muted ? @"Unmute this bus" : @"Mute this bus";
+    }
     if (_dim) { NSInteger k = u - 100; NSString *n = k >= 0 && k < (NSInteger)_fxList.count ? [NSString stringWithFormat:@"%@%@\n", _fxList[k][@"n"], [_fxList[k][@"on"] boolValue] ? @"" : @" (bypassed)"] : _fxTip.length ? [_fxTip stringByAppendingString:@"\n"] : @""; return [n stringByAppendingString:@"The role mixes are hidden. Click to show them and edit."]; }
     if (u >= 98) { NSInteger k = u - 100;
         if (k == -2) return @"Add an effect to this bus";
@@ -1799,8 +1815,13 @@ static const CGFloat kRBXMasterBoxW = 8 + 72 + kRBXDivGap;
     NSString *sg = [self signature]; if (![sg isEqualToString:_sig] && ![self holding]) { [self reload]; return; }
     [self syncHidden];
     NSSet *solo = rbx_soloed();
+    NSDictionary *muteSnapshot = rb_muteSnapshot(root);
     for (RBMixerStrip *s in _strips) {
-        NSInteger ms = rbx_muteState(root, s.uid), ss = s.isMaster ? 0 : rbx_soloState(root, s.uid, solo);
+        BOOL pending = NO;
+        NSInteger ms = rbx_muteState(root, s.uid, muteSnapshot, &pending), ss = s.isMaster ? 0 : rbx_soloState(root, s.uid, solo);
+        if (s.muteUnknown != (ms < 0) || s.mutePending != pending) {
+            s.muteUnknown = ms < 0; s.mutePending = pending; s.needsDisplay = YES;
+        }
         BOOL m = ms == 1, so = ss == 1, mi = ms == 2, si = ss == 2;
         if (mi != s.muteImp || si != s.soloImp) { s.muteImp = mi; s.soloImp = si; s.needsDisplay = YES; }
         id pst = rbm_stack(root, s.uid, NO, NULL); double pn = rbn_panKeyCount(pst) > 0 ? rbn_panAtT(pst, rbx_now()) : rbn_panOf(pst); if (!s.panDragging && fabs(pn - s.pan) > 0.01) { s.pan = pn; s.needsDisplay = YES; }

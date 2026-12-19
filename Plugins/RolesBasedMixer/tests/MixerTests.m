@@ -68,20 +68,36 @@ static void switchTests(void) {
         if (![doHideUser() hasPrefix:@"hidden"]) return NO;
         FFAnchoredClip *spine = host.primaryObject.containedItems.firstObject;
         FFAnchoredClip *parent = makeClip(@"Connected", @"alice", 1), *tail = makeClip(@"Tail", @"alice", 1);
-        FFAnchoredClip *marker = makeClip(@"Marker", nil, 1);
+        FixtureAnnotation *marker = [FixtureAnnotation new];
         parent.actualAnchoredLane = 1; tail.actualAnchoredLane = -1;
         parent.clippedRange = CMTimeRangeMake(CMTimeMake(9, 1), CMTimeMake(3, 1));
         tail.clippedRange = CMTimeRangeMake(CMTimeMake(11, 1), CMTimeMake(4, 1));
         marker.clippedRange = CMTimeRangeMake(CMTimeMake(90000, 1), CMTimeMake(1, 1));
         spine.anchoredItems = @[parent, marker]; parent.anchoredItems = @[tail];
+        if (marker.assetRefs.count || ![rb_usage(rbm_root())[@"alice"] isEqual:@"dialogue"]) return NO;
         if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
         for (int length = 15; length >= 10; length -= 5) {
             if (length == 10) { spine.anchoredItems = @[]; if (!rbg_extendInPlace(rbm_root())) return NO; }
+            if (host.primaryObject.anchoredItems.count != 3 || !intact(0.5)) return NO;
             for (FFAnchoredClip *clip in host.primaryObject.anchoredItems)
                 if (!rb_clipFits(clip, rbm_root(), CMTimeMake(length, 1)) ||
                     CMTimeCompare(clip.clippedRangeInGlobalSpace.start, host.start)) return NO;
         }
         return YES;
+    });
+    test("a role-less media leaf on lane zero still blocks Show even when the duration is clear", ^BOOL{
+        project(YES);
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        FFAnchoredClip *spine = host.primaryObject.containedItems.firstObject;
+        FFAnchoredClip *unknown = makeClip(@"Marker", nil, 1);
+        unknown.mediaIdentifier = @"recording";
+        unknown.fileURL = [NSURL fileURLWithPath:@"/Rushes/unassigned.wav"];
+        spine.anchoredItems = @[unknown];
+        NSDictionary *saved = file()[@"busses"];
+        if (!unknown.assetRefs.count || rb_usage(rbm_root()) || CMTimeCompare(rb_projectEnd(rbm_root()), CMTimeMake(10, 1)) ||
+            [doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || ![saved isEqual:file()[@"busses"]]) return NO;
+        spine.anchoredItems = @[[FixtureAnnotation new]]; ++gRBGen;
+        return [doShowUser() hasPrefix:@"shown:"] && intact(0.5);
     });
     test("a throwing lane, invalid connected extent or nested tail beyond two hours refuses Show", ^BOOL{
         project(YES); doHideUser();
