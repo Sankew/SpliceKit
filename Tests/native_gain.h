@@ -261,7 +261,7 @@ static void checkGainPreservation(void) {
 @property NSInteger trim;
 @property (copy) dispatch_block_t duringBegin;
 @property (copy) dispatch_block_t duringActionBegin, duringActionEnd, duringSample;
-@property (strong) GainClip *replacementLevel;
+@property (strong) id replacementLevel;
 @end
 @implementation GainLaneClip
 - (SpliceKit_CMTime)trimmedOffset { return (SpliceKit_CMTime){self.trim, 1, 1, 0}; }
@@ -298,8 +298,193 @@ static GainLaneClip *gainLaneClip(NSInteger lane, NSInteger start) {
     return clip;
 }
 
+// A count getter can sample the old count, run an editor callback and
+// return the stale sample. Arm it at a particular recovery boundary.
+@interface GainRecoveryClip : GainLaneClip
+@property (copy) dispatch_block_t nextCount, nextEnd, afterRemoval, afterConfiguration;
+@property NSUInteger configurations;
+@end
+@implementation GainRecoveryClip
+- (NSInteger)keyframeCount {
+    NSInteger sampled = [super keyframeCount];
+    dispatch_block_t callback = self.nextCount;
+    self.nextCount = nil;
+    if (callback) callback();
+    return sampled;
+}
+- (void)removeAllKeyframes:(BOOL)remove {
+    [super removeAllKeyframes:remove];
+    if (self.afterRemoval) self.afterRemoval();
+}
+- (void)configureWithChannelState:(NSDictionary *)state {
+    self.configurations++;
+    [super configureWithChannelState:state];
+    if (self.afterConfiguration) self.afterConfiguration();
+}
+- (void)operationEnd {
+    [super operationEnd];
+    dispatch_block_t callback = self.nextEnd;
+    self.nextEnd = nil;
+    if (callback) callback();
+}
+@end
+
+static GainRecoveryClip *gainRecoveryClip(void) {
+    GainRecoveryClip *clip = [GainRecoveryClip new];
+    clip.gain = 1;
+    clip.points = [@{@4:@1, @7:@0.25} mutableCopy];
+    clip.interpolation = @"ease";
+    return clip;
+}
+
+// Some flat channels expose just a count and a Boolean setter. A refused
+// restore remains uncertain even if the sampled value happens to match.
+@interface GainFlatLevel : NSObject
+@property double gain;
+@property NSUInteger writes;
+@property BOOL refuseRestore;
+@end
+@implementation GainFlatLevel
+- (NSInteger)keyframeCount { return 0; }
+- (double)curveDoubleValueAtTime:(SpliceKit_CMTime)time { return self.gain; }
+- (BOOL)setCurveDoubleValue:(double)value atTime:(SpliceKit_CMTime)time options:(unsigned int)options {
+    CHECK(!options && !time.timescale && time.flags == 17);
+    self.gain = value;
+    self.writes++;
+    return self.writes == 1 || !self.refuseRestore;
+}
+@end
+
+static void checkGainRecoveryReply(NSDictionary *request, BOOL partial) {
+    NSDictionary *reply = SpliceKit_handleRequest(request);
+    NSDictionary *error = reply[@"error"];
+    NSString *message = partial ? @"Constant gain failed and recovery is unconfirmed. Inspect the curve."
+                                : @"Constant gain rejected. Original curve retained.";
+    CHECK(!reply[@"result"] && [error[@"code"] isEqual:@(-32000)]);
+    CHECK([error[@"message"] isEqual:message] && [error[@"data"][@"error"] isEqual:message]);
+    CHECK(error[@"data"][@"partial"] == (partial ? (__bridge id)kCFBooleanTrue : (__bridge id)kCFBooleanFalse));
+}
+
+static void checkGainRecoveryCallback(NSDictionary *request, NSString *phase) {
+    for (NSString *change in @[@"selection", @"stack", @"level", @"gain", @"key"]) {
+        GainRecoveryClip *source = gainRecoveryClip(), *other = gainRecoveryClip();
+        GainTimeline *project = gainProject(@[source, other]);
+        project.selectedItems = @[source];
+        NSDictionary *untouched = other.channelState;
+        __weak GainTimeline *weakProject = project;
+        __weak GainRecoveryClip *weakSource = source;
+        __block NSDictionary *edited = nil;
+        dispatch_block_t edit = ^{
+            CHECK(!edited);
+            if ([change isEqual:@"selection"]) weakProject.selectedItems = @[other];
+            if ([change isEqual:@"stack"]) weakSource.audio = other;
+            if ([change isEqual:@"level"]) weakSource.replacementLevel = other;
+            if ([change isEqual:@"gain"]) weakSource.gain += 0.0000001;
+            if ([change isEqual:@"key"]) weakSource.points[@7] = @0.875;
+            edited = weakSource.channelState;
+        };
+
+        BOOL flat = [phase isEqual:@"flat count"];
+        BOOL beforeRemoval = flat || [phase isEqual:@"initial count"];
+        BOOL automatic = [phase isEqual:@"action rollback"];
+        BOOL configured = [phase isEqual:@"configuration"] || [phase isEqual:@"close"] || [phase isEqual:@"final count"];
+        if (flat) {
+            [source.points removeAllObjects];
+            source.rejectCommit = YES;
+        }
+        if (beforeRemoval) {
+            source.duringBegin = ^{ if (weakSource.staticWrites) weakSource.nextCount = edit; };
+        } else if ([phase isEqual:@"removal"]) {
+            source.afterRemoval = edit;
+        } else if ([phase isEqual:@"removal count"]) {
+            source.afterRemoval = ^{ weakSource.nextCount = edit; };
+        } else if ([phase isEqual:@"empty check"]) {
+            source.afterRemoval = ^{ weakSource.nextCount = ^{ weakSource.nextCount = edit; }; };
+        } else if (automatic) {
+            source.duringActionEnd = ^{ weakSource.gain = 1; edit(); };
+        } else if ([phase isEqual:@"configuration"]) {
+            source.afterConfiguration = edit;
+        } else if ([phase isEqual:@"close"]) {
+            source.afterConfiguration = ^{ weakSource.nextEnd = edit; };
+        } else if ([phase isEqual:@"final count"]) {
+            source.afterConfiguration = ^{ weakSource.nextCount = edit; };
+        }
+
+        checkGainRecoveryReply(request, YES);
+        CHECK(edited && [source.channelState isEqual:edited] && [other.channelState isEqual:untouched]);
+        CHECK(source.begins == 1 && source.ends == 1 && !source.operationDepth && source.staticWrites == 1);
+        CHECK(source.removals == (beforeRemoval || automatic ? 0 : 1));
+        CHECK(source.configurations == (configured ? 1 : 0) && !source.timedWrites);
+        CHECK(!other.begins && !other.removals && !other.configurations && !other.staticWrites && !other.timedWrites);
+        CHECK(project.selectedItems.firstObject == ([change isEqual:@"selection"] ? other : source));
+    }
+}
+
+static void checkConstantGainRecovery(NSDictionary *request) {
+    for (NSString *phase in @[@"initial count", @"flat count", @"removal", @"removal count", @"empty check"])
+        checkGainRecoveryCallback(request, phase);
+    puts("PASS constant recovery stops before the next mutation on removal or count callback edits");
+    for (NSString *phase in @[@"action rollback", @"configuration", @"close", @"final count"])
+        checkGainRecoveryCallback(request, phase);
+
+    // Reselecting an owner at actionEnd cannot revive a lost authorization.
+    GainRecoveryClip *old = gainRecoveryClip(), *other = gainRecoveryClip();
+    GainTimeline *timelineWithSwap = gainProject(@[old, other]);
+    timelineWithSwap.selectedItems = @[old];
+    __weak GainTimeline *weakProject = timelineWithSwap;
+    __weak GainRecoveryClip *weakOld = old;
+    old.nextEnd = ^{ weakProject.selectedItems = @[other]; };
+    old.duringActionEnd = ^{ weakProject.selectedItems = @[weakOld]; };
+    checkGainRecoveryReply(request, YES);
+    CHECK(timelineWithSwap.selectedItems.firstObject == old && old.begins == old.ends && !old.operationDepth);
+    CHECK(old.staticWrites == 1 && !old.removals && !old.configurations && old.gain == 0.5);
+    CHECK(!other.staticWrites && !other.removals && !other.configurations);
+    puts("PASS a detached or edited channel cannot certify automatic or explicit gain recovery");
+
+    for (NSString *outcome in @[@"restored", @"automatic", @"already clear", @"refused removal", @"refused restore", @"failed close"]) {
+        GainRecoveryClip *source = gainRecoveryClip();
+        GainTimeline *project = gainProject(@[source]);
+        project.selectedItems = @[source];
+        NSDictionary *original = source.channelState;
+        __weak GainRecoveryClip *weakSource = source;
+        BOOL automatic = [outcome isEqual:@"automatic"], failedClose = [outcome isEqual:@"failed close"];
+        if (automatic) source.duringActionEnd = ^{ weakSource.gain = 1; };
+        BOOL alreadyClear = [outcome isEqual:@"already clear"];
+        if (alreadyClear) {
+            source.nextEnd = ^{ [weakSource.points removeAllObjects]; };
+            source.rejectCommit = YES;
+        }
+        source.rejectRemoval = [outcome isEqual:@"refused removal"];
+        source.rejectRestore = [outcome isEqual:@"refused restore"];
+        if (failedClose) source.afterConfiguration = ^{ weakSource.failingEnds = 1; };
+        checkGainRecoveryReply(request, source.rejectRemoval || source.rejectRestore || failedClose);
+        CHECK(source.begins == 1 && source.ends == 1 && source.saves == (alreadyClear ? 1 : 0) && !source.operationDepth);
+        CHECK(source.staticWrites == 1 && !source.timedWrites && !source.failingEnds);
+        CHECK(source.removals == (automatic || alreadyClear ? 0 : 1));
+        CHECK(source.configurations == (automatic || source.rejectRemoval ? 0 : 1));
+        if (source.rejectRemoval) CHECK([source.points isEqual:original[@"points"]] && source.gain == 0.5);
+        else if (source.rejectRestore) CHECK(!source.points.count && source.gain == 0.5);
+        else CHECK([source.channelState isEqual:original]);
+    }
+    for (NSNumber *refuse in @[@NO, @YES]) {
+        GainRecoveryClip *source = gainRecoveryClip();
+        GainFlatLevel *level = [GainFlatLevel new];
+        level.gain = 1;
+        level.refuseRestore = refuse.boolValue;
+        source.replacementLevel = level;
+        source.rejectCommit = YES;
+        GainTimeline *project = gainProject(@[source]);
+        project.selectedItems = @[source];
+        checkGainRecoveryReply(request, refuse.boolValue);
+        CHECK(level.writes == 2 && level.gain == 1 && source.begins == 1 && source.ends == 1);
+        CHECK(!source.staticWrites && !source.configurations && !source.removals);
+    }
+    puts("PASS stable recovery verifies the full original curve and reports refused mutations or close as partial");
+}
+
 static void checkConstantInspectorOwnership(void) {
     NSDictionary *request = @{@"method":@"inspector.set", @"params":@{@"property":@"volume", @"value":@0.5}};
+    checkConstantGainRecovery(request);
     for (NSString *fault in @[@"action selection", @"action stack", @"project", @"root", @"detached",
                               @"selection", @"channel", @"gain", @"new key", @"curve", @"sample", @"refused", @"closed"]) {
         GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);

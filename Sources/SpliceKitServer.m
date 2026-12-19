@@ -13467,19 +13467,22 @@ static BOOL SpliceKit_returnsBool(id target, SEL selector) {
     return type && (*type == 'B' || *type == 'c');
 }
 
-// Remove all existing keyframes so a constant write takes effect.
-BOOL SpliceKit_removeChannelKeyframes(id channel) {
+// The count getter can re-enter the editor. Authorize a guarded removal
+// after reading it, including when the channel appears to be empty.
+static BOOL SpliceKit_removeChannelKeyframesIfCurrent(id channel, BOOL (^current)(NSInteger count)) {
     if (!channel) return NO;
     @try {
         SEL countSel = NSSelectorFromString(@"keyframeCount");
         if (![channel respondsToSelector:countSel]) return NO;
 
         NSInteger count = ((NSInteger (*)(id, SEL))objc_msgSend)(channel, countSel);
-        if (count <= 0) return count == 0;
+        if (count <= 0) return count == 0 && (!current || current(count));
 
         SEL removeAllSel = NSSelectorFromString(@"removeAllKeyframes:");
         if ([channel respondsToSelector:removeAllSel]) {
-            if (SpliceKit_returnsBool(channel, removeAllSel)) {
+            BOOL returnsBool = SpliceKit_returnsBool(channel, removeAllSel);
+            if (current && !current(count)) return NO;
+            if (returnsBool) {
                 if (!((BOOL (*)(id, SEL, BOOL))objc_msgSend)(channel, removeAllSel, YES)) return NO;
             } else {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(channel, removeAllSel, YES);
@@ -13488,6 +13491,10 @@ BOOL SpliceKit_removeChannelKeyframes(id channel) {
         }
     } @catch (NSException *e) {}
     return NO;
+}
+
+BOOL SpliceKit_removeChannelKeyframes(id channel) {
+    return SpliceKit_removeChannelKeyframesIfCurrent(channel, nil);
 }
 
 static BOOL SpliceKit_setChannelValueAtTimeWithOptions(id channel, double value, SpliceKit_CMTime time, unsigned int options) {
@@ -14177,11 +14184,16 @@ static BOOL SpliceKit_canInspectGainKeys(id channel) {
 
 // A full walk is also used to verify rollback. Fail on a short, inconsistent
 // or non-progressing enumeration instead of accepting a partial snapshot.
-static NSArray<NSDictionary *> *SpliceKit_gainKeys(id channel) {
+static NSArray<NSDictionary *> *SpliceKit_readGainKeys(id channel, BOOL verifyEmpty) {
     NSInteger count = SpliceKit_gainKeyCount(channel);
     if (count < 0) return nil;
-    if (!count) return @[];
-    if (!SpliceKit_canInspectGainKeys(channel)) return nil;
+    if (!count && !verifyEmpty) return @[];
+    // An inspector callback may add a key after sampling a zero count.
+    // Check the first key independently, or resample a count-only channel.
+    if (!SpliceKit_canInspectGainKeys(channel)) {
+        if (count || SpliceKit_gainKeyCount(channel) != 0) return nil;
+        return @[];
+    }
     SEL first = NSSelectorFromString(@"getFirstKeyframeTime:curveDoubleValue:");
     SEL next = NSSelectorFromString(@"getKeyframeAfterTime:time:curveDoubleValue:");
     NSMutableArray *keys = [NSMutableArray array];
@@ -14199,6 +14211,10 @@ static NSArray<NSDictionary *> *SpliceKit_gainKeys(id channel) {
             return nil;
     }
     return keys.count == (NSUInteger)count ? keys : nil;
+}
+
+static NSArray<NSDictionary *> *SpliceKit_gainKeys(id channel) {
+    return SpliceKit_readGainKeys(channel, NO);
 }
 
 static BOOL SpliceKit_gainEquals(double actual, double requested) {
@@ -14315,7 +14331,7 @@ static BOOL SpliceKit_gainMatchesSnapshotWithPrecision(id channel, NSDictionary 
         double actual = SpliceKit_checkedGain(channel, SKGainConstantTime);
         double original = [before[@"gain"] doubleValue];
         if (exact ? actual != original : !SpliceKit_gainEquals(actual, original)) return NO;
-        NSArray *keys = SpliceKit_gainKeys(channel);
+        NSArray *keys = SpliceKit_readGainKeys(channel, exact);
         NSArray *expected = before[@"keys"];
         if (!keys || keys.count != expected.count) return NO;
         id state = before[@"state"];
@@ -14327,7 +14343,8 @@ static BOOL SpliceKit_gainMatchesSnapshotWithPrecision(id channel, NSDictionary 
             if (CMTimeCompare([keys[i][@"time"] CMTimeValue], [expected[i][@"time"] CMTimeValue]) ||
                 ![keys[i][@"gain"] isEqual:expected[i][@"gain"]]) return NO;
         }
-        return YES;
+        // A count or curve getter can also change just the constant level.
+        return !exact || SpliceKit_checkedGain(channel, SKGainConstantTime) == original;
     } @catch (NSException *e) { return NO; }
 }
 
@@ -14335,24 +14352,56 @@ static BOOL SpliceKit_gainMatchesSnapshot(id channel, NSDictionary *before) {
     return SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, NO);
 }
 
-static BOOL SpliceKit_restoreGainIfCurrent(id channel, NSDictionary *before, BOOL (^current)(void)) {
-    if (SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, current != nil)) return YES;
+static BOOL SpliceKit_restoreGainIfCurrent(id channel, NSDictionary *before, NSDictionary *observed,
+                                           BOOL (^attached)(void)) {
     if (!before) return NO;
-    // A refused removal may have left keys intact. configureWithChannelState:
-    // merges keys, so remove residual *new* keys before restoring a saved curve.
+    BOOL guarded = attached != nil;
+    if (SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, guarded))
+        return !guarded || attached();
+
+    BOOL (^canRemove)(NSInteger) = nil;
+    NSDictionary *cleared = nil;
+    if (guarded) {
+        if (!observed || !SpliceKit_gainMatchesSnapshotWithPrecision(channel, observed, YES) || !attached()) return NO;
+        canRemove = ^BOOL(NSInteger count) {
+            return (NSUInteger)count == [observed[@"keys"] count] &&
+                   SpliceKit_gainMatchesSnapshotWithPrecision(channel, observed, YES) && attached();
+        };
+        // Removal owns only the disappearance of those keys. It cannot
+        // authorize a new level, another curve or a different owner.
+        cleared = @{@"gain": observed[@"gain"], @"keys": @[]};
+    }
+    // configureWithChannelState: merges keys. Only restore into an empty curve.
     BOOL finished = SpliceKit_gainOperation(channel, ^BOOL{
-        if (current && !current()) return NO;
-        if (!SpliceKit_removeChannelKeyframes(channel)) return NO;
+        if (guarded && !attached()) return NO;
         id state = before[@"state"];
-        if (!state) return SpliceKit_setChannelValue(channel, [before[@"gain"] doubleValue]);
-        ((void (*)(id, SEL, id))objc_msgSend)(channel, NSSelectorFromString(@"configureWithChannelState:"), state);
+        SEL restore = NSSelectorFromString(state ? @"configureWithChannelState:" : @"setCurveDoubleValue:atTime:options:");
+        if (guarded && ![channel respondsToSelector:restore]) return NO;
+        BOOL reportsResult = guarded && SpliceKit_returnsBool(channel, restore);
+        if (!SpliceKit_removeChannelKeyframesIfCurrent(channel, canRemove)) return NO;
+        // removeAllKeyframes: and its count readback can each run callbacks.
+        if (guarded && (!SpliceKit_gainMatchesSnapshotWithPrecision(channel, cleared, YES) || !attached())) return NO;
+        if (state) {
+            if (reportsResult) return ((BOOL (*)(id, SEL, id))objc_msgSend)(channel, restore, state);
+            ((void (*)(id, SEL, id))objc_msgSend)(channel, restore, state);
+        } else {
+            double value = [before[@"gain"] doubleValue];
+            if (!guarded) return SpliceKit_setChannelValue(channel, value);
+            if (reportsResult)
+                return ((BOOL (*)(id, SEL, double, SpliceKit_CMTime, unsigned int))objc_msgSend)(
+                    channel, restore, value, SKGainConstantTime, 0);
+            ((void (*)(id, SEL, double, SpliceKit_CMTime, unsigned int))objc_msgSend)(
+                channel, restore, value, SKGainConstantTime, 0);
+        }
         return YES;
     });
-    return finished && SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, current != nil);
+    // A matching detached channel proves nothing about the selected clip.
+    return finished && SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, guarded) &&
+           (!guarded || attached());
 }
 
 static BOOL SpliceKit_restoreGain(id channel, NSDictionary *before) {
-    return SpliceKit_restoreGainIfCurrent(channel, before, nil);
+    return SpliceKit_restoreGainIfCurrent(channel, before, nil, nil);
 }
 
 // A failed insertion can leave both old and new keys. Remove only unexpected
@@ -14503,23 +14552,23 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(SKMixerSession *sessi
     BOOL wrote = attached() && SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO, before, current);
     NSDictionary *observed = attempted ? SpliceKit_captureGain(channel) : nil;
     BOOL requested = observed && SpliceKit_gainEquals([observed[@"gain"] doubleValue], gain);
-    BOOL save = wrote && requested && ![observed[@"keys"] count] && attached();
+    // A cancelled action can reselect the original clip. That does not
+    // authorize recovery if the operation already displaced its owner.
+    BOOL keptOwner = attempted && attached();
+    BOOL save = wrote && requested && ![observed[@"keys"] count] && keptOwner;
     BOOL ended = SpliceKit_endGainAction(stack, save);
     if (!attempted)
         return @{@"error": ended ? @"Volume target changed or operation refused. No gain written."
                                  : @"No gain written. Could not confirm the unused volume action closed.",
                  @"partial": @(!ended)};
-    BOOL (^stillOurs)(void) = ^BOOL{
-        return requested && SpliceKit_gainMatchesSnapshotWithPrecision(channel, observed, YES) && attached();
-    };
-    if (save && ended && stillOurs())
+    if (save && ended && SpliceKit_gainMatchesSnapshotWithPrecision(channel, observed, YES) && attached())
         return @{@"status": @"ok", @"property": @"volume", @"value": observed[@"gain"]};
 
     // Never erase a third party's edits at actionEnd or on opening recovery.
     // The constant setter can clear keys or leave the previous keys intact.
-    BOOL restored = SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, YES);
-    if (!restored && (![observed[@"keys"] count] || [observed[@"keys"] isEqual:before[@"keys"]]) && stillOurs())
-        restored = SpliceKit_restoreGainIfCurrent(channel, before, stillOurs);
+    BOOL compatible = !(save && ended) && requested &&
+                      (![observed[@"keys"] count] || [observed[@"keys"] isEqual:before[@"keys"]]);
+    BOOL restored = keptOwner && SpliceKit_restoreGainIfCurrent(channel, before, compatible ? observed : nil, attached);
     return @{@"error": restored ? @"Constant gain rejected. Original curve retained."
                                 : @"Constant gain failed and recovery is unconfirmed. Inspect the curve.",
              @"partial": restored ? @NO : @YES};
