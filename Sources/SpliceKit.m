@@ -35,7 +35,9 @@
 
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
-extern NSDictionary *SpliceKit_publishFCPXMLCopy(NSString *source, NSString *path);
+extern NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path);
+extern NSDictionary *SpliceKit_publishFCPXMLCopy(NSDictionary *snapshot, NSString *path, NSDictionary *approval);
+extern void SpliceKit_removeXMLCapture(NSDictionary *snapshot);
 extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 extern BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document);
 extern CMTime SpliceKit_FCPXMLTime(NSString *value);
@@ -1754,19 +1756,19 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
             panel.allowsOtherFileTypes = YES;
 
             if ([panel runModal] != NSModalResponseOK || !panel.URL) {
-                [[NSFileManager defaultManager] removeItemAtPath:tmpFcpxml error:nil];
+                SpliceKit_removeXMLCapture(exportResult);
                 return;
             }
 
             NSString *outPath = panel.URL.path;
             NSString *ext = outPath.pathExtension.lowercaseString;
+            BOOL xml = [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
+            NSDictionary *approval = xml ? SpliceKit_XMLApprovedDestination(outPath) : nil;
 
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                NSFileManager *fm = [NSFileManager defaultManager];
-
-                if ([ext isEqualToString:@"fcpxml"] || [ext isEqualToString:@"fcpxmld"]) {
-                    NSDictionary *published = SpliceKit_publishFCPXMLCopy(tmpFcpxml, outPath);
-                    [fm removeItemAtPath:tmpFcpxml error:nil];
+                if (xml) {
+                    NSDictionary *published = SpliceKit_publishFCPXMLCopy(exportResult, outPath, approval);
+                    SpliceKit_removeXMLCapture(exportResult);
                     if (published[@"error"]) {
                         SpliceKit_showTimelineConversionError(@"Export Failed", published[@"error"]);
                     } else {
@@ -1775,8 +1777,9 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
                     return;
                 }
 
-                NSString *error = SpliceKit_convertTimelineFile(@"export", tmpFcpxml, outPath);
-                [fm removeItemAtPath:tmpFcpxml error:nil];
+                NSString *error = [@[@"otio", @"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext] ?
+                    SpliceKit_convertTimelineFile(@"export", tmpFcpxml, outPath) : @"Unsupported timeline format";
+                SpliceKit_removeXMLCapture(exportResult);
                 if (error) {
                     SpliceKit_showTimelineConversionError(@"Export Failed", error);
                 } else {

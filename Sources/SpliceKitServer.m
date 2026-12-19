@@ -708,8 +708,10 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             // The protected flexmusic.renderToFile publisher is part of this server.
             @"flexMusicSafePublication": @YES,
             @"flexMusicVerifiedDuration": @YES,
+            @"fcpxmlVerifiedPublication": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
+            @"otioTimelineConversionV3": @YES,
 #else
             @"otioTimelineConversionV2": @NO,
 #endif
@@ -20056,6 +20058,19 @@ static BOOL SpliceKit_sameDirectory(NSString *path, const struct stat *original)
         now.st_ino == original->st_ino && now.st_dev == original->st_dev;
 }
 
+static BOOL SpliceKit_safePackageEntry(NSString *path, NSString *extension) {
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    for (NSString *directory in @[parent, parent.stringByResolvingSymlinksInPath]) {
+        NSArray *parts = directory.pathComponents;
+        for (NSUInteger i = 0; i < parts.count; i++) {
+            if (![[parts[i] pathExtension].lowercaseString isEqual:@"fcpxmld"]) continue;
+            if (i + 1 != parts.count || ![extension isEqual:@"fcpxml"] ||
+                ![path.lastPathComponent isEqual:@"Info.fcpxml"]) return NO;
+        }
+    }
+    return YES;
+}
+
 static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
                                           NSDictionary *expectedDestination, NSTimeInterval deadline,
                                           NSString *(^prepare)(const struct stat *),
@@ -20066,6 +20081,8 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
     if (replaceExisting != (__bridge id)kCFBooleanTrue && replaceExisting != (__bridge id)kCFBooleanFalse)
         return @{@"error": @"replaceExisting must be a Boolean"};
     NSString *destination = [NSURL fileURLWithPath:path isDirectory:NO].path;
+    if (!SpliceKit_safePackageEntry(destination, extension))
+        return @{@"error": @"Only the verified Info.fcpxml entry may be written in an FCPXML package"};
     struct stat before;
     BOOL exists = lstat(destination.fileSystemRepresentation, &before) == 0;
     if ((!exists && errno != ENOENT) || (exists && !S_ISREG(before.st_mode)))
@@ -20128,11 +20145,20 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
             }
             int rc = exists ? rename(stage.fileSystemRepresentation, destination.fileSystemRepresentation)
                             : renamex_np(stage.fileSystemRepresentation, destination.fileSystemRepresentation, RENAME_EXCL);
-            if (!exists && rc && (errno == ENOTSUP || errno == EINVAL))
+            if (!exists && rc && (errno == ENOTSUP || errno == EINVAL)) {
                 rc = link(stage.fileSystemRepresentation, destination.fileSystemRepresentation);
+                if (!rc) unlink(stage.fileSystemRepresentation);
+            }
             if (rc) return @{@"error": [NSString stringWithFormat:@"Cannot publish output: %s", strerror(errno)]};
+            struct stat committed;
+            if (!lstat(destination.fileSystemRepresentation, &committed) &&
+                committed.st_ino == generated.st_ino && committed.st_dev == generated.st_dev) {
+                NSDictionary *identity = SpliceKit_fileIdentity(&committed);
+                if (identity) return @{@"status": @"ok", @"path": path, @"bytes": @(generated.st_size),
+                                       @"fileIdentity": identity};
+            }
         }
-        return @{@"status": @"ok", @"path": path, @"bytes": @(generated.st_size)};
+        return @{@"error": @"The published file changed or could not be confirmed. Inspect the destination before retrying."};
     } @catch (NSException *exception) {
         return @{@"error": exception.reason ?: @"Export exception"};
     } @finally {
@@ -20144,44 +20170,138 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
     }
 }
 
-static NSDictionary *SpliceKit_exportXMLFile(NSString *path, id replaceExisting, NSString *(^writeFile)(NSString *)) {
-    if (!SpliceKit_validOutputPath(path)) return @{@"error": @"Expected an FCPXML output path"};
-    if ([path.pathExtension.lowercaseString isEqual:@"fcpxmld"]) {
-        struct stat package;
-        if (lstat(path.fileSystemRepresentation, &package) == 0) {
-            if (!S_ISDIR(package.st_mode)) return @{@"error": @"Expected an FCPXML package directory"};
-        } else if (errno != ENOENT || mkdir(path.fileSystemRepresentation, 0755) != 0) {
-            return @{@"error": @"Cannot create the FCPXML package"};
+// Snapshot the actual sequence and its rational duration on the editor
+// thread. The event clip is an export input, not proof of what was written.
+static NSDictionary *SpliceKit_XMLProjectFacts(id sequence) {
+    NSString *name = SpliceKit_XMLObject(sequence, @"displayName");
+    NSMethodSignature *signature = [sequence methodSignatureForSelector:@selector(duration)];
+    if (![name isKindOfClass:NSString.class] || !name.length || signature.numberOfArguments != 2 ||
+        signature.methodReturnType[0] != '{' || signature.methodReturnLength != sizeof(SpliceKit_CMTime)) return nil;
+    SpliceKit_CMTime raw = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(sequence, @selector(duration));
+    CMTime duration = {raw.value, raw.timescale, raw.flags, raw.epoch};
+    if (!CMTIME_IS_NUMERIC(duration) || duration.value < 0 || duration.timescale <= 0 || duration.epoch ||
+        (duration.flags & kCMTimeFlags_HasBeenRounded)) return nil;
+    id uid = SpliceKit_XMLObject(sequence, @"projectUID");
+    return @{@"projectName": [name copy], @"projectUID": [uid isKindOfClass:NSString.class] ? [uid copy] : @"",
+             @"durationValue": @(raw.value), @"durationTimescale": @(raw.timescale)};
+}
+
+static NSArray *SpliceKit_XMLMediaSources(id sequence) {
+    // Inspect all exposed representations, including nested and connected
+    // clips. The staged document supplies an independent second inventory.
+    NSMutableSet *urls = [NSMutableSet set];
+    NSMutableArray *queue = [NSMutableArray arrayWithObject:sequence];
+    NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    for (NSUInteger i = 0; i < queue.count; i++) {
+        id item = queue[i];
+        if ([seen containsObject:item]) continue;
+        [seen addObject:item];
+        for (NSString *key in @[@"originalMediaURL", @"fileURL", @"resolvedURL", @"sourceURL"]) {
+            id url = SpliceKit_XMLObject(item, key);
+            if ([url isKindOfClass:NSURL.class] || [url isKindOfClass:NSString.class]) [urls addObject:url];
         }
-        path = [path stringByAppendingPathComponent:@"Info.fcpxml"];
+        for (NSString *key in @[@"primaryObject", @"media", @"originalMediaRep", @"currentRep",
+                                @"assetMediaReference", @"clipInPlace", @"asset"]) {
+            id child = SpliceKit_XMLObject(item, key);
+            if (child) [queue addObject:child];
+        }
+        for (NSString *key in @[@"containedItems", @"anchoredItems", @"anchoredObjects", @"fileURLs"]) {
+            id children = SpliceKit_XMLObject(item, key);
+            if (![children conformsToProtocol:@protocol(NSFastEnumeration)]) continue;
+            for (id child in children) {
+                if ([key isEqual:@"fileURLs"]) [urls addObject:child];
+                else [queue addObject:child];
+            }
+        }
     }
-    NSString *parent = path.stringByDeletingLastPathComponent;
-    if ([parent.pathExtension.lowercaseString isEqual:@"fcpxmld"]) {
-        struct stat package;
-        if (lstat(parent.fileSystemRepresentation, &package) || !S_ISDIR(package.st_mode))
-            return @{@"error": @"FCPXML package must be a directory"};
-    }
-    return SpliceKit_exportFile(path, @"fcpxml", replaceExisting, nil, NSProcessInfo.processInfo.systemUptime + 20,
-        nil, writeFile, ^NSString *(NSString *stage) {
-            NSString *xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
-            if (![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
-                return @"Exported file is not a complete FCPXML project with a sequence and spine";
-            return nil;
-        });
+    return urls.allObjects;
 }
 
-// The menu has already captured the project before presenting its save panel.
-// Copy that exact snapshot, preserving all unrelated files in an existing bundle.
-NSDictionary *SpliceKit_publishFCPXMLCopy(NSString *source, NSString *path) {
-    return SpliceKit_exportXMLFile(path, @YES, ^NSString *(NSString *stage) {
-        NSError *error = nil;
-        if (![NSFileManager.defaultManager copyItemAtPath:source toPath:stage error:&error])
-            return error.localizedDescription ?: @"Cannot copy FCPXML export";
-        return nil;
+static NSDictionary *SpliceKit_captureXMLProject(BOOL checkSources) {
+    __block NSDictionary *snapshot = nil;
+    BOOL finished = SpliceKit_interchangeOnMain(^{
+        @try {
+            id sequence = SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence");
+            NSMutableDictionary *facts = [SpliceKit_XMLProjectFacts(sequence) mutableCopy];
+            if (!facts) return;
+            facts[@"sequence"] = sequence;
+            if (checkSources) facts[@"sources"] = SpliceKit_XMLMediaSources(sequence);
+            snapshot = facts;
+        } @catch (NSException *exception) {
+            snapshot = @{@"error": exception.reason ?: @"Cannot read the active project"};
+        }
     });
+    if (!finished) return @{@"error": @"FCPXML project capture timed out"};
+    return snapshot ?: @{@"error": @"Open a named project with a verifiable duration before exporting"};
 }
 
-static NSString *SpliceKit_writeProjectXML(NSString *outputPath) {
+static NSString *SpliceKit_XMLMediaConflict(id source, NSString *path, const struct stat *existing) {
+    NSURL *out = [NSURL fileURLWithPath:path isDirectory:NO];
+    NSURL *url = [source isKindOfClass:NSURL.class] ? source : nil;
+    if ([source isKindOfClass:NSString.class] && [source length]) {
+        url = [source isAbsolutePath] ? [NSURL fileURLWithPath:source isDirectory:NO] :
+            [NSURL URLWithString:source relativeToURL:out.URLByDeletingLastPathComponent].absoluteURL;
+    }
+    if (!url) return @"Cannot verify the location of source media";
+    if (!url.isFileURL) return nil;
+    if ([url.URLByStandardizingPath.path isEqual:out.URLByStandardizingPath.path])
+        return @"Cannot export XML over referenced media";
+    if (!existing) return nil;
+    struct stat media;
+    if (!url.fileSystemRepresentation) return @"Cannot identify source media";
+    if (stat(url.fileSystemRepresentation, &media))
+        return errno == ENOENT ? nil : @"Cannot check source media identity. Choose a new output file.";
+    if (media.st_dev == existing->st_dev && media.st_ino == existing->st_ino)
+        return @"Cannot export XML over referenced media";
+    return nil;
+}
+
+static NSString *SpliceKit_checkXMLDocumentSources(NSXMLDocument *document, NSString *path, const struct stat *existing) {
+    for (NSXMLElement *node in [document nodesForXPath:@"//*[@src]" error:nil]) {
+        NSString *failure = SpliceKit_XMLMediaConflict([node attributeForName:@"src"].stringValue, path, existing);
+        if (failure) return failure;
+    }
+    return nil;
+}
+
+static NSString *SpliceKit_validateProjectXML(NSString *stage, NSString *path, NSDictionary *expected,
+                                               const struct stat *existing, NSMutableDictionary *receipt) {
+    NSString *xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
+    NSArray *requests = nil;
+    if (![SpliceKit_FCPXMLKind(xml, &requests) isEqual:@"project"] || requests.count != 1)
+        return @"Expected one complete FCPXML project with valid resource references";
+    NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+    NSXMLElement *project = [[document nodesForXPath:@"//project" error:nil] firstObject];
+    NSXMLElement *sequence = [project elementsForName:@"sequence"].firstObject;
+    NSString *name = [project attributeForName:@"name"].stringValue;
+    NSString *uid = [project attributeForName:@"uid"].stringValue;
+    if (!name.length || ![name isEqual:expected[@"projectName"]] ||
+        ([expected[@"projectUID"] length] && ![uid isEqual:expected[@"projectUID"]]))
+        return @"Exported project does not match the captured project";
+    CMTime actual = SpliceKit_FCPXMLTime([sequence attributeForName:@"duration"].stringValue);
+    CMTime wanted = CMTimeMake([expected[@"durationValue"] longLongValue], [expected[@"durationTimescale"] intValue]);
+    BOOL empty = ![sequence nodesForXPath:@"spine/*" error:nil].count;
+    if (!CMTIME_IS_NUMERIC(actual) || !CMTIME_IS_NUMERIC(wanted) || actual.value < 0 ||
+        CMTimeCompare(actual, wanted) != 0 || empty != (actual.value == 0))
+        return @"Exported sequence does not match the captured project duration";
+    NSString *failure = SpliceKit_checkXMLDocumentSources(document, path, existing);
+    if (failure) return failure;
+    receipt[@"projectName"] = name;
+    if (uid.length) receipt[@"projectUID"] = uid;
+    receipt[@"durationSeconds"] = @(CMTimeGetSeconds(actual));
+    receipt[@"durationValue"] = @(actual.value);
+    receipt[@"durationTimescale"] = @(actual.timescale);
+    return nil;
+}
+
+static BOOL SpliceKit_sameXMLProject(id sequence, NSDictionary *capture) {
+    NSDictionary *current = SpliceKit_XMLProjectFacts(sequence);
+    if (sequence != capture[@"sequence"] || !current) return NO;
+    for (NSString *key in current) if (![current[key] isEqual:capture[key]]) return NO;
+    return YES;
+}
+
+static NSString *SpliceKit_writeProjectXML(NSString *outputPath, NSDictionary *capture) {
     __block NSDictionary *result = nil;
 
     BOOL finished = SpliceKit_interchangeOnMain(^{
@@ -20205,8 +20325,8 @@ static NSString *SpliceKit_writeProjectXML(NSString *outputPath) {
             if ([timeline respondsToSelector:@selector(sequence)]) {
                 sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
             }
-            if (!sequence) {
-                result = @{@"error": @"No sequence in timeline"};
+            if (!SpliceKit_sameXMLProject(sequence, capture)) {
+                result = @{@"error": @"The active project changed before export"};
                 return;
             }
 
@@ -20293,6 +20413,10 @@ static NSString *SpliceKit_writeProjectXML(NSString *outputPath) {
                 return;
             }
 
+            if (!SpliceKit_sameXMLProject(SpliceKit_XMLObject(SpliceKit_getActiveTimelineModule(), @"sequence"), capture)) {
+                result = @{@"error": @"The active project changed during export"};
+                return;
+            }
             result = @{@"status": @"ok"};
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
@@ -20303,11 +20427,109 @@ static NSString *SpliceKit_writeProjectXML(NSString *outputPath) {
     return result[@"error"];
 }
 
+static NSString *SpliceKit_XMLFilePath(NSString *path) {
+    return [path.pathExtension.lowercaseString isEqual:@"fcpxmld"] ?
+        [path stringByAppendingPathComponent:@"Info.fcpxml"] : path;
+}
+
+// The save panel's approval applies to the entry present at that point.
+// Absence (or an unreadable identity) grants no replacement permission.
+NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path) {
+    struct stat file;
+    NSString *info = SpliceKit_XMLFilePath(path);
+    if (lstat(info.fileSystemRepresentation, &file) || !S_ISREG(file.st_mode)) return nil;
+    return SpliceKit_fileIdentity(&file);
+}
+
+void SpliceKit_removeXMLCapture(NSDictionary *snapshot) {
+    NSString *source = snapshot[@"path"];
+    struct stat current;
+    if (SpliceKit_validOutputPath(source) && !lstat(source.fileSystemRepresentation, &current) &&
+        S_ISREG(current.st_mode) && SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"]))
+        unlink(source.fileSystemRepresentation);
+}
+
+static NSDictionary *SpliceKit_exportXMLFile(NSString *requestedPath, id replaceExisting,
+                                              NSDictionary *expectedDestination, NSDictionary *snapshot) {
+    if (!SpliceKit_validOutputPath(requestedPath)) return @{@"error": @"Expected an FCPXML output path"};
+    NSString *path = SpliceKit_XMLFilePath(requestedPath);
+    if (![@[@"fcpxml", @"xml"] containsObject:path.pathExtension.lowercaseString])
+        return @{@"error": @"Use a .fcpxml or .xml file or an .fcpxmld package"};
+    NSString *parent = path.stringByDeletingLastPathComponent;
+    BOOL created = NO;
+    struct stat package;
+    if ([parent.pathExtension.lowercaseString isEqual:@"fcpxmld"]) {
+        if (![path.lastPathComponent isEqual:@"Info.fcpxml"])
+            return @{@"error": @"Only Info.fcpxml may be published inside an FCPXML package"};
+        if (lstat(parent.fileSystemRepresentation, &package)) {
+            if (errno != ENOENT || expectedDestination || [path isEqual:requestedPath] ||
+                mkdir(parent.fileSystemRepresentation, 0755) || lstat(parent.fileSystemRepresentation, &package))
+                return @{@"error": @"Cannot create the FCPXML package"};
+            created = YES;
+        }
+        if (!S_ISDIR(package.st_mode)) return @{@"error": @"FCPXML package must be a directory"};
+    }
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 20;
+    __block NSDictionary *capture = snapshot;
+    __block struct stat original;
+    __block BOOL replacing = NO;
+    NSMutableDictionary *metadata = [NSMutableDictionary dictionary];
+    NSDictionary *published = SpliceKit_exportFile(path, @"fcpxml", replaceExisting, expectedDestination, deadline,
+        ^NSString *(const struct stat *existing) {
+            if (existing) {
+                original = *existing;
+                replacing = YES;
+                NSString *previous = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+                if (!SpliceKit_FCPXMLKind(previous, NULL))
+                    return @"Refusing to replace a file that is not valid FCPXML. Choose a new filename.";
+                NSXMLDocument *old = [[NSXMLDocument alloc] initWithXMLString:previous
+                    options:NSXMLNodeLoadExternalEntitiesNever error:nil];
+                NSString *conflict = SpliceKit_checkXMLDocumentSources(old, path, existing);
+                if (conflict) return conflict;
+            }
+            if (snapshot) {
+                NSString *source = snapshot[@"path"];
+                struct stat current;
+                if (!SpliceKit_validOutputPath(source) || lstat(source.fileSystemRepresentation, &current) ||
+                    !S_ISREG(current.st_mode) || !SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"]))
+                    return @"The captured FCPXML changed before the save panel closed";
+                return SpliceKit_XMLMediaConflict(source, path, existing);
+            }
+            capture = SpliceKit_captureXMLProject(existing != NULL);
+            if (capture[@"error"]) return capture[@"error"];
+            for (id source in capture[@"sources"]) {
+                NSString *conflict = SpliceKit_XMLMediaConflict(source, path, existing);
+                if (conflict) return conflict;
+            }
+            return nil;
+        }, ^NSString *(NSString *stage) {
+            if (!snapshot) return SpliceKit_writeProjectXML(stage, capture);
+            NSError *error = nil;
+            if (![NSFileManager.defaultManager copyItemAtPath:snapshot[@"path"] toPath:stage error:&error])
+                return error.localizedDescription ?: @"Cannot copy FCPXML export";
+            struct stat current;
+            if (lstat([snapshot[@"path"] fileSystemRepresentation], &current) ||
+                !SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"])) return @"The captured FCPXML changed during the copy";
+            return nil;
+        }, ^NSString *(NSString *stage) {
+            return SpliceKit_validateProjectXML(stage, path, capture, replacing ? &original : NULL, metadata);
+        });
+    if (published[@"error"]) {
+        if (created && SpliceKit_sameDirectory(parent, &package)) rmdir(parent.fileSystemRepresentation);
+        return published;
+    }
+    [metadata addEntriesFromDictionary:published];
+    return metadata;
+}
+
+NSDictionary *SpliceKit_publishFCPXMLCopy(NSDictionary *snapshot, NSString *path, NSDictionary *approval) {
+    return SpliceKit_exportXMLFile(path, approval ? @YES : @NO, approval, snapshot);
+}
+
 NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params) {
     NSString *path = params[@"path"] ?: [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
-    return SpliceKit_exportXMLFile(path, params[@"replaceExisting"] ?: (params[@"path"] ? @YES : @NO),
-        ^NSString *(NSString *stage) { return SpliceKit_writeProjectXML(stage); });
+    return SpliceKit_exportXMLFile(path, params[@"replaceExisting"] ?: @NO, params[@"expectedDestination"], nil);
 }
 
 #pragma mark - Auto-Dismiss Known Dialogs
