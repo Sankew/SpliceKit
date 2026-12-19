@@ -2549,6 +2549,10 @@ NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
         }
     });
     if (!finished || !result) return @{@"error": @"FCPXML import timed out. Check the library before retrying.", @"importOK": @NO};
+    if (expected && [result[@"canUseFile"] boolValue]) {
+        return @{@"error": result[@"error"] ?: @"The selected import destination is unavailable",
+                 @"importOK": @NO, @"importKind": @"project", @"canUseFile": @NO};
+    }
     return result;
 }
 
@@ -28890,10 +28894,12 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
         result = SpliceKit_handlePlaybackShuttle(params);
     }
     // fcpxml.* namespace
-    else if ([method isEqualToString:@"fcpxml.import"]) {
-        result = SpliceKit_handleFCPXMLImport(params);
-    } else if ([method isEqualToString:@"fcpxml.pasteImport"]) {
-        result = SpliceKit_handlePasteboardImportXML(params);
+    else if ([method isEqualToString:@"fcpxml.import"] || [method isEqualToString:@"fcpxml.pasteImport"]) {
+        result = [method isEqualToString:@"fcpxml.import"] ? SpliceKit_handleFCPXMLImport(params)
+                                                          : SpliceKit_handlePasteboardImportXML(params);
+        // Keep explicit parse and import failures visible across JSON-RPC.
+        if (result[@"error"] && result[@"importOK"])
+            return @{@"error": @{@"code": @(-32000), @"message": result[@"error"], @"data": result}};
     } else if ([method isEqualToString:@"otio.toFCPXML"]) {
         result = SpliceKit_handleOTIOToFCPXML(params);
     }

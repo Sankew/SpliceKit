@@ -461,6 +461,16 @@ static void checkImportEvidence(NSDictionary *request) {
             CHECK(imports == ++before && clipImports == clips && !lastImportURL);
         }
     }
+    importReceipt = @[edit];
+    importResults = @{@"parseOK": @NO, @"status": @"accepted", @"projects": @[edit]};
+    for (NSString *method in @[@"fcpxml.import", @"fcpxml.pasteImport"]) {
+        NSDictionary *response = SpliceKit_handleRequest(@{@"method": method, @"params": request});
+        NSDictionary *failure = response[@"error"][@"data"];
+        CHECK(!response[@"result"] && [response[@"error"][@"code"] isEqual:@(-32000)]);
+        CHECK([failure[@"parseOK"] isEqual:@NO] && [failure[@"importOK"] isEqual:@NO]);
+        CHECK([failure[@"imported"] isEqual:@NO] && !failure[@"verifiedProjectCount"]);
+        CHECK(imports == ++before && clipImports == clips && !lastImportURL);
+    }
     importReceipt = @{@"parseOK": @YES, @"status": @"completed", @"imported": @YES};
     importResults = @[edit];
     NSDictionary *first = SpliceKit_handleFCPXMLImport(request);
@@ -503,7 +513,8 @@ static void checkImportEvidence(NSDictionary *request) {
     onImportTarget = nil;
     active.event = a;
     missingDocumentSelector = YES;
-    CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
+    NSDictionary *unavailable = SpliceKit_handleRequest(@{@"method": @"fcpxml.import", @"params": next})[@"error"][@"data"];
+    CHECK([unavailable[@"importOK"] isEqual:@NO] && [unavailable[@"canUseFile"] isEqual:@NO]);
     missingDocumentSelector = NO;
     next[@"internal"] = @NO;
     CHECK(SpliceKit_handleFCPXMLImport(next)[@"error"]);
