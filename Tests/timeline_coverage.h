@@ -113,3 +113,42 @@ static void checkLinkedCoverage(void) {
     CHECK([files removeItemAtURL:link error:nil] && [files removeItemAtURL:other error:nil]);
     puts("PASS linked media preserves missing speech across unrelated edits and format-5 reopen, genuine gaps and retarget");
 }
+
+// A connected still or a path-less clip that the engine could not read is
+// protected by position only. An unrelated edit ripples it and keeps the
+// transcript bound, including after a format-5 reopen.
+static BOOL unknownRangesNear(NSArray *ranges, NSArray *expected) {
+    if (ranges.count != expected.count) return NO;
+    for (NSUInteger i = 0; i < ranges.count; i++)
+        for (NSUInteger j = 0; j < 2; j++)
+            if (fabs([ranges[i][j] doubleValue] - [expected[i][j] doubleValue]) > 1e-6) return NO;
+    return YES;
+}
+
+static void checkConnectedUnknownCoverage(void) {
+    for (NSNumber *panel in @[@NO, @YES]) {
+        FixtureTimeline *host = wordCoverageMedia(@"known", nil);
+        NSDictionary *still = @{@"path":@"/Volumes/Fixture/still.png", @"name":@"still.png", @"sourceStart":@0,
+                                @"sourceEnd":@1, @"timelineStart":@10, @"timelineEnd":@11};
+        NSDictionary *pathless = @{@"path":@"", @"name":@"", @"sourceStart":@0, @"sourceEnd":@0.5,
+                                   @"timelineStart":@10.2, @"timelineEnd":@10.7};
+        [fixturePanel applyUntranscribedClips:@[still, pathless]];
+        CHECK([fixturePanel.untranscribedClips[0][@"primary"] isEqual:@NO] &&
+              [fixturePanel.untranscribedClips[1][@"primary"] isEqual:@NO]);
+        NSString *result = editTranscriptSelection(panel.boolValue, 2, 1, nil);
+        CHECK(panel.boolValue || !result);
+        CHECK([host.deletions isEqual:@[@[@7, @7.4]]] && fixturePanel.words.count == 3 && [fixturePanel revisionForRead]);
+        CHECK(unknownRangesNear(fixturePanel.untranscribedRanges, @[@[@9.6, @10.6], @[@9.8, @10.3]]));
+        [fixturePanel persistTranscriptStateForCurrentSequence];
+        transcriptCache = @{@"sequenceIdentity":SpliceKit_sequenceIdentity(timeline),
+                            @"transcript":transcriptCache[@"transcript"]};
+        fixturePanel = [FixtureTranscriptPanel new];
+        [fixturePanel restorePersistedStateForCurrentSequenceIfNeeded];
+        CHECK([fixturePanel revisionForRead] && fixturePanel.untranscribedClips.count == 2);
+        CHECK(unknownRangesNear(fixturePanel.untranscribedRanges, @[@[@9.6, @10.6], @[@9.8, @10.3]]));
+        // The primary proof still applies to an entry captured on a primary row.
+        host = wordCoverageMedia(@"missing", nil);
+        CHECK([fixturePanel.untranscribedClips.firstObject[@"primary"] isEqual:@YES]);
+    }
+    puts("PASS connected and path-less unknown clips ripple through unrelated edits and stay bound on reopen");
+}

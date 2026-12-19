@@ -719,6 +719,7 @@ static void checkTranscriptBatchPreflight(void) {
 
 static void checkTranscriptPauses(void) {
     checkLinkedCoverage();
+    checkConnectedUnknownCoverage();
     checkTranscriptBatchPreflight();
     checkUnknownWordEdits();
     checkNativeCoverage();

@@ -3596,7 +3596,17 @@ static BOOL SKSourceRangesContain(NSArray<NSArray<NSNumber *> *> *ranges, double
 // Record the clips a transcription run couldn't transcribe and their current
 // timeline ranges. Call before -detectSilences.
 - (void)applyUntranscribedClips:(NSArray<NSDictionary *> *)clips {
-    self.untranscribedClips = clips ?: @[];
+    // Only an interval proven on a linear primary row at capture must be
+    // proven again after each edit. Connected, path-less and non-linear
+    // entries follow the ripple and refuse only when an edit reaches them.
+    NSMutableArray *marked = [NSMutableArray array];
+    for (NSDictionary *clip in clips ?: @[]) {
+        NSMutableDictionary *entry = [clip mutableCopy];
+        double start = [clip[@"timelineStart"] doubleValue], end = [clip[@"timelineEnd"] doubleValue];
+        entry[@"primary"] = @([self unknownEntry:clip path:clip[@"path"] provenFrom:start to:end]);
+        [marked addObject:entry];
+    }
+    self.untranscribedClips = marked;
     NSMutableArray<NSArray<NSNumber *> *> *ranges = [NSMutableArray array];
     for (NSDictionary *clip in self.untranscribedClips) {
         [ranges addObject:@[clip[@"timelineStart"] ?: @0, clip[@"timelineEnd"] ?: @0]];
@@ -3613,13 +3623,25 @@ static BOOL SKSourceRangesContain(NSArray<NSArray<NSNumber *> *> *ranges, double
 // Unknown speech cannot be removed by a verified edit. Follow each occurrence
 // through the same ripple and insertion as the words, then prove the entire
 // interval against its live row. Another use of the file is not a substitute.
+- (BOOL)unknownEntry:(NSDictionary *)entry path:(NSString *)path provenFrom:(double)start to:(double)end {
+    if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath || !self.editSession) return NO;
+    double src = [entry[@"sourceStart"] doubleValue];
+    NSDictionary *row = [self.editSession rowAt:start], *source = row[@"source"];
+    double mapped = [source[@"origin"] doubleValue] + [source[@"trim"] doubleValue] +
+                    start - [row[@"start"] doubleValue];
+    return [source[@"linear"] boolValue] && [path isEqual:source[@"path"]] &&
+           fabs(src - mapped) <= 1e-6 && end <= [row[@"end"] doubleValue] + 1e-6;
+}
+
 - (BOOL)remapUnknownRemoving:(NSArray *)removed insertion:(NSNumber *)insertion length:(double)length {
     BOOL restoring = !removed;
     NSMutableArray *clips = [NSMutableArray array], *ranges = [NSMutableArray array];
     for (NSDictionary *entry in self.untranscribedClips) {
         NSString *path = entry[@"path"];
-        if (!path.isAbsolutePath) return NO;
-        if (restoring) path = SKTranscriptOriginalURL([NSURL fileURLWithPath:path]).path;
+        // Entries saved before the marker existed keep the strict proof.
+        BOOL primary = ![entry[@"primary"] isEqual:@NO];
+        if (![path isKindOfClass:NSString.class] || (primary && !path.isAbsolutePath)) return NO;
+        if (restoring && path.isAbsolutePath) path = SKTranscriptOriginalURL([NSURL fileURLWithPath:path]).path;
         for (NSString *key in @[@"sourceStart", @"sourceEnd", @"timelineStart", @"timelineEnd"]) {
             id value = entry[key];
             if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
@@ -3629,12 +3651,9 @@ static BOOL SKSourceRangesContain(NSArray<NSArray<NSNumber *> *> *ranges, double
         double start = SKEditRippleTime([entry[@"timelineStart"] doubleValue], removed);
         double end = SKEditRippleTime([entry[@"timelineEnd"] doubleValue], removed);
         if (duration <= 0 || fabs(end - start - duration) > 1e-6) return NO;
+        if (insertion && insertion.doubleValue > start + 1e-6 && insertion.doubleValue < end - 1e-6) return NO;
         if (insertion && start >= insertion.doubleValue - 1e-6) { start += length; end += length; }
-        NSDictionary *row = [self.editSession rowAt:start], *source = row[@"source"];
-        double mapped = [source[@"origin"] doubleValue] + [source[@"trim"] doubleValue] +
-                        start - [row[@"start"] doubleValue];
-        if (![source[@"linear"] boolValue] || ![path isEqual:source[@"path"]] ||
-            fabs(src - mapped) > 1e-6 || end > [row[@"end"] doubleValue] + 1e-6) return NO;
+        if (primary && ![self unknownEntry:entry path:path provenFrom:start to:end]) return NO;
         NSMutableDictionary *current = [entry mutableCopy];
         current[@"path"] = path;
         current[@"timelineStart"] = @(start);
