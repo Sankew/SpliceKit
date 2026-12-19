@@ -307,6 +307,26 @@ def replace_item(staged, target, backup, previous):
     move(staged, target)
 
 
+def script_digest(path, expected):
+    """Hash the actual regular file, refusing path substitutions during the read."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        before = os.fstat(file.fileno())
+        if not stat.S_ISREG(before.st_mode) or (before.st_dev, before.st_ino) != expected:
+            raise RuntimeError(f"Script identity changed at {path}")
+        digest = hashlib.sha256(file.read()).hexdigest()
+        after = os.fstat(file.fileno())
+        if identity(path) != expected or before.st_ctime_ns != after.st_ctime_ns:
+            raise RuntimeError(f"Script changed during verification at {path}")
+        return digest
+
+
+def write_record(path, data):
+    with path.open("xb") as file:
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
+
+
 class Publication:
     """Stage private siblings. Put the verified app last and retain originals until commit."""
 
@@ -382,8 +402,17 @@ class Publication:
             incoming = identity(source)
             if incoming is None or identity(target) != previous:
                 raise RuntimeError(f"Missing staged file or changed destination at {target}")
-            plan.append({"name": str(target.relative_to(self.home)), "before": previous, "incoming": incoming})
-        (self.folder / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
+            record = {"name": str(target.relative_to(self.home)), "before": previous, "incoming": incoming}
+            if self.home / SUPPORT / "lua" in target.parents:
+                # These are create-only. Keep a separate copy even if the new inode
+                # is later changed in place or replaced by an editor's atomic save.
+                payload = source.read_bytes()
+                record["sha256"] = hashlib.sha256(payload).hexdigest()
+                if script_digest(source, incoming) != record["sha256"]:
+                    raise RuntimeError(f"Changed script during staging at {source}")
+                write_record(source.parent / ".incoming-script", payload)
+            plan.append(record)
+        write_record(self.folder / "plan.json", json.dumps(plan, indent=2).encode())
         pending = self.parent / PENDING
         verify_lock()
         ready(app, expected)
@@ -434,7 +463,7 @@ def recovery_target(parent, name):
 
 
 def restore(parent, verify_lock, retired=None):
-    """Undo only named changes whose device and inode still match the journal."""
+    """Undo the named promotions, leaving conflicting scripts and the journal intact."""
     verify_lock()
     check_pending(parent, recovering=True)
     if consumers(parent):
@@ -447,6 +476,8 @@ def restore(parent, verify_lock, retired=None):
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     if not isinstance(plan, list) or not plan:
         raise RuntimeError("Incomplete deployment recovery plan")
+    scripts = []
+    conflicts = []
     for index in reversed(range(len(plan))):
         record = plan[index]
         slot = pending / str(index)
@@ -456,6 +487,18 @@ def restore(parent, verify_lock, retired=None):
         old = tuple(record["before"]) if record["before"] is not None else None
         new = tuple(record["incoming"])
         actual = identity(target)
+        if parent.parents[1] / SUPPORT / "lua" in target.parents:
+            if old is not None:
+                raise RuntimeError(f"Unexpected script replacement in {plan_path}")
+            digest = record.get("sha256")
+            if actual is not None:
+                if actual != new or not digest or script_digest(target, new) != digest:
+                    conflicts.append(str(target))
+                    continue
+                move(target, staged)
+            if identity(staged) is not None:
+                scripts.append((index, target, staged, new, digest))
+            continue
         if actual == old:
             continue
         if actual != new and actual is not None:
@@ -473,6 +516,29 @@ def restore(parent, verify_lock, retired=None):
             raise RuntimeError(f"Could not restore {target}")
     verify_lock()
     check_pending(parent, recovering=True)
+    # Recheck after the move as well. An editor can save between verification
+    # and rename. Never clean up a changed capture, even after an interruption.
+    for index, target, staged, new, digest in scripts:
+        if digest and (identity(staged) != new or script_digest(staged, new) != digest):
+            if identity(staged) == new and identity(target) is None:
+                move(staged, target)
+            conflicts.append(f"{target} (check {staged} too)")
+    if conflicts:
+        raise RuntimeError(f"Changed script(s): {', '.join(conflicts)}. Preserve the edits outside the scripts "
+                           f"and recovery directories before retrying recovery. Keep {pending}.")
+    if retired and scripts:
+        # A writer can hold the inode open even after rollback. Retain a link
+        # outside automatic cleanup without keeping a second editor bundle.
+        copies = parent / (".SpliceKit-deploy-recovered-" + uuid.uuid4().hex)
+        copies.mkdir(mode=0o700)
+        write_record(copies / "plan.json", plan_path.read_bytes())
+        for index, target, staged, new, digest in scripts:
+            slot = copies / str(index)
+            slot.mkdir()
+            os.link(staged, slot / target.name, follow_symlinks=False)
+            if identity(slot / target.name) != new or script_digest(staged, new) != digest:
+                raise RuntimeError(f"Script changed during rollback. Keep {copies} and {pending} for {target}.")
+        print(f"Rolled-back scripts retained at {copies}", file=sys.stderr)
     # Explicit recovery keeps the incoming files for inspection. Never recursively
     # delete a directory read from a journal.
     archive = retired or parent / (".SpliceKit-deploy-recovered-" + uuid.uuid4().hex)

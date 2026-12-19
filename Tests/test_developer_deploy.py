@@ -179,6 +179,58 @@ class DeveloperDeploymentTests(unittest.TestCase):
         for relative in ("examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua"):
             self.assertEqual((self.scripts / relative).read_bytes(), (ROOT / "Lua Scripts" / relative).read_bytes())
 
+    def check_script_conflict(self, mode):
+        original = deploy.move
+        script = self.scripts / "lib/skducking_4_1.lua"
+        incoming = (self.root / "Lua Scripts/lib/skducking_4_1.lua").read_bytes()
+        edited = b"x" * len(incoming)
+
+        def fail_after_promotion(source, target, *, swap=False):
+            if target == self.app and source.name == self.app.name:
+                self.assertEqual(script.read_bytes(), incoming)
+                if mode == "atomic":
+                    replacement = self.home / "saved"
+                    replacement.write_bytes(edited)
+                    replacement.replace(script)
+                elif mode == "in-place":
+                    script.write_bytes(edited)
+                raise OSError("app move failed")
+            original(source, target, swap=swap)
+            if mode == "during-rollback" and source == script:
+                target.write_bytes(edited)
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=fail_after_promotion), \
+                self.assertRaisesRegex(RuntimeError, "skducking_4_1.lua"):
+            deploy.deploy(self.parent, self.args)
+        self.assert_preserved()
+        self.assertEqual(script.read_bytes(), edited)
+        self.assertTrue((self.pending / "plan.json").is_file())
+        self.assertIn(incoming, [p.read_bytes() for p in self.pending.glob("*/.incoming-script")])
+        with self.assertRaisesRegex(RuntimeError, "recovery"):
+            deploy.check_pending(self.parent)
+        with deploy.install_lock(self.parent) as verify, self.assertRaisesRegex(RuntimeError, "Changed script"):
+            deploy.restore(self.parent, verify)
+        self.assertEqual(script.read_bytes(), edited)
+        saved = self.home / "edited.lua"
+        script.rename(saved)
+        with deploy.install_lock(self.parent) as verify:
+            archive = deploy.restore(self.parent, verify)
+        self.assertIn(incoming, [p.read_bytes() for p in archive.glob("*/.incoming-script")])
+        deploy.check_pending(self.parent)
+        with patch.object(deploy, "sign_app"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(script.read_bytes(), incoming)
+        self.assertEqual(saved.read_bytes(), edited)
+
+    def test_atomic_save_after_script_promotion_blocks_rollback_cleanup(self):
+        self.check_script_conflict("atomic")
+
+    def test_same_size_edit_after_script_promotion_blocks_rollback_cleanup(self):
+        self.check_script_conflict("in-place")
+
+    def test_edit_during_reverse_move_remains_recoverable(self):
+        self.check_script_conflict("during-rollback")
+
     def test_failed_rollback_keeps_marker_and_recoverable_originals(self):
         original = deploy.move
 
