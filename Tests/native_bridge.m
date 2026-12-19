@@ -588,7 +588,7 @@ static void checkGain(void) {
     // absent feature marker must fail even if the server's gate defaults to NO.
     for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified",
                              @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"fcpxmlProjectReceiptVerified",
-                             @"flexMusicSafePublication"]) {
+                             @"flexMusicSafePublication", @"flexMusicVerifiedDuration"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);
     }
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};

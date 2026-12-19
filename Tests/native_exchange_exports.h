@@ -11,6 +11,14 @@ static NSString *readExport(NSString *path) {
     return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
 }
 
+static NSDictionary *existingOutput(NSString *path) {
+    struct stat s;
+    CHECK(lstat(path.fileSystemRepresentation, &s) == 0);
+    return @{@"device": @(s.st_dev), @"inode": @(s.st_ino), @"size": @(s.st_size),
+        @"mtimeNS": @(s.st_mtimespec.tv_sec * 1000000000LL + s.st_mtimespec.tv_nsec),
+        @"ctimeNS": @(s.st_ctimespec.tv_sec * 1000000000LL + s.st_ctimespec.tv_nsec)};
+}
+
 static NSString *const projectXML = @"<fcpxml version='1.14'><project name='Edit'><sequence>"
                                      "<spine><gap duration='1s'/></spine></sequence></project></fcpxml>";
 
@@ -117,14 +125,19 @@ static void checkXMLExports(void) {
 @interface TestMusicSource : NSObject
 @property (strong) NSURL *sourceURL;
 @property BOOL directAsset;
+@property int64_t fittedMilliseconds;
+@property (copy) dispatch_block_t onPrepare;
 @end
 @implementation TestMusicSource
-- (id)renditionForDuration:(SpliceKit_CMTime)time { return self; }
+- (id)renditionForDuration:(SpliceKit_CMTime)time {
+    if (self.onPrepare) self.onPrepare();
+    return self;
+}
 - (id)avComposition {
     if (self.directAsset) return [AVURLAsset URLAssetWithURL:self.sourceURL options:nil];
     return self;
 }
-- (CMTime)duration { return CMTimeMake(1, 1); }
+- (CMTime)duration { return CMTimeMake(self.fittedMilliseconds ?: 1000, 1000); }
 - (NSArray *)tracks { return @[self]; }
 - (NSArray *)segments {
     if (self.sourceURL) {
@@ -206,20 +219,64 @@ static void checkMusicExports(void) {
     CHECK([files removeItemAtPath:alias error:nil]);
     CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"verify source media"]);
     song.sourceURL = nil;
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"verify source media"]);
+    CHECK([files createSymbolicLinkAtPath:alias withDestinationPath:path error:nil]);
+    song.sourceURL = [NSURL fileURLWithPath:alias];
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"over source media"]);
+    CHECK([files removeItemAtPath:alias error:nil]);
+    CHECK([@"original" writeToFile:alias atomically:NO encoding:NSUTF8StringEncoding error:nil]);
     CHECK(!musicSessions && [readExport(path) isEqual:@"old"]);
+    for (NSNumber *request in @[@10, @30, @0.75]) {
+        params[@"durationSeconds"] = request;
+        CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+        CHECK(!musicSessions && [readExport(path) isEqual:@"old"]);
+    }
+    params[@"durationSeconds"] = @1;
+    NSMutableDictionary *changed = [existingOutput(path) mutableCopy];
+    changed[@"mtimeNS"] = @([changed[@"mtimeNS"] longLongValue] + 1);
+    params[@"expectedDestination"] = changed;
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] && !musicSessions);
+    params[@"expectedDestination"] = existingOutput(path);
     for (NSString *mode in @[@"no session", @"failed", @"missing", @"invalid", @"late"]) {
         musicMode = mode;
         CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 0.25)[@"error"]);
-        CHECK([readExport(path) isEqual:@"old"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 1);
+        CHECK([readExport(path) isEqual:@"old"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 2);
     }
     CHECK(cancelledMusic && lateCompletion);
     lateCompletion();
     lateCompletion = nil;
     CHECK([readExport(path) isEqual:@"old"]);
     musicMode = @"valid";
+    for (NSArray *pair in @[@[@1.16, @1080], @[@1.08, @1160]]) {
+        params[@"durationSeconds"] = pair[0];
+        song.fittedMilliseconds = [pair[1] longLongValue];
+        NSUInteger before = musicSessions;
+        CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+        CHECK(musicSessions == before + 1 && [readExport(path) isEqual:@"old"]);
+    }
+    params[@"durationSeconds"] = @1.05;
+    song.fittedMilliseconds = 1030;
+    song.onPrepare = ^{
+        CHECK([@"newer" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    };
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    CHECK([readExport(path) isEqual:@"newer"]);
+    song.onPrepare = nil;
+    params[@"expectedDestination"] = existingOutput(path);
     NSDictionary *result = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
     CHECK([result[@"status"] isEqual:@"ok"] && [result[@"fileSizeBytes"] isEqual:@8044]);
+    CHECK([result[@"durationSeconds"] isEqual:@1.05] && [result[@"requestedDurationSeconds"] isEqual:@1.05]);
+    CHECK([result[@"fittedDurationSeconds"] isEqual:@1.03] && [result[@"actualDurationSeconds"] isEqual:@1]);
+    CHECK([result[@"durationToleranceSeconds"] isEqual:@0.1] && [readExport(alias) isEqual:@"original"]);
     CHECK([[NSData dataWithContentsOfFile:path] length] == 8044);
+    [params removeObjectForKey:@"expectedDestination"];
+    [params removeObjectForKey:@"replaceExisting"];
+    [params removeObjectForKey:@"outputPath"];
+    params[@"durationSeconds"] = @1;
+    song.fittedMilliseconds = 1000;
+    result = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
+    CHECK([result[@"status"] isEqual:@"ok"] && [result[@"actualDurationSeconds"] isEqual:@1]);
+    CHECK([files removeItemAtPath:result[@"path"] error:nil]);
     SpliceKit_releaseHandle(handle);
     CHECK([files removeItemAtPath:folder error:nil]);
     puts("PASS FlexMusic protects existing files, rejects source media, cancels timeout and publishes valid WAV");

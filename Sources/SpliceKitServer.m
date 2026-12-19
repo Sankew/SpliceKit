@@ -707,6 +707,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"volumeKeyframeVerified": @YES,
             // The protected flexmusic.renderToFile publisher is part of this server.
             @"flexMusicSafePublication": @YES,
+            @"flexMusicVerifiedDuration": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
 #else
@@ -20021,8 +20022,43 @@ static BOOL SpliceKit_validOutputPath(NSString *path) {
         path.fileSystemRepresentation != NULL;
 }
 
+static NSNumber *SpliceKit_fileNanoseconds(struct timespec t) {
+    int64_t ns;
+    if (__builtin_mul_overflow(t.tv_sec, (int64_t)NSEC_PER_SEC, &ns) ||
+        __builtin_add_overflow(ns, t.tv_nsec, &ns)) return nil;
+    return @(ns);
+}
+
+// Match client lstat values as integers, including the low bits of the
+// timestamps. A double can lose hundreds of nanoseconds at today's epoch.
+static NSDictionary *SpliceKit_fileIdentity(const struct stat *s) {
+    NSNumber *mtime = SpliceKit_fileNanoseconds(s->st_mtimespec);
+    NSNumber *ctime = SpliceKit_fileNanoseconds(s->st_ctimespec);
+    if (!mtime || !ctime) return nil;
+    return @{@"device": @(s->st_dev), @"inode": @(s->st_ino), @"size": @(s->st_size),
+             @"mtimeNS": mtime, @"ctimeNS": ctime};
+}
+
+static BOOL SpliceKit_fileMatches(const struct stat *s, NSDictionary *expected) {
+    NSDictionary *actual = SpliceKit_fileIdentity(s);
+    if (!actual || ![expected isKindOfClass:NSDictionary.class]) return NO;
+    for (NSString *key in actual) {
+        NSNumber *number = expected[key];
+        if (![number isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)number) == CFBooleanGetTypeID() ||
+            ![number.stringValue isEqual:[actual[key] stringValue]]) return NO;
+    }
+    return YES;
+}
+
+static BOOL SpliceKit_sameDirectory(NSString *path, const struct stat *original) {
+    struct stat now;
+    return stat(path.fileSystemRepresentation, &now) == 0 && S_ISDIR(now.st_mode) &&
+        now.st_ino == original->st_ino && now.st_dev == original->st_dev;
+}
+
 static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
-                                          NSTimeInterval deadline, NSString *(^checkExisting)(const struct stat *),
+                                          NSDictionary *expectedDestination, NSTimeInterval deadline,
+                                          NSString *(^prepare)(const struct stat *),
                                           NSString *(^writeFile)(NSString *),
                                           NSString *(^validate)(NSString *)) {
     if (!SpliceKit_validOutputPath(path))
@@ -20036,23 +20072,34 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         return @{@"error": @"Destination must be a regular file, not a folder, link or device"};
     if (exists && ![replaceExisting boolValue])
         return @{@"error": @"Destination exists. Choose a new filename or explicitly allow replacement."};
+    if (expectedDestination && (!exists || !SpliceKit_fileMatches(&before, expectedDestination)))
+        return @{@"error": @"Destination changed before export. Verify it before requesting replacement."};
+    NSString *parent = destination.stringByDeletingLastPathComponent;
+    struct stat directory;
+    if (stat(parent.fileSystemRepresentation, &directory) || !S_ISDIR(directory.st_mode))
+        return @{@"error": @"Cannot identify the export directory"};
     // Check the same file identity that publication will revalidate, before
     // creating a staging directory or asking an exporter to write anything.
-    if (exists && checkExisting) {
+    if (prepare) {
         @try {
-            NSString *failure = checkExisting(&before);
+            NSString *failure = prepare(exists ? &before : NULL);
             if (failure) return @{@"error": failure};
         } @catch (NSException *exception) {
             return @{@"error": exception.reason ?: @"Cannot verify export sources"};
         }
     }
 
-    NSString *parent = destination.stringByDeletingLastPathComponent;
+    if (exists && before.st_nlink != 1) return @{@"error": @"Cannot replace a file with multiple hard links"};
+    if (!SpliceKit_sameDirectory(parent, &directory) || NSProcessInfo.processInfo.systemUptime >= deadline)
+        return @{@"error": @"Export directory changed or preparation timed out"};
     NSString *folder = [parent stringByAppendingPathComponent:
         [@".splicekit-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     NSString *stage = [folder stringByAppendingPathComponent:[@"output" stringByAppendingPathExtension:extension]];
     if (mkdir(folder.fileSystemRepresentation, 0700) != 0)
         return @{@"error": [NSString stringWithFormat:@"Cannot stage output: %s", strerror(errno)]};
+    struct stat stagingDirectory;
+    if (lstat(folder.fileSystemRepresentation, &stagingDirectory) || !S_ISDIR(stagingDirectory.st_mode))
+        return @{@"error": @"Cannot identify the private staging directory"};
     @try {
         NSString *failure = writeFile(stage);
         if (failure) return @{@"error": failure};
@@ -20068,12 +20115,15 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         @synchronized (NSFileManager.defaultManager) {
             if (NSProcessInfo.processInfo.systemUptime >= deadline)
                 return @{@"error": @"Export timed out before publication"};
+            struct stat staged;
+            if (!SpliceKit_sameDirectory(parent, &directory) || !SpliceKit_sameDirectory(folder, &stagingDirectory) ||
+                lstat(stage.fileSystemRepresentation, &staged) || !S_ISREG(staged.st_mode) || staged.st_nlink != 1 ||
+                !SpliceKit_fileMatches(&staged, SpliceKit_fileIdentity(&generated)))
+                return @{@"error": @"Export directory or staged output changed during validation"};
             if (exists) {
                 struct stat current;
                 if (lstat(destination.fileSystemRepresentation, &current) || !S_ISREG(current.st_mode) ||
-                    current.st_dev != before.st_dev || current.st_ino != before.st_ino ||
-                    current.st_size != before.st_size || current.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec ||
-                    current.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec)
+                    current.st_nlink != 1 || !SpliceKit_fileMatches(&current, SpliceKit_fileIdentity(&before)))
                     return @{@"error": @"Destination changed during export. Choose another filename."};
             }
             int rc = exists ? rename(stage.fileSystemRepresentation, destination.fileSystemRepresentation)
@@ -20087,8 +20137,10 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         return @{@"error": exception.reason ?: @"Export exception"};
     } @finally {
         // Never recursively remove an arbitrary destination or package.
-        unlink(stage.fileSystemRepresentation);
-        rmdir(folder.fileSystemRepresentation);
+        if (SpliceKit_sameDirectory(folder, &stagingDirectory)) {
+            unlink(stage.fileSystemRepresentation);
+            rmdir(folder.fileSystemRepresentation);
+        }
     }
 }
 
@@ -20109,7 +20161,7 @@ static NSDictionary *SpliceKit_exportXMLFile(NSString *path, id replaceExisting,
         if (lstat(parent.fileSystemRepresentation, &package) || !S_ISDIR(package.st_mode))
             return @{@"error": @"FCPXML package must be a directory"};
     }
-    return SpliceKit_exportFile(path, @"fcpxml", replaceExisting, NSProcessInfo.processInfo.systemUptime + 20,
+    return SpliceKit_exportFile(path, @"fcpxml", replaceExisting, nil, NSProcessInfo.processInfo.systemUptime + 20,
         nil, writeFile, ^NSString *(NSString *stage) {
             NSString *xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
             if (![SpliceKit_FCPXMLKind(xml, NULL) isEqual:@"project"])
@@ -23783,7 +23835,8 @@ static NSDictionary *SpliceKit_handleFlexMusicGetTiming(NSDictionary *params) {
 // ---------- 4. flexmusic.renderToFile ----------
 
 static NSString *SpliceKit_checkMusicSource(NSURL *url, const struct stat *destination) {
-    if (!url.isFileURL) return nil;
+    if (![url isKindOfClass:NSURL.class] || !url.isFileURL)
+        return @"Cannot verify source media. Choose a new filename.";
     struct stat media;
     if (!url.fileSystemRepresentation || stat(url.fileSystemRepresentation, &media))
         return @"Cannot verify source media. Choose a new filename.";
@@ -23794,62 +23847,52 @@ static NSString *SpliceKit_checkMusicSource(NSURL *url, const struct stat *desti
 
 static NSString *SpliceKit_checkMusicDestination(AVAsset *asset, const struct stat *destination) {
     if ([asset isKindOfClass:AVURLAsset.class]) {
-        NSString *failure = SpliceKit_checkMusicSource(((AVURLAsset *)asset).URL, destination);
-        if (failure) return failure;
+        return SpliceKit_checkMusicSource(((AVURLAsset *)asset).URL, destination);
     }
+    BOOL verified = NO;
     for (AVAssetTrack *track in asset.tracks) {
         for (AVCompositionTrackSegment *segment in track.segments) {
-            if (![segment respondsToSelector:@selector(sourceURL)]) continue;
+            if ([segment respondsToSelector:@selector(isEmpty)] && segment.isEmpty) continue;
+            if (![segment respondsToSelector:@selector(sourceURL)]) return @"Cannot verify source media. Choose a new filename.";
             NSString *failure = SpliceKit_checkMusicSource(segment.sourceURL, destination);
             if (failure) return failure;
+            verified = YES;
         }
     }
-    return nil;
+    return verified ? nil : @"Cannot verify source media. Choose a new filename.";
 }
 
-static NSString *SpliceKit_checkRenderedMusic(NSString *stage, double compositionSeconds) {
+// Allow up to 100 ms for fitting and AAC packet padding. Check all three
+// pairings so two individually small differences cannot accumulate.
+static const double SpliceKit_musicTolerance = 0.1;
+static BOOL SpliceKit_musicLengthMatches(double actual, double expected) {
+    return isfinite(actual) && actual > 0 && fabs(actual - expected) <= SpliceKit_musicTolerance;
+}
+
+static NSString *SpliceKit_checkRenderedMusic(NSString *stage, double requested, double fitted,
+                                               NSTimeInterval deadline, double *measured) {
     NSError *error = nil;
     AVAudioFile *file = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:stage] error:&error];
     if (!file || file.length <= 0 || !(file.processingFormat.sampleRate > 0))
         return error.localizedDescription ?: @"The rendered file contains no audio";
-    double seconds = file.length / file.processingFormat.sampleRate;
-    // AAC packet padding can differ slightly from the fitted composition.
-    if (!isfinite(seconds) || fabs(seconds - compositionSeconds) > 0.1)
-        return @"Rendered audio length does not match the fitted composition";
-    AVAudioPCMBuffer *sample = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:1];
-    if (!sample || ![file readIntoBuffer:sample frameCount:1 error:&error] || !sample.frameLength)
-        return error.localizedDescription ?: @"Cannot decode the rendered audio";
+    double rate = file.processingFormat.sampleRate;
+    AVAudioFramePosition frames = file.length;
+    if (!SpliceKit_musicLengthMatches(frames / rate, requested) || !SpliceKit_musicLengthMatches(frames / rate, fitted))
+        return @"Rendered audio length differs from the requested or fitted duration by more than 0.1 seconds";
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:file.processingFormat frameCapacity:32768];
+    AVAudioFramePosition decoded = 0;
+    while (decoded < frames) {
+        if (NSProcessInfo.processInfo.systemUptime >= deadline) return @"Rendered audio verification timed out";
+        AVAudioFrameCount count = (AVAudioFrameCount)MIN((AVAudioFramePosition)buffer.frameCapacity, frames - decoded);
+        if (!buffer || ![file readIntoBuffer:buffer frameCount:count error:&error] || !buffer.frameLength ||
+            buffer.frameLength > count) return error.localizedDescription ?: @"Cannot decode the complete rendered audio";
+        decoded += buffer.frameLength;
+    }
+    *measured = decoded / rate;
     return nil;
 }
 
-static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportClass, NSTimeInterval timeout) {
-    NSString *songUID = params[@"songUID"];
-    NSString *handle = params[@"handle"];
-    NSNumber *durationSecondsNum = params[@"durationSeconds"];
-    NSString *outputPath = params[@"outputPath"];
-    NSString *format = params[@"format"] ?: @"m4a";
-
-    if (!songUID && !handle) return @{@"error": @"songUID or handle parameter required"};
-    if (![durationSecondsNum isKindOfClass:NSNumber.class] ||
-        CFGetTypeID((__bridge CFTypeRef)durationSecondsNum) == CFBooleanGetTypeID())
-        return @{@"error": @"durationSeconds must be a number"};
-    double durationSeconds = durationSecondsNum.doubleValue;
-    if (!isfinite(durationSeconds) || durationSeconds * 600 < 1 || durationSeconds * 600 >= (double)INT64_MAX)
-        return @{@"error": @"durationSeconds is outside the supported range"};
-    if (![@[@"m4a", @"wav"] containsObject:format]) return @{@"error": @"Use m4a or wav"};
-
-    // Generate output path if not provided
-    if (!outputPath) {
-        NSString *ext = [format isEqualToString:@"wav"] ? @"wav" : @"m4a";
-        outputPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-            [NSString stringWithFormat:@"splicekit_flexmusic_%@.%@",
-             [[NSUUID UUID] UUIDString], ext]];
-    }
-
-    if (!SpliceKit_validOutputPath(outputPath)) return @{@"error": @"Invalid FlexMusic output filename"};
-    if (outputPath.pathExtension.length && ![outputPath.pathExtension.lowercaseString isEqual:format])
-        return @{@"error": @"Output filename extension must match the audio format"};
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeout;
+static NSDictionary *SpliceKit_prepareMusic(NSString *handle, NSString *songUID, double durationSeconds) {
     __block AVAsset *asset = nil;
     __block AVAudioMix *mix = nil;
     __block NSDictionary *result = nil;
@@ -23941,16 +23984,56 @@ static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportCla
     if (!prepared) return @{@"error": @"FlexMusic preparation timed out"};
     if (result) return result;
 
-    // AVFoundation does its own asynchronous work. Wait on the request thread
-    // after the main-thread handoff. Only a completed, on-time request proceeds
-    // to validation and publication. A late callback only signals its semaphore.
-    __block double fitted = 0;
+    return @{@"asset": asset, @"mix": mix ?: NSNull.null};
+}
+
+static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportClass, NSTimeInterval timeout) {
+    NSString *songUID = params[@"songUID"];
+    NSString *handle = params[@"handle"];
+    NSNumber *durationSecondsNum = params[@"durationSeconds"];
+    NSString *outputPath = params[@"outputPath"];
+    NSString *format = params[@"format"] ?: @"m4a";
+
+    if (!songUID && !handle) return @{@"error": @"songUID or handle parameter required"};
+    if (![durationSecondsNum isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)durationSecondsNum) == CFBooleanGetTypeID())
+        return @{@"error": @"durationSeconds must be a number"};
+    double durationSeconds = durationSecondsNum.doubleValue;
+    if (!isfinite(durationSeconds) || durationSeconds * 600 < 1 || durationSeconds * 600 >= (double)INT64_MAX)
+        return @{@"error": @"durationSeconds is outside the supported range"};
+    if (![@[@"m4a", @"wav"] containsObject:format]) return @{@"error": @"Use m4a or wav"};
+
+    // Generate output path if not provided
+    if (!outputPath) {
+        NSString *ext = [format isEqualToString:@"wav"] ? @"wav" : @"m4a";
+        outputPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"splicekit_flexmusic_%@.%@",
+             [[NSUUID UUID] UUIDString], ext]];
+    }
+
+    if (!SpliceKit_validOutputPath(outputPath)) return @{@"error": @"Invalid FlexMusic output filename"};
+    if (outputPath.pathExtension.length && ![outputPath.pathExtension.lowercaseString isEqual:format])
+        return @{@"error": @"Output filename extension must match the audio format"};
+    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + timeout;
+    __block AVAsset *asset = nil;
+    __block AVAudioMix *mix = nil;
+    __block double fitted = 0, measured = 0;
     NSDictionary *published = SpliceKit_exportFile(outputPath, format, params[@"replaceExisting"] ?: @NO,
-        deadline, ^NSString *(const struct stat *destination) {
-            return SpliceKit_checkMusicDestination(asset, destination);
-        }, ^NSString *(NSString *stage) {
+        params[@"expectedDestination"], deadline, ^NSString *(const struct stat *destination) {
+            NSDictionary *rendition = SpliceKit_prepareMusic(handle, songUID, durationSeconds);
+            if (rendition[@"error"]) return rendition[@"error"];
+            asset = rendition[@"asset"];
+            if (rendition[@"mix"] != NSNull.null) mix = rendition[@"mix"];
+            if (destination) {
+                NSString *failure = SpliceKit_checkMusicDestination(asset, destination);
+                if (failure) return failure;
+            }
             fitted = CMTimeGetSeconds(asset.duration);
-            if (!isfinite(fitted) || fitted <= 0) return @"Invalid FlexMusic composition duration";
+            if (!SpliceKit_musicLengthMatches(fitted, durationSeconds))
+                return @"FlexMusic could not fit the requested duration within 0.1 seconds. Choose another duration.";
+            return nil;
+        }, ^NSString *(NSString *stage) {
+            // Only the requesting thread can publish. A late completion just signals the semaphore.
 
             BOOL wav = [format isEqual:@"wav"];
             NSString *preset = wav ? AVAssetExportPresetPassthrough : AVAssetExportPresetAppleM4A;
@@ -23976,11 +24059,13 @@ static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportCla
                 return session.error.localizedDescription ?: @"FlexMusic export failed or was cancelled";
             return nil;
         }, ^NSString *(NSString *stage) {
-            return SpliceKit_checkRenderedMusic(stage, fitted);
+            return SpliceKit_checkRenderedMusic(stage, durationSeconds, fitted, deadline, &measured);
         });
     if (published[@"error"]) return published;
     return @{@"status": @"ok", @"path": outputPath, @"format": format,
-             @"durationSeconds": durationSecondsNum, @"fileSizeBytes": published[@"bytes"]};
+             @"durationSeconds": durationSecondsNum, @"requestedDurationSeconds": durationSecondsNum,
+             @"fittedDurationSeconds": @(fitted), @"actualDurationSeconds": @(measured),
+             @"durationToleranceSeconds": @(SpliceKit_musicTolerance), @"fileSizeBytes": published[@"bytes"]};
 }
 
 static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
