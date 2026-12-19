@@ -23,7 +23,9 @@ static NSMutableDictionary *prefs;
 @end
 
 #define NSUserDefaults RBDefaults
-#define NSHomeDirectory() ([NSProcessInfo processInfo].environment[@"RB_TEST_HOME"])
+static NSString *fixtureHome;
+#define NSHomeDirectory() (fixtureHome ?: [NSProcessInfo processInfo].environment[@"RB_TEST_HOME"])
+#define RB_SILENCE_CHUNKS 1
 #include "RoleBus.m"
 
 @interface FixtureRole : NSObject
@@ -149,12 +151,17 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL badCopy, throwPlayback;
 @property NSString *mediaIdentifier;
 @property NSURL *fileURL;
-@property NSArray *refs, *sources, *anchoredItems, *containedItems;
+@property NSArray *refs, *sources, *anchoredItems, *containedItems, *markers;
+@property (copy) void (^onCopy)(void);
 @property BOOL relinkOnCopy, changeLevelOnCopy;
 @property long actualAnchoredLane;
 @property CMTimeRange clippedRange;
 @end
 @implementation FFAnchoredClip
+- (instancetype)init {
+    if ((self = [super init])) self.markers = @[];
+    return self;
+}
 - (BOOL)isPlaybackEnabled {
     if (self.throwPlayback) [NSException raise:@"Fixture" format:@"playback unavailable"];
     return _isPlaybackEnabled;
@@ -164,6 +171,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (NSArray *)assets { return self.sources ?: @[self]; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
 - (id)copyWithZone:(NSZone *)zone {
+    if (self.onCopy) self.onCopy();
     if (self.relinkOnCopy) self.fileURL = [NSURL fileURLWithPath:@"/Rushes/recording.wav"];
     if (self.changeLevelOnCopy) self.localAudioEffects.gain += 0.25;
     return self.badCopy ? nil : self;
@@ -176,6 +184,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 }
 - (instancetype)initWithCoder:(NSCoder *)coder {
     if ((self = [super init])) {
+        self.markers = @[];
         self.fileURL = [coder decodeObjectForKey:@"url"];
         self.anchoredItems = @[]; self.containedItems = @[];
         self.mediaIdentifier = [coder decodeObjectForKey:@"media"];

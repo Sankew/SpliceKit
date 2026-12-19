@@ -80,6 +80,9 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !want.count) return @"";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
     if (!rbs_sync(seqID, seq)) return @"Cannot confirm project start time.";
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (!live || !silencePath()) return @"Cannot verify the existing mixes or generated media.";
+    for (NSString *uid in want) if (live[uid]) return @"A mix already occupies this role.";
     NSDictionary *saved = savedBusses(seqID, seqName);
     if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];

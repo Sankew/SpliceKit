@@ -707,6 +707,11 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
         *failure = @"The project has pending recovery or an unconfirmed start time"; return nil;
     }
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (live.count && !rb_verifiedSilence(YES)) { *failure = @"The generated silent media changed or is unavailable"; return nil; }
+    for (id clip in live.allValues) if (!rbMediaIsSilence(clip)) {
+        *failure = @"A mix has a marker, an attached edit or an unreadable component. Resolve it before conversion";
+        return nil;
+    }
     NSDictionary *anchors = rbn2_liveState(live);
     NSDictionary *saved = savedBusses(key, nil);
     NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:key];

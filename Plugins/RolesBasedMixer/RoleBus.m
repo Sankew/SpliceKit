@@ -21,6 +21,8 @@
 #import <objc/message.h>
 #import <objc/objc-exception.h>
 #import <os/lock.h>
+#import <CommonCrypto/CommonDigest.h>
+#include <errno.h>
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <fcntl.h>
@@ -213,13 +215,15 @@ static BOOL rbsw_on(void); static void rbsw_tile(NSString *uid, int mode); stati
 static int gODOn = -1; static BOOL gODTx, gODFull; static BOOL gODUseFull; static BOOL rbod_on(void);      /* 2026-12-12 one redraw per click, RoleBusFocus.m */ static void rbui_resetOnHide(void);
 static long gUIVer; static void rbRefreshLiveMix(void); static void rbui_isolateSub(NSString *uid); static void rbui_toggleAllSubs(void); static BOOL rbui_applyFilter(NSString *why); static BOOL gEnforcing; static BOOL rbui_mixesOn(void); static BOOL rbui_hideClips(void); static BOOL rbui_hideClipsRaw(void); static BOOL rbui_hasMixClip(NSString *key); static BOOL rbExtrasOn(void); static NSString *doShowSubsOnlyUser(void); static void rbui_prepareShow(BOOL subsOnly); static BOOL gUIForceHC; static int gUIHold; static void rbui_reloadKeepingAnchor(NSSet *leaving); static BOOL rbui_showClipsOnShow(void); static void rbui_setHideClips(BOOL on); static BOOL rbui_subHidden(NSString *uid); static void rbui_toggleSub(NSString *uid); static BOOL rbui_fxMarked(NSString *uid); static int rbby_tag(NSString *uid); static NSString *rbby_tip(NSString *uid, int tag); static NSString *rbby_click(NSString *uid, BOOL group); static void rbby_badge(NSButton *b); static NSMutableDictionary *gBYTags; static void rbby_register(Class meta); static void rbui_resetOnHide(void); static BOOL rbui_audioOnly(id x); static NSSet *rbui_hiddenSubSet(void); static void rbui_register(Class meta); static void rbui_reloadTimeline(void); static BOOL rbRowFaderOn(void);
 static BOOL rbMediaIsSilence(id item);
+static BOOL rb_verifiedSilence(BOOL bytes);
+static BOOL rb_busTemplate(id item, BOOL removing);
 static _Atomic(long) gRBGen;
 static BOOL gPerfOff;
 static inline long rbFastKey(void) { return (gRBGen << 24) + (long)(CACurrentMediaTime() / 2.0) + 1; }
 // Names and IDs are hints only. A relink or an attachment need not change
 // either the title or the sequence generation.
 static BOOL isBusClip(id item) {
-    return item && rbIsNameMatch(str(msg0(item, "displayName"))) && rbMediaIsSilence(item);
+    return item && rbIsNameMatch(str(msg0(item, "displayName"))) && rb_busTemplate(item, NO);
 }
 static BOOL rbIsMixSubrole(id r);
 static id rbFirstRole(id clip) { for (id r in [msg0(clip, "roles") copy]) return r; return nil; }
@@ -253,7 +257,9 @@ static NSString *busKeyOfClip(id clip) {
 }
 static BOOL rbIsMixSubrole(id r) { @try { if (!r || ![[r valueForKey:@"isSubRole"] boolValue]) return NO; NSString *mn = mainNameOfRole(r); return [nameOfRole(r) isEqual:[mn stringByAppendingString:@" Mix"]]; } @catch (id e) { return NO; } }
 static BOOL rbRoleInBus(id r, NSString *key, BOOL sub) { return sub ? [uidOfRole(r) isEqual:key] : [mainUUIDOfRole(r) isEqual:key]; }
-// -> @[ @{clip, parent} ]
+static BOOL rb_sourceConflict(id clip);
+// A modified candidate still occupies its slot. Keep it out of visual
+// helpers but never let a writer treat it as an absent, hidden bus.
 static NSArray *scanBusClips(id root) {
     NSMutableArray *out = [NSMutableArray array];
     if (!root) return out;      // v359: no open project (arrayWithObject:nil used to throw "attempt to insert nil object", a caught exception that makes FCP abort at quit)
@@ -263,12 +269,19 @@ static NSArray *scanBusClips(id root) {
         if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:[items copy]];
         for (id p in parents) {
             id anch = [msg0(p, "anchoredItems") copy];
-            for (id a in anch) if (isBusClip(a)) [out addObject:@{ @"clip": a, @"parent": p }];
+            for (id a in anch) {
+                if (isBusClip(a)) [out addObject:@{ @"clip": a, @"parent": p }];
+                else if (rb_sourceConflict(a)) [out addObject:@{ @"clip":a, @"parent":p, @"conflict":@YES }];
+            }
         }
     } @catch (id e) { rb_log(@"findBusClips exception %@", e); return nil; }
     return out;
 }
-static NSArray *findBusClips(id root) { return scanBusClips(root) ?: @[]; }
+static NSArray *findBusClips(id root) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *record in scanBusClips(root)) if (!record[@"conflict"]) [out addObject:record];
+    return out;
+}
 
 static NSDictionary *rbm_stackState(id stack);
 static BOOL rbm_channelsMatch(id dst, id src);
@@ -284,6 +297,7 @@ static NSDictionary *rb_liveByKey(NSArray *clips) {
     if (!clips) return nil;
     NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
     for (NSDictionary *record in clips) {
+        if (record[@"conflict"]) return nil;
         id clip = record[@"clip"];
         NSString *uid = busKeyOfClip(clip);
         if (!uid.length || byKey[uid] || !rb_busRoleMatchesTitle(clip) || !rb_playback(clip) ||
@@ -642,12 +656,13 @@ static NSDictionary *rbPlaybackPlan(id root) {
         // stack, or force unrelated roles and Master to play dry.
         NSMutableSet *seen = [NSMutableSet set];
         for (NSDictionary *record in scanBusClips(root)) {
+            if (record[@"conflict"]) return nil;
             id clip = record[@"clip"];
             NSString *uid = busKeyOfClip(clip);
             if (!uid) continue;
-            if ([seen containsObject:uid]) { [local removeObjectForKey:uid]; continue; }
+            if ([seen containsObject:uid] || !rb_busRoleMatchesTitle(clip)) return nil;
             [seen addObject:uid];
-            if (rb_busRoleMatchesTitle(clip) && rb_playback(clip) &&
+            if (rb_playback(clip) &&
                 rbm_stackState(msg0(clip, "localAudioEffects"))) local[uid] = clip;
         }
     }
@@ -1269,7 +1284,7 @@ static NSString *silenceFile(void);
 static BOOL rb_silentURL(NSURL *url) {
     return [url isKindOfClass:[NSURL class]] && url.isFileURL &&
         (!url.host.length || [url.host isEqual:@"localhost"]) &&
-        [url.path.stringByStandardizingPath isEqual:silenceFile().stringByStandardizingPath];
+        [url.path isEqual:silenceFile()];
 }
 // The old silence.ids included all references in any matching collection.
 // Never import that list. Only a single resolved reference to our own file
@@ -1300,7 +1315,24 @@ static NSString *rb_silentSource(id item) {
     return resolved && (aid || linked == asset || refResolved) ? mid : nil;
 }
 static char rbSourceID;
-static BOOL rbMediaIsSilence(id item) {
+static BOOL rb_sourceConflict(id clip) {
+    if (objc_getAssociatedObject(clip, &rbSourceID)) return YES;
+    if (!rbIsNameMatch(str(msg0(clip, "displayName")))) return NO;
+    for (NSString *field in @[@"assets", @"assetRefs"]) {
+        for (id obj in [msg0(clip, field.UTF8String) copy])
+            for (NSString *key in @[@"originalMediaURL", @"fileURL", @"URL"])
+                if (rb_silentURL(msg0(obj, key.UTF8String))) return YES;
+    }
+    return NO;
+}
+static BOOL rb_emptyIfPresent(id item, const char *name) {
+    if (![item respondsToSelector:SEL_(name)]) return YES;
+    id list = [msg0(item, name) copy];
+    return list && [list respondsToSelector:@selector(count)] && ![list count];
+}
+// A marker does not change a bus's audio identity. It does forbid
+// deletion, as does a missing collection on either object.
+static BOOL rb_busTemplate(id item, BOOL removing) {
     @try {
         NSString *cn = NSStringFromClass([item class]);
         if (![cn isEqual:@"FFAnchoredCollection"] && ![cn isEqual:@"FFAnchoredClip"]) return NO;
@@ -1312,14 +1344,14 @@ static BOOL rbMediaIsSilence(id item) {
         id anchors = [msg0(item, "anchoredItems") copy], children = [msg0(item, "containedItems") copy];
         if (!anchors || (!children && ([cn isEqual:@"FFAnchoredCollection"] ||
             [item respondsToSelector:SEL_("containedItems")])) ||
-            [anchors count] + [children count] > 1 || [msg0(item, "markers") count]) return NO;
+            [anchors count] + [children count] > 1 || (removing && !rb_emptyIfPresent(item, "markers"))) return NO;
         for (id list in @[anchors, children ?: @[]]) for (id child in list) {
             if (![NSStringFromClass([child class]) isEqual:@"FFAnchoredMediaComponent"] ||
                 ![child respondsToSelector:SEL_("actualAnchoredLane")] ||
                 ((long(*)(id,SEL))objc_msgSend)(child, SEL_("actualAnchoredLane")) != 0 ||
-                ![rb_silentSource(child) isEqual:mid] || !msg0(child, "anchoredItems") ||
-                [msg0(child, "anchoredItems") count] || [msg0(child, "containedItems") count] ||
-                [msg0(child, "markers") count]) return NO;
+                ![rb_silentSource(child) isEqual:mid] || ![child respondsToSelector:SEL_("anchoredItems")] ||
+                !rb_emptyIfPresent(child, "anchoredItems") || !rb_emptyIfPresent(child, "containedItems") ||
+                (removing && !rb_emptyIfPresent(child, "markers"))) return NO;
         }
         @synchronized (item) {
             NSString *original = objc_getAssociatedObject(item, &rbSourceID);
@@ -1328,6 +1360,9 @@ static BOOL rbMediaIsSilence(id item) {
         }
         return YES;
     } @catch (id e) { return NO; }
+}
+static BOOL rbMediaIsSilence(id item) {
+    return rb_busTemplate(item, YES) && rb_verifiedSilence(NO);
 }
 static void noteMedia(id clip) {
     // Reference protection only, never a classification or deletion permit.
@@ -1406,30 +1441,134 @@ static void installWaveObserver(void) {
 }
 // 2026-12-17: the silent file is made here on first run (2 h stereo ALAC, 48 kHz; ~6 s of work, ~3 MB): written to a temp
 // file and moved into place, on a background queue at launch; a Show that comes first waits for it.
+// The URL, file name and identities archived by Final Cut survive a
+// replacement. Authorize destructive use only for this verified regular
+// file. A first upgrade has no receipt, so decode every sample before
+// enrolling an existing template. Never write to an existing media file.
+#ifndef RB_SILENCE_CHUNKS
+#define RB_SILENCE_CHUNKS 720
+static const UInt32 kRBSilenceChunk = 48000 * 10;
+#else
+static const UInt32 kRBSilenceChunk = 8192; // short, packet-aligned ALAC fixtures
+#endif
 static dispatch_queue_t gSilQ;
 static NSString *silenceFile(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/RoleBus/BusSilence.m4a"]; }
+static NSString *rb_receiptPath(void) { return [silenceFile() stringByAppendingString:@".identity"]; }
+static os_unfair_lock gSilenceLock = OS_UNFAIR_LOCK_INIT;
+static NSArray *gSilenceProof;
+static NSArray *rb_silenceIdentity(struct stat s) {
+    if (!S_ISREG(s.st_mode) || s.st_nlink != 1 || s.st_size <= 0 || s.st_size > 32 * 1024 * 1024) return nil;
+    return @[@(s.st_ino), @(s.st_birthtimespec.tv_sec), @(s.st_birthtimespec.tv_nsec), @(s.st_size),
+        @(s.st_mtimespec.tv_sec), @(s.st_mtimespec.tv_nsec)];
+}
+static NSArray *rb_silenceProof(BOOL includeBytes) {
+    NSString *path = silenceFile();
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return nil;
+    @try {
+        struct stat s, end, current;
+        if (fstat(fd, &s)) return nil;
+        NSArray *identity = rb_silenceIdentity(s);
+        if (!identity || !includeBytes) return identity;
+        NSMutableData *data = [NSMutableData dataWithLength:(NSUInteger)s.st_size];
+        if (!data || pread(fd, data.mutableBytes, data.length, 0) != s.st_size) return nil;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        if (!CC_SHA256(data.bytes, (CC_LONG)data.length, digest) || fstat(fd, &end) ||
+            lstat(path.fileSystemRepresentation, &current) || s.st_dev != current.st_dev ||
+            ![identity isEqual:rb_silenceIdentity(end)] || ![identity isEqual:rb_silenceIdentity(current)] ||
+            s.st_ctimespec.tv_sec != current.st_ctimespec.tv_sec ||
+            s.st_ctimespec.tv_nsec != current.st_ctimespec.tv_nsec) return nil;
+        return @[identity, [NSData dataWithBytes:digest length:sizeof digest]];
+    } @finally { close(fd); }
+}
+static BOOL rb_verifiedSilence(BOOL bytes) {
+    os_unfair_lock_lock(&gSilenceLock);
+    NSArray *proof = gSilenceProof;
+    os_unfair_lock_unlock(&gSilenceLock);
+    return proof && [(bytes ? proof : proof.firstObject) isEqual:rb_silenceProof(bytes)];
+}
+static BOOL rb_decodeSilence(NSString *path) {
+    ExtAudioFileRef f = NULL;
+    if (ExtAudioFileOpenURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], &f)) return NO;
+    void *samples = NULL;
+    @try {
+        AudioStreamBasicDescription src = {0};
+        UInt32 size = sizeof src;
+        if (ExtAudioFileGetProperty(f, kExtAudioFileProperty_FileDataFormat, &size, &src) ||
+            src.mFormatID != kAudioFormatAppleLossless || src.mSampleRate != 48000 || src.mChannelsPerFrame != 2 ||
+            src.mFramesPerPacket != 4096) return NO;
+        SInt64 frames = 0;
+        size = sizeof frames;
+        if (ExtAudioFileGetProperty(f, kExtAudioFileProperty_FileLengthFrames, &size, &frames) ||
+            frames != (SInt64)kRBSilenceChunk * RB_SILENCE_CHUNKS) return NO;
+        AudioStreamBasicDescription pcm = { .mSampleRate=48000, .mFormatID=kAudioFormatLinearPCM,
+            .mFormatFlags=kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            .mBytesPerPacket=8, .mFramesPerPacket=1, .mBytesPerFrame=8, .mChannelsPerFrame=2, .mBitsPerChannel=32 };
+        if (ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof pcm, &pcm)) return NO;
+        const UInt32 block = 32768;
+        samples = malloc(block * 8);
+        if (!samples) return NO;
+        for (;;) {
+            UInt32 count = block;
+            AudioBufferList out = { .mNumberBuffers=1, .mBuffers={{2, block * 8, samples}} };
+            if (ExtAudioFileRead(f, &count, &out) || count > block || count > frames ||
+                out.mBuffers[0].mDataByteSize < count * 8) return NO;
+            if (!count) return frames == 0;
+            for (UInt32 i = 0; i < count * 2; i++) if (((int32_t *)samples)[i]) return NO;
+            frames -= count;
+        }
+    } @finally { free(samples); ExtAudioFileDispose(f); }
+}
+static BOOL rb_enrollSilence(void) {
+    NSArray *proof = rb_silenceProof(YES);
+    if (!proof) return NO;
+    NSString *receipt = rb_receiptPath();
+    struct stat s;
+    if (!lstat(receipt.fileSystemRepresentation, &s)) {
+        if (!S_ISREG(s.st_mode) || s.st_nlink != 1 || s.st_size > 4096 ||
+            ![proof isEqual:[NSArray arrayWithContentsOfFile:receipt]]) return NO;
+    } else {
+        if (errno != ENOENT || !rb_decodeSilence(silenceFile()) || ![proof isEqual:rb_silenceProof(YES)]) return NO;
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:proof format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+        if (![data writeToFile:receipt options:NSDataWritingWithoutOverwriting error:nil]) return NO;
+    }
+    os_unfair_lock_lock(&gSilenceLock);
+    gSilenceProof = proof;
+    os_unfair_lock_unlock(&gSilenceLock);
+    return YES;
+}
 static void rb_makeSilence(void) {
     NSString *p = silenceFile(); NSFileManager *fm = [NSFileManager defaultManager];
-    if ([fm fileExistsAtPath:p]) return;
-    [fm createDirectoryAtPath:[p stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *tmp = [[p stringByDeletingLastPathComponent] stringByAppendingPathComponent:@".BusSilence-making.m4a"];
+    struct stat s;
+    if (!lstat(p.fileSystemRepresentation, &s)) {
+        if (!rb_enrollSilence()) rb_log(@"Silent media could not be verified. Kept the file and all mix clips.");
+        return;
+    }
+    // A missing file with a surviving receipt is an offline source.
+    if (errno != ENOENT || !lstat(rb_receiptPath().fileSystemRepresentation, &s) || errno != ENOENT) return;
+    NSString *dir = p.stringByDeletingLastPathComponent;
+    if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return;
+    int dfd = open(dir.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC);
+    if (dfd < 0) return;
+    close(dfd);
+    NSString *tmp = [dir stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"m4a"]];
     double t0 = CFAbsoluteTimeGetCurrent();
     AudioStreamBasicDescription alac = {0}; alac.mSampleRate = 48000; alac.mFormatID = kAudioFormatAppleLossless; alac.mFormatFlags = kAppleLosslessFormatFlag_16BitSourceData; alac.mFramesPerPacket = 4096; alac.mChannelsPerFrame = 2;
     AudioStreamBasicDescription pcm = {0}; pcm.mSampleRate = 48000; pcm.mFormatID = kAudioFormatLinearPCM; pcm.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked; pcm.mBitsPerChannel = 16; pcm.mChannelsPerFrame = 2; pcm.mBytesPerFrame = 4; pcm.mFramesPerPacket = 1; pcm.mBytesPerPacket = 4;
     ExtAudioFileRef f = NULL;
-    OSStatus e = ExtAudioFileCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:tmp], kAudioFileM4AType, &alac, NULL, kAudioFileFlags_EraseFile, &f);
+    OSStatus e = ExtAudioFileCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:tmp], kAudioFileM4AType, &alac, NULL, 0, &f);
     if (!e) e = ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof pcm, &pcm);
-    const UInt32 chunk = 48000 * 10; void *buf = calloc(chunk, 4);
+    const UInt32 chunk = kRBSilenceChunk; void *buf = calloc(chunk, 4);
     if (!buf && !e) e = memFullErr;
-    for (int i = 0; !e && i < 720; i++) { AudioBufferList bl; bl.mNumberBuffers = 1; bl.mBuffers[0].mNumberChannels = 2; bl.mBuffers[0].mDataByteSize = chunk * 4; bl.mBuffers[0].mData = buf; e = ExtAudioFileWrite(f, chunk, &bl); }
+    for (int i = 0; !e && i < RB_SILENCE_CHUNKS; i++) { AudioBufferList bl; bl.mNumberBuffers = 1; bl.mBuffers[0].mNumberChannels = 2; bl.mBuffers[0].mDataByteSize = chunk * 4; bl.mBuffers[0].mData = buf; e = ExtAudioFileWrite(f, chunk, &bl); }
     free(buf); if (f) { OSStatus finish = ExtAudioFileDispose(f); if (!e) e = finish; }
     if (e || ![fm moveItemAtPath:tmp toPath:p error:nil]) { [fm removeItemAtPath:tmp error:nil]; rb_log(@"silent file: could not make it (status %d)", (int)e); return; }
+    if (!rb_enrollSilence()) { rb_log(@"Could not verify the new silent file."); return; }
     rb_log(@"silent file made in %.1f s: %@", CFAbsoluteTimeGetCurrent() - t0, p);
 }
 static NSString *silencePath(void) {
-    NSString *p = silenceFile(); NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:p] && gSilQ) dispatch_sync(gSilQ, ^{ rb_makeSilence(); });
-    return [fm fileExistsAtPath:p] ? p : nil;
+    if (!rb_verifiedSilence(NO) && gSilQ) dispatch_sync(gSilQ, ^{ rb_makeSilence(); });
+    return rb_verifiedSilence(YES) ? silenceFile() : nil;
 }
 static const char *kAnchorSel = "actionAnchorItem:withAnchorInLocalTime:atTime:inContainer:inContainerAnchorLane:error:";
 
@@ -1632,6 +1771,7 @@ static BOOL rb_verifyRestored(NSDictionary *file, NSDictionary *live, NSDictiona
 static NSString *doShowCore(void) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
     if (!root) return @"no open project";
+    if (!silencePath()) return @"Cannot verify the generated silent media. Check BusSilence.m4a before trying Show again.";
     if (rb_showBlocked(root)) return @"Previous Show is still unconfirmed. Reopen the project and check the mix.";
     (void)rbrg_heal();       // v266: a deleted Master Mix role is recreated and given back to the Master Mix clip
     NSDictionary *shownNow = rb_liveByKey(scanBusClips(root));
@@ -1774,7 +1914,7 @@ static BOOL rb_removeChecked(id seq, id root, NSArray *items, NSDictionary *save
             }
             if (!rb_removable(item, seq)) return NO;
         }
-        if (activeSequence() != seq || msg0(seq, "primaryObject") != root) return NO;
+        if (activeSequence() != seq || msg0(seq, "primaryObject") != root || !rb_verifiedSilence(YES)) return NO;
         NSError *error = nil;
         BOOL ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)
             (seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), items, NO, 0, root, &error);
@@ -1790,6 +1930,7 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject");
     if (!root) return @"no open project";
     if (!clips.count) return @"no busses shown";
+    if (!rb_verifiedSilence(YES)) return @"Cannot verify the generated silent media. Kept every mix clip.";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
     if (!seqID || msg0(root, "sequence") != seq || rbIsNative(seqID)) return @"project unavailable";
     if (!rbs_sync(seqID, seq)) return @"Could not verify project start time. Nothing was hidden.";
@@ -1804,7 +1945,7 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
     for (NSString *u in requested) {
         id clip = requested[u];
         if (live[u] != clip || !rb_removable(clip, seq) || ![clip respondsToSelector:SEL_("isPlaybackEnabled")])
-            return @"mix clip unavailable";
+            return @"A mix clip has annotations, attachments or unverified media. Nothing was hidden.";
         id stack = msg0(clip, "localAudioEffects");
         NSData *sd = archive(stack), *cd = archive([clip copy]);
         id restored = unarchive(sd);
