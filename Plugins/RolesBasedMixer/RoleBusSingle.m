@@ -24,17 +24,22 @@ static void rbsw_prepareShow(id root) {      // every Show starts with all subro
     rbsw_set(k, @"swShown", nil); rbsw_set(k, @"swHidden", nil); gUIVer++; rbui_save(k); rb_log(@"single: subrole mixes off, role mixes on");
 }
 // the new state is written first (nothing drawn), then the roles that must split are expanded in ONE FCP transaction, which draws both (same order as the Standard view switch)
-static BOOL rbsw_commit(id root, NSArray *shown, NSArray *hidden, NSArray *turnedOn, BOOL collapse, NSString *why) {
-    NSString *k = seqKeyOf(root); if (!rbfm_same(root, k) || rb_showBlocked(root)) return NO;
+typedef NS_ENUM(NSInteger, RBSwitchResult) { RBSwitchRefused, RBSwitchPartial, RBSwitchCommitted };
+static RBSwitchResult rbsw_commit(id root, NSArray *shown, NSArray *hidden, NSArray *turnedOn, BOOL collapse, NSString *why) {
+    NSString *k = seqKeyOf(root); if (!rbfm_same(root, k) || rb_showBlocked(root)) return RBSwitchRefused;
+    gSMExpandedAt = 0;
     __block BOOL saved = NO; NSMutableSet *mains = [NSMutableSet set];
     for (NSString *u in turnedOn) { NSString *mu = rbsw_mainOf(root, u); if (mu && !rbsm_expanded(mu)) [mains addObject:mu]; }      // only the roles of the mixes turned on by this click
     gSelFreeze++;
     @try {
         rbsel_keep(^NSString *{
             if (!rbfm_same(root, k) || rb_showBlocked(root)) return @"Project changed";
-            rbsw_set(k, @"swShown", shown); rbsw_set(k, @"swHidden", hidden);
-            if (!rbui_save(k) || !rbfm_same(root, k)) return @"Layout not saved";
+            NSMutableDictionary *ui = rbui_state(k);
+            if (shown.count) ui[@"swShown"] = [shown copy]; else [ui removeObjectForKey:@"swShown"];
+            if (hidden.count) ui[@"swHidden"] = [hidden copy]; else [ui removeObjectForKey:@"swHidden"];
+            if (!rbfm_same(root, k) || !rbui_save(k)) return @"Layout not saved";
             saved = YES; gUIVer++;
+            if (!rbfm_same(root, k)) return @"Project changed";
             rbod_txIf((shown.count && rbod_subsTooLow(root)) || mains.count > 0 || collapse, why, ^{      /* 2026-12-13: lanes, lane repair and the filter in ONE redraw */
                 if (!rbfm_same(root, k)) return;
                 if (mains.count) rbln_tx(^{ if (!rbfm_same(root, k)) return; gUIExpandOnly = mains; @try { rbui_expandDialogue(); } @finally { gUIExpandOnly = nil; } });
@@ -43,8 +48,22 @@ static BOOL rbsw_commit(id root, NSArray *shown, NSArray *hidden, NSArray *turne
             if (rbfm_same(root, k)) rbui_applyFilter(why);
             return @""; });
     } @finally { gSelFreeze--; }
-    gRBGen++; rb_log(@"single: %@ -> %lu subrole mix(es) on, %lu role mix(es) hidden, %lu role(s) expanded", why, (unsigned long)shown.count, (unsigned long)hidden.count, (unsigned long)mains.count);
-    return saved && rbfm_same(root, k);
+    if (!saved) return RBSwitchRefused;
+    gRBGen++; gSMExpandedAt = 0;
+    @try {
+        if (!rbfm_same(root, k) || !rbui_state(k) || ![shown isEqual:rbsw_list(k, @"swShown")] ||
+            ![hidden isEqual:rbsw_list(k, @"swHidden")]) return RBSwitchPartial;
+        id mgr = rbl2_laneMgr();
+        NSDictionary *lanes = rbfm_lanes(mgr);
+        if (!lanes) return RBSwitchPartial;
+        for (NSString *uid in turnedOn)
+            if (!lanes[uid] || !rbsw_subVisible(root, uid)) return RBSwitchPartial;
+        id pref = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBCollapseOnShow"];
+        if (collapse && (!pref || [pref boolValue]) && rbsm_expandedMains().count) return RBSwitchPartial;
+        if (!rbfm_same(root, k) || mgr != rbl2_laneMgr()) return RBSwitchPartial;
+    } @catch (id e) { return RBSwitchPartial; }
+    rb_log(@"single: %@ -> %lu subrole mix(es) on, %lu role mix(es) hidden, %lu role(s) expanded", why, (unsigned long)shown.count, (unsigned long)hidden.count, (unsigned long)mains.count);
+    return RBSwitchCommitted;
 }
 // Roles-row button. mode 0 click, 1 Option (only this one; again = all), 2 Command (all off / all on). A subrole button only ever changes subrole mixes, a role button only role mixes.
 static void rbsw_tile(NSString *uid, int mode) {
@@ -67,7 +86,17 @@ static void rbsw_tile(NSString *uid, int mode) {
     }
 }
 // Option-click on the Role Mixes button while the mixes are shown: every subrole mix on (roles expanded) / off (roles collapsed). Role mixes and the focus stay.
-static NSString *rbsw_optSwitch(id root) { BOOL on = !rbsw_anySub(root); rbsw_commit(root, on ? rbsw_subKeys(root) : @[], rbsw_list(seqKeyOf(root), @"swHidden"), on ? rbsw_subKeys(root) : @[], !on, on ? @"all subrole mixes on" : @"all subrole mixes off"); return on ? @"subrole mixes on" : @"subrole mixes off"; }
+static NSString *rbsw_optSwitch(id root) {
+    gSMExpandedAt = 0;
+    BOOL on = !rbsw_anySub(root);
+    NSArray *subs = on ? rbsw_subKeys(root) : @[];
+    if (!subRoleMap(root) || (on && !subs.count)) return @"No subrole mixes available to switch.";
+    RBSwitchResult result = rbsw_commit(root, subs, rbsw_list(seqKeyOf(root), @"swHidden"), subs, !on,
+        on ? @"all subrole mixes on" : @"all subrole mixes off");
+    if (result == RBSwitchRefused) return @"Layout switch refused. Could not save the project settings.";
+    if (result == RBSwitchPartial) return @"Settings saved. Could not confirm the lane layout. Check the project.";
+    return on ? @"subrole mixes on" : @"subrole mixes off";
+}
 static NSString *rbsw_optShow(id root) {      // Option-click while the mixes are hidden: Show with every subrole mix on
     NSString *key = seqKeyOf(root);
     if (!rbfm_same(root, key)) return @"Project changed before Show.";
@@ -75,7 +104,9 @@ static NSString *rbsw_optShow(id root) {      // Option-click while the mixes ar
     if (!rbfm_shown(root, key, r)) return r;
     gRBGen++;
     NSArray *subs = rbsw_subKeys(root);
-    if (!rbfm_same(root, key) || !rbsw_commit(root, subs, @[], subs, NO, @"option show"))
+    RBSwitchResult result = rbfm_same(root, key) ? rbsw_commit(root, subs, @[], subs, NO, @"option show") : RBSwitchRefused;
+    if (result == RBSwitchPartial) return @"Mixes shown and settings saved. Check the lane layout.";
+    if (result == RBSwitchRefused)
         return @"Mixes shown, but the requested layout could not be saved.";
     return r;
 }

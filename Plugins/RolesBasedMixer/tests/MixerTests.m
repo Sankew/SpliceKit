@@ -19,6 +19,88 @@ static void test(const char *name, BOOL (^body)(void)) {
 }
 
 static void switchTests(void) {
+    test("Single Window Option-switch reports a refused write and leaves the shown layout alone", ^BOOL{
+        gSWOn = 1; project(YES); host.focus = 2;
+        if (![NSFileManager.defaultManager createDirectoryAtPath:storeFile() withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+        NSString *result = doShowSubsOnlyUser();
+        BOOL directory = NO;
+        return [result hasPrefix:@"Layout switch refused"] && !host.expanded && !host.allAudioLanes &&
+            host.focus == 2 && intact(0.5) && [NSFileManager.defaultManager fileExistsAtPath:storeFile() isDirectory:&directory] && directory;
+    });
+    test("Single Window Option-switch distinguishes a saved partial layout from both successful directions", ^BOOL{
+        gSWOn = 1; project(YES); host.focus = 2;
+        rbui_state(storeFile())[@"swHidden"] = @[@"dialogue"];
+        if (!rbui_save(storeFile())) return NO;
+        host.rejectComponents = YES;
+        if (![doShowSubsOnlyUser() hasPrefix:@"Settings saved"] || host.expanded ||
+            ![file()[@"ui"][@"swShown"] containsObject:@"alice"]) return NO;
+        host.rejectComponents = NO;
+        if (![doShowSubsOnlyUser() isEqual:@"subrole mixes on"] || !host.expanded || !host.allAudioLanes ||
+            ![file()[@"ui"][@"swShown"] containsObject:@"alice"] || !rbsw_subVisible(rbm_root(), @"alice")) return NO;
+        return [doShowSubsOnlyUser() isEqual:@"subrole mixes off"] && !host.expanded &&
+            !file()[@"ui"][@"swShown"] && [file()[@"ui"][@"swHidden"] containsObject:@"dialogue"] &&
+            host.focus == 2 && intact(0.5);
+    });
+    test("two incomplete expanded lane reads cannot capture Show and the arrived child restores exactly", ^BOOL{
+        project(YES); doHideUser();
+        host.expanded = YES; host.focus = 2; host.delayChild = YES;
+        for (int i = 0; i < 2; ++i)
+            if ([doShowUser() hasPrefix:@"shown:"] || countMixes() || host.anchorCalls || host.focus != 2) return NO;
+        host.delayChild = NO;
+        host.childLane = [FixtureProject new]; host.childLane.laneUID = @"alice";
+        host.childLane.allAudioLanes = YES; host.childLane.focus = 1;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5) ||
+            ![file()[@"focus"][@"focusBefore"][@"alice"] isEqual:@1]) return NO;
+        host.childLane.allAudioLanes = NO; host.childLane.focus = 0;
+        doHideUser();
+        return !countMixes() && host.expanded && host.focus == 2 && host.childLane.allAudioLanes &&
+            host.childLane.focus == 1 && !file()[@"focus"][@"restorePending"];
+    });
+    test("a genuinely collapsed Dialogue lane can still Show and Hide with no child rows", ^BOOL{
+        project(YES); doHideUser();
+        host.expanded = NO; host.delayChild = YES;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        doHideUser();
+        return !countMixes() && !host.expanded && !file()[@"focus"][@"restorePending"];
+    });
+    test("a nested connection sets the full fitted duration and start through extension and shortening", ^BOOL{
+        project(YES); host.start = CMTimeMake(3600, 1);
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        FFAnchoredClip *spine = host.primaryObject.containedItems.firstObject;
+        FFAnchoredClip *parent = makeClip(@"Connected", @"alice", 1), *tail = makeClip(@"Tail", @"alice", 1);
+        FFAnchoredClip *marker = makeClip(@"Marker", nil, 1);
+        parent.actualAnchoredLane = 1; tail.actualAnchoredLane = -1;
+        parent.clippedRange = CMTimeRangeMake(CMTimeMake(9, 1), CMTimeMake(3, 1));
+        tail.clippedRange = CMTimeRangeMake(CMTimeMake(11, 1), CMTimeMake(4, 1));
+        marker.clippedRange = CMTimeRangeMake(CMTimeMake(90000, 1), CMTimeMake(1, 1));
+        spine.anchoredItems = @[parent, marker]; parent.anchoredItems = @[tail];
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        for (int length = 15; length >= 10; length -= 5) {
+            if (length == 10) { spine.anchoredItems = @[]; if (!rbg_extendInPlace(rbm_root())) return NO; }
+            for (FFAnchoredClip *clip in host.primaryObject.anchoredItems)
+                if (!rb_clipFits(clip, rbm_root(), CMTimeMake(length, 1)) ||
+                    CMTimeCompare(clip.clippedRangeInGlobalSpace.start, host.start)) return NO;
+        }
+        return YES;
+    });
+    test("a throwing lane, invalid connected extent or nested tail beyond two hours refuses Show", ^BOOL{
+        project(YES); doHideUser();
+        FFAnchoredClip *spine = host.primaryObject.containedItems.firstObject;
+        FFAnchoredClip *child = makeClip(@"Child", @"alice", 1), *tail = makeClip(@"Tail", @"alice", 1);
+        spine.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(7199, 1));
+        child.actualAnchoredLane = -1; tail.actualAnchoredLane = 1;
+        child.clippedRange = CMTimeRangeMake(CMTimeMake(7197, 1), CMTimeMake(2, 1));
+        spine.anchoredItems = @[child]; child.anchoredItems = @[tail];
+        NSDictionary *saved = file()[@"busses"];
+        for (int i = 0; i < 3; ++i) {
+            tail.throwLane = i == 0;
+            tail.clippedRange = i == 1 ? kCMTimeRangeInvalid :
+                CMTimeRangeMake(CMTimeMake(7198, 1), CMTimeMake(i == 0 ? 1 : 3, 1));
+            if ([doShowUser() hasPrefix:@"shown:"] || host.anchorCalls || ![saved isEqual:file()[@"busses"]]) return NO;
+        }
+        tail.clippedRange = CMTimeRangeMake(CMTimeMake(7198, 1), CMTimeMake(2, 1));
+        return [doShowUser() hasPrefix:@"shown:"] && intact(0.5) && rb_clipFits(host.primaryObject.anchoredItems[0], rbm_root(), CMTimeMake(7200, 1));
+    });
     test("Show fits the actual two hour source, shorter edits and the automatic in-place repair", ^BOOL{
         project(YES); doHideUser();
         FFAnchoredClip *content = host.primaryObject.containedItems.firstObject;

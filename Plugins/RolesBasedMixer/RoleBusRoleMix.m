@@ -4,7 +4,11 @@ static id rb_masterRole(id seq) {
     id lib = msg0(seq, "library"); if (!lib) return nil;
     @try {
         id found = nil;
-        for (id r in [msg0(lib, "mainRoles") copy]) if ([nameOfRole(r) isEqual:kMasterMixName] && [[r description] rangeOfString:@">: A: "].location != NSNotFound) { found = r; break; }
+        for (id r in [msg0(lib, "mainRoles") copy]) if ([nameOfRole(r) isEqual:kMasterMixName] && isAudioRole(r)) {
+            NSDictionary *used = rb_usage(msg0(seq, "primaryObject"));
+            if (found || !used || !uidOfRole(r).length || used[uidOfRole(r)] || seq != activeSequence()) return nil;
+            found = r;
+        }
         if (!found) {
             // create it like the role editor does (copy type from an existing audio main role)
             id music = nil; for (id r in [msg0(lib, "mainRoles") copy]) if ([[r description] rangeOfString:@">: A: "].location != NSNotFound) { music = r; break; }
@@ -13,7 +17,8 @@ static id rb_masterRole(id seq) {
             id r = ((id(*)(id,SEL))objc_msgSend)(objc_getClass("FFRole"), SEL_("alloc"));
             r = ((id(*)(id,SEL,id,int,int,id,long,BOOL,id,id))objc_msgSend)(r, SEL_("initWithName:type:kind:uuid:colorIndex:isSubRole:languageIdentifier:attributesByName:"), kMasterMixName, ty, 0, [[NSUUID UUID] UUIDString], 9L, NO, nil, nil);
             ((void(*)(id,SEL,id,id,id,id,id,id))objc_msgSend)(lib, SEL_("actionAddNewMainRoles:addNewSubRoles:reassignRoles:renameExistingRoles:changeColorOfExistingRoles:removeExistingRoles:"), [NSSet setWithObject:r], nil, nil, nil, nil, nil);
-            for (id x in [msg0(lib, "mainRoles") copy]) if ([nameOfRole(x) isEqual:kMasterMixName]) { found = x; break; }
+            for (id x in [msg0(lib, "mainRoles") copy]) if ([uidOfRole(x) isEqual:uidOfRole(r)] &&
+                [nameOfRole(x) isEqual:kMasterMixName] && isAudioRole(x)) { found = x; break; }
             rb_log(@"rolemix: created main role '%@' uid=%@ found=%d", kMasterMixName, uidOfRole(r), found != nil);
         }
         if (!found) return nil;

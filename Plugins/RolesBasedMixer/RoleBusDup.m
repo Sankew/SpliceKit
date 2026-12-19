@@ -52,7 +52,7 @@ static BOOL rbdup_isNativeFile(NSString *path) {
     if (gRBNNativeFiles && [gRBNNativeFiles containsObject:path]) return YES;
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return NO;
     NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:path];
-    return [o isKindOfClass:[NSDictionary class]] && [o[@"native"] boolValue];
+    return rb_validStore(o, path) && [o[@"native"] boolValue];
 }
 static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSString *dst, id newSeq, BOOL move, BOOL *copied) {
     if (copied) *copied = NO;
@@ -60,6 +60,7 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
     if ([src isEqual:dst]) return @"same project id";
     NSFileManager *fm = [NSFileManager defaultManager];
     if (!snapshot) return [NSString stringWithFormat:@"source had no verified mix at copy time (%@)", src.lastPathComponent];
+    if (!rb_validStore(snapshot, src)) return @"source mix or project identity unverified";
     if (rbdup_isNativeFile(dst)) return @"target is a Native Mix copy, kept without busses";
     if ([fm fileExistsAtPath:dst] && ![NSDictionary dictionaryWithContentsOfFile:dst]) return @"target unreadable, kept";
     if (rbdup_hasPopulatedBusses(dst)) {       // only a file that already holds populated busses is kept (view-state-only or empty files are filled)
@@ -69,10 +70,13 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
     d[@"id"] = dst;
     if (![d[@"busses"] isKindOfClass:NSDictionary.class]) return @"source has no mixer settings";
-    if (!move) { [d removeObjectForKey:kOffRecovery]; [d removeObjectForKey:kVerifyAnchors]; }
+    // The Off action belongs to the original project. The host can copy
+    // an unconfirmed live clip too, so its saved mute must still win on
+    // the duplicate until that specific bus is verified or rebuilt.
+    if (!move) [d removeObjectForKey:kOffRecovery];
     NSDictionary *existing = [NSDictionary dictionaryWithContentsOfFile:dst];
     if (existing) {
-        if ((existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
+        if (existing[kPendingNative] || (existing[@"busses"] && ![existing[@"busses"] isKindOfClass:NSDictionary.class]) ||
             [existing[@"busses"] count] || existing[kOffRecovery] || [existing[@"native"] boolValue]) return @"target occupied, kept";
         // Keep the copy's own view preferences. The stack timebase must
         // travel with the stacks, even when the destination has been opened.
@@ -171,6 +175,7 @@ static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
             // cause a second read of a source that the editor has changed.
             NSDictionary *snapshot = [NSDictionary dictionaryWithContentsOfFile:src];
             if (snapshot) {
+                if (!rb_validStore(snapshot, src)) return nil;
                 if (![snapshot[@"startTime"] isKindOfClass:NSDictionary.class] && !snapshot[@"startTC"]) {
                     NSDictionary *time = msg0(seq, "startTimeDict");
                     CMTime base = rbs_time(time);

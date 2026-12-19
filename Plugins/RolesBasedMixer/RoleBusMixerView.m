@@ -544,8 +544,9 @@ static __weak id gRBXMixView;      // v611: the mixer view (plate clicks pin the
 static double gRBXHoldT;      // > 0: a click just showed the mixes; keep the strip layout (line at the top, strips) until that gesture / popover / menu is over
 static BOOL rbx_hiddenNow(void) { id root = rbm_root(); return root && !findBusClips(root).count; }
 static BOOL rbx_reveal(id root, NSString *key, NSString *uid, NSString *what) {
-    if (!gEnabled || !root || root != rbm_root() || ![key isEqual:seqKeyOf(root)] || rb_showBlocked(root)) return NO;
+    if (!gEnabled || !root || root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return NO;
     BOOL hidden = rbx_hiddenNow();
+    if ((hidden || !uid) && rb_showBlocked(root)) return NO;
     if (hidden) {
         gRBXHoldT = CFAbsoluteTimeGetCurrent();
         NSString *result = doShowUser();
@@ -639,7 +640,7 @@ static BOOL rbx_ensureShown(NSString *uid, NSString *what) {
 }
 - (void)setDim:(BOOL)d { if (d == _dim) return; _dim = d; self.needsDisplay = YES; [self.window invalidateCursorRectsForView:self]; }
 - (BOOL)busy { return _dragging || _panDrag || _pendJump || _scrollEdit || _field || _addMenu || _pop.shown; }
-- (void)finishEdits { [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(applyPendingJump) object:nil]; _pendJump = NO; [self endScrollEdit]; [self cancelField]; [self closePopover]; }
+- (void)finishEdits { [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(applyPendingJump) object:nil]; _pendJump = NO; [self endScrollEdit]; [self endLevelEdit]; [self cancelField]; [self closePopover]; }
 - (void)drawDim {      // everything but the meter and the peak boxes fades toward the strip colour (values stay readable)
     if (!_dim) return; RBXGeom g = [self geom]; BOOL A = rbx_A(); CGFloat bg = A ? 30 : 31;
     [rbx_rgb(bg, bg, A ? 30 : 31, 0.62) setFill];
@@ -1102,7 +1103,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     if (!NSPointInRect(p, NSIntersectionRect([self geom].fpanel, self.visibleRect))) [self setMeterHover:NO]; }
 - (void)mouseEntered:(NSEvent *)e { [self setMeterHover:YES]; }
 - (void)mouseExited:(NSEvent *)e { [self setMeterHover:NO]; }
-- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; if (!self.window) { [_fade invalidate]; _fade = nil; [self endScrollEdit]; [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(applyPendingJump) object:nil]; } }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; if (!self.window) { [_fade invalidate]; _fade = nil; [self endScrollEdit]; [self endLevelEdit]; [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(applyPendingJump) object:nil]; } }
 // v551: open hand over the fader cap, closed hand while dragging
 - (NSRect)capZone { RBXGeom g = [self geom]; double fy = [self yForDB:MAX(rbx_A() ? -200 : -60, MIN(6, _levelDB)) geom:g];
     if (rbx_vtier() >= 1) return g.fpanel;      // v650: the fader is over the levels, drag anywhere on the meter

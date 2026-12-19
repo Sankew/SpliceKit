@@ -74,6 +74,7 @@ static NSString *rbby_click(NSString *uid, BOOL group) {
     NSString *name = on.count ? @"Bypass Effects" : @"Turn On Effects";
     NSString *e = nil;
     RBStoreEdit edit = nil;
+    NSArray *masks = nil;
     NSMutableDictionary *receipts = [NSMutableDictionary dictionary];
     rbm_begin(name);
     @try {
@@ -90,11 +91,18 @@ static NSString *rbby_click(NSString *uid, BOOL group) {
             receipts[u] = state;
         }
         if (ok && ui == gUIState[k] && root == rbm_root() && [k isEqual:seqKeyOf(root)]) {
+            NSMutableDictionary *old = [NSMutableDictionary dictionary], *next = [NSMutableDictionary dictionary];
+            for (NSString *u in set) {
+                id prior = ui[@"bypass"][u] ?: NSNull.null, after = mem[u] ?: NSNull.null;
+                // A group may also relinquish an already-off sibling's mask.
+                if ([did containsObject:u] || ![prior isEqual:after]) { old[u] = prior; next[u] = after; }
+            }
+            masks = @[[old copy], [next copy]];
             NSMutableDictionary *proposal = [ui mutableCopy]; proposal[@"bypass"] = [mem copy];
             edit = rbui_edit(k, proposal);
         }
     } @catch (id error) { rb_log(@"bypass refused: %@", error); }
-    @finally { e = rbm_finish(edit, !edit, receipts); [gUIState removeObjectForKey:k]; }
+    @finally { e = rbm_finish(edit, !edit, receipts, masks); [gUIState removeObjectForKey:k]; }
     if (![e hasPrefix:@"edit ended:"]) return e ?: @"ERR Bypass could not be confirmed.";
     gRBGen++;
     NSMutableArray *nm = [NSMutableArray array]; for (NSString *u in did) [nm addObject:rbm_nameOf(root, u) ?: u];
