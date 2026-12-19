@@ -692,6 +692,134 @@ class OTIOCompatTests(unittest.TestCase):
                             self.assertEqual(rename.call_count, 0 if scenario == "link conflict" else 1)
                             target.unlink(missing_ok=True)
 
+    def test_fresh_files_verify_the_bytes_and_inode_delivered_by_each_primitive(self):
+        adapter = self.module.otio_adapter
+        link, rename = os.link, adapter._rename_exclusive
+        routes = {"export": ".otio", "import": ".fcpxml", "client": ".otio", "xml": ".fcpxml", "music": ".wav"}
+        with self.fake_otio(write_to_string=lambda *a: PROJECT) as otio:
+            otio.adapters.read_from_string = Mock(return_value=object())
+            otio.adapters.write_to_file = Mock(side_effect=lambda timeline, path: Path(path).write_bytes(b"converted"))
+            otio.adapters.read_from_file = Mock(return_value=FakeTimeline())
+            for route, suffix in routes.items():
+                for primitive in ("link", "rename"):
+                    for change in ("truncate", "rewrite", "substitute", "ok"):
+                        with self.subTest(route=route, primitive=primitive, change=change), tempfile.TemporaryDirectory() as folder:
+                            root = Path(folder)
+                            source = root / ("source.otio" if route == "import" else "source.fcpxml")
+                            source.write_text(PROJECT)
+                            target = root / ("Cut" + suffix)
+                            attempts, delivered = [], []
+
+                            def after_commit(stage, output):
+                                before = output.lstat()
+                                data = output.read_bytes()
+                                self.assertTrue(data)
+                                if change == "substitute":
+                                    other = root / "other"
+                                    other.write_bytes(data)
+                                    other.replace(output)
+                                elif change != "ok":
+                                    data = b"" if change == "truncate" else b"x" * len(data)
+                                    output.write_bytes(data)
+                                    os.utime(output, ns=(before.st_atime_ns, before.st_mtime_ns))
+                                    self.assertEqual(output.lstat().st_mtime_ns, before.st_mtime_ns)
+                                self.assertEqual(os.path.samestat(before, output.lstat()), change != "substitute")
+                                if primitive == "rename":
+                                    stage.write_bytes(b"new occupant")
+                                delivered.append((stage, data, output.lstat()))
+
+                            def commit_link(stage, output, **kwargs):
+                                if output != target:
+                                    return link(stage, output, **kwargs)
+                                attempts.append("link")
+                                if primitive == "rename":
+                                    raise OSError(errno.ENOTSUP, "link unavailable")
+                                link(stage, output, **kwargs)
+                                after_commit(stage, output)
+
+                            def commit_rename(stage, output):
+                                rename(stage, output)
+                                if output == target:
+                                    attempts.append("rename")
+                                    after_commit(stage, output)
+
+                            def legacy(method, **params):
+                                if method == "system.version":
+                                    return {"capabilities": {}}
+                                if method == "timeline.getDetailedState":
+                                    return {"sequenceName": "京都", "itemCount": 0}
+                                if method == "flexmusic.renderToFile":
+                                    output = Path(params["outputPath"])
+                                    with wave.open(str(output), "wb") as stream:
+                                        stream.setparams((1, 2, 8000, 0, "NONE", ""))
+                                        stream.writeframes(b"\0\0" * 8000)
+                                    return {"status": "ok", "path": str(output), "format": "wav",
+                                            "fileSizeBytes": output.stat().st_size, "durationSeconds": 1}
+                                output = Path(params["path"])
+                                output.write_text(PROJECT)
+                                return dict(XML_RECEIPT, path=str(output), bytes=output.stat().st_size)
+
+                            with patch.object(os, "link", side_effect=commit_link), \
+                                    patch.object(adapter, "_rename_exclusive", side_effect=commit_rename), \
+                                    patch.object(self.module.bridge, "call", side_effect=legacy) as bridge:
+                                if route in ("export", "import"):
+                                    try:
+                                        result = adapter.convert_file(route, str(source), str(target))
+                                        self.assertEqual(change, "ok")
+                                    except adapter.UnconfirmedPublication as exc:
+                                        result = json.loads(str(exc))
+                                else:
+                                    if route == "client":
+                                        text = self.module.export_otio(str(target))
+                                    elif route == "music":
+                                        text = self.module.flexmusic_render_to_file("song", 1, str(target), "wav")
+                                    else:
+                                        text = self.module.export_xml(str(target))
+                                    self.assertEqual(text.startswith("Error:"), change != "ok")
+                                    result = json.loads(text[text.index("{"):])
+                                    self.assertEqual(bridge.call_count, 2 if route == "music" else 3)
+                            self.assertEqual(attempts, ["link"] if primitive == "link" else ["link", "rename"])
+                            (stage, data, identity), = delivered
+                            self.assertTrue(os.path.samestat(identity, target.lstat()))
+                            self.assertEqual(target.read_bytes(), data)
+                            self.assertEqual(source.read_text(), PROJECT)
+                            self.assertEqual(result["path"], str(target))
+                            if change == "ok":
+                                self.assertEqual(result["status"], "ok")
+                                self.assertEqual(target.lstat().st_nlink, 1)
+                                if primitive == "link":
+                                    self.assertFalse(stage.exists())
+                            else:
+                                self.assertEqual(result["status"], "error")
+                                self.assertIs(result["uncertain"], True)
+                                self.assertEqual(result["stagingPath"], str(stage))
+                                self.assertTrue(stage.exists())
+                            if primitive == "rename":
+                                self.assertEqual(stage.read_bytes(), b"new occupant")
+
+    def test_outer_export_keeps_an_uncertain_inner_publication(self):
+        adapter = self.module.otio_adapter
+        link = os.link
+        with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
+            otio.adapters.read_from_string = Mock(return_value=object())
+            otio.adapters.write_to_file = Mock(side_effect=lambda timeline, path: Path(path).write_bytes(b"converted"))
+            target = Path(folder) / "Cut.otio"
+
+            def commit(stage, output, **kwargs):
+                link(stage, output, **kwargs)
+                output.write_bytes(b"competing")
+
+            with patch.object(os, "link", side_effect=commit) as publishes, \
+                    patch.object(self.module, "_native_output", side_effect=lambda path, _: path.write_text(PROJECT)):
+                result = self.module.export_otio(str(target))
+            self.assertTrue(result.startswith("Error:"))
+            details = json.loads(result[result.index("{"):])
+            self.assertIs(details["uncertain"], True)
+            self.assertEqual(Path(details["path"]).read_bytes(), b"competing")
+            self.assertTrue(Path(details["path"]).samefile(details["stagingPath"]))
+            self.assertFalse(target.exists())
+            publishes.assert_called_once()
+
     def test_adapter_does_not_replace_a_late_empty_bundle_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "Cut.otiod"

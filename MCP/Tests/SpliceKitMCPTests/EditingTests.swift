@@ -1373,6 +1373,128 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
     }
 }
 
+@Test func freshPublicationsVerifyDeliveredBytesAndIdentityAfterLinkAndRename() async throws {
+    let files = FileManager.default
+    for ext in ["otio", "fcpxml", "wav"] {
+        let bytes = ext == "wav" ? waveData(seconds: 1) : Data((ext == "otio" ? "converted" : exportedXML).utf8)
+        for rename in [false, true] {
+            for edit in ["truncate", "rewrite", "substitute", "ok"] {
+                let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try files.createDirectory(at: folder, withIntermediateDirectories: false)
+                defer { try? files.removeItem(at: folder) }
+                let target = folder.appendingPathComponent("Cut." + ext)
+                let witness = folder.appendingPathComponent("committed")
+                let expected = edit == "truncate" ? Data() : edit == "rewrite" ? Data(repeating: 120, count: bytes.count) : bytes
+                @Sendable func afterCommit(_ stage: URL, _ output: URL) throws {
+                    try Data(stage.path.utf8).write(to: witness, options: .withoutOverwriting)
+                    let before = try #require(try TimelineExchange.readFileInfo(output))
+                    if edit == "substitute" {
+                        try bytes.write(to: output, options: .atomic)
+                    } else if edit != "ok" {
+                        let writer = try FileHandle(forWritingTo: output)
+                        if edit == "truncate" { try writer.truncate(atOffset: 0) }
+                        else { try writer.write(contentsOf: expected) }
+                        try writer.synchronize()
+                        let code = futimens(writer.fileDescriptor, [before.st_atimespec, before.st_mtimespec])
+                        #expect(code == 0)
+                        try writer.close()
+                    }
+                    let after = try #require(try TimelineExchange.readFileInfo(output))
+                    #expect((before.st_ino == after.st_ino) == (edit != "substitute"))
+                    if edit == "rewrite" {
+                        #expect(before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec)
+                        #expect(before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec)
+                    }
+                    if rename { try Data("new occupant".utf8).write(to: stage, options: .withoutOverwriting) }
+                }
+                let flow = TimelineExchange(bridge: Bridge(), linkFile: { stage, output in
+                    #expect(!FileManager.default.fileExists(atPath: witness.path))
+                    if rename { return ENOTSUP }
+                    guard Darwin.link(stage.path, output.path) == 0 else { return errno }
+                    try afterCommit(stage, output)
+                    return 0
+                }, moveExclusive: { stage, output in
+                    #expect(rename && !FileManager.default.fileExists(atPath: witness.path))
+                    guard renamex_np(stage.path, output.path, UInt32(RENAME_EXCL)) == 0 else { return errno }
+                    try afterCommit(stage, output)
+                    return 0
+                })
+                let result: Value
+                do {
+                    if ext == "otio" {
+                        result = try await flow.exportConverted(to: target, replace: false, rate: 0, capture: {
+                            try Data(exportedXML.utf8).write(to: $0)
+                        }, adapter: { input in
+                            try bytes.write(to: URL(fileURLWithPath: input["path"].text))
+                            return ["status": "ok", "path": input["path"], "bytes": .int(bytes.count)]
+                        })
+                    } else {
+                        let stage = folder.appendingPathComponent("stage." + ext)
+                        try bytes.write(to: stage)
+                        let receipt: Value = ["status": "ok", "path": .string(stage.path), "bytes": .int(bytes.count),
+                                              "fileSizeBytes": .int(bytes.count), "durationSeconds": 1, "format": "wav"]
+                        result = try flow.publish(receipt, staged: stage, to: target,
+                                                  audio: ext == "wav" ? ["format": "wav", "durationSeconds": 1] : nil,
+                                                  project: ["projectName": "Cut", "durationSeconds": 1])
+                    }
+                    #expect(edit == "ok")
+                } catch let failure as ToolFailure {
+                    result = try Value.string(failure.message).decodedJSON()
+                    #expect(edit != "ok")
+                }
+                let stage = URL(fileURLWithPath: try String(contentsOf: witness, encoding: .utf8))
+                #expect(result["path"].text == target.path)
+                #expect(try Data(contentsOf: target) == expected)
+                if edit == "ok" {
+                    #expect(result["status"] == "ok")
+                    #expect(try TimelineExchange.readFileInfo(target)?.st_nlink == 1)
+                    if !rename { #expect(!files.fileExists(atPath: stage.path)) }
+                } else {
+                    #expect(result["status"] == "error" && result["uncertain"] == true)
+                    #expect(result["stagingPath"].text == stage.path)
+                    #expect(files.fileExists(atPath: stage.path))
+                }
+                if rename { #expect(try Data(contentsOf: stage) == Data("new occupant".utf8)) }
+            }
+        }
+    }
+}
+
+@Test func outerConversionPreservesAnUnconfirmedAdapterOutput() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let target = folder.appendingPathComponent("Cut.otio")
+    for returned in [false, true] {
+        var submissions = 0
+        do {
+            _ = try await TimelineExchange(bridge: Bridge()).exportConverted(to: target, replace: false, rate: 0, capture: {
+                try Data(exportedXML.utf8).write(to: $0)
+            }, adapter: { request in
+                submissions += 1
+                let output = URL(fileURLWithPath: request["path"].text)
+                let stage = output.deletingLastPathComponent().appendingPathComponent("private.otio")
+                try Data("competing".utf8).write(to: output)
+                try files.linkItem(at: output, to: stage)
+                let failure: Value = ["status": "error", "uncertain": true, "path": request["path"],
+                                      "stagingPath": .string(stage.path)]
+                if returned { return failure }
+                throw ToolFailure(try failure.json())
+            })
+            Issue.record("Unconfirmed adapter output was published")
+        } catch let failure as ToolFailure {
+            let details = try Value.string(failure.message).decodedJSON()
+            #expect(details["uncertain"] == true)
+            for field in ["path", "stagingPath"] {
+                #expect(try Data(contentsOf: URL(fileURLWithPath: details[field].text)) == Data("competing".utf8))
+            }
+        }
+        #expect(submissions == 1)
+        #expect(!files.fileExists(atPath: target.path))
+    }
+}
+
 @Test func convertedBundlesRefuseLateArchivesAndEvenEmptyDirectories() async throws {
     let files = FileManager.default
     let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

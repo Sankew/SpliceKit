@@ -4712,6 +4712,10 @@ def _legacy_audio_seconds(path, fmt):
 def _validate_output(reply, actual, params, *, legacy=False, project=None, approved=None):
     audio = "format" in params
     if _unconfirmed(reply) or reply.get("status") != "ok" or reply.get("path") != str(actual):
+        error = reply.get("error") if isinstance(reply, dict) else None
+        details = error.get("data") if isinstance(error, dict) else reply
+        if isinstance(details, dict) and (details.get("uncertain") or details.get("stagingPath")):
+            raise otio_adapter.RetainedOutput(_fmt(reply))
         raise BridgeError(f"Unconfirmed export to {actual}: {_fmt(reply)}")
     if approved is not None:
         recovery = reply.get("recoveryPath")
@@ -4752,6 +4756,9 @@ def _validate_output(reply, actual, params, *, legacy=False, project=None, appro
         _verify_export_xml(actual, project if legacy else result)
     if _destination_stamp(actual) != stamp:
         raise BridgeError("Export changed during verification")
+    if legacy:
+        # Preserve the revision we verified even if an older host omitted it.
+        result["fileIdentity"] = stamp
     return result
 
 
@@ -4833,8 +4840,7 @@ def _native_output(destination, replace, *, expected=None, **params):
         if _output_parent(destination, xml=not audio) != parent:
             raise BridgeError("Destination directory changed during export")
         # Exclusive creation also protects an absent Info.fcpxml inside an existing package.
-        otio_adapter.publish_new_file(staged, destination)
-        result.pop("fileIdentity", None)  # A private stamp predates the link and its ctime change.
+        otio_adapter.publish_new_file(staged, destination, result.pop("fileIdentity"))
         return {**result, "path": str(destination)}
     finally:
         # An unverified legacy file or a new occupant at the old stage name
@@ -4964,13 +4970,21 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
         with otio_adapter.staged_output(path, replace_existing if named else False, receipt=publication) as staged:
             source = staged.parent / "timeline.fcpxml"
             _native_output(source, False)
+            captured = _destination_stamp(source)
             result = otio_adapter.convert({"operation": "export", "source": str(source), "path": str(staged),
                                            "rate": rate, "replaceExisting": False})
+            if isinstance(result, dict) and (result.get("uncertain") or result.get("stagingPath")):
+                raise otio_adapter.RetainedOutput(_fmt(result))
+            try:
+                if not captured or _destination_stamp(source) != captured:
+                    raise ValueError("Captured timeline changed during conversion")
+                source.unlink()
+            except (ValueError, OSError) as exc:
+                raise otio_adapter.RetainedOutput(f"Inspect {source}: {exc}") from exc
             if (_unconfirmed(result) or result.get("status") != "ok" or result.get("path") != str(staged)
                     or type(result.get("bytes")) is not int or result["bytes"] <= 0
                     or (ext != ".otiod" and staged.lstat().st_size != result["bytes"])):
                 raise BridgeError(f"Invalid OpenTimelineIO export receipt: {_fmt(result)}")
-            source.unlink()  # Keep only the displaced edit in a recovery directory.
         return _fmt({**result, "path": path, **publication})
     except ImportError as exc:
         return f"Error: install opentimelineio and the required format adapters: {exc}"

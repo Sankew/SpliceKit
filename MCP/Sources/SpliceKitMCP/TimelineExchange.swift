@@ -186,7 +186,9 @@ struct TimelineExchange {
             guard let current = try? fileInfo(folder) else { return false }
             return current.st_dev == directory.st_dev && current.st_ino == directory.st_ino
         }
-        var retain = false
+        // A failed capture or nested adapter can leave its own unconfirmed
+        // publication inside this folder. Keep the paths reported to the user.
+        var retain = true
         defer {
             if ownsDirectory() {
                 if retain { _ = Darwin.rmdir(folder.path) }
@@ -196,18 +198,26 @@ struct TimelineExchange {
         let source = folder.appendingPathComponent("timeline.fcpxml")
         let staged = folder.appendingPathComponent(destination.lastPathComponent)
         try await capture(source)
+        guard let captured = try destinationStamp(source) else { throw ToolFailure("Missing captured timeline.") }
+        defer {
+            if ownsDirectory(), (try? destinationStamp(source)) == captured { _ = Darwin.unlink(source.path) }
+        }
         let result = try await adapter(["operation": "export", "source": .string(source.path),
                                         "path": .string(staged.path), "rate": rate, "replaceExisting": false])
         try Task.checkCancellation()
+        if result["uncertain"] == true || !result["stagingPath"].isNull {
+            throw ToolFailure(try result.json())
+        }
         guard !result.rejectsEdit, result["status"] == "ok", result["path"] == .string(staged.path),
               let bytes = result["bytes"].intValue, bytes > 0 else {
             throw ToolFailure(result["error"].stringValue ?? "Invalid export response from OpenTimelineIO adapter.")
         }
-        guard try parentIdentity(destination, xml: false) == parent, ownsDirectory() else {
-            throw ToolFailure("Destination directory changed during conversion.")
+        guard try parentIdentity(destination, xml: false) == parent, ownsDirectory(),
+              try destinationStamp(source) == captured else {
+            throw ToolFailure("Destination directory or captured timeline changed during conversion. Inspect \(folder.path).")
         }
         var receipt = result.fields
-        try files.removeItem(at: source)
+        retain = false
         if ext == "otiod" {
             guard let info = try fileInfo(staged), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
                   try !files.contentsOfDirectory(atPath: staged.path).isEmpty else {
@@ -248,11 +258,7 @@ struct TimelineExchange {
                 receipt["recoveryPath"] = .string(staged.path)
             } else {
                 retain = true
-                do { try publishNew(staged, to: destination) }
-                catch {
-                    _ = discardCandidate()
-                    throw error
-                }
+                try publishNew(staged, to: destination, candidate: candidate, discard: discardCandidate)
             }
         }
         receipt["path"] = .string(destination.path)
@@ -263,28 +269,43 @@ struct TimelineExchange {
         renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 ? 0 : errno
     }
 
-    private func publishNew(_ staged: URL, to destination: URL) throws {
-        guard let original = try fileInfo(staged) else { throw ToolFailure("Missing staged file.") }
+    private func uncertainPublication(_ staged: URL, _ destination: URL) -> ToolFailure {
+        let failure: Value = ["status": "error", "uncertain": true, "path": .string(destination.path),
+                              "stagingPath": .string(staged.path),
+                              "error": "Cannot verify the new output. Inspect the destination and any retained staging file before continuing."]
+        return ToolFailure((try? failure.json()) ?? "Unconfirmed publication. Inspect \(destination.path) and \(staged.path).")
+    }
+
+    private func publishNew(_ staged: URL, to destination: URL, candidate: Value,
+                            discard: (() -> Bool)? = nil) throws {
         let unsupported = [ENOTSUP, EOPNOTSUPP, EPERM, EINVAL, ENOSYS]
-        var code = try linkFile(staged, destination)
+        guard var code = try? linkFile(staged, destination) else { throw uncertainPublication(staged, destination) }
         if unsupported.contains(code) {
-            code = try moveExclusive(staged, destination)
-            if unsupported.contains(code) {
-                throw ToolFailure("Exclusive publication unavailable. Choose another volume.")
+            guard (try? destinationStamp(staged)) == candidate, let moved = try? moveExclusive(staged, destination) else {
+                throw uncertainPublication(staged, destination)
             }
-        } else if code == 0, let current = try fileInfo(staged),
-                  current.st_dev == original.st_dev, current.st_ino == original.st_ino {
-            _ = Darwin.unlink(staged.path)
+            code = moved
+        } else if code == 0 {
+            // Verify the two-link revision before dropping our private name.
+            guard matchesExchangedFile(staged, candidate, links: 2),
+                  let output = try? fileInfo(destination), Int(output.st_dev) == candidate["device"].intValue,
+                  Int(exactly: output.st_ino) == candidate["inode"].intValue, output.st_nlink == 2,
+                  Darwin.unlink(staged.path) == 0 else { throw uncertainPublication(staged, destination) }
         }
-        guard code == 0 else { throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(code)))") }
-        guard let output = try fileInfo(destination), output.st_dev == original.st_dev, output.st_ino == original.st_ino else {
-            throw ToolFailure("Published file changed. Inspect \(destination.path) before continuing.")
+        guard code == 0 else {
+            guard (try? destinationStamp(staged)) == candidate else { throw uncertainPublication(staged, destination) }
+            _ = discard?()
+            if unsupported.contains(code) { throw ToolFailure("Exclusive publication unavailable. Choose another volume.") }
+            throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(code)))")
+        }
+        guard matchesExchangedFile(destination, candidate) else {
+            throw uncertainPublication(staged, destination)
         }
     }
 
-    private func matchesExchangedFile(_ url: URL, _ expected: Value) -> Bool {
-        // An exchange can advance ctime on both entries.
-        guard let current = try? destinationStamp(url) else { return false }
+    private func matchesExchangedFile(_ url: URL, _ expected: Value, links: Int = 1) -> Bool {
+        // Both rename and link operations can advance ctime.
+        guard let current = try? destinationStamp(url, links: links) else { return false }
         return ["device", "inode", "size", "mtimeNS", "sha256"].allSatisfy { current[$0] == expected[$0] }
     }
 
@@ -300,9 +321,9 @@ struct TimelineExchange {
         catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile { return nil }
     }
 
-    func destinationStamp(_ url: URL) throws -> Value? {
+    func destinationStamp(_ url: URL, links: Int = 1) throws -> Value? {
         guard let info = try fileInfo(url) else { return nil }
-        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_nlink == 1,
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), Int(info.st_nlink) == links,
               let inode = Int(exactly: info.st_ino) else {
             throw ToolFailure("Expected a regular output file without aliases at \(url.path).")
         }
@@ -322,7 +343,7 @@ struct TimelineExchange {
         var hash = SHA256()
         while let block = try file.read(upToCount: 1_048_576), !block.isEmpty { hash.update(data: block) }
         guard let current = try fileInfo(url), current.st_dev == info.st_dev, current.st_ino == info.st_ino,
-              current.st_nlink == 1, current.st_size == info.st_size,
+              Int(current.st_nlink) == links, current.st_size == info.st_size,
               try nanoseconds(current.st_mtimespec) == nanoseconds(info.st_mtimespec),
               try nanoseconds(current.st_ctimespec) == nanoseconds(info.st_ctimespec) else {
             throw ToolFailure("Destination changed during verification.")
@@ -443,9 +464,9 @@ struct TimelineExchange {
         let current = try parentIdentity(destination, xml: audio == nil)
         guard parent == nil || parent == current else { throw ToolFailure("Destination directory changed during export.") }
         try Task.checkCancellation()
-        try publishNew(staged, to: destination)
+        guard let candidate = result.removeValue(forKey: "fileIdentity") else { throw ToolFailure("Missing staged revision.") }
+        try publishNew(staged, to: destination, candidate: candidate)
         result["path"] = .string(destination.path)
-        result.removeValue(forKey: "fileIdentity") // The private stamp predates the link and its ctime change.
         return .object(result)
     }
 
@@ -522,6 +543,7 @@ struct TimelineExchange {
             try verifyProject(url, expected: legacy ? project ?? .null : receipt)
         }
         guard try destinationStamp(url) == stamp else { throw ToolFailure("Export changed during verification.") }
+        if legacy { result["fileIdentity"] = stamp } // Private stamp for publication only.
         return .object(result)
     }
 
