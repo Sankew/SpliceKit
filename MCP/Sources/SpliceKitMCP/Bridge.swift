@@ -137,7 +137,17 @@ actor Bridge {
                         }
                         throw RPCFailure(message: message)
                     }
-                    guard let result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
+                    guard var result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
+                    // Older provisional share replies copied the pre-queue skipped list.
+                    if request.method == "timeline.batchExport", result["uncertain"] == true,
+                       result.fields["attemptedIndices"] == nil, let index = result["attemptedIndex"].intValue,
+                       result["skippedIndices"].list.contains(.int(index)) {
+                        var fields = result.fields
+                        fields["attemptedIndices"] = .array(result["completedIndices"].list + [.int(index)])
+                        fields["uncertainIndices"] = [.int(index)]
+                        fields["skippedIndices"] = .array(result["skippedIndices"].list.filter { $0 != .int(index) })
+                        result = .object(fields)
+                    }
                     if request.method == "timeline.batchExport", let submitted = result["exported"].intValue, submitted > 0,
                        result["queueConfirmed"] != true || result["clips"].list.contains(where: {
                            $0["status"] == "queued" && $0["queueConfirmed"] != true
@@ -149,6 +159,10 @@ actor Bridge {
                         throw RPCFailure(message: try result.json())
                     }
                     if ["command.ai", "command.aiGemma"].contains(request.method), result.rejectsEdit {
+                        throw RPCFailure(message: try result.json())
+                    }
+                    if ["timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport"].contains(request.method),
+                       result.rejectsEdit {
                         throw RPCFailure(message: try result.json())
                     }
                     if let error = result.objectValue?["error"], !error.isNull {
@@ -198,6 +212,13 @@ extension Value {
 
     var isFiniteNumber: Bool {
         (intValue != nil || doubleValue != nil) && number.isFinite
+    }
+
+    func confirmsAttempts(_ count: Int) -> Bool {
+        if fields["attemptedIndices"] == nil && fields["uncertainIndices"] == nil { return true }
+        guard self["uncertainIndices"].arrayValue == [], let attempted = self["attemptedIndices"].arrayValue,
+              attempted.count == count else { return false }
+        return attempted.compactMap(\.intValue).sorted() == Array(0..<count)
     }
 }
 
@@ -258,7 +279,7 @@ private extension BridgeRequest {
             let traversal = parameters["clipCount"]?.intValue
             let count = traversal == nil ? actions.count : result["count"].intValue ?? 0
             guard (1...1000).contains(count), traversal == nil || traversal == 0 || traversal == count,
-                  receipts.count == count, results.count == count, results.allSatisfy({ $0.stringValue != nil }),
+                  result.confirmsAttempts(count), receipts.count == count, results.count == count, results.allSatisfy({ $0.stringValue != nil }),
                   result["executed"].intValue == count, result["skippedIndices"].arrayValue == [],
                   result["completedIndices"].arrayValue == (0..<count).map(Value.int) else { return false }
             for (index, receipt) in receipts.enumerated() {
@@ -319,16 +340,16 @@ private extension BridgeRequest {
             let share = method == "timeline.batchExport"
             let marker = method == "timeline.addMarkers"
             let items = result[share ? "clips" : marker ? "markers" : "cuts"].list
-            guard share || !result.rejectsEdit, result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
+            guard !result.rejectsEdit, result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
                   !result["warning"].truthy, result["skippedIndices"].arrayValue == [],
                   let count = result[share ? "total" : "count"].intValue, count > 0, items.count == count,
                   share || parameters[marker ? "markers" : "times"]?.arrayValue?.count == count,
                   result[share ? "exported" : "applied"].intValue == count,
-                  result["completedIndices"].list.count == count,
+                  result.confirmsAttempts(count), result["completedIndices"].list.count == count,
                   result["completedIndices"].list.compactMap(\.intValue).sorted() == Array(0..<count) else { return false }
             return items.allSatisfy { item in
-                !item["error"].truthy && !item["warning"].truthy &&
-                    item["success"] == true && (share ? item["status"] == "queued" : !item.rejectsEdit && item["timelineTime"].isFiniteNumber)
+                !item.rejectsEdit && item["success"] == true &&
+                    (share ? item["status"] == "queued" : item["timelineTime"].isFiniteNumber)
             }
         case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
             return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&

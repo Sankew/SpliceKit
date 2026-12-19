@@ -463,6 +463,44 @@ class BridgeTests(unittest.TestCase):
             self.assertNotIsInstance(report, self.server.FailedResult)
             self.assertEqual(json.loads(report)["status"], "queued")
 
+    def test_first_split_and_share_attempts_are_never_reported_as_skipped_or_replayed(self):
+        for share in (False, True):
+            change = {"index": 0, "stage": "queue" if share else "blade", "files": ["A.mov"] if share else []}
+            pending = {"status": "partial", "completedIndices": [], "skippedIndices": [1], "failedIndex": 0,
+                       "attemptedIndices": [0], "uncertainIndices": [0], "uncertain": True,
+                       "attemptedChange": change, "lastError": "inspection required"}
+            entry = {"index": 0, "success": False, "attempted": True, "uncertain": True, "attemptedChange": change}
+            pending.update({"total": 2, "exported": 0, "clips": [dict(entry, queueConfirmed=False)]} if share else
+                           {"count": 2, "applied": 0, "cuts": [entry]})
+            with patch.object(self.bridge, "call", side_effect=[pending] if share else [self.timeline_ready, pending]) as call:
+                result = self.server.batch_export() if share else self.server.blade_at_times("[1, 2]")
+                self.assertIsInstance(result, self.server.FailedResult)
+                self.assertEqual(json.loads(result), pending)
+                self.assertEqual(call.call_count, 1 if share else 2)
+        old = {"status": "partial", "attemptedIndex": 0, "attemptedFiles": ["A.mov"], "uncertain": True,
+               "completedIndices": [], "skippedIndices": [0, 1], "exported": 0, "total": 2}
+        with patch.object(self.bridge, "call", return_value=old) as call:
+            result = json.loads(self.server.batch_export())
+            self.assertEqual((result["attemptedIndices"], result["uncertainIndices"], result["skippedIndices"]), ([0], [0], [1]))
+            self.assertEqual(result["attemptedFiles"], ["A.mov"])
+            call.assert_called_once()
+        late = dict(pending, exported=1, queueConfirmed=False,
+                    clips=[dict(entry, success=True, status="queued", warning="late", queueConfirmed=False)])
+        with patch.object(self.bridge, "call", return_value=late) as call:
+            report = self.server.batch_export()
+            self.assertIsInstance(report, self.server.FailedResult)
+            self.assertIn("submitted and unconfirmed", report)
+            self.assertEqual(json.loads(report)["attemptedChange"], change)
+            call.assert_called_once()
+        good = {"status": "ok", "count": 2, "applied": 2, "completedIndices": [1, 0], "skippedIndices": [],
+                "attemptedIndices": [1, 0], "uncertainIndices": [],
+                "cuts": [{"success": True, "timelineTime": 3601}, {"success": True, "timelineTime": 3602}]}
+        for reply in (good, dict(good, uncertainIndices=[1]), dict(good, attemptedIndices=[1, 1])):
+            with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, reply]) as call:
+                result = self.server.blade_at_times("[2, 1]")
+                self.assertEqual(isinstance(result, self.server.FailedResult), reply != good)
+                self.assertEqual(call.call_count, 2)
+
     def test_old_and_void_share_submissions_are_unconfirmed_without_retry(self):
         for flag in (False, None):
             reply = {"status": "queued", "total": 1, "exported": 1, "clips": [{"status": "queued", "success": True}],

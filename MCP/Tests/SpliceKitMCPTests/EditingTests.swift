@@ -471,6 +471,69 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     }
 }
 
+@Test func firstSplitAndPendingQueueKeepDisjointDiagnosticsWithoutReplay() async throws {
+    for share in [false, true] {
+        let change: Value = ["stage": share ? "queue" : "blade", "index": 0, "files": share ? ["A.mov"] : []]
+        let entry: Value = ["index": 0, "success": false, "attempted": true, "uncertain": true, "attemptedChange": change]
+        var pending: [String: Value] = ["status": "partial", "attemptedIndices": [0], "uncertainIndices": [0],
+                                        "failedIndex": 0, "skippedIndices": [1], "completedIndices": [], "uncertain": true,
+                                        "attemptedChange": change, "lastError": "inspection required"]
+        pending[share ? "total" : "count"] = 2
+        pending[share ? "exported" : "applied"] = 0
+        pending[share ? "clips" : "cuts"] = [entry]
+        let reports = share ? [reply(1, .object(pending))] : [reply(1, timelineReady), reply(2, .object(pending))]
+        let requests = try await recordedRequests(replies: reports) { bridge in
+            let name = share ? "batch_export" : "blade_at_times"
+            let args = try arguments(name, share ? [:] : ["times": "[1,2]"])
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call(name, args)
+                Issue.record("Pending write reported success")
+            } catch let failure as ToolFailure {
+                #expect(try Value.string(failure.message).decodedJSON() == .object(pending))
+            }
+        }
+        #expect(requests.count == reports.count)
+    }
+    let old: Value = ["status": "partial", "attemptedIndex": 0, "attemptedFiles": ["A.mov"], "uncertain": true,
+                      "completedIndices": [], "skippedIndices": [0, 1], "exported": 0, "total": 2]
+    let late: Value = ["status": "partial", "exported": 1, "queueConfirmed": false, "uncertainIndices": [0],
+                       "clips": [["status": "queued", "warning": "late", "uncertain": true, "queueConfirmed": false]],
+                       "attemptedChange": ["stage": "queue", "index": 0, "files": ["A.mov"]]]
+    for result in [old, late] {
+        let requests = try await recordedRequests(replies: [reply(1, result)]) { bridge in
+            do {
+                _ = try await bridge.call(BridgeRequest("timeline.batchExport"))
+                Issue.record("Unconfirmed queue reported success")
+            } catch let failure as ToolFailure {
+                if result == old {
+                    let report = try Value.string(failure.message).decodedJSON()
+                    #expect(report["attemptedIndices"] == [0] && report["uncertainIndices"] == [0])
+                    #expect(report["skippedIndices"] == [1] && report["attemptedFiles"] == ["A.mov"])
+                } else {
+                    #expect(failure.message.contains("submitted and unconfirmed") && failure.message.contains("attemptedChange"))
+                }
+            }
+        }
+        #expect(requests.count == 1)
+    }
+    let good: Value = ["status": "ok", "count": 2, "applied": 2, "completedIndices": [1, 0], "skippedIndices": [],
+                       "attemptedIndices": [1, 0], "uncertainIndices": [],
+                       "cuts": [["success": true, "timelineTime": 3601], ["success": true, "timelineTime": 3602]]]
+    for changes: [String: Value] in [[:], ["uncertainIndices": [1]], ["attemptedIndices": [1, 1]]] {
+        let result = Value.object(good.fields.merging(changes) { _, new in new })
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, result)]) { bridge in
+            let request = BridgeRequest("timeline.bladeAtTimes", ["times": [2, 1]])
+            if changes.isEmpty {
+                let received = try await bridge.call(request)
+                #expect(received == good)
+            } else {
+                await #expect(throws: ToolFailure.self) { try await bridge.call(request) }
+            }
+        }
+        #expect(requests.count == 2)
+    }
+}
+
 @Test func mixerAcceptsReadbackAndRejectsContradictorySuccess() async throws {
     let single: Value = ["ok": true, "handle": "h", "volumeLinear": 0.501187, "volumeDB": -6]
     let batch: Value = ["ok": true, "results": [single]]

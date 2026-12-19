@@ -1978,6 +1978,15 @@ def _selection(**params):
     return _fmt(r)
 
 
+def _complete_attempts(reply, count):
+    """Legacy successes lack both arrays. Current successes must account for every entry."""
+    if "attemptedIndices" not in reply and "uncertainIndices" not in reply:
+        return True
+    attempts = reply.get("attemptedIndices")
+    return (reply.get("uncertainIndices") == [] and isinstance(attempts, list) and len(attempts) == count
+            and all(type(i) is int for i in attempts) and sorted(attempts) == list(range(count)))
+
+
 def _batch_result(r, key, expected=None):
     """Keep per-item diagnostics intact, including applied but unnamed markers."""
     share = key == "clips"
@@ -1987,20 +1996,26 @@ def _batch_result(r, key, expected=None):
     applied = r.get("exported" if share else "applied")
     items = r.get(key)
     completed = r.get("completedIndices")
+    # Older provisional share replies copied the pre-queue skipped list.
+    pending = r.get("attemptedIndex")
+    if (share and type(pending) is int and r.get("uncertain") is True and "attemptedIndices" not in r
+            and isinstance(r.get("skippedIndices"), list) and pending in r["skippedIndices"]):
+        r = dict(r, attemptedIndices=[*(completed if isinstance(completed, list) else []), pending],
+                 uncertainIndices=[pending], skippedIndices=[i for i in r["skippedIndices"] if i != pending])
     if share and type(applied) is int and applied > 0 and (
             r.get("queueConfirmed") is not True or not isinstance(items, list)
             or any(isinstance(item, dict) and item.get("status") == "queued" and item.get("queueConfirmed") is not True
                    for item in items)):
         return FailedResult(_fmt({**r, "submission": f"{applied} submitted and unconfirmed. Check Final Cut Pro before retrying."}))
-    if ((not share and _unconfirmed(r)) or r.get("status") != ("queued" if share else "ok") or r.get("error") or r.get("warning")
+    if (_unconfirmed(r) or r.get("status") != ("queued" if share else "ok")
             or r.get("failedIndex") is not None or r.get("skippedIndices") != []
             or type(total) is not int or total <= 0 or type(applied) is not int or applied != total
             or (expected is not None and total != expected) or not isinstance(items, list) or len(items) != total
-            or not isinstance(completed, list) or len(completed) != total
+            or not _complete_attempts(r, total) or not isinstance(completed, list) or len(completed) != total
             or not all(type(i) is int for i in completed) or sorted(completed) != list(range(total))
-            or any(not isinstance(item, dict) or item.get("warning") or item.get("error")
+            or any(_unconfirmed(item)
                    or item.get("success") is not True or (share and item.get("status") != "queued")
-                   or (not share and (_unconfirmed(item) or not _finite(item.get("timelineTime"))))
+                   or (not share and not _finite(item.get("timelineTime")))
                    for item in items)):
         return FailedResult(_fmt(r))
     return _fmt(r)
@@ -2081,6 +2096,7 @@ def _action_report(r, actions, clip_count, *, token=None, raw=False):
     n = len(actions) if clip_count is None else r.get("count")
     completed = r.get("completedIndices")
     if (type(n) is not int or not 1 <= n <= 1000 or (clip_count and clip_count != n)
+            or not _complete_attempts(r, n)
             or type(r.get("executed")) is not int or r["executed"] != n or r.get("skippedIndices") != []
             or not isinstance(completed, list) or any(type(i) is not int for i in completed)
             or completed != list(range(n)) or not isinstance(r.get("receipts"), list) or len(r["receipts"]) != n
