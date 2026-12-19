@@ -1,6 +1,7 @@
 // Exercise production handlers in a standalone process, with in-memory stand-ins
 // for editor objects. Never access the real pasteboard or start the bridge.
 #import <AppKit/AppKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <sys/stat.h>
 #import <stdio.h>
 #import <unistd.h>
@@ -22,6 +23,26 @@ static int exportLstat(const char *path, struct stat *item) { return applyExport
 static int exportFstat(int fd, struct stat *item) { return applyExportClock(fstat(fd, item), item); }
 static int fixtureExportRename(int fromFD, const char *from, int toFD, const char *to, unsigned int flags);
 static int fixtureExportLink(int fromFD, const char *from, int toFD, const char *to, int flags);
+// Advance the verifier's clock only after a successful writer callback. The
+// actual deadline calculation and dispatch through both RPCs remain in use.
+static BOOL expireExportVerification;
+@interface NSProcessInfo (FixtureExportClock)
+- (NSTimeInterval)fixtureExportUptime;
+@end
+@implementation NSProcessInfo (FixtureExportClock)
+- (NSTimeInterval)fixtureExportUptime { return expireExportVerification ? DBL_MAX : self.systemUptime; }
+@end
+@interface TestMusicSession : NSObject
+@property (copy) NSURL *outputURL;
+@property (copy) AVFileType outputFileType;
+@property (strong) AVAudioMix *audioMix;
++ (instancetype)exportSessionWithAsset:(AVAsset *)asset presetName:(NSString *)preset;
+- (NSArray *)supportedFileTypes;
+- (NSError *)error;
+- (AVAssetExportSessionStatus)status;
+- (void)cancelExport;
+- (void)exportAsynchronouslyWithCompletionHandler:(dispatch_block_t)completion;
+@end
 static NSUInteger generalReads, releases, imports, clipImports;
 static BOOL acceptImport, importPartially, missingDocumentSelector;
 static id importReceipt, importResults;
@@ -76,7 +97,11 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #define fstat exportFstat
 #define renameatx_np fixtureExportRename
 #define linkat fixtureExportLink
+#define systemUptime fixtureExportUptime
+#define AVAssetExportSession TestMusicSession
 #import "../Sources/SpliceKitServer.m"
+#undef AVAssetExportSession
+#undef systemUptime
 #undef linkat
 #undef renameatx_np
 #undef fstat

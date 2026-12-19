@@ -42,6 +42,7 @@
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
 extern NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path);
+extern NSDictionary *SpliceKit_reportRetainedStage(NSDictionary *result, NSString *stage);
 extern NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
                                           NSDictionary *expectedDestination, NSTimeInterval deadline,
                                           NSString *(^prepare)(const struct stat *),
@@ -1951,18 +1952,18 @@ static NSDictionary *SpliceKit_publishAdapterExport(NSDictionary *capture, NSStr
         return @{@"error": @"Cannot stage the conversion"};
     @try {
         NSString *failure = adapter(source, stage);
-        if (failure) return @{@"error": failure, @"stagingPath": stage};
+        if (failure) return SpliceKit_reportRetainedStage(@{@"error": failure}, stage);
         struct stat generated, current;
         if (lstat(stage.fileSystemRepresentation, &generated) || !S_ISDIR(generated.st_mode) ||
             ![NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil].count)
-            return @{@"error": @"The adapter did not produce a complete timeline bundle", @"stagingPath": stage};
+            return SpliceKit_reportRetainedStage(@{@"error": @"The adapter did not produce a complete timeline bundle"}, stage);
         if (![SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ||
             stat(parent.fileSystemRepresentation, &current) || current.st_dev != directory.st_dev || current.st_ino != directory.st_ino ||
             lstat(folder.fileSystemRepresentation, &current) || current.st_dev != privateDirectory.st_dev || current.st_ino != privateDirectory.st_ino)
-            return @{@"error": @"Source or directory changed during conversion", @"stagingPath": stage};
+            return SpliceKit_reportRetainedStage(@{@"error": @"Source or directory changed during conversion"}, stage);
         if (renamex_np(stage.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL))
-            return @{@"error": @"Choose a fresh bundle name on a writable volume supporting exclusive rename.",
-                     @"stagingPath": stage};
+            return SpliceKit_reportRetainedStage(
+                @{@"error": @"Choose a fresh bundle name on a writable volume supporting exclusive rename."}, stage);
         if (lstat(path.fileSystemRepresentation, &current) || !S_ISDIR(current.st_mode) ||
             current.st_dev != generated.st_dev || current.st_ino != generated.st_ino)
             return @{@"error": @"The published bundle changed. Inspect the destination before retrying.", @"uncertain": @YES};

@@ -465,8 +465,11 @@ static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSStr
     for (NSNumber *linkOnly in @[@NO, @YES]) {
         CHECK([files removeItemAtPath:path error:nil]);
         refuseExportExclusive = linkOnly.boolValue;
+        __block BOOL saved = NO;
         beforeExportRename = ^(unsigned int flags) {
             CHECK(flags == RENAME_EXCL);
+            if (saved) return; // An owned stage can later be withdrawn for cleanup.
+            saved = YES;
             CHECK([@"late file" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
         };
         CHECK(SpliceKit_publishAdapterExport(capture, path, nil, writer)[@"error"]);
@@ -488,8 +491,14 @@ static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSStr
         CHECK([@"untouched" writeToFile:unowned atomically:YES encoding:NSUTF8StringEncoding error:nil]);
         return @"adapter stopped";
     };
-    CHECK(SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"error"]);
+    NSDictionary *failedBundle = SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter);
+    NSString *retained = failedBundle[@"stagingPath"];
+    CHECK(retained.length && [failedBundle[@"error"] containsString:retained]);
+    CHECK([readExport([retained stringByAppendingPathComponent:@"content.otio"]) isEqual:@"converted"]);
     CHECK([readExport(unowned) isEqual:@"untouched"] && ![files fileExistsAtPath:bundle]);
+    NSDictionary *missing = SpliceKit_publishAdapterExport(capture, bundle, nil,
+        ^NSString *(NSString *source, NSString *stage) { return @"cancelled"; });
+    CHECK([missing[@"error"] isEqual:@"cancelled"] && !missing[@"stagingPath"]);
     failing = NO;
     CHECK([SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"status"] isEqual:@"ok"]);
     CHECK(SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"error"]);

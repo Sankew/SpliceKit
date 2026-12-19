@@ -38,12 +38,14 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include <mach/thread_info.h>
 #include <mach/thread_act.h>
 #include <signal.h>
+#include <string.h>
 #include <mach-o/loader.h>
 #include <mach-o/nlist.h>
 #include <objc/message.h>
@@ -19238,15 +19240,49 @@ static BOOL SpliceKit_safePackageEntry(NSString *path, NSString *extension) {
 
 // A rename can itself advance ctime. Check every other field, including the
 // digest, then return the new stamp observed on the actual directory entry.
-static NSDictionary *SpliceKit_movedRevision(NSString *path, NSDictionary *expected, nlink_t links) {
+static NSDictionary *SpliceKit_movedRevision(NSString *path, NSDictionary *expected, nlink_t links,
+                                             NSTimeInterval deadline) {
     struct stat file;
     if (lstat(path.fileSystemRepresentation, &file) || !S_ISREG(file.st_mode) || file.st_nlink != links)
         return nil;
     NSDictionary *stamp = SpliceKit_fileStamp(&file);
     for (NSString *key in @[@"device", @"inode", @"size", @"mtimeNS"])
         if (![stamp[key] isEqual:expected[key]]) return nil;
-    NSDictionary *actual = SpliceKit_fileRevision(path, &file, INFINITY);
+    NSDictionary *actual = SpliceKit_fileRevision(path, &file, deadline);
     return [actual[@"sha256"] isEqual:expected[@"sha256"]] ? actual : nil;
+}
+
+// Withdraw a verified temporary entry under a new private name before
+// removing it. A save racing the withdrawal must survive. Restore that save
+// exclusively or report its new location if the original name is occupied.
+static NSString *SpliceKit_withdrawTemporaryFile(int fd, NSString *source, NSDictionary *identity,
+                                                 NSTimeInterval deadline) {
+    struct stat current;
+    if (fd < 0 || !identity || lstat(source.fileSystemRepresentation, &current) ||
+        !S_ISREG(current.st_mode) || current.st_nlink != 1 ||
+        !SpliceKit_revisionMatches(source, &current, identity, deadline)) return source;
+    NSString *retired = [@".splicekit-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *other = [source.stringByDeletingLastPathComponent stringByAppendingPathComponent:retired];
+    NSString *name = source.lastPathComponent;
+    if (renameatx_np(fd, name.fileSystemRepresentation, fd, retired.fileSystemRepresentation, RENAME_EXCL)) return source;
+    if (SpliceKit_movedRevision(other, identity, 1, deadline)) {
+        if (unlinkat(fd, retired.fileSystemRepresentation, 0)) return other;
+    } else if (renameatx_np(fd, retired.fileSystemRepresentation, fd, name.fileSystemRepresentation, RENAME_EXCL)) {
+        return other;
+    }
+    return source;
+}
+
+// Report what survived cleanup. A displaced destination has its own receipt
+// and must never be described as disposable staging output.
+NSDictionary *SpliceKit_reportRetainedStage(NSDictionary *result, NSString *stage) {
+    struct stat current;
+    if (!result[@"error"] || result[@"recoveryPath"] || result[@"stagingPath"] ||
+        lstat(stage.fileSystemRepresentation, &current)) return result;
+    NSMutableDictionary *failure = [result mutableCopy];
+    failure[@"stagingPath"] = stage;
+    failure[@"error"] = [NSString stringWithFormat:@"%@\nUnverified output retained at %@", result[@"error"], stage];
+    return failure;
 }
 
 static NSDictionary *SpliceKit_exchangeConflict(NSString *path, NSString *recovery) {
@@ -19327,20 +19363,15 @@ NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id repla
         return @{@"error": @"Cannot identify the private staging directory"};
     int parentFD = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     int privateFD = open(folder.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-    BOOL committed = NO;
-    NSDictionary *candidate = nil;
-    @try {
+    __block BOOL committed = NO;
+    __block NSDictionary *candidate = nil;
+    NSDictionary *(^publish)(void) = ^NSDictionary *{
         if (!SpliceKit_sameDirectoryFD(parentFD, &directory) || !SpliceKit_sameDirectoryFD(privateFD, &stagingDirectory))
             return @{@"error": @"Cannot pin the export directories. Choose a different location."};
         NSString *failure = writeFile(stage);
-        if (failure) {
-            // A failed or timed-out writer supplies no ownership receipt.
-            struct stat partial;
-            if (!lstat(stage.fileSystemRepresentation, &partial))
-                return @{@"error": [NSString stringWithFormat:@"%@. Unverified output retained at %@", failure, stage],
-                         @"stagingPath": stage};
-            return @{@"error": failure};
-        }
+        if (failure) return @{@"error": failure};
+        if (!SpliceKit_sameDirectory(folder, &stagingDirectory))
+            return @{@"error": @"The private staging directory changed during export"};
         struct stat generated;
         if (lstat(stage.fileSystemRepresentation, &generated) != 0 || !S_ISREG(generated.st_mode) ||
             generated.st_size <= 0 || generated.st_nlink != 1)
@@ -19398,7 +19429,7 @@ NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id repla
                 // Drop only our matching private link. A changed entry or
                 // unexpected link count must survive for inspection.
                 if (!SpliceKit_sameDirectory(folder, &stagingDirectory) ||
-                    !SpliceKit_movedRevision(stage, candidate, 2) || unlinkat(privateFD, from, 0))
+                    !SpliceKit_movedRevision(stage, candidate, 2, INFINITY) || unlinkat(privateFD, from, 0))
                     return @{@"error": [NSString stringWithFormat:
                         @"Cannot confirm the new file. Inspect %@ and %@ before retrying.", path, stage],
                         @"uncertain": @YES, @"path": path, @"stagingPath": stage};
@@ -19407,10 +19438,10 @@ NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id repla
         // Never exchange back or discard the prior inode. An open descriptor
         // can deliver another save to it even after a matching verification.
         if (exists && (!SpliceKit_sameDirectory(folder, &stagingDirectory) ||
-                       !SpliceKit_movedRevision(stage, approved, 1)))
+                       !SpliceKit_movedRevision(stage, approved, 1, INFINITY)))
             return SpliceKit_exchangeConflict(path, stage);
         NSDictionary *identity = SpliceKit_sameDirectory(parent, &directory) ?
-            SpliceKit_movedRevision(destination, candidate, 1) : nil;
+            SpliceKit_movedRevision(destination, candidate, 1, INFINITY) : nil;
         if (!identity) {
             if (exists) return SpliceKit_exchangeConflict(path, stage);
             return @{@"error": @"The published file changed or could not be confirmed. Inspect the destination before retrying.",
@@ -19423,17 +19454,36 @@ NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id repla
             receipt[@"recoveryPath"] = stage;
         }
         return receipt;
+    };
+    NSDictionary *result;
+    @try {
+        result = publish();
     } @catch (NSException *exception) {
-        if (committed && exists) return SpliceKit_exchangeConflict(path, stage);
-        return @{@"error": exception.reason ?: @"Export exception"};
-    } @finally {
-        if (!(exists && committed) && SpliceKit_sameDirectory(folder, &stagingDirectory)) {
-            struct stat current;
-            if (!committed && candidate && !lstat(stage.fileSystemRepresentation, &current) &&
-                current.st_nlink == 1 && SpliceKit_revisionMatches(stage, &current, candidate, deadline))
-                unlinkat(privateFD, stageName.fileSystemRepresentation, 0);
+        result = committed && exists ? SpliceKit_exchangeConflict(path, stage) :
+            @{@"error": exception.reason ?: @"Export exception"};
+    }
+    @try {
+        if (result[@"recoveryPath"]) return result;
+        NSString *remaining = stage;
+        if (SpliceKit_sameDirectory(folder, &stagingDirectory)) {
+            // Success from the writer alone gives no authority to unlink an
+            // empty, timed-out or subsequently changed file.
+            if (!committed && candidate)
+                remaining = SpliceKit_withdrawTemporaryFile(privateFD, stage, candidate, deadline);
             rmdir(folder.fileSystemRepresentation);
+        } else if (result[@"error"]) {
+            // A writer may have moved the entire directory. Do not clean up
+            // the new occupant or direct the caller to its unrelated output.
+            char pathBuffer[PATH_MAX];
+            if (!SpliceKit_sameDirectoryFD(privateFD, &stagingDirectory) || fcntl(privateFD, F_GETPATH, pathBuffer))
+                return result;
+            NSString *moved = [NSFileManager.defaultManager stringWithFileSystemRepresentation:pathBuffer
+                                                                                       length:strlen(pathBuffer)];
+            if (!moved || !SpliceKit_sameDirectory(moved, &stagingDirectory)) return result;
+            remaining = [moved stringByAppendingPathComponent:stageName];
         }
+        return SpliceKit_reportRetainedStage(result, remaining);
+    } @finally {
         if (privateFD >= 0) close(privateFD);
         if (parentFD >= 0) close(parentFD);
     }
@@ -19712,26 +19762,14 @@ NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path) {
 
 void SpliceKit_removeXMLCapture(NSDictionary *snapshot) {
     NSString *source = snapshot[@"path"];
-    struct stat current;
-    if (!SpliceKit_validOutputPath(source) || lstat(source.fileSystemRepresentation, &current) ||
-        !S_ISREG(current.st_mode) || current.st_nlink != 1 ||
-        !SpliceKit_revisionMatches(source, &current, snapshot[@"fileIdentity"], NSProcessInfo.processInfo.systemUptime + 20))
-        return;
-    // Withdraw the temporary capture before deleting it. A different entry
-    // saved to the original pathname during cleanup must remain recoverable.
+    if (!SpliceKit_validOutputPath(source)) return;
     NSString *parent = source.stringByDeletingLastPathComponent;
-    NSString *retired = [@".splicekit-" stringByAppendingString:NSUUID.UUID.UUIDString];
-    NSString *path = [parent stringByAppendingPathComponent:retired];
     int fd = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return;
     @try {
-        if (renameatx_np(fd, source.lastPathComponent.fileSystemRepresentation, fd, retired.fileSystemRepresentation, RENAME_EXCL))
-            return;
-        if (SpliceKit_movedRevision(path, snapshot[@"fileIdentity"], 1)) {
-            unlinkat(fd, retired.fileSystemRepresentation, 0);
-        } else if (renameatx_np(fd, retired.fileSystemRepresentation, fd, source.lastPathComponent.fileSystemRepresentation, RENAME_EXCL)) {
-            SpliceKit_log(@"[OTIO] Changed XML capture retained at %@", path);
-        }
+        NSString *remaining = SpliceKit_withdrawTemporaryFile(fd, source, snapshot[@"fileIdentity"],
+                                                               NSProcessInfo.processInfo.systemUptime + 20);
+        if (![remaining isEqual:source]) SpliceKit_log(@"[OTIO] Changed temporary input retained at %@", remaining);
     } @finally {
         close(fd);
     }
