@@ -262,6 +262,162 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(result["skippedIndices"], [2])
             self.assertEqual(bridge.call_count, 2)
 
+    def test_adapter_requires_explicit_boolean_consent_before_converting(self):
+        with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Source.fcpxml"
+            source.write_text(PROJECT)
+            otio.adapters.read_from_string = Mock(return_value=object())
+
+            def write(timeline, path, **options):
+                self.assertNotEqual(Path(path), target)
+                Path(path).write_bytes(b"converted")
+
+            otio.adapters.write_to_file = Mock(side_effect=write)
+            for suffix in (".otio", ".edl", ".aaf", ".otioz"):
+                target = Path(folder) / ("Cut" + suffix)
+                request = {"operation": "export", "source": str(source), "path": str(target)}
+                with self.subTest(suffix=suffix):
+                    first = self.module.otio_adapter.convert(request)
+                    self.assertEqual((first["path"], first["bytes"], target.read_bytes()), (str(target), 9, b"converted"))
+                    target.write_bytes(b"edit")
+                    otio.adapters.read_from_string.reset_mock()
+                    otio.adapters.write_to_file.reset_mock()
+                    for fields in ({}, {"replaceExisting": False}, {"replaceExisting": "true"},
+                                   {"replaceExisting": 1}, {"replaceExisting": None}):
+                        with self.assertRaises((FileExistsError, ValueError)):
+                            self.module.otio_adapter.convert({**request, **fields})
+                        self.assertEqual(target.read_bytes(), b"edit")
+                    otio.adapters.read_from_string.assert_not_called()
+                    otio.adapters.write_to_file.assert_not_called()
+                    if suffix == ".otioz":
+                        with self.assertRaises(FileExistsError):
+                            self.module.otio_adapter.convert(dict(request, replaceExisting=True))
+                        self.assertEqual(target.read_bytes(), b"edit")
+                    else:
+                        self.module.otio_adapter.convert(dict(request, replaceExisting=True))
+                        self.assertEqual(target.read_bytes(), b"converted")
+                        otio.adapters.write_to_file.assert_called_once()
+
+    def test_both_file_conversions_preserve_late_files_even_with_consent(self):
+        adapter = self.module.otio_adapter
+        link = os.link
+        with self.fake_otio(write_to_string=lambda *a: PROJECT) as otio, tempfile.TemporaryDirectory() as folder:
+            otio.adapters.read_from_string = Mock(return_value=object())
+            otio.adapters.write_to_file = Mock(side_effect=lambda tl, path: Path(path).write_bytes(b"converted"))
+            otio.adapters.read_from_file = Mock(return_value=FakeTimeline())
+            xml, edit = Path(folder) / "Cut.fcpxml", Path(folder) / "Cut.otio"
+            for op, source, target in (("export", xml, edit), ("import", edit, xml)):
+                source.write_text(PROJECT if op == "export" else "source edit")
+                original = source.read_bytes()
+                for replace in (False, True):
+                    target.unlink(missing_ok=True)
+
+                    def race(staged, destination, **options):
+                        self.assertEqual(destination, target)
+                        target.write_text("late edit")
+                        return link(staged, destination, **options)
+
+                    with self.subTest(op=op, replace=replace), patch.object(os, "link", side_effect=race) as publish:
+                        with self.assertRaises(FileExistsError):
+                            adapter.convert_file(op, str(source), str(target), replace)
+                        publish.assert_called_once()
+                        self.assertEqual(target.read_text(), "late edit")
+                        self.assertEqual(source.read_bytes(), original)
+                with self.assertRaises(FileExistsError):
+                    adapter.convert_file(op, str(source), str(target))
+                adapter.convert_file(op, str(source), str(target), True)
+                self.assertEqual(target.read_text(), "converted" if op == "export" else PROJECT)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(set(Path(folder).iterdir()), {source, target})
+
+    def test_adapter_does_not_replace_a_late_empty_bundle_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "Cut.otiod"
+            with self.assertRaises(OSError):
+                with self.module.otio_adapter.staged_output(target, True) as stage:
+                    stage.mkdir()
+                    (stage / "content.otio").write_text("new timeline")
+                    target.mkdir()
+                    original = target.lstat()
+            self.assertTrue(os.path.samestat(target.lstat(), original))
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertEqual(list(Path(folder).iterdir()), [target])
+
+    def test_adapter_refuses_sources_aliases_and_replaced_destinations(self):
+        adapter = self.module.otio_adapter
+        with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Cut.fcpxml"
+            source.write_text(PROJECT)
+            alias = Path(folder) / "Alias.otio"
+            target = Path(folder) / "Cut.otio"
+            otio.adapters.read_from_string = Mock(return_value=object())
+            for operation in ("export", "import"):
+                for kind in ("same", "symlink", "hardlink"):
+                    if kind == "symlink":
+                        alias.symlink_to(source)
+                    if kind == "hardlink":
+                        os.link(source, alias)
+                    with self.subTest(operation=operation, kind=kind), self.assertRaises(ValueError):
+                        adapter.convert_file(operation, str(source), str(source if kind == "same" else alias), True)
+                    self.assertEqual(source.read_text(), PROJECT)
+                    alias.unlink(missing_ok=True)
+            target.write_bytes(b"old")
+
+            def change(timeline, path):
+                Path(path).write_bytes(b"converted")
+                replacement = Path(folder) / "new"
+                replacement.write_bytes(b"new")
+                replacement.replace(target)
+
+            otio.adapters.write_to_file = Mock(side_effect=change)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                adapter.convert_file("export", str(source), str(target), True)
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertEqual(source.read_text(), PROJECT)
+
+    def test_client_contains_legacy_converter_and_guards_before_bridge_capture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "Cut.otio"
+            target.write_text("edit")
+
+            def capture(source, replace):
+                self.assertIs(replace, False)
+                source.write_text(PROJECT)
+                if outcome == "during capture":
+                    target.write_text("late")
+
+            def legacy(request):
+                self.assertIs(request["replaceExisting"], False)
+                self.assertEqual(Path(request["source"]).read_text(), PROJECT)
+                stage = Path(request["path"])
+                self.assertNotEqual(stage, target)
+                self.assertFalse(stage.exists())
+                stage.write_text("converted")
+                if outcome == "during conversion":
+                    target.write_text("late")
+                return {"path": str(stage), "status": "ok", "bytes": 7 if outcome == "wrong bytes" else 9}
+
+            with patch.object(self.module, "_native_output", side_effect=capture) as native, \
+                    patch.object(self.module.otio_adapter, "convert", side_effect=legacy) as converter:
+                for options in ({}, {"replace_existing": False}, {"replace_existing": 1}):
+                    self.assertIn("Error:", self.module.export_otio(str(target), **options))
+                    self.assertEqual(target.read_text(), "edit")
+                native.assert_not_called()
+                converter.assert_not_called()
+                for outcome in ("wrong bytes", "replace", "new", "during capture", "during conversion"):
+                    if outcome in ("new", "during capture", "during conversion"):
+                        target.unlink()
+                    with self.subTest(outcome=outcome):
+                        result = self.module.export_otio(str(target), replace_existing=outcome != "new")
+                        if outcome in ("replace", "new"):
+                            self.assertEqual(json.loads(result)["path"], str(target))
+                            self.assertEqual(target.read_text(), "converted")
+                        else:
+                            self.assertIn("Error:", result)
+                            self.assertEqual(target.read_text(), "edit" if outcome == "wrong bytes" else "late")
+                        self.assertEqual(list(Path(folder).iterdir()), [target])
+                self.assertEqual(converter.call_count, 5)
+
     def test_failed_export_preserves_destination_and_cleans_intermediates(self):
         with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
             destination = Path(folder) / "New cut 🎥.otio"
@@ -284,7 +440,7 @@ class OTIOCompatTests(unittest.TestCase):
             with patch.object(self.module.bridge, "call", export), \
                     patch.object(self.module.otio_adapter, "_otio_read_fcpx_string", return_value=object()):
                 for _ in range(2):
-                    self.assertIn("write failed", self.module.export_otio(str(destination)))
+                    self.assertIn("write failed", self.module.export_otio(str(destination), replace_existing=True))
             self.assertEqual(destination.read_text(), "original")
             self.assertEqual(len(set(sources)), 2)
             self.assertTrue(all(not source.exists() for source in sources))

@@ -4712,7 +4712,8 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
     Args:
         path: Output file path. Extension determines format.
               Omit for a unique temporary .otio file.
-        replace_existing: Explicitly replace existing FCPXML on a verified bridge.
+        replace_existing: Allow replacement of an existing .otio, .edl or .aaf file,
+            or an existing XML project on a verified bridge. Bundles need a new name.
         rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).
               A value of 0 uses the timeline's frame rate.
 
@@ -4735,14 +4736,18 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
             return _fmt({**summary, **receipt, "path": path, "format": ext[1:]})
 
         _output_parent(Path(path), xml=False)
-        # Each request owns its intermediate export, including on adapter failure.
-        with tempfile.TemporaryDirectory(prefix="splicekit-otio-") as folder:
-            source = str(Path(folder) / "timeline.fcpxml")
-            _native_output(Path(source), False)
-            result = otio_adapter.convert({"operation": "export", "source": source, "path": path, "rate": rate})
-            if result.get("status") != "ok" or result.get("path") != path or result.get("bytes", 0) <= 0:
-                return FailedResult(_fmt(result))
-            return _fmt(result)
+        # Capture approval before the bridge call. Even an older converter that
+        # ignores replaceExisting only receives a private, unused output name.
+        with otio_adapter.staged_output(path, replace_existing if named else False) as staged:
+            source = staged.parent / "timeline.fcpxml"
+            _native_output(source, False)
+            result = otio_adapter.convert({"operation": "export", "source": str(source), "path": str(staged),
+                                           "rate": rate, "replaceExisting": False})
+            if (_unconfirmed(result) or result.get("status") != "ok" or result.get("path") != str(staged)
+                    or type(result.get("bytes")) is not int or result["bytes"] <= 0
+                    or (ext != ".otiod" and staged.lstat().st_size != result["bytes"])):
+                raise BridgeError(f"Invalid OpenTimelineIO export receipt: {_fmt(result)}")
+        return _fmt({**result, "path": path})
     except ImportError as exc:
         return f"Error: install opentimelineio and the required format adapters: {exc}"
     except Exception as exc:
