@@ -1562,6 +1562,25 @@ static BOOL rb_emptyIfPresent(id item, const char *name) {
     id list = [msg0(item, name) copy];
     return list && [list respondsToSelector:@selector(count)] && ![list count];
 }
+// Final Cut can also enumerate an annotation as a lane-zero anchor.
+// Ignore it for routing only when the marker list identifies that exact
+// object. A zero lane by itself never identifies an annotation.
+static BOOL rb_routingMarker(id parent, id child) {
+    for (id marker in [msg0(parent, "markers") copy]) {
+        if (marker != child) continue;
+        return [marker respondsToSelector:SEL_("actualAnchoredLane")] &&
+            ((long(*)(id,SEL))objc_msgSend)(marker, SEL_("actualAnchoredLane")) == 0 &&
+            rb_emptyIfPresent(marker, "assetRefs") && rb_emptyIfPresent(marker, "assets") &&
+            rb_emptyIfPresent(marker, "anchoredItems") && rb_emptyIfPresent(marker, "containedItems");
+    }
+    return NO;
+}
+static BOOL rb_componentAnchorsSafe(id component, BOOL removing) {
+    id anchors = [msg0(component, "anchoredItems") copy];
+    if (![anchors conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+    for (id child in anchors) if (removing || !rb_routingMarker(component, child)) return NO;
+    return YES;
+}
 // A marker does not change a bus's audio identity. It does forbid
 // deletion, as does a missing collection on either object.
 static BOOL rb_busTemplate(id item, BOOL removing) {
@@ -1576,13 +1595,15 @@ static BOOL rb_busTemplate(id item, BOOL removing) {
         id anchors = [msg0(item, "anchoredItems") copy], children = [msg0(item, "containedItems") copy];
         if (!anchors || (!children && ([cn isEqual:@"FFAnchoredCollection"] ||
             [item respondsToSelector:SEL_("containedItems")])) ||
-            [anchors count] + [children count] > 1 || (removing && !rb_emptyIfPresent(item, "markers"))) return NO;
+            (removing && !rb_emptyIfPresent(item, "markers"))) return NO;
+        NSUInteger components = 0;
         for (id list in @[anchors, children ?: @[]]) for (id child in list) {
-            if (![NSStringFromClass([child class]) isEqual:@"FFAnchoredMediaComponent"] ||
+            if (!removing && list == anchors && rb_routingMarker(item, child)) continue;
+            if (++components > 1 || ![NSStringFromClass([child class]) isEqual:@"FFAnchoredMediaComponent"] ||
                 ![child respondsToSelector:SEL_("actualAnchoredLane")] ||
                 ((long(*)(id,SEL))objc_msgSend)(child, SEL_("actualAnchoredLane")) != 0 ||
-                ![rb_silentSource(child) isEqual:mid] || ![child respondsToSelector:SEL_("anchoredItems")] ||
-                !rb_emptyIfPresent(child, "anchoredItems") || !rb_emptyIfPresent(child, "containedItems") ||
+                ![rb_silentSource(child) isEqual:mid] || !rb_componentAnchorsSafe(child, removing) ||
+                !rb_emptyIfPresent(child, "containedItems") ||
                 (removing && !rb_emptyIfPresent(child, "markers"))) return NO;
         }
         @synchronized (item) {
@@ -2187,6 +2208,25 @@ static BOOL rb_removeChecked(id seq, id root, NSArray *items, NSDictionary *save
                     !rbm_channelsMatch(msg0(item, "localAudioEffects"), entry[@"stack"])) return NO;
             }
             if (!rb_removable(item, seq)) return NO;
+        }
+        // Archiving and even reading a live effect can call back into the
+        // editor. Check uniqueness and the saved revision again at removal.
+        if (items.count != 1 || items.firstObject != gAnchorRollback) {
+            NSDictionary *live = rb_liveByKey(scanBusClips(root));
+            if (!live) return NO;
+            for (id item in items) if (live[busKeyOfClip(item)] != item || !rbMediaIsSilence(item)) return NO;
+            if (saved) {
+                NSString *key = seqKeyOf(root);
+                NSDictionary *disk = key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
+                if (!disk || !rb_cacheMatches(key, disk)) return NO;
+                for (id item in items) {
+                    NSString *uid = busKeyOfClip(item);
+                    NSDictionary *entry = disk[@"busses"][uid];
+                    if (![saved[uid][@"stackData"] isEqual:entry[@"stackData"]] ||
+                        ![saved[uid][@"clipData"] isEqual:entry[@"clipData"]] ||
+                        ![saved[uid][@"enabled"] isEqual:entry[@"enabled"]]) return NO;
+                }
+            }
         }
         if (activeSequence() != seq || msg0(seq, "primaryObject") != root || !rb_verifiedSilence(YES)) return NO;
         NSError *error = nil;

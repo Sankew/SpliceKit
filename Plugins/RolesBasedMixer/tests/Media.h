@@ -27,6 +27,12 @@ static void mediaTest(const char *name, BOOL (^body)(NSFileManager *, NSString *
         } @finally { fixtureHome = nil; gSilenceProof = old; }
     });
 }
+@interface FixtureMarker : NSObject
+@property long actualAnchoredLane;
+@end
+@implementation FixtureMarker
+@end
+
 static void mediaTests(void) {
     mediaTest("a genuine generated template reopens and survives another Off and On", ^BOOL(NSFileManager *fm, NSString *p){
         gSilenceProof = nil; rb_makeSilence();
@@ -73,6 +79,32 @@ static void mediaTests(void) {
         if (host.removeCalls) return NO;
         mix.markers = @[]; rb_sweepWhileOff();
         return host.removeCalls == 1 && !countMixes() && host.sawSnapshot;
+    });
+    test("a marker exposed as a lane-zero anchor remains audible and cannot be removed", ^BOOL{
+        project(YES);
+        FFAnchoredClip *mix = host.primaryObject.anchoredItems[1];
+        FixtureMarker *marker = [FixtureMarker new];
+        mix.markers = mix.anchoredItems = @[marker];
+        if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.5 || rbMediaIsSilence(mix)) return NO;
+        toggle();
+        if (host.removeCalls || ![host.primaryObject.anchoredItems containsObject:mix]) return NO;
+        mix.markers = @[[FixtureMarker new]];
+        if (isBusClip(mix) || rb_removable(mix, host)) return NO;
+        FFAnchoredMediaComponent *component = [FFAnchoredMediaComponent new];
+        component.mediaIdentifier = mix.mediaIdentifier; component.fileURL = mix.fileURL;
+        component.containedItems = @[]; component.anchoredItems = component.markers = @[marker];
+        mix.anchoredItems = mix.markers = @[]; mix.containedItems = @[component];
+        return isBusClip(mix) && !rb_removable(mix, host);
+    });
+    test("a duplicate UID appearing during archival blocks the final removal call", ^BOOL{
+        project(YES);
+        FFAnchoredClip *mix = host.primaryObject.anchoredItems[1];
+        mix.onCopy = ^{
+            [host.primaryObject.anchoredItems addObject:makeClip(kRoleMixName, @"mix", 0.7)];
+        };
+        toggle();
+        return !host.removeCalls && host.primaryObject.anchoredItems.count == 4 &&
+            [host.primaryObject.anchoredItems containsObject:mix] && !rb_flagged(storeFile());
     });
     test("a marked bus stays audible, unique and protected even with a different saved mute", ^BOOL{
         project(YES); doHideUser(); doShowUser();
