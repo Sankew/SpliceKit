@@ -14,16 +14,19 @@ struct PatchingPanel: View {
                         Label("Command Line Tools", systemImage: "hammer")
                             .font(.headline)
                         Text(issue.localizedDescription)
-                        if case .missing = issue {
+                        if issue.canRequestInstaller {
                             Text("Choose Open Installer, then click Install in Apple’s window. Review the license and click Done when installation finishes. Click Retry here to check again.")
                         }
-                        if case .repair = issue {
+                        switch issue {
+                        case .repair, .missingXcode:
                             Text("After repairing the selection or SDK, click Retry.")
-                        } else {
+                            Link("Apple’s developer selection guide", destination: URL(string: "https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings")!)
+                        case .missing, .requested, .requestFailed:
                             Text("If no window appears, open Terminal and run this command, or follow Apple’s instructions.")
                                 .foregroundStyle(.secondary)
                             Text("/usr/bin/xcode-select --install")
                                 .font(.body.monospaced())
+                            Text("If macOS says the tools are already installed, check System Settings → General → Software Update.")
                         }
                         Link("Apple’s installation instructions", destination: URL(string: "https://developer.apple.com/documentation/xcode/installing-the-command-line-tools")!)
                     }
@@ -62,7 +65,7 @@ struct PatchingPanel: View {
                 if model.errorMessage != nil || model.toolsIssue != nil {
                     Button("Back", action: model.goBack)
                     Spacer()
-                    if case .missing = model.toolsIssue {
+                    if model.toolsIssue?.canRequestInstaller == true {
                         Button("Open Installer…", action: model.requestDeveloperTools)
                     }
                     Button("Retry") { model.start(model.operation) }

@@ -29,8 +29,10 @@ class InstallerToolsTests(unittest.TestCase):
         for path in (CHECK, MIXER, TOOLKIT):
             script = (ROOT / path).read_text()
             for name in ("xcode-select", "xcrun"):
-                script = script.replace("/usr/bin/" + name, '"$HOME/' + name + '"')
-            self.assertNotIn("/usr/bin/xcode-select", script)
+                # Replace command invocations, keeping the selected provider's
+                # file check for "$selected/usr/bin/xcrun" intact.
+                script = script.replace("/usr/bin/" + name + " ", '"$HOME/' + name + '" ')
+                self.assertNotIn("/usr/bin/" + name, script.replace("$selected/usr/bin/xcrun", ""))
             self.write(path, script)
         self.write("xcode-select", """#!/bin/bash
 echo "select $*" >> "$EVENTS"
@@ -65,6 +67,7 @@ esac
         self.env["DEV"] = str(dev)
         tools = dev / "Toolchains/XcodeDefault.xctoolchain" if xcode else dev
         self.write(tools / "usr/bin/clang", "#!/bin/bash\nexit 64\n")
+        self.write(dev / "usr/bin/xcrun", "#!/bin/bash\nexit 64\n")
 
     def run_script(self, path, *args, answer=None):
         command = ["/bin/bash", self.root / path, *args]
@@ -117,16 +120,84 @@ esac
         self.assertIn("Locations", output)
         self.assertEqual(self.calls(), "select --print-path\n")
 
-    def test_patcher_reserves_missing_status_for_an_absent_selection(self):
+    def test_patcher_distinguishes_absent_selection_from_unknown_directory(self):
         status, output = self.run_script(CHECK, "patcher", "install", answer="y")
         self.assertEqual(status, 10, output)
         self.assertNotIn("[y/N]", output)
         self.env["DEV"] = str(self.root / "gone")
         status, output = self.run_script(CHECK, "patcher")
         self.assertEqual(status, 2, output)
-        self.assertIn("Locations", output)
+        self.assertIn(self.env["DEV"], output)
         self.assertNotIn("--install", self.calls())
         self.assertNotIn("xcrun", self.calls())
+
+    def test_stale_and_empty_clt_directories_offer_installation_without_an_implicit_request(self):
+        directory = self.root / "CommandLineTools"
+        self.env["DEV"] = str(directory) + "/"
+        for exists in (False, True):
+            if exists:
+                directory.mkdir()
+            for command, expected in [((CHECK, "patcher"), 10), ((MIXER, "--check-tools"), 1),
+                                      ((TOOLKIT, "--check-tools"), 1)]:
+                with self.subTest(directory=exists, command=command):
+                    status, output = self.run_script(*command, answer="yes")
+                    self.assertEqual(status, expected, output)
+                    self.assertIn("xcode-select --install", output)
+                    self.assertNotIn("[y/N]", output)
+                    self.assertNotIn("Open Xcode", output)
+        self.assertNotIn("--install", self.calls())
+        self.assertNotIn("xcrun", self.calls())
+
+    def test_incomplete_clt_decline_request_cancel_and_retry(self):
+        directory = self.root / "CommandLineTools"
+        directory.mkdir()
+        self.env.update(DEV=str(directory), INSTALL_RESULT="0")
+        status, output = self.run_script(MIXER, "build", answer="n")
+        self.assertEqual(status, 1, output)
+        self.assertIn("[y/N]", output)
+        self.assertNotIn("--install", self.calls())
+        status, output = self.run_script(TOOLKIT, "flip", answer="y")
+        self.assertEqual(status, 1, output)
+        self.assertIn("Installation requested", output)
+        self.assertIn("Done", output)
+        self.assertEqual(self.run_script(TOOLKIT, "flip", answer="n")[0], 1)
+        self.assertEqual(self.calls().count("--install"), 1)
+        self.assertNotIn("xcrun", self.calls())
+        self.developer()
+        self.assertEqual(self.run_script(MIXER, "--check-tools")[0], 0)
+        self.assertEqual(self.run_script(CHECK, "patcher")[0], 0)
+
+    def test_clt_missing_dispatcher_and_broken_sdk_have_different_recovery_paths(self):
+        self.developer()
+        self.env["CLANG_ERROR"] = "fixture compiler unavailable"
+        status, output = self.run_script(MIXER, "build", answer="y")
+        self.assertEqual(status, 2, output)
+        self.assertIn("SDK", output)
+        self.assertNotIn("[y/N]", output)
+        self.assertEqual(self.run_script(CHECK, "patcher")[0], 2)
+        (Path(self.env["DEV"]) / "usr/bin/xcrun").unlink()
+        status, output = self.run_script(MIXER, "build", answer="n")
+        self.assertEqual(status, 1, output)
+        self.assertIn("[y/N]", output)
+        self.assertEqual(self.run_script(CHECK, "patcher")[0], 10)
+        self.assertNotIn("--install", self.calls())
+        del self.env["CLANG_ERROR"]
+        self.assertEqual(self.run_script(CHECK, "patcher")[0], 0)
+
+    def test_deleted_xcode_selection_never_installs_or_resets_and_can_be_retried(self):
+        self.env["DEV"] = str(self.root / "My Xcode.app/Contents/Developer")
+        for command in [(MIXER, "build"), (TOOLKIT, "flip"), (CHECK, "patcher")]:
+            status, output = self.run_script(*command, answer="yes")
+            self.assertEqual(status, 4, output)
+            self.assertIn(self.env["DEV"], output)
+            if command[0] != CHECK:
+                self.assertIn("Locations", output)
+                self.assertIn("--reset", output)
+            self.assertNotIn("[y/N]", output)
+            self.assertNotIn("--install", output)
+        self.assertEqual(self.calls(), "select --print-path\n" * 3)
+        self.developer(xcode=True)
+        self.assertEqual(self.run_script(CHECK, "patcher")[0], 0)
 
     def test_temporary_directory_failure_reports_storage_then_retries(self):
         self.developer()

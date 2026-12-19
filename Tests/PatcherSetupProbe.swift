@@ -253,12 +253,14 @@ struct PatcherSetupProbe {
                     precondition(program == "/usr/bin/xcode-select" && arguments == ["--install"])
                     return ("fixture result", Int32(args[3])!)
                 }
+                precondition(!result.canRequestInstaller)
                 print(result.localizedDescription)
             case "helper":
                 let helper = SetupHelper(resources: root, run: { program, arguments in
                     // No real network, compiler or system installer in this probe.
                     if program == "/bin/bash" && arguments.last == "patcher" {
-                        return ("fixture probe", args[3] == "checksum" ? 0 : Int32(args[3])!)
+                        let detail = args.count > 4 ? args[4] : "fixture probe"
+                        return (detail, args[3] == "checksum" ? 0 : Int32(args[3])!)
                     }
                     precondition(program == "/usr/bin/curl")
                     if args[3] == "checksum" {
@@ -273,6 +275,7 @@ struct PatcherSetupProbe {
                 fatalError("unknown action")
             }
         } catch {
+            if let issue = error as? DeveloperToolsIssue, issue.canRequestInstaller { print("Open Installer") }
             print(error.localizedDescription)
             exit(1)
         }

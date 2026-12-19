@@ -1468,9 +1468,57 @@ int main(int argc, char **argv) {
         self.assertTrue(self.invoke("helper", "10").endswith("/tools/insert_dylib"))
 
     def test_missing_broken_and_retry_after_installation(self):
-        self.assertIn("Command Line Tools", self.invoke("helper", "10", success=False))
+        self.assertIn("Open Installer", self.invoke("helper", "10", success=False))
         self.assertIn("Locations", self.invoke("helper", "2", success=False))
         self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
+
+    def selected_tools_issue(self, selection):
+        # Feed the real shell decision and diagnostic into the Swift code
+        # controlling the installer button. All Apple commands are stand-ins.
+        script = (ROOT / "Scripts/developer-tools.sh").read_text()
+        script = script.replace("/usr/bin/xcode-select --print-path", 'echo "$SELECTION"')
+        script = script.replace("/usr/bin/xcode-select --install", "false")
+        script = script.replace("/usr/bin/xcrun ", "false ")
+        self.assertNotIn("/usr/bin/xcode-select", script)
+        self.assertNotIn("/usr/bin/xcrun", script.replace("$selected/usr/bin/xcrun", ""))
+        probe = self.root / "developer-tools.sh"
+        probe.write_text(script)
+        result = subprocess.run(["/bin/bash", probe, "patcher"], stdin=subprocess.DEVNULL,
+                                env=dict(HOME=str(self.root), TMPDIR=str(self.root), PATH="/bin:/usr/bin",
+                                         SELECTION=str(selection)), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=5)
+        return self.invoke("helper", str(result.returncode), result.stdout, success=False)
+
+    def test_stale_or_incomplete_standalone_tools_offer_installer_after_cancellation(self):
+        selected = self.root / "CommandLineTools"
+        self.assertIn("Open Installer", self.selected_tools_issue(selected))
+        selected.mkdir()
+        self.assertIn("Open Installer", self.selected_tools_issue(selected))
+        self.assertIn("cancel", self.invoke("request", "0"))
+        self.assertIn("Open Installer", self.selected_tools_issue(selected))
+        self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
+
+    def test_missing_xcode_selection_offers_reset_guidance_without_installer(self):
+        selected = self.root / "Moved Xcode.app/Contents/Developer"
+        issue = self.selected_tools_issue(selected)
+        self.assertIn(str(selected), issue)
+        self.assertIn("xcode-select --reset", issue)
+        self.assertIn("Locations", issue)
+        self.assertNotIn("Open Installer", issue)
+        self.assertNotIn("--install", issue)
+
+    def test_standalone_sdk_failure_keeps_repair_guidance_without_installer(self):
+        selected = self.root / "CommandLineTools"
+        (selected / "usr/bin").mkdir(parents=True)
+        for name in ("clang", "xcrun"):
+            tool = selected / "usr/bin" / name
+            tool.write_text("fixture only")
+            tool.chmod(0o700)
+        issue = self.selected_tools_issue(selected)
+        self.assertIn("Software Update", issue)
+        self.assertIn("SDK", issue)
+        self.assertNotIn("Open Installer", issue)
+        self.assertNotIn("--reset", issue)
 
     def test_temporary_storage_and_shell_errors_never_offer_to_install_tools(self):
         for status, remedy in [("3", "free space and write access"), ("1", "check couldn’t run")]:
