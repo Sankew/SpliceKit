@@ -4884,7 +4884,8 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
         _output_parent(Path(path), xml=False)
         # Capture approval before the bridge call. Even an older converter that
         # ignores replaceExisting only receives a private, unused output name.
-        with otio_adapter.staged_output(path, replace_existing if named else False) as staged:
+        publication = {}
+        with otio_adapter.staged_output(path, replace_existing if named else False, receipt=publication) as staged:
             source = staged.parent / "timeline.fcpxml"
             _native_output(source, False)
             result = otio_adapter.convert({"operation": "export", "source": str(source), "path": str(staged),
@@ -4893,7 +4894,8 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
                     or type(result.get("bytes")) is not int or result["bytes"] <= 0
                     or (ext != ".otiod" and staged.lstat().st_size != result["bytes"])):
                 raise BridgeError(f"Invalid OpenTimelineIO export receipt: {_fmt(result)}")
-        return _fmt({**result, "path": path})
+            source.unlink()  # Keep only the displaced edit in a recovery directory.
+        return _fmt({**result, "path": path, **publication})
     except ImportError as exc:
         return f"Error: install opentimelineio and the required format adapters: {exc}"
     except Exception as exc:

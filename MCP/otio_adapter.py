@@ -1,10 +1,12 @@
 """Optional OpenTimelineIO conversion for SpliceKit. Reads and writes JSON on standard I/O."""
 
 from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -294,8 +296,33 @@ def _publish_directory(staged, target):
         raise OSError(code, os.strerror(code), str(target))
 
 
+def _exchange_files(staged, target):
+    """Return zero or errno. Never emulate a swap with ordinary replacement."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(os.fsencode(staged), os.fsencode(target), 2)  # RENAME_SWAP
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, os.fsencode(staged), -100, os.fsencode(target), 2)  # RENAME_EXCHANGE
+    else:
+        return errno.ENOTSUP
+    return (ctypes.get_errno() or errno.EIO) if result else 0
+
+
+def matches_exchanged_file(path, expected):
+    # Renaming can advance ctime. Compare all six fields before the swap,
+    # then identify each exchanged entry by its inode, bytes and mtime.
+    try:
+        current = file_identity(path)
+    except (OSError, ValueError):
+        return False
+    return current is not None and all(current[key] == expected[key]
+                                       for key in ("device", "inode", "size", "mtimeNS", "sha256"))
+
+
 @contextmanager
-def staged_output(path, replace_existing=False, *, source=None):
+def staged_output(path, replace_existing=False, *, source=None, receipt=None):
     """Get consent before conversion. Only the final publication sees the approved name."""
     if type(replace_existing) is not bool:
         raise ValueError("replaceExisting must be a Boolean")
@@ -312,10 +339,13 @@ def staged_output(path, replace_existing=False, *, source=None):
             raise ValueError("Cannot replace the conversion source")
     if source is not None and Path(source).resolve() in target.resolve().parents:
         raise ValueError("Cannot write inside the conversion source")
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".splicekit-") as folder:
-        staged = Path(folder) / target.with_suffix(suffix).name
+    folder = Path(tempfile.mkdtemp(dir=target.parent, prefix=".splicekit-recovery-" if before else ".splicekit-"))
+    private = folder.lstat()
+    retain = False
+    try:
+        staged = folder / target.with_suffix(suffix).name
         yield staged
-        if not os.path.samestat(parent, target.parent.stat()):
+        if not os.path.samestat(parent, target.parent.stat()) or not os.path.samestat(private, folder.lstat()):
             raise ValueError("Destination directory changed during conversion")
         if suffix == ".otiod":
             if not stat.S_ISDIR(staged.lstat().st_mode) or not any(staged.iterdir()):
@@ -327,10 +357,27 @@ def staged_output(path, replace_existing=False, *, source=None):
             raise ValueError("The adapter produced an empty timeline")
         if before is None:
             os.link(staged, target, follow_symlinks=False)
-        elif file_identity(target) == before:
-            staged.replace(target)
-        else:
+            return
+        candidate = file_identity(staged)
+        if not candidate or candidate["size"] != generated.st_size or file_identity(target) != before:
             raise ValueError("Destination changed during conversion")
+        # The syscall can displace a different save than the one just checked.
+        # Leave that actual entry reachable, even on success for open writers.
+        retain = True
+        code = _exchange_files(staged, target)
+        if code:
+            retain = not matches_exchanged_file(staged, candidate)
+            raise OSError(code, "Cannot safely exchange files. Choose a fresh filename", str(target))
+        recovery = str(staged.absolute())
+        if not matches_exchanged_file(staged, before) or not matches_exchanged_file(target, candidate):
+            raise ValueError(json.dumps({"status": "error", "uncertain": True, "fileExchangeVerified": False,
+                                         "path": str(target), "recoveryPath": recovery,
+                                         "error": "Save conflict. Inspect both files before continuing."}))
+        if receipt is not None:
+            receipt.update(fileExchangeVerified=True, recoveryPath=recovery)
+    finally:
+        if not retain and os.path.samestat(private, folder.lstat()):
+            shutil.rmtree(folder)
 
 
 def _read_timeline(path, rate=0):
@@ -355,7 +402,8 @@ def convert(request):
     extension = Path(path).suffix.lower()
     if request["operation"] == "export":
         source = request["source"]
-        with staged_output(path, request.get("replaceExisting", False), source=source) as staged:
+        publication = {}
+        with staged_output(path, request.get("replaceExisting", False), source=source, receipt=publication) as staged:
             timeline = _otio_first_timeline(_otio_read_fcpx_string(_otio_read_fcpx_document(source)))
             options = {"rate": _otio_normalize_rate(rate) if rate > 0 else _otio_detect_rate(timeline)} if extension == ".edl" else {}
             summary = _otio_timeline_summary(timeline)
@@ -364,7 +412,7 @@ def convert(request):
                     if staged.is_dir() else staged.stat().st_size)
             if not size:
                 raise ValueError("The adapter produced an empty timeline")
-        return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size}
+        return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size, **publication}
 
     if request["operation"] != "import":
         raise ValueError("Unknown adapter operation")
@@ -398,8 +446,10 @@ def convert_file(operation, source, destination, replace_existing=False):
                         "replaceExisting": replace_existing})
     if operation != "import":
         raise ValueError("Unknown adapter operation")
-    with staged_output(destination, replace_existing, source=source) as staged:
+    publication = {}
+    with staged_output(destination, replace_existing, source=source, receipt=publication) as staged:
         staged.write_text(_single_xml(source), encoding="utf-8")
+    return {"status": "ok", "path": str(destination), **publication}
 
 
 if __name__ == "__main__":
@@ -409,7 +459,9 @@ if __name__ == "__main__":
         elif len(sys.argv) == 4 and sys.argv[1] == "import" and os.environ.get("SPLICEKIT_OTIO_MENU_XML") == "1":
             json.dump({"fcpxml": _single_xml(sys.argv[2])}, sys.stdout)
         elif len(sys.argv) == 4 or (len(sys.argv) == 5 and sys.argv[4] == "--replace-existing"):
-            convert_file(*sys.argv[1:4], replace_existing=len(sys.argv) == 5)
+            result = convert_file(*sys.argv[1:4], replace_existing=len(sys.argv) == 5)
+            if result.get("recoveryPath"):
+                json.dump(result, sys.stdout)
         else:
             raise ValueError("Expected JSON on stdin or import/export <source> <destination> [--replace-existing]")
     except Exception as exc:

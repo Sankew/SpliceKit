@@ -955,6 +955,90 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     }
 }
 
+// Model the exchange syscall alone on filesystems without RENAME_SWAP.
+private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
+    let holding = staged.deletingLastPathComponent().appendingPathComponent(".held")
+    let files = FileManager.default
+    try files.moveItem(at: staged, to: holding)
+    try files.moveItem(at: target, to: staged)
+    try files.moveItem(at: holding, to: target)
+    return 0
+}
+
+@Test func convertedReplacementChecksBothEntriesAfterTheLastComparison() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let target = folder.appendingPathComponent("Cut.otio")
+    let exchange = TimelineExchange(bridge: Bridge())
+    let old = Data("old".utf8), saved = Data("new".utf8), output = Data("converted".utf8)
+    for scenario in ["new inode", "in place", "later save", "unsupported", "open writer", "native", "native race"] {
+        try old.write(to: target)
+        let original = try #require(try exchange.destinationStamp(target))
+        let writer = try FileHandle(forWritingTo: target)
+        defer { try? writer.close() }
+        var displaced: Value?
+        var attempts = 0
+        var code: Int32 = 0
+        let result: Value
+        do {
+            result = try await exchange.exportConverted(to: target, replace: true, rate: 0, capture: {
+                try Data(exportedXML.utf8).write(to: $0)
+            }, adapter: { params in
+                try output.write(to: URL(fileURLWithPath: params["path"].text))
+                return ["status": "ok", "path": params["path"], "bytes": .int(output.count)]
+            }, exchangeFiles: { stage, destination in
+                attempts += 1
+                #expect(try exchange.destinationStamp(destination) == original)
+                if scenario == "new inode" || scenario == "native race" { try saved.write(to: destination, options: .atomic) }
+                if scenario == "in place" {
+                    try writer.write(contentsOf: saved)
+                    try writer.synchronize()
+                }
+                displaced = try exchange.destinationStamp(destination)
+                switch scenario {
+                case "native", "native race": code = TimelineExchange.exchangeFiles(stage, destination)
+                case "unsupported": code = ENOTSUP
+                default: code = try modelExchange(stage, destination)
+                }
+                if scenario == "later save" { try saved.write(to: destination, options: .atomic) }
+                return code
+            })
+            #expect(scenario == "open writer" || scenario == "native")
+            #expect(result["fileExchangeVerified"] == true)
+        } catch let failure as ToolFailure {
+            if code != 0 {
+                #expect(scenario == "unsupported" || scenario.hasPrefix("native"))
+                #expect(code == ENOTSUP || code == EINVAL)
+                #expect(failure.message.contains("fresh filename"))
+                #expect(attempts == 1)
+                #expect(try exchange.destinationStamp(target) == displaced)
+                #expect(try Data(contentsOf: target) == (scenario == "native race" ? saved : old))
+                continue
+            }
+            #expect(["new inode", "in place", "later save", "native race"].contains(scenario))
+            result = try Value.string(failure.message).decodedJSON()
+            #expect(result["status"] == "error" && result["uncertain"] == true)
+            #expect(result["fileExchangeVerified"] == false)
+        }
+        #expect(attempts == 1)
+        #expect(result["path"].text == target.path)
+        let recovery = URL(fileURLWithPath: try #require(result["recoveryPath"].stringValue))
+        let previous = try #require(try exchange.destinationStamp(recovery))
+        #expect(previous["inode"] == displaced?["inode"])
+        #expect(previous["sha256"] == displaced?["sha256"])
+        if scenario == "open writer" {
+            try writer.write(contentsOf: saved)
+            try writer.synchronize()
+        }
+        let expected = ["later save", "native"].contains(scenario) ? old : saved
+        #expect(try Data(contentsOf: recovery) == expected)
+        #expect(try Data(contentsOf: target) == (scenario == "later save" ? saved : output))
+        #expect(try files.contentsOfDirectory(atPath: recovery.deletingLastPathComponent().path) == [target.lastPathComponent])
+    }
+}
+
 @Test func convertedExportContainsLegacyWritersAndProtectsLateDestinations() async throws {
     let files = FileManager.default
     let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -987,7 +1071,7 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
                 winner = try exchange.destinationStamp(target)
             }
             return ["status": "ok", "path": request["path"], "bytes": .int(scenario == "bad size" ? 1 : output.count)]
-        })
+        }, exchangeFiles: modelExchange)
     }
     for scenario in ["capture", "conversion"] {
         for replace in [false, true] {
@@ -1009,7 +1093,10 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     let replaced = try await convertEdit("replace", replace: true)
     #expect(replaced["path"].text == target.path)
     #expect(try Data(contentsOf: target) == output)
-    #expect(try files.contentsOfDirectory(atPath: folder.path).count == 1)
+    #expect(replaced["fileExchangeVerified"] == true)
+    let recovery = URL(fileURLWithPath: try #require(replaced["recoveryPath"].stringValue))
+    #expect(try Data(contentsOf: recovery) == late)
+    #expect(try files.contentsOfDirectory(atPath: folder.path).count == 2)
 }
 
 @Test func convertedBundlesRefuseLateArchivesAndEvenEmptyDirectories() async throws {
@@ -1057,16 +1144,19 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
         .deletingLastPathComponent().deletingLastPathComponent()
     let fixture = package.deletingLastPathComponent()
         .appendingPathComponent("Tests/fixtures/upstream_otio_fcpxml/fcpx_transitions.fcpxml")
-    let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".otio")
-    defer { try? FileManager.default.removeItem(at: output) }
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let output = folder.appendingPathComponent("Cut.otio")
     let export: Value = ["operation": "export", "source": .string(fixture.path), "path": .string(output.path)]
     _ = try await CompanionTools.run(package.appendingPathComponent("otio-adapter"), arguments: [],
                                      input: JSONEncoder().encode(export))
     let exchange = TimelineExchange(bridge: Bridge())
     let replaced = try await exchange.exportConverted(to: output, replace: true, rate: 0, capture: { source in
         try FileManager.default.copyItem(at: fixture, to: source)
-    }, adapter: exchange.convert)
+    }, adapter: exchange.convert, exchangeFiles: modelExchange)
     #expect(replaced["path"].text == output.path)
+    #expect(replaced["fileExchangeVerified"] == true)
     #expect(replaced["clips"].intValue == 3)
     let replies = [reply(1, importReady), reply(2, importReady), reply(3, importedProject)]
     let requests = try await recordedRequests(replies: replies) { bridge in

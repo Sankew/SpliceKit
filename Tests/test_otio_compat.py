@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import errno
 import hashlib
 import json
 import os
@@ -28,6 +29,16 @@ MUSIC_READY = {"capabilities": {"flexMusicSafePublication": True, "flexMusicVeri
 IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1,
             "destinationToken": "Event-A"}
 ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted", "destinationToken": "Event-A"}
+
+
+def model_exchange(staged, target):
+    # Model only the syscall result on volumes without RENAME_SWAP. Each
+    # original inode remains available for the production post-swap checks.
+    holding = staged.parent / ".held"
+    staged.rename(holding)
+    target.rename(staged)
+    holding.rename(target)
+    return 0
 
 
 class FakeTrack(list):
@@ -340,7 +351,10 @@ class OTIOCompatTests(unittest.TestCase):
                             self.module.otio_adapter.convert(dict(request, replaceExisting=True))
                         self.assertEqual(target.read_bytes(), b"edit")
                     else:
-                        self.module.otio_adapter.convert(dict(request, replaceExisting=True))
+                        with patch.object(self.module.otio_adapter, "_exchange_files", model_exchange):
+                            report = self.module.otio_adapter.convert(dict(request, replaceExisting=True))
+                        self.assertIs(report["fileExchangeVerified"], True)
+                        self.assertEqual(Path(report["recoveryPath"]).read_bytes(), b"edit")
                         self.assertEqual(target.read_bytes(), b"converted")
                         otio.adapters.write_to_file.assert_called_once()
 
@@ -380,10 +394,99 @@ class OTIOCompatTests(unittest.TestCase):
                         adapter.convert_file(op, str(source), str(target), True)
                     target.unlink()
                     continue
-                adapter.convert_file(op, str(source), str(target), True)
+                with patch.object(adapter, "_exchange_files", model_exchange):
+                    receipt = adapter.convert_file(op, str(source), str(target), True)
+                recovered = Path(receipt["recoveryPath"])
+                self.assertEqual(recovered.read_text(), "late edit")
+                self.assertTrue(os.path.samestat(recovered.lstat(), identities[0]))
                 self.assertEqual(target.read_text(), "converted" if op == "export" else PROJECT)
                 self.assertEqual(source.read_bytes(), original)
+                recovered.unlink()
+                recovered.parent.rmdir()
                 self.assertEqual(set(Path(folder).iterdir()), {source, target})
+
+    def test_positional_and_mcp_replacements_keep_the_entry_displaced_at_commit(self):
+        adapter = self.module.otio_adapter
+        with self.fake_otio(write_to_string=lambda *a: PROJECT) as otio, tempfile.TemporaryDirectory() as folder:
+            otio.adapters.read_from_string = Mock(return_value=object())
+            otio.adapters.write_to_file = Mock(side_effect=lambda tl, path: Path(path).write_bytes(b"converted"))
+            otio.adapters.read_from_file = Mock(return_value=FakeTimeline())
+            for route in ("export", "import", "mcp"):
+                source = Path(folder) / ("Source.otio" if route == "import" else "Source.fcpxml")
+                source.write_text("source edit" if route == "import" else PROJECT)
+                target = Path(folder) / ("Edit.fcpxml" if route == "import" else "Edit.otio")
+                for scenario in ("new inode", "in place", "later save", "unsupported", "open writer", "native race"):
+                    target.write_bytes(b"old")
+                    original = target.lstat()
+                    displaced = []
+                    real_exchange = adapter._exchange_files
+                    code = 0
+
+                    def exchange(stage, output):
+                        nonlocal code
+                        self.assertEqual(output, target)
+                        self.assertEqual(output.read_bytes(), b"old")
+                        if scenario == "unsupported":
+                            return errno.ENOTSUP
+                        if scenario in ("new inode", "native race"):
+                            competitor = target.with_suffix(".incoming")
+                            competitor.write_bytes(b"new")
+                            competitor.replace(output)
+                        elif scenario == "in place":
+                            output.write_bytes(b"new")
+                            os.utime(output, ns=(original.st_atime_ns, original.st_mtime_ns))
+                        displaced.append(output.lstat())
+                        if scenario == "native race":
+                            code = real_exchange(stage, output)
+                            return code
+                        model_exchange(stage, output)
+                        if scenario == "later save":
+                            output.write_bytes(b"later")
+                        return 0
+
+                    with self.subTest(route=route, scenario=scenario), \
+                            patch.object(adapter, "_exchange_files", side_effect=exchange) as swap, \
+                            patch.object(self.module, "_native_output", side_effect=lambda p, _: p.write_text(PROJECT)), \
+                            target.open("r+b") as writer:
+                        if route == "mcp":
+                            text = self.module.export_otio(str(target), replace_existing=True)
+                            if scenario != "open writer":
+                                self.assertIn("Error:", text)
+                        else:
+                            try:
+                                text = json.dumps(adapter.convert_file(route, str(source), str(target), True))
+                                self.assertEqual(scenario, "open writer")
+                            except (OSError, ValueError) as exc:
+                                self.assertNotEqual(scenario, "open writer")
+                                text = str(exc)
+                        swap.assert_called_once()
+                        if code:
+                            self.assertIn(code, (errno.ENOTSUP, errno.EINVAL, errno.ENOSYS))
+                            self.assertIn("fresh filename", text)
+                            self.assertTrue(os.path.samestat(target.lstat(), displaced[0]))
+                            self.assertEqual(target.read_bytes(), b"new")
+                            continue
+                        if scenario == "unsupported":
+                            self.assertIn("fresh filename", text)
+                            self.assertTrue(os.path.samestat(target.lstat(), original))
+                            self.assertEqual(target.read_bytes(), b"old")
+                            continue
+                        result = json.loads(text[text.index("{"):])
+                        self.assertEqual(result["path"], str(target))
+                        self.assertIs(result["fileExchangeVerified"], scenario == "open writer")
+                        recovered = Path(result["recoveryPath"])
+                        self.assertTrue(os.path.samestat(recovered.lstat(), displaced[0]))
+                        self.assertEqual(list(recovered.parent.iterdir()), [recovered])
+                        if scenario == "open writer":
+                            self.assertEqual(result["status"], "ok")
+                            writer.write(b"new")
+                            writer.flush()
+                        else:
+                            self.assertEqual(result["status"], "error")
+                            self.assertIs(result["uncertain"], True)
+                        self.assertEqual(recovered.read_bytes(), b"old" if scenario == "later save" else b"new")
+                        expected = PROJECT.encode() if route == "import" else b"converted"
+                        self.assertEqual(target.read_bytes(), b"later" if scenario == "later save" else expected)
 
     def test_adapter_does_not_replace_a_late_empty_bundle_directory(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -457,7 +560,8 @@ class OTIOCompatTests(unittest.TestCase):
                     winner.append(target.lstat())
                 return {"path": str(stage), "status": "ok", "bytes": 7 if outcome == "wrong bytes" else 9}
 
-            with patch.object(self.module, "_native_output", side_effect=capture) as native, \
+            with patch.object(self.module.otio_adapter, "_exchange_files", model_exchange), \
+                    patch.object(self.module, "_native_output", side_effect=capture) as native, \
                     patch.object(self.module.otio_adapter, "convert", side_effect=legacy) as converter:
                 for options in ({}, {"replace_existing": False}, {"replace_existing": 1}):
                     self.assertIn("Error:", self.module.export_otio(str(target), **options))
@@ -473,6 +577,11 @@ class OTIOCompatTests(unittest.TestCase):
                         if outcome in ("replace", "new"):
                             self.assertEqual(json.loads(result)["path"], str(target))
                             self.assertEqual(target.read_text(), "converted")
+                            if outcome == "replace":
+                                recovered = Path(json.loads(result)["recoveryPath"])
+                                self.assertEqual(recovered.read_text(), "edit")
+                                recovered.unlink()
+                                recovered.parent.rmdir()
                         else:
                             self.assertIn("Error:", result)
                             self.assertEqual(target.read_text(), "edit" if outcome == "wrong bytes" else "late")

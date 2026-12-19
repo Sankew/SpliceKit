@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import errno
 import json
 import os
 import subprocess
@@ -32,6 +33,16 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
         cls.fixture_root = Path(__file__).resolve().parent / "fixtures" / "upstream_otio_fcpxml"
         cls.transitions_fixture = cls.fixture_root / "fcpx_transitions.fcpxml"
         cls.package_fixture = cls.fixture_root / "Test Library.fcpxmld"
+
+    def exchange_supported(self, folder):
+        with tempfile.TemporaryDirectory(dir=folder) as scratch:
+            left, right = Path(scratch) / "left", Path(scratch) / "right"
+            left.write_bytes(b"a")
+            right.write_bytes(b"b")
+            code = self.module.otio_adapter._exchange_files(left, right)
+            self.assertIn(code, (0, errno.ENOTSUP, errno.ENOSYS, errno.EINVAL))
+            self.assertEqual((left.read_bytes(), right.read_bytes()), (b"b", b"a") if not code else (b"a", b"b"))
+            return code == 0
 
     def test_transition_fixture_preserves_dissolves(self):
         result = self.module.otio_adapter._otio_read_fcpx_string(
@@ -105,6 +116,28 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as folder:
             xml, edit = Path(folder) / "Cut.fcpxml", Path(folder) / "Cut.otio"
+            supported = self.exchange_supported(folder)
+
+            def replace(*args, target, request=None):
+                before = target.read_bytes()
+                original = target.lstat()
+                result = invoke(*args, request=request, success=supported)
+                if supported:
+                    receipt = json.loads(result.stdout)
+                    self.assertIs(receipt["fileExchangeVerified"], True)
+                    self.assertEqual(receipt["path"], str(target))
+                    displaced = Path(receipt["recoveryPath"])
+                    self.assertTrue(os.path.samestat(displaced.lstat(), original))
+                    self.assertEqual(displaced.read_bytes(), before)
+                    return receipt
+                self.assertIn("fresh filename", result.stderr)
+                self.assertTrue(os.path.samestat(target.lstat(), original))
+                self.assertEqual(target.read_bytes(), before)
+                # Continue testing conversion and both protocols on this volume.
+                protocol = "json" if request else "positional"
+                target.rename(target.with_name(target.name + "." + protocol + ".saved"))
+                return None
+
             xml.write_bytes(self.transitions_fixture.read_bytes())
             edit.write_bytes(b"existing edit")
             request = {"operation": "export", "source": str(xml), "path": str(edit)}
@@ -113,11 +146,14 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
                 self.assertEqual(edit.read_bytes(), b"existing edit")
             invoke("export", xml, edit)
             self.assertEqual(edit.read_bytes(), b"existing edit")
-            result = invoke(request=dict(request, replaceExisting=True), success=True)
-            self.assertEqual(json.loads(result.stdout)["bytes"], edit.stat().st_size)
+            receipt = replace(target=edit, request=dict(request, replaceExisting=True))
+            if receipt is None:
+                receipt = json.loads(invoke(request=request, success=True).stdout)
+            self.assertEqual(receipt["bytes"], edit.stat().st_size)
             self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
             edit.write_bytes(b"approved positional edit")
-            invoke("export", xml, edit, "--replace-existing", success=True)
+            if replace("export", xml, edit, "--replace-existing", target=edit) is None:
+                invoke("export", xml, edit, success=True)
             self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
             saved = edit.read_bytes()
             for operation, source in (("export", xml), ("import", edit)):
@@ -138,7 +174,8 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             self.assertEqual(len(ET.fromstring(json.loads(captured.stdout)["fcpxml"]).findall(".//transition")), 2)
             self.assertEqual(xml.read_bytes(), b"another edit")
             del env["SPLICEKIT_OTIO_MENU_XML"]
-            invoke("import", edit, xml, "--replace-existing", success=True)
+            if replace("import", edit, xml, "--replace-existing", target=xml) is None:
+                invoke("import", edit, xml, success=True)
             self.assertEqual(len(ET.parse(xml).findall(".//transition")), 2)
             self.assertEqual(edit.read_bytes(), saved)
             imported = invoke(request={"operation": "import", "path": str(edit)}, success=True)
@@ -156,7 +193,17 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             for fields in ({}, {"replace_existing": False}):
                 self.assertIn("Error:", self.module.export_otio(str(edit), **fields))
                 self.assertEqual(edit.read_bytes(), b"existing edit")
-            report = json.loads(self.module.export_otio(str(edit), replace_existing=True))
+            supported = self.exchange_supported(folder)
+            result = self.module.export_otio(str(edit), replace_existing=True)
+            if supported:
+                report = json.loads(result)
+                self.assertIs(report["fileExchangeVerified"], True)
+                self.assertEqual(Path(report["recoveryPath"]).read_bytes(), b"existing edit")
+            else:
+                self.assertIn("fresh filename", result)
+                self.assertEqual(edit.read_bytes(), b"existing edit")
+                edit = Path(folder) / "Fresh.otio"
+                report = json.loads(self.module.export_otio(str(edit)))
             self.assertEqual((report["path"], report["bytes"]), (str(edit), edit.stat().st_size))
             self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
 

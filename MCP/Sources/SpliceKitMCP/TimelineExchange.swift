@@ -120,7 +120,8 @@ struct TimelineExchange {
     // path, and it captures consent before either of the two long operations.
     func exportConverted(to destination: URL, replace: Bool, rate: Value,
                          capture: (URL) async throws -> Void,
-                         adapter: ([String: Value]) async throws -> Value) async throws -> Value {
+                         adapter: ([String: Value]) async throws -> Value,
+                         exchangeFiles: (URL, URL) throws -> Int32 = TimelineExchange.exchangeFiles) async throws -> Value {
         let files = FileManager.default
         let parent = try parentIdentity(destination, xml: false)
         let before = try destinationStamp(destination)
@@ -128,9 +129,16 @@ struct TimelineExchange {
         guard before == nil || (replace && ["otio", "edl", "aaf"].contains(ext)) else {
             throw ToolFailure("Output exists. Request replacement for a regular timeline file or choose a new name.")
         }
-        let folder = destination.deletingLastPathComponent().appendingPathComponent(".splicekit-" + UUID().uuidString)
+        let prefix = before == nil ? ".splicekit-" : ".splicekit-recovery-"
+        let folder = destination.deletingLastPathComponent().appendingPathComponent(prefix + UUID().uuidString)
         try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? files.removeItem(at: folder) }
+        guard let directory = try fileInfo(folder) else { throw ToolFailure("Missing conversion directory.") }
+        func ownsDirectory() -> Bool {
+            guard let current = try? fileInfo(folder) else { return false }
+            return current.st_dev == directory.st_dev && current.st_ino == directory.st_ino
+        }
+        var retain = false
+        defer { if !retain && ownsDirectory() { try? files.removeItem(at: folder) } }
         let source = folder.appendingPathComponent("timeline.fcpxml")
         let staged = folder.appendingPathComponent(destination.lastPathComponent)
         try await capture(source)
@@ -141,9 +149,10 @@ struct TimelineExchange {
               let bytes = result["bytes"].intValue, bytes > 0 else {
             throw ToolFailure(result["error"].stringValue ?? "Invalid export response from OpenTimelineIO adapter.")
         }
-        guard try parentIdentity(destination, xml: false) == parent else {
+        guard try parentIdentity(destination, xml: false) == parent, ownsDirectory() else {
             throw ToolFailure("Destination directory changed during conversion.")
         }
+        var receipt = result.fields
         let status: Int32
         if ext == "otiod" {
             guard let info = try fileInfo(staged), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
@@ -152,22 +161,49 @@ struct TimelineExchange {
             }
             status = renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL))
         } else {
-            guard try destinationStamp(staged)?["size"].intValue == bytes else {
+            guard let candidate = try destinationStamp(staged), candidate["size"].intValue == bytes else {
                 throw ToolFailure("Missing or incomplete OpenTimelineIO export.")
             }
             if let before {
+                try files.removeItem(at: source)
                 guard try destinationStamp(destination) == before else {
                     throw ToolFailure("Destination changed during conversion.")
                 }
-                status = Darwin.rename(staged.path, destination.path)
+                try Task.checkCancellation()
+                // An open writer may still save to the displaced inode. Never
+                // swap back or remove the recovery entry, even on success.
+                retain = true
+                let code = try exchangeFiles(staged, destination)
+                guard code == 0 else {
+                    retain = !matchesExchangedFile(staged, candidate)
+                    throw ToolFailure("Cannot safely exchange files. Choose a fresh filename. \(String(cString: strerror(code)))")
+                }
+                guard ownsDirectory(), matchesExchangedFile(staged, before), matchesExchangedFile(destination, candidate) else {
+                    let failure: Value = ["status": "error", "uncertain": true, "fileExchangeVerified": false,
+                                          "path": .string(destination.path), "recoveryPath": .string(staged.path),
+                                          "error": "Save conflict. Inspect both files before continuing."]
+                    throw ToolFailure(try failure.json())
+                }
+                receipt["fileExchangeVerified"] = true
+                receipt["recoveryPath"] = .string(staged.path)
+                status = 0
             } else {
                 status = Darwin.link(staged.path, destination.path)
             }
         }
         guard status == 0 else { throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))") }
-        var receipt = result.fields
         receipt["path"] = .string(destination.path)
         return .object(receipt)
+    }
+
+    static func exchangeFiles(_ staged: URL, _ destination: URL) -> Int32 {
+        renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 ? 0 : errno
+    }
+
+    private func matchesExchangedFile(_ url: URL, _ expected: Value) -> Bool {
+        // An exchange can advance ctime on both entries.
+        guard let current = try? destinationStamp(url) else { return false }
+        return ["device", "inode", "size", "mtimeNS", "sha256"].allSatisfy { current[$0] == expected[$0] }
     }
 
     static func readFileInfo(_ url: URL) throws -> stat? {
