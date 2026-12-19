@@ -253,7 +253,7 @@ static void checkGainPreservation(void) {
 // captures the connected lane too, without making a selection.
 @interface GainLaneClip : GainClip
 @property long long anchoredLane;
-@property (copy) NSArray *anchoredItems;
+@property (copy) id anchoredItems;
 @property (copy) NSString *displayName;
 @property NSInteger trim;
 @property (copy) dispatch_block_t duringBegin;
@@ -276,6 +276,33 @@ static GainLaneClip *gainLaneClip(NSInteger lane, NSInteger start) {
     clip.gain = 1;
     clip.interpolation = @"ease";
     return clip;
+}
+
+static void checkInspectorOperationGuard(void) {
+    GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
+    GainTimeline *project = gainProject(@[source, other]);
+    project.selectedItems = @[source];
+    NSDictionary *point = @{@"property":@"volume", @"value":@0.5, @"clipHandle":SpliceKit_storeHandle(source),
+                            @"atPlayhead":@YES, @"expectedPlayheadSeconds":@1};
+    __weak GainLaneClip *weakSource = source;
+    __weak GainTimeline *weakProject = project;
+    source.duringBegin = ^{ weakSource.points[@5] = @0.75; };
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"] && [source.points[@5] isEqual:@0.75]);
+    source.duringBegin = ^{ weakProject.selectedItems = @[other]; };
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"] && project.selectedItems.firstObject == other);
+    project.selectedItems = @[source];
+    source.duringBegin = ^{ weakProject.playhead = (SpliceKit_CMTime){2,1,1,0}; };
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    project.playhead = (SpliceKit_CMTime){1,1,1,0};
+    source.duringBegin = ^{ weakSource.start = 1; };
+    CHECK(SpliceKit_handleInspectorSet(point)[@"error"]);
+    source.start = 0;
+    source.duringBegin = nil;
+    CHECK(!source.timedWrites && !source.staticWrites && !source.operationDepth && !source.removals);
+    CHECK(!other.timedWrites && !other.staticWrites && [source.points isEqual:@{@4:@1,@5:@0.75}]);
+    CHECK([SpliceKit_handleInspectorSet(point)[@"volumeCurveVerified"] isEqual:@YES]);
+    CHECK([source.points isEqual:@{@4:@1,@5:@0.75,@6:@0.5}] && !source.operationDepth);
+    puts("PASS inspector callbacks changing a curve, selection, playhead or local time stop before the setter");
 }
 
 static NSDictionary *duckingRead(void) {
@@ -367,6 +394,12 @@ static void checkDuckingGuards(void) {
     dialogue.trim++;
     CHECK(SpliceKit_handleRequest(request)[@"error"]);
     dialogue.trim--;
+    dialogue.audioRoleIdentifier = @"Effects";
+    CHECK(SpliceKit_handleRequest(request)[@"error"]);
+    dialogue.audioRoleIdentifier = @"Dialogue";
+    music.audioRoleIdentifier = @"Effects";
+    CHECK(SpliceKit_handleRequest(request)[@"error"]);
+    music.audioRoleIdentifier = @"Music";
     dialogue.start++;
     CHECK(SpliceKit_handleRequest(request)[@"error"]);
     dialogue.start--;
@@ -382,6 +415,7 @@ static void checkDuckingGuards(void) {
     CHECK(!music.timedWrites && !music.staticWrites && !otherMusic.timedWrites);
     puts("PASS guarded writes stop on changed selection context, order, range, trim and an in-operation edit");
 
+    anchor.anchoredItems = [NSOrderedSet orderedSetWithObject:music];
     state = duckingRead();
     point = duckingSelect(state);
     request = @{@"method":@"inspector.set", @"params":point};
@@ -404,6 +438,16 @@ static void checkDuckingGuards(void) {
     CHECK(SpliceKit_handleRequest(request)[@"error"] && [music.points[@5] isEqual:@0.75]);
     CHECK(music.timedWrites == 3 && !music.staticWrites && !music.operationDepth);
     puts("PASS confirmed points advance only their own gain baseline and survive stale later writes");
+
+    music.points[@5] = @1;
+    music.timedFault = @"drop";
+    point[@"value"] = @0.25;
+    NSDictionary *failed = SpliceKit_handleRequest(request)[@"error"][@"data"];
+    CHECK([failed[@"partial"] isEqual:@NO] && [music.channelState isEqual:written] && music.timedWrites == 4);
+    music.timedFault = nil;
+    CHECK(SpliceKit_handleRequest(request)[@"error"] && music.timedWrites == 4);
+    CHECK(!music.operationDepth && !music.staticWrites && [written isEqual:music.channelState]);
+    puts("PASS a failed guarded replacement restores every earlier point and cannot resume without a new selection");
 }
 
 @interface GainSkimTimeline : GainTimeline

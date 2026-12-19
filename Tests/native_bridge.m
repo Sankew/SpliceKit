@@ -537,6 +537,7 @@ static void checkGain(void) {
     puts("PASS invalid single and batch gain never clear automation");
     checkGainKeys(b, point);
     checkGainPreservation();
+    checkInspectorOperationGuard();
     checkDuckingGuards();
     checkMixerSkim();
     // This stand-in's constant setter leaves existing keys in place. Exercise

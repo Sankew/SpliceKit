@@ -15529,7 +15529,7 @@ static BOOL SpliceKit_gainMatchesSnapshot(id channel, NSDictionary *before) {
         }
         for (NSUInteger i = 0; i < keys.count; i++) {
             if (CMTimeCompare([keys[i][@"time"] CMTimeValue], [expected[i][@"time"] CMTimeValue]) ||
-                !SpliceKit_gainEquals([keys[i][@"gain"] doubleValue], [expected[i][@"gain"] doubleValue])) return NO;
+                ![keys[i][@"gain"] isEqual:expected[i][@"gain"]]) return NO;
         }
         return YES;
     } @catch (NSException *e) { return NO; }
@@ -15714,6 +15714,8 @@ static NSDictionary *SpliceKit_duckingRow(id root, id item, long long lane, Spli
     NSMutableDictionary *row = [@{@"class": NSStringFromClass([item class]), @"lane": @(lane),
         @"startTime": SpliceKit_serializeCMTime(range->start), @"endTime": end,
         @"duration": SpliceKit_serializeCMTime(range->duration)} mutableCopy];
+    id role = SKEditObject(item, @"audioRoleIdentifier");
+    if ([role isKindOfClass:NSString.class]) row[@"audioRoleIdentifier"] = [role copy];
     if ([item respondsToSelector:NSSelectorFromString(@"trimmedOffset")]) {
         CMTime trim = SKEditTime(item, @"trimmedOffset");
         if (CMTIME_IS_NUMERIC(trim)) row[@"trimmedOffset"] = SpliceKit_serializeCMTime(
@@ -15758,8 +15760,7 @@ static SKDuckingSnapshot *SpliceKit_duckingContent(id timeline, id sequence, lon
         [objects addPointer:(__bridge void *)(SKEditObject(item, @"media") ?: NSNull.null)];
 
         id anchored = SKEditObject(item, @"anchoredItems");
-        NSArray *children = [anchored isKindOfClass:NSOrderedSet.class] ? [anchored array]
-                                                                       : SpliceKit_mixerArrayFromContainer(anchored);
+        NSArray *children = SpliceKit_mixerArrayFromContainer(anchored);
         if (anchored && !children) return nil;
         for (id connected in [children copy]) {
             if (![connected respondsToSelector:laneSel]) return nil;
@@ -15847,22 +15848,25 @@ static NSDictionary *SpliceKit_selectDuckingClip(SKMixerSession *session, NSDict
              @"sequenceHandle": saved.sequenceHandle, @"duckingRevision": saved.revision};
 }
 
-// A timed RPC must never substitute the first child, the previous clip, a
-// timeline-relative time or an indefinite (whole-clip) write.
-static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *session, id timeline,
-                                                              NSDictionary *params, double gain) {
-    NSString *handle = params[@"clipHandle"];
-    NSNumber *expectedSeconds = params[@"expectedPlayheadSeconds"];
+static id SpliceKit_singleGainSelection(id timeline) {
     id selection = nil;
     SEL selected = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
     if ([timeline respondsToSelector:@selector(selectedItems)])
         selection = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedItems));
     else if ([timeline respondsToSelector:selected])
         selection = ((id (*)(id, SEL, BOOL, BOOL))objc_msgSend)(timeline, selected, NO, NO);
-    if ([selection isKindOfClass:NSSet.class]) selection = [selection allObjects];
-    if (![selection isKindOfClass:NSArray.class] || [selection count] != 1)
-        return @{@"error": @"Select exactly one timeline clip for timed volume"};
-    id clip = [selection firstObject];
+    NSArray *items = SpliceKit_mixerArrayFromContainer(selection);
+    return items.count == 1 ? items.firstObject : nil;
+}
+
+// A timed RPC must never substitute the first child, the previous clip, a
+// timeline-relative time or an indefinite (whole-clip) write.
+static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *session, id timeline,
+                                                              NSDictionary *params, double gain) {
+    NSString *handle = params[@"clipHandle"];
+    NSNumber *expectedSeconds = params[@"expectedPlayheadSeconds"];
+    id clip = SpliceKit_singleGainSelection(timeline);
+    if (!clip) return @{@"error": @"Select exactly one timeline clip for timed volume"};
     if (handle && SpliceKit_resolveHandle(handle) != clip)
         return @{@"error": @"Selected clip no longer matches clipHandle"};
 
@@ -15896,25 +15900,38 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *ses
         ![channel respondsToSelector:NSSelectorFromString(@"removeAllKeyframes:")])
         return @{@"error": @"Cannot verify and recover this volume curve. No point written."};
     SKDuckingSnapshot *saved = SpliceKit_hasDuckingGuard(params) ? session.ducking : nil;
-    BOOL (^current)(void) = nil;
-    __block BOOL mayHaveWritten = NO;
     if (SpliceKit_hasDuckingGuard(params)) {
         if (!saved.selected || ![saved.clipHandle isEqual:handle] || saved.clip != clip || saved.channel != channel ||
             !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES))
             return @{@"error": @"Ducking selection, project, source or curve changed. No point written."};
-        current = ^BOOL{
-            CMTime live = SKEditTime(timeline, @"playheadTime");
-            if (!CMTIME_IS_NUMERIC(live) ||
-                CMTimeCompare(live, CMTimeMakeWithEpoch(playhead.value, playhead.timescale, playhead.epoch)) ||
-                !SKEditSameItems(SKEditSelection(timeline), @[clip]) ||
-                !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES)) return NO;
-            mayHaveWritten = YES;
-            return YES;
-        };
     }
+    // operationBegin and the host's initial sample can run editor callbacks.
+    // A refusal here owns no changes, so it must never replay the old curve.
+    __block BOOL mayHaveWritten = NO;
+    BOOL (^current)(void) = ^BOOL{
+        if (session.closed || sMixerGesture || !SKEditActive(timeline, sequence) ||
+            SKEditObject(sequence, @"primaryObject") != primary || SpliceKit_singleGainSelection(timeline) != clip ||
+            (handle && SpliceKit_resolveHandle(handle) != clip)) return NO;
+        if (saved) {
+            if (session.ducking != saved || !saved.selected ||
+                !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES)) return NO;
+        } else if (!SpliceKit_gainClipInProject(primary, clip) || SpliceKit_timedGainStack(clip) != stack ||
+                   SKEditObject(stack, @"audioLevelChannel") != channel ||
+                   !SpliceKit_gainMatchesSnapshot(channel, before)) return NO;
+        SpliceKit_CMTime live = ((SpliceKit_CMTime (*)(id, SEL))STRET_MSG)(timeline, @selector(playheadTime));
+        if (!SpliceKit_isNumericTime(live) ||
+            CMTimeCompare(CMTimeMakeWithEpoch(live.value, live.timescale, live.epoch),
+                          CMTimeMakeWithEpoch(playhead.value, playhead.timescale, playhead.epoch))) return NO;
+        SpliceKit_CMTime converted = SpliceKit_clipLocalTime(clip, live, primary);
+        if (!SpliceKit_isNumericTime(converted) ||
+            CMTimeCompare(CMTimeMakeWithEpoch(converted.value, converted.timescale, converted.epoch),
+                          CMTimeMakeWithEpoch(local.value, local.timescale, local.epoch))) return NO;
+        mayHaveWritten = YES;
+        return YES;
+    };
     BOOL wrote = SpliceKit_writeGain(channel, gain, local, YES, NO, before, current);
-    if (saved && !mayHaveWritten)
-        return @{@"error": @"Ducking operation or target changed before the setter. No point written."};
+    if (!mayHaveWritten)
+        return @{@"error": @"Volume operation refused or target changed before the setter. No point written."};
     double actual = NAN;
     @try {
         if (wrote) actual = SpliceKit_checkedGain(channel, local);
@@ -16190,6 +16207,7 @@ static NSString *SpliceKit_readClipRoleColor(id clip) {
 static NSArray *SpliceKit_mixerArrayFromContainer(id value) {
     if (!value) return nil;
     if ([value isKindOfClass:[NSArray class]]) return value;
+    if ([value isKindOfClass:[NSOrderedSet class]]) return [value array];
     if ([value isKindOfClass:[NSSet class]]) return [(NSSet *)value allObjects];
     SEL allObjectsSel = NSSelectorFromString(@"allObjects");
     if ([value respondsToSelector:allObjectsSel]) {
