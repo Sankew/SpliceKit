@@ -477,7 +477,8 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     var extended = transition.fields
     extended["freezeExtendRequested"] = true
     let replies = [reply(1, preview), reply(2, preview), reply(3, edit), reply(4, edit), reply(5, ["status": "ok"]),
-                   reply(6, timelineReady), reply(7, transition), reply(8, timelineReady), reply(9, .object(extended))]
+                   reply(6, timelineReady), reply(7, transition), reply(8, timelineReady), reply(9, .object(extended)),
+                   reply(10, preview)]
     let requests = try await recordedRequests(replies: replies) { bridge in
         let flow = EditingWorkflows(bridge: bridge)
         _ = try await flow.call("execute_command", arguments("execute_command", ["action": "delete", "dry_run": true]))
@@ -492,10 +493,14 @@ private func guardedResult(_ repeats: [Int]) -> Value {
                                 arguments("execute_command", ["action": "addTransition", "freeze_extend": false]))
         let all = try arguments("timeline_action", ["action": "addTransitionToAll", "freeze_extend": false])
         await #expect(throws: ToolFailure.self) { try await flow.call("timeline_action", all) }
+        // A selection preview keeps dry_run and needs no guarded probe.
+        _ = try await flow.call("execute_command",
+                                arguments("execute_command", ["action": "selectClipAtPlayhead", "dry_run": true]))
     }
     #expect(requests.map { $0["method"].text } == ["timeline.action", "timeline.action", "timeline.action", "timeline.action",
                                                    "command.execute", "system.version", "timeline.action",
-                                                   "system.version", "timeline.action"])
+                                                   "system.version", "timeline.action", "timeline.action"])
+    #expect(requests[9]["params"] == ["action": "selectClipAtPlayhead", "type": "timeline", "dry_run": true])
     #expect(requests[0]["params"] == ["action": "delete", "type": "timeline", "dry_run": true])
     #expect(requests[1]["params"] == ["action": "delete", "dry_run": true])
     #expect(requests[2]["params"] == ["action": "delete", "dry_run": true])

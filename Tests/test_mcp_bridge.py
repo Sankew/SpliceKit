@@ -42,7 +42,10 @@ class BridgeTests(unittest.TestCase):
             b'{"id":1}\n{"id":2,"result":{"status":"failed","message":"Failed to open file"}}\n'
         )
         self.assertIn("error", self.bridge.call("system.version"))
-        self.assertEqual(self.server.import_fcpxml("<fcpxml><asset-clip/></fcpxml>", internal=False), "Error: Failed to open file")
+        # A failed handoff keeps the native message but cannot prove nothing was imported.
+        result = self.server.import_fcpxml("<fcpxml><asset-clip/></fcpxml>", internal=False)
+        self.assertTrue(result.startswith("Error: Unconfirmed clips import. Check Final Cut Pro before retrying"))
+        self.assertIn("Failed to open file", result)
 
     def test_lost_reply_closes_connection_without_replaying_edit(self):
         self.bridge.sock = self.sock
@@ -393,6 +396,10 @@ class BridgeTests(unittest.TestCase):
             '{"type":"playback","action":"playPause","dry_run":true}',
             '{"type":"playback","action":"playPause","start":2}',
             '{"action":" "}',
+            '{"action":"selectClipAtPlayhead","start":2}',
+            '{"action":"selectClipAtPlayhead","dry_run":true,"target":"obj_1"}',
+            '{"action":"addTransition","freezeExtend":false,"start":1}',
+            '{"action":"addTransitionToAll","freeze_extend":false}',
         ]
         with patch.object(self.bridge, "call") as call:
             for params in invalid:
@@ -441,6 +448,17 @@ class BridgeTests(unittest.TestCase):
             ("timeline.action", {"action": "delete", "type": "timeline"}),
             ("command.execute", {"action": "playPause", "type": "playback"}),
             ("timeline.action", {"action": "delete", "dry_run": False}),
+        ])
+        # Former raw shortcuts dropped dry_run for selection and re-sent transitions.
+        with patch.object(self.bridge, "call", side_effect=[preview, preview, preview]) as call:
+            for params in ('{"action":"selectClipAtPlayhead","dry_run":true}',
+                           '{"type":"timeline","action":"addTransition","dry_run":true,"freezeExtend":false}',
+                           '{"action":"addTransitionToAll","dry_run":true,"freezeExtend":false}'):
+                self.assertEqual(json.loads(self.server.raw_call("command.execute", params)), preview)
+        self.assertEqual([(c.args[0], c.kwargs) for c in call.call_args_list], [
+            ("timeline.action", {"action": "selectClipAtPlayhead", "dry_run": True}),
+            ("timeline.action", {"type": "timeline", "action": "addTransition", "dry_run": True, "freezeExtend": False}),
+            ("timeline.action", {"action": "addTransitionToAll", "dry_run": True, "freezeExtend": False}),
         ])
 
     def test_default_transitions_keep_explicit_false_through_every_client_route(self):
