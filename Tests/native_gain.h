@@ -19,6 +19,7 @@
 @property BOOL rejectCommit, noProject;
 @property (strong) id replacementRoot;
 @property (copy) NSSet *soloedObjects, *muted;
+@property (copy) dispatch_block_t duringActionEnd;
 @end
 @implementation GainTimeline
 - (id)sequence { return self.noProject ? nil : self; }
@@ -31,6 +32,7 @@
     self.ends++;
     CHECK(self.ends == self.begins);
     if (save) self.saves++;
+    if (self.duringActionEnd) self.duringActionEnd();
     return !save || !self.rejectCommit;
 }
 - (void)setRoleUIDsForDisabledAudio:(NSSet *)audio video:(NSSet *)video { self.muted = audio; }
@@ -301,8 +303,8 @@ static GainLaneClip *gainLaneClip(NSInteger lane, NSInteger start) {
 // A count getter can sample the old count, run an editor callback and
 // return the stale sample. Arm it at a particular recovery boundary.
 @interface GainRecoveryClip : GainLaneClip
-@property (copy) dispatch_block_t nextCount, nextEnd, afterRemoval, afterConfiguration;
-@property NSUInteger configurations;
+@property (copy) dispatch_block_t nextCount, nextEnd, afterRemoval, afterSetter, afterConfiguration;
+@property NSUInteger configurations, setterCalls;
 @end
 @implementation GainRecoveryClip
 - (NSInteger)keyframeCount {
@@ -315,6 +317,11 @@ static GainLaneClip *gainLaneClip(NSInteger lane, NSInteger start) {
 - (void)removeAllKeyframes:(BOOL)remove {
     [super removeAllKeyframes:remove];
     if (self.afterRemoval) self.afterRemoval();
+}
+- (void)setCurveDoubleValue:(double)gain atTime:(SpliceKit_CMTime)time options:(unsigned int)options {
+    self.setterCalls++;
+    [super setCurveDoubleValue:gain atTime:time options:options];
+    if (self.afterSetter) self.afterSetter();
 }
 - (void)configureWithChannelState:(NSDictionary *)state {
     self.configurations++;
@@ -1022,7 +1029,258 @@ static void checkMixerSkim(void) {
     puts("PASS live cut boundaries and overlapping roles reject stale controls while a sole static clip stays usable");
 }
 
+// Exercise the actual batch RPC and the in-process panel's Begin / record /
+// End sequence. A failed sample closes the gesture and must never be retried.
+static NSDictionary *mixerReplacement(BOOL armed) {
+    NSMutableDictionary *edit = gainGesture(SpliceKit_handleMixerGetState(@{}));
+    if (armed) {
+        CHECK([SpliceKit_handleMixerVolumeBegin(edit)[@"ok"] boolValue]);
+        NSDictionary *sample = SpliceKit_mixerRecordGain(edit);
+        if (sample[@"error"]) {
+            CHECK(!sample[@"keyframeVerified"] && !sample[@"volumeCurveVerified"] && !sMixerGesture);
+            return sample;
+        }
+        CHECK([sample[@"keyframeVerified"] isEqual:@YES] && [sample[@"volumeCurveVerified"] isEqual:@YES]);
+        CHECK([sample[@"gestureID"] isEqual:edit[@"gestureID"]] && [sample[@"handle"] isEqual:edit[@"handle"]]);
+        NSDictionary *end = SpliceKit_handleMixerVolumeEnd(edit);
+        CHECK(!sMixerGesture);
+        return end[@"error"] ? end : sample;
+    }
+    [edit removeObjectForKey:@"gestureID"];
+    NSDictionary *reply = SpliceKit_handleRequest(@{@"method":@"mixer.setAllVolumes", @"params":@{@"volumes":@[edit]}});
+    if (reply[@"error"]) {
+        NSDictionary *failure = reply[@"error"][@"data"];
+        CHECK(!reply[@"result"] && [reply[@"error"][@"code"] isEqual:@(-32000)]);
+        CHECK([reply[@"error"][@"message"] isEqual:failure[@"error"]]);
+        CHECK([failure[@"failedIndex"] isEqual:@0] && [failure[@"completedIndices"] isEqual:@[]]);
+        CHECK([failure[@"results"][0][@"handle"] isEqual:edit[@"handle"]]);
+        return failure;
+    }
+    CHECK([reply[@"result"][@"completedIndices"] isEqual:@[@0]] && [reply[@"result"][@"skippedIndices"] isEqual:@[]]);
+    return reply[@"result"];
+}
+
+static void checkMixerCallback(BOOL armed, NSString *phase) {
+    for (NSString *change in @[@"root", @"role", @"stack", @"channel", @"gain", @"key"]) {
+        GainRecoveryClip *source = gainRecoveryClip(), *other = gainRecoveryClip();
+        source.audioRoleIdentifier = @"Dialogue";
+        GainTimeline *project = gainProject(@[source]);
+        NSDictionary *untouched = other.channelState;
+        __weak GainTimeline *weakProject = project;
+        __weak GainRecoveryClip *weakSource = source;
+        __block NSDictionary *edited = nil;
+        __block NSUInteger writes = 0, removals = 0, configurations = 0;
+        dispatch_block_t edit = ^{
+            CHECK(!edited);
+            if ([change isEqual:@"root"]) weakProject.replacementRoot = [TestTimeline new];
+            if ([change isEqual:@"role"]) weakSource.audioRoleIdentifier = @"Dialogue.other";
+            if ([change isEqual:@"stack"]) weakSource.audio = other;
+            if ([change isEqual:@"channel"]) weakSource.replacementLevel = other;
+            // The host may round the requested setter value. Once sampled,
+            // even a sub-tolerance change to that observed gain must stop us.
+            if ([change isEqual:@"gain"]) weakSource.gain += [phase isEqual:@"setter"] ? 0.5 : 0.0000001;
+            if ([change isEqual:@"key"]) weakSource.points[@9] = @0.875;
+            edited = weakSource.channelState;
+            writes = weakSource.setterCalls;
+            removals = weakSource.removals;
+            configurations = weakSource.configurations;
+        };
+
+        BOOL initial = [phase isEqual:@"initial count"];
+        BOOL clearing = [phase isEqual:@"removal"] || [phase isEqual:@"removal count"] || [phase isEqual:@"empty check"];
+        BOOL cancelling = [phase hasPrefix:@"cancel"];
+        BOOL recovering = [phase hasPrefix:@"recovery"];
+        source.failingEnds = cancelling ? 1 : 0;
+        source.rejectCommit = project.rejectCommit = recovering || [phase isEqual:@"refused save"];
+        if (initial) {
+            source.duringBegin = ^{ weakSource.nextCount = edit; };
+        } else if ([phase isEqual:@"removal"]) {
+            source.afterRemoval = edit;
+        } else if ([phase isEqual:@"removal count"]) {
+            source.afterRemoval = ^{ weakSource.nextCount = edit; };
+        } else if ([phase isEqual:@"empty check"]) {
+            source.afterRemoval = ^{ weakSource.nextCount = ^{ weakSource.nextCount = edit; }; };
+        } else if ([phase isEqual:@"setter"]) {
+            source.afterSetter = edit;
+        } else if ([phase isEqual:@"operation end"]) {
+            source.nextEnd = edit;
+        } else if ([phase isEqual:@"commit"] || [phase isEqual:@"refused save"] || [phase isEqual:@"cancel"]) {
+            if (armed) source.duringActionEnd = edit;
+            else project.duringActionEnd = edit;
+        } else if ([phase isEqual:@"recovery count"] || [phase isEqual:@"cancel count"]) {
+            source.duringBegin = ^{ if (weakSource.setterCalls) weakSource.nextCount = edit; };
+        } else if ([phase isEqual:@"recovery removal"] || [phase isEqual:@"recovery removal count"]) {
+            // A static replacement leaves no keys for rollback to remove.
+            CHECK(armed);
+            source.afterRemoval = ^{
+                if (weakSource.removals != 2) return;
+                if ([phase isEqual:@"recovery removal"]) edit();
+                else weakSource.nextCount = edit;
+            };
+        } else if ([phase isEqual:@"recovery configuration"]) {
+            source.afterConfiguration = edit;
+        } else if ([phase isEqual:@"recovery end"]) {
+            source.afterConfiguration = ^{ weakSource.nextEnd = edit; };
+        } else if ([phase isEqual:@"recovery readback"]) {
+            source.afterConfiguration = ^{ weakSource.nextCount = edit; };
+        }
+
+        NSDictionary *failure = mixerReplacement(armed);
+        CHECK(edited && [source.channelState isEqual:edited] && [other.channelState isEqual:untouched]);
+        CHECK(source.setterCalls == writes && source.removals == removals && source.configurations == configurations);
+        CHECK(!other.setterCalls && !other.removals && !other.configurations && !other.begins);
+        CHECK(!sMixerGesture && !source.operationDepth && !source.failingEnds);
+        CHECK(source.begins == armed && source.ends == armed && project.begins == !armed && project.ends == !armed);
+        CHECK(source.saves + project.saves == (recovering || [phase isEqual:@"commit"] || [phase isEqual:@"refused save"]));
+        CHECK(writes == (initial || clearing ? 0 : 1));
+        BOOL configured = [phase isEqual:@"recovery configuration"] || [phase isEqual:@"recovery end"] ||
+                          [phase isEqual:@"recovery readback"] || (!armed && [phase isEqual:@"cancel"]);
+        CHECK(configurations == configured);
+        CHECK(removals == (initial ? 0 : armed && (configured || [phase hasPrefix:@"recovery removal"]) ? 2 : 1));
+        CHECK(source.staticWrites == (armed ? 0 : writes) && source.timedWrites == (armed ? writes : 0));
+        CHECK(failure[@"error"] && [failure[@"ok"] isEqual:@NO]);
+        CHECK([failure[@"status"] isEqual:initial ? @"error" : @"partial"]);
+        CHECK(failure[@"partial"] == (initial ? (__bridge id)kCFBooleanFalse : (__bridge id)kCFBooleanTrue));
+        if (failure[@"results"]) {
+            CHECK([failure[@"results"][0][@"status"] isEqual:initial ? @"skipped" : @"unconfirmed"]);
+            CHECK([failure[@"skippedIndices"] isEqual:initial ? @[@0] : @[]]);
+        }
+    }
+}
+
+static void checkMixerReplacementBoundaries(void) {
+    for (NSNumber *armed in @[@NO, @YES]) {
+        for (NSString *phase in @[@"initial count", @"removal", @"removal count", @"empty check",
+                                   @"setter", @"operation end", @"commit", @"refused save", @"cancel"])
+            checkMixerCallback(armed.boolValue, phase);
+        for (NSNumber *disconnect in @[@NO, @YES]) {
+            GainRecoveryClip *source = gainRecoveryClip();
+            source.audioRoleIdentifier = @"Music";
+            GainTimeline *project = gainProject(@[source]);
+            SKMixerSession *session = [SKMixerSession new];
+            NSMutableDictionary *edit = gainGesture(SpliceKit_mixerGetState(session, @{}));
+            if (armed.boolValue) CHECK([SpliceKit_mixerVolumeGesture(session, edit, YES)[@"ok"] boolValue]);
+            else [edit removeObjectForKey:@"gestureID"];
+            source.afterRemoval = ^{
+                if (disconnect.boolValue) SpliceKit_closeMixerSession(session);
+                else session.identifier = @"different connection";
+            };
+            NSDictionary *params = armed.boolValue ? edit : @{@"volumes":@[edit]};
+            NSDictionary *failure = SpliceKit_mixerSetGain(session, params, !armed.boolValue, armed.boolValue);
+            CHECK([failure[@"partial"] isEqual:@YES] && [failure[@"results"][0][@"status"] isEqual:@"unconfirmed"]);
+            CHECK(!sMixerGesture && !source.operationDepth && source.removals == 1 && !source.points.count);
+            CHECK(!source.setterCalls && !source.configurations && !source.saves && !project.saves);
+            CHECK(source.begins + project.begins == 1 && source.ends + project.ends == 1);
+        }
+    }
+    puts("PASS batch and first armed edits stop on changes during removal, the setter or action close");
+    for (NSNumber *armed in @[@NO, @YES]) {
+        for (NSString *phase in @[@"cancel count", @"recovery count", @"recovery configuration",
+                                   @"recovery end", @"recovery readback"])
+            checkMixerCallback(armed.boolValue, phase);
+    }
+    checkMixerCallback(YES, @"recovery removal");
+    checkMixerCallback(YES, @"recovery removal count");
+    puts("PASS batch and gesture rollback preserve competing edits during removal, configuration and readback");
+
+    for (NSNumber *armed in @[@NO, @YES]) {
+        for (NSString *outcome in @[@"saved", @"setter refused", @"operation failed", @"save refused",
+                                     @"operation rollback", @"action rollback", @"configuration refused",
+                                     @"recovery close failed"]) {
+            GainRecoveryClip *source = gainRecoveryClip();
+            source.audioRoleIdentifier = @"Music";
+            GainTimeline *project = gainProject(@[source]);
+            NSDictionary *original = source.channelState;
+            __weak GainRecoveryClip *weakSource = source;
+            BOOL saved = [outcome isEqual:@"saved"], automatic = [outcome hasSuffix:@"rollback"];
+            BOOL operationRollback = [outcome isEqual:@"operation rollback"];
+            BOOL failedClose = [outcome isEqual:@"recovery close failed"];
+            source.refuseWrite = [outcome isEqual:@"setter refused"];
+            source.failingEnds = [outcome isEqual:@"operation failed"] ? 1 : 0;
+            BOOL save = !source.refuseWrite && !source.failingEnds && !operationRollback;
+            source.rejectCommit = project.rejectCommit = save && !saved;
+            source.rejectRestore = [outcome isEqual:@"configuration refused"];
+            if (failedClose) source.afterConfiguration = ^{ weakSource.failingEnds = 1; };
+            if (automatic) {
+                dispatch_block_t revert = ^{
+                    weakSource.points = [original[@"points"] mutableCopy];
+                    weakSource.gain = [original[@"gain"] doubleValue];
+                    weakSource.interpolation = original[@"shape"];
+                };
+                if (operationRollback) source.nextEnd = revert;
+                else if (armed.boolValue) source.duringActionEnd = revert;
+                else project.duringActionEnd = revert;
+            }
+            NSDictionary *reply = mixerReplacement(armed.boolValue);
+            CHECK([reply[@"ok"] boolValue] == saved && !source.operationDepth && !sMixerGesture);
+            CHECK(source.begins + project.begins == 1 && source.ends + project.ends == 1);
+            CHECK(source.saves + project.saves == save && source.setterCalls == 1 && !source.failingEnds);
+            CHECK(source.configurations == (!saved && !automatic));
+            CHECK(source.removals == (armed.boolValue && !saved && !automatic && !source.refuseWrite ? 2 : 1));
+            if (saved) {
+                CHECK(!reply[@"error"]);
+                if (armed.boolValue) CHECK([source.points isEqual:@{@6:@0.125}] && source.timedWrites == 1);
+                else CHECK(!source.points.count && source.gain == 0.125 && source.staticWrites == 1);
+            } else {
+                BOOL partial = source.rejectRestore || failedClose;
+                CHECK(reply[@"error"] && [reply[@"status"] isEqual:partial ? @"partial" : @"error"]);
+                CHECK([reply[@"partial"] isEqual:@(partial)]);
+                if (source.rejectRestore) CHECK(!source.points.count);
+                else CHECK([source.channelState isEqual:original]);
+            }
+        }
+    }
+    for (NSNumber *refuse in @[@NO, @YES]) {
+        GainRecoveryClip *source = gainRecoveryClip();
+        source.audioRoleIdentifier = @"Dialogue";
+        GainFlatLevel *level = [GainFlatLevel new];
+        level.gain = 1;
+        level.refuseRestore = refuse.boolValue;
+        source.replacementLevel = level;
+        GainTimeline *project = gainProject(@[source]);
+        project.rejectCommit = YES;
+        NSDictionary *failure = mixerReplacement(NO);
+        CHECK(failure[@"error"] && [failure[@"partial"] isEqual:refuse]);
+        CHECK(level.writes == 2 && level.gain == 1 && project.begins == 1 && project.ends == 1);
+        CHECK(!source.removals && !source.configurations && !source.setterCalls);
+    }
+    puts("PASS stable mixer edits and verified automatic or explicit recovery distinguish refusal and failed close");
+
+    for (NSNumber *editFirst in @[@NO, @YES]) {
+        GainRecoveryClip *first = gainRecoveryClip(), *second = gainRecoveryClip(), *last = gainRecoveryClip();
+        first.audioRoleIdentifier = @"Dialogue";
+        second.audioRoleIdentifier = @"Music";
+        last.audioRoleIdentifier = @"Effects";
+        GainTimeline *project = gainProject(@[first, second, last]);
+        NSDictionary *original = first.channelState, *untouched = last.channelState;
+        __weak GainRecoveryClip *weakSecond = second;
+        second.afterRemoval = ^{
+            weakSecond.replacementLevel = last;
+            if (editFirst.boolValue) first.points[@9] = @0.875;
+        };
+        // The old channel reappearing at operationEnd cannot authorize a retry.
+        second.nextEnd = ^{ weakSecond.replacementLevel = nil; };
+        NSMutableArray *entries = [NSMutableArray array];
+        for (NSDictionary *strip in SpliceKit_handleMixerGetState(@{})[@"faders"])
+            [entries addObject:@{@"handle":strip[@"volumeChannelHandle"], @"volumeLinear":@0.5}];
+        CHECK(entries.count == 3);
+        NSDictionary *failure = SpliceKit_handleMixerSetAllVolumes(@{@"volumes":entries});
+        CHECK([failure[@"failedIndex"] isEqual:@1] && [failure[@"partial"] isEqual:@YES]);
+        CHECK([failure[@"completedIndices"] isEqual:@[]] && [failure[@"skippedIndices"] isEqual:@[@2]]);
+        CHECK([failure[@"results"][0][@"status"] isEqual:editFirst.boolValue ? @"unconfirmed" : @"restored"]);
+        CHECK([failure[@"results"][1][@"status"] isEqual:@"unconfirmed"] && [failure[@"results"][2][@"status"] isEqual:@"skipped"]);
+        CHECK(first.setterCalls == 1 && first.configurations == !editFirst.boolValue && first.removals == 1);
+        if (editFirst.boolValue) CHECK([first.points isEqual:@{@9:@0.875}] && first.gain == 0.5);
+        else CHECK([first.channelState isEqual:original]);
+        CHECK(!second.replacementLevel && second.removals == 1 && !second.setterCalls && !second.configurations);
+        CHECK(!last.removals && !last.setterCalls && !last.configurations && [last.channelState isEqual:untouched]);
+        CHECK(!first.operationDepth && !second.operationDepth && project.begins == 1 && project.ends == 1 && !project.saves);
+    }
+    puts("PASS a displaced middle strip leaves the suffix untouched and restores only an unchanged prefix");
+}
+
 static void checkMixerGain(void) {
+    checkMixerReplacementBoundaries();
     GainClip *a = gainClip(@"Dialogue"), *b = gainClip(@"Music");
     GainTimeline *project = gainProject(@[a, b]);
     NSArray *strips = SpliceKit_handleMixerGetState(@{})[@"faders"];

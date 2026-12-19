@@ -14450,10 +14450,6 @@ static BOOL SpliceKit_restoreGainIfCurrent(id channel, NSDictionary *before, NSD
            (!guarded || attached());
 }
 
-static BOOL SpliceKit_restoreGain(id channel, NSDictionary *before) {
-    return SpliceKit_restoreGainIfCurrent(channel, before, nil, nil);
-}
-
 // A failed insertion can leave both old and new keys. Remove only unexpected
 // times when possible, then restore the saved curve (configure merges keys).
 // Never issue a constant setter in response to a failed timed request.
@@ -16485,8 +16481,14 @@ static BOOL SpliceKit_mixerSetAudioRolesEnabled(id rootObject,
 }
 
 @interface SKGainTarget : NSObject
+@property (nonatomic, strong) SKMixerSession *session;
+@property (nonatomic, copy) NSString *sessionID;
+@property (nonatomic, strong) id timeline, sequence, root;
 @property (nonatomic, strong) id channel, stack, clip;
+// Keep the original backup for the entire drag. After the first mutation
+// only the exact intermediate or verified result can authorize recovery.
 @property (nonatomic, copy) NSDictionary *fader, *before, *after;
+@property (nonatomic) BOOL timed, displaced;
 @property (nonatomic) double requested;
 @end
 @implementation SKGainTarget @end
@@ -16495,7 +16497,7 @@ static BOOL SpliceKit_mixerSetAudioRolesEnabled(id rootObject,
 @property (nonatomic, strong) SKMixerSession *session;
 @property (nonatomic, strong) SKGainTarget *target;
 @property (nonatomic, copy) NSString *identifier;
-@property (nonatomic) BOOL attempted;
+@property (nonatomic) BOOL writing;
 @property (nonatomic) NSTimeInterval lastActivity;
 @end
 @implementation SKMixerGesture @end
@@ -16505,30 +16507,7 @@ static NSDictionary *SpliceKit_gainError(NSString *message, BOOL partial) {
              @"error": message, @"partial": @(partial)};
 }
 
-static NSDictionary *SpliceKit_finishMixerGesture(BOOL save) {
-    SKMixerGesture *gesture = sMixerGesture;
-    if (!gesture) return SpliceKit_gainError(@"No volume gesture is open", NO);
-    sMixerGesture = nil;
-    SKGainTarget *target = gesture.target;
-    BOOL commit = save && target.after != nil;
-    BOOL displaced = commit && !SpliceKit_gainMatchesSnapshot(target.channel, target.after);
-    BOOL ended = SpliceKit_endGainAction(target.stack, commit);
-    // A dropped Begin, refused preflight or click without movement never
-    // owned a curve change. Do not overwrite an intervening editor change.
-    if (!gesture.attempted)
-        return ended ? @{@"ok": @YES} : SpliceKit_gainError(@"Could not close unused volume action", NO);
-    if (displaced)
-        return SpliceKit_gainError(@"Gain changed or became unreadable during this gesture. Inspect the curve.", YES);
-    if (!ended || (commit && !SpliceKit_gainMatchesSnapshot(target.channel, target.after))) {
-        BOOL restored = SpliceKit_restoreGain(target.channel, target.before);
-        return SpliceKit_gainError(restored ? @"Volume action could not be confirmed. Original gain restored."
-                                            : @"Volume action failed and original gain could not be restored. Inspect the curve.",
-                                   !restored);
-    }
-    if (!commit && !SpliceKit_restoreGain(target.channel, target.before))
-        return SpliceKit_gainError(@"Volume rollback unconfirmed. Inspect the curve.", YES);
-    return @{@"ok": @YES};
-}
+static NSDictionary *SpliceKit_finishMixerGesture(BOOL save);
 
 static BOOL SpliceKit_expireMixerGestureIfIdle(SKMixerGesture *gesture, NSTimeInterval now) {
     if (!gesture || gesture != sMixerGesture) return YES;
@@ -16700,6 +16679,7 @@ static BOOL SpliceKit_gainTargetAttached(SKGainTarget *target) {
 }
 
 static SKGainTarget *SpliceKit_resolveGainTarget(SKMixerSession *session, NSDictionary *params,
+                                                  id timeline, id sequence, id root,
                                                   NSArray *clips, NSOrderedSet *roles) {
     NSDictionary *match = nil;
     for (NSDictionary *fader in session.faders) {
@@ -16709,6 +16689,11 @@ static SKGainTarget *SpliceKit_resolveGainTarget(SKMixerSession *session, NSDict
     }
     if (!match || !SpliceKit_mixerFaderIsLive(match, clips, roles, NO)) return nil;
     SKGainTarget *target = [SKGainTarget new];
+    target.session = session;
+    target.sessionID = session.identifier;
+    target.timeline = timeline;
+    target.sequence = sequence;
+    target.root = root;
     target.clip = SpliceKit_resolveHandle(match[@"clipHandle"]);
     target.stack = SpliceKit_resolveHandle(match[@"audioEffectStackHandle"] ?: match[@"effectStackHandle"]);
     target.channel = SpliceKit_resolveHandle(match[@"volumeChannelHandle"]);
@@ -16718,6 +16703,71 @@ static SKGainTarget *SpliceKit_resolveGainTarget(SKMixerSession *session, NSDict
     } @catch (NSException *e) {
         return nil;
     }
+}
+
+// Rebuild the live strip even when the original handles still resolve. A
+// disconnected client may close its last verified sample, never write again.
+static BOOL SpliceKit_mixerGainAttached(SKGainTarget *target, SKMixerGesture *gesture, BOOL closingDropped) {
+    @try {
+        SKMixerSession *session = target.session;
+        id sequence = nil, root = nil;
+        NSMutableArray *clips = nil;
+        NSMutableOrderedSet *roles = nil;
+        if (target.displaced || sMixerGesture != gesture || SpliceKit_getActiveTimelineModule() != target.timeline ||
+            !SpliceKit_mixerBuildRoleSnapshot(target.timeline, &sequence, &root, &clips, &roles, NULL) ||
+            sequence != target.sequence || root != target.root ||
+            !SpliceKit_mixerFaderIsLive(target.fader, clips, roles, target.timed) ||
+            !SpliceKit_gainTargetAttached(target) || !SpliceKit_gainProjectIsActive(sequence, root) ||
+            sMixerGesture != gesture || ![session.identifier isEqual:target.sessionID] ||
+            SpliceKit_resolveHandle(session.sequenceHandle) != sequence ||
+            SpliceKit_resolveHandle(session.rootHandle) != root) return NO;
+        NSUInteger index = [target.fader[@"index"] unsignedIntegerValue];
+        return closingDropped || (!session.closed && index < session.faders.count &&
+                                  SpliceKit_mixerFaderMatches(session.faders[index], target.fader));
+    } @catch (NSException *e) { return NO; }
+}
+
+static BOOL SpliceKit_mixerGainMatches(SKGainTarget *target, NSDictionary *snapshot,
+                                        SKMixerGesture *gesture, BOOL closingDropped) {
+    return !target.displaced && SpliceKit_gainMatchesSnapshotWithPrecision(target.channel, snapshot, YES) &&
+           SpliceKit_mixerGainAttached(target, gesture, closingDropped);
+}
+
+static BOOL SpliceKit_restoreMixerGain(SKGainTarget *target) {
+    if (!target.after || target.displaced) return NO;
+    return SpliceKit_restoreGainIfCurrent(target.channel, target.before, target.after, ^BOOL{
+        return SpliceKit_mixerGainAttached(target, nil, NO);
+    });
+}
+
+static NSDictionary *SpliceKit_finishMixerGesture(BOOL save) {
+    SKMixerGesture *gesture = sMixerGesture;
+    if (!gesture) return SpliceKit_gainError(@"No volume gesture is open", NO);
+    SKGainTarget *target = gesture.target;
+    if (gesture.writing) {
+        // A reentrant disconnect must not save the empty intermediate
+        // curve. The writer will close the action after operationEnd.
+        target.displaced = YES;
+        return SpliceKit_gainError(@"Volume gesture interrupted during a write", target.after != nil);
+    }
+    sMixerGesture = nil;
+    // A dropped Begin or a refusal before any mutation owns no curve change.
+    if (!target.after)
+        return SpliceKit_endGainAction(target.stack, NO) ? @{@"ok": @YES} :
+               SpliceKit_gainError(@"Could not close unused volume action", NO);
+    BOOL dropped = save && (gesture.session.closed || !gesture.session.faders);
+    BOOL current = SpliceKit_mixerGainMatches(target, target.after, nil, dropped);
+    BOOL ended = SpliceKit_endGainAction(target.stack, save && current);
+    if (!current)
+        return SpliceKit_gainError(@"Volume target or curve changed during this gesture. Inspect the curve.", YES);
+    if (save && ended && SpliceKit_mixerGainMatches(target, target.after, nil, dropped)) return @{@"ok": @YES};
+    // A close callback may already have reverted the action. Never adopt a
+    // different curve as evidence for a second edit.
+    BOOL restored = save && ended ? SpliceKit_mixerGainMatches(target, target.before, nil, dropped)
+                                  : SpliceKit_restoreMixerGain(target);
+    if (restored && !save && ended) return @{@"ok": @YES};
+    return SpliceKit_gainError(restored ? @"Volume action could not be confirmed. Original gain restored."
+                                        : @"Volume rollback unconfirmed. Inspect the curve.", !restored);
 }
 
 // Explicit role commands without a strip index retain the legacy direct API.
@@ -17311,6 +17361,97 @@ static BOOL SpliceKit_mixerLocalWriteTime(id timeline, id root, id clip, SpliceK
     return SpliceKit_isNumericTime(*outTime);
 }
 
+// A failed check stays failed even if operationEnd or actionEnd later puts
+// the original owner back. Closing the open bracket is still required.
+static BOOL SpliceKit_checkMixerGain(SKGainTarget *target, SKMixerGesture *gesture) {
+    if (!SpliceKit_mixerGainMatches(target, target.after ?: target.before, gesture, NO))
+        target.displaced = YES;
+    return !target.displaced;
+}
+
+// A host close may revert the whole action. An exact original needs no
+// replay. Anything else that differs from the staged result is unowned.
+static BOOL SpliceKit_confirmMixerGainAfterClose(SKGainTarget *target, SKMixerGesture *gesture) {
+    if (!target.after) return NO;
+    if (SpliceKit_mixerGainMatches(target, target.after, gesture, NO)) return YES;
+    if (SpliceKit_mixerGainMatches(target, target.before, gesture, NO)) target.after = target.before;
+    else target.displaced = YES;
+    return NO;
+}
+
+static BOOL SpliceKit_writeMixerGain(SKGainTarget *target, SKMixerGesture *gesture,
+                                     SpliceKit_CMTime time, double *actual) {
+    id channel = target.channel;
+    BOOL timed = target.timed;
+    BOOL replace = !timed || !target.after;
+    NSDictionary *previous = target.after ?: target.before;
+    double value = target.requested;
+    BOOL wrote = SpliceKit_gainOperation(channel, ^BOOL{
+        if (!isfinite(SpliceKit_checkedGain(channel, time))) return NO;
+        SEL set = NSSelectorFromString(@"setCurveDoubleValue:atTime:options:");
+        if (![channel respondsToSelector:set]) return NO;
+        BOOL returnsBool = SpliceKit_returnsBool(channel, set);
+        if (replace) {
+            BOOL removed = SpliceKit_removeChannelKeyframesIfCurrent(channel, ^BOOL(NSInteger count) {
+                if ((NSUInteger)count != [previous[@"keys"] count]) target.displaced = YES;
+                if (!SpliceKit_checkMixerGain(target, gesture)) return NO;
+                // Only the keys may disappear. Record that stage even when
+                // removal throws or the following setter refuses to run.
+                if (count) target.after = @{@"gain": previous[@"gain"], @"keys": @[]};
+                return YES;
+            });
+            if (!removed) {
+                if (target.after && SpliceKit_mixerGainMatches(target, previous, gesture, NO))
+                    target.after = previous; // Removal refused without changing the curve.
+                else if (target.after) SpliceKit_checkMixerGain(target, gesture);
+                return NO;
+            }
+        }
+        // Recheck after removal and its count getter. Subsequent armed
+        // samples must retain every preceding point from this pass.
+        if (!SpliceKit_checkMixerGain(target, gesture)) return NO;
+        NSDictionary *input = target.after ?: previous;
+        target.after = input;
+        BOOL accepted = YES, matches = NO;
+        @try {
+            if (returnsBool)
+                accepted = ((BOOL (*)(id, SEL, double, SpliceKit_CMTime, unsigned int))objc_msgSend)(
+                    channel, set, value, time, timed ? 1 : 0);
+            else
+                ((void (*)(id, SEL, double, SpliceKit_CMTime, unsigned int))objc_msgSend)(
+                    channel, set, value, time, timed ? 1 : 0);
+        } @finally {
+            // Pin the immediate setter result before operationEnd can run
+            // callbacks. Never adopt an extra point or a competing level.
+            NSDictionary *observed = SpliceKit_captureGain(channel);
+            BOOL requested = observed && SpliceKit_gainEquals([observed[@"gain"] doubleValue], value);
+            if (timed && (requested || [observed[@"gain"] isEqual:input[@"gain"]])) {
+                matches = SpliceKit_gainPointMatches(input[@"keys"], observed[@"keys"], time, value);
+                // A setter that replaces the pass with just the requested
+                // point failed. That specific result can still be undone.
+                if (matches || SpliceKit_gainPointMatches(@[], observed[@"keys"], time, value))
+                    target.after = observed;
+            } else if (!timed && requested && ![observed[@"keys"] count]) {
+                matches = YES;
+                target.after = observed;
+            }
+            SpliceKit_checkMixerGain(target, gesture);
+        }
+        return accepted && matches && !target.displaced;
+    });
+    @try {
+        if (wrote) *actual = SpliceKit_checkedGain(channel, time);
+    } @catch (NSException *e) { wrote = NO; }
+    return SpliceKit_confirmMixerGainAfterClose(target, gesture) && wrote && SpliceKit_gainEquals(*actual, value);
+}
+
+static void SpliceKit_restoreMixerBatch(NSArray<SKGainTarget *> *targets, NSUInteger attempted,
+                                         NSMutableSet *unrestored) {
+    for (NSUInteger i = attempted; i > 0; i--) {
+        if (!SpliceKit_restoreMixerGain(targets[i-1])) [unrestored addObject:@(i-1)];
+    }
+}
+
 static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDictionary *params,
                                                BOOL batch, BOOL timed) {
     NSArray *entries = batch ? params[@"volumes"] : @[params];
@@ -17338,16 +17479,21 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
             !SpliceKit_mixerScopeMatches(session, entry, sequence, root))
             return SpliceKit_gainFailure(entries, @"Invalid or duplicate volume target or gain", index, 0, nil);
         [handles addObject:entry[@"handle"]];
-        SKGainTarget *target = SpliceKit_resolveGainTarget(session, entry, clips, roles);
-        if (!target || (gesture && (target.channel != gesture.target.channel || target.stack != gesture.target.stack ||
-                                    target.clip != gesture.target.clip)))
+        SKGainTarget *target = SpliceKit_resolveGainTarget(session, entry, timeline, sequence, root, clips, roles);
+        if (!target || (gesture && (timeline != gesture.target.timeline || sequence != gesture.target.sequence ||
+                                    root != gesture.target.root || target.channel != gesture.target.channel ||
+                                    target.stack != gesture.target.stack || target.clip != gesture.target.clip)))
             return SpliceKit_gainFailure(entries, @"Mixer target changed. Refresh mixer.getState.", index, 0, nil);
+        if (gesture) {
+            target = gesture.target;
+            if (!SpliceKit_checkMixerGain(target, gesture))
+                return SpliceKit_gainFailure(entries, @"Gain changed during this gesture. Refresh the mixer.", index, 0, nil);
+        } else {
+            target.before = SpliceKit_captureGain(target.channel);
+            if (!target.before)
+                return SpliceKit_gainFailure(entries, @"Cannot safely read, replace and restore this gain curve", index, 0, nil);
+        }
         target.requested = gain.doubleValue;
-        target.before = SpliceKit_captureGain(target.channel);
-        if (!target.before)
-            return SpliceKit_gainFailure(entries, @"Cannot safely read, replace and restore this gain curve", index, 0, nil);
-        if (gesture && !SpliceKit_gainMatchesSnapshot(target.channel, gesture.target.after ?: gesture.target.before))
-            return SpliceKit_gainFailure(entries, @"Gain changed during this gesture. Refresh the mixer.", index, 0, nil);
         [targets addObject:target];
     }
 
@@ -17368,54 +17514,29 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
         return SpliceKit_gainFailure(entries, @"Unable to start the volume action", 0, 0, nil);
 
     NSUInteger attempted = 0, failedIndex = NSNotFound;
-    __block BOOL displaced = NO;
+    BOOL saving = NO;
+    NSMutableSet *unrestored = [NSMutableSet set];
     NSMutableArray *results = [NSMutableArray array], *completed = [NSMutableArray array];
     @try {
         for (SKGainTarget *target in targets) {
             failedIndex = attempted;
-            if (!SpliceKit_gainProjectIsActive(sequence, root) ||
-                !SpliceKit_mixerScopeMatches(session, params, sequence, root) ||
-                !SpliceKit_gainTargetAttached(target)) {
-                displaced = YES;
+            target.timed = timed;
+            if (!SpliceKit_checkMixerGain(target, gesture)) {
                 error = @"Mixer target changed before the channel operation";
                 break;
             }
-            // Both the action and the channel operation can run host code.
-            // Re-resolve the live strip before removing even the first key.
-            __block BOOL touched = NO;
-            BOOL (^current)(void) = ^BOOL{
-                displaced = YES;
-                id liveSequence = nil, liveRoot = nil;
-                NSMutableArray *liveClips = nil;
-                NSMutableOrderedSet *liveRoles = nil;
-                if (SpliceKit_getActiveTimelineModule() != timeline ||
-                    !SpliceKit_mixerBuildRoleSnapshot(timeline, &liveSequence, &liveRoot, &liveClips, &liveRoles, NULL) ||
-                    liveSequence != sequence || liveRoot != root ||
-                    !SpliceKit_mixerScopeMatches(session, params, sequence, root) ||
-                    !SpliceKit_mixerFaderIsLive(target.fader, liveClips, liveRoles, timed) ||
-                    !SpliceKit_gainTargetAttached(target) ||
-                    !SpliceKit_gainMatchesSnapshot(target.channel, target.before)) return NO;
-                displaced = NO;
-                touched = YES;
-                gesture.attempted = YES;
-                return YES;
-            };
-            // Only the first armed sample replaces a curve. Subsequent
-            // samples must retain the preceding points from this pass.
-            BOOL replace = !timed || !gesture.target.after;
-            BOOL wrote = SpliceKit_writeGain(target.channel, target.requested, time, timed, replace, target.before, current);
-            if (touched) attempted++;
-            if (!wrote) {
-                error = displaced ? @"Mixer target changed before the write" :
-                        timed ? @"Automation point unconfirmed" : @"Static gain or key removal unconfirmed";
-                break;
+            double actual = NAN;
+            BOOL wrote = NO;
+            gesture.writing = YES;
+            @try {
+                wrote = SpliceKit_writeMixerGain(target, gesture, time, &actual);
+            } @finally {
+                gesture.writing = NO;
+                if (target.after) attempted++;
             }
-            target.after = SpliceKit_captureGain(target.channel);
-            double actual = SpliceKit_checkedGain(target.channel, time);
-            if (!target.after || !SpliceKit_gainEquals(actual, target.requested) ||
-                (timed && !SpliceKit_gainPointMatches(replace ? @[] : target.before[@"keys"],
-                                                     target.after[@"keys"], time, target.requested))) {
-                error = @"Cannot confirm the new gain";
+            if (!wrote) {
+                error = target.displaced ? @"Mixer target or gain changed during the write" :
+                        timed ? @"Automation point unconfirmed" : @"Static gain or key removal unconfirmed";
                 break;
             }
             [results addObject:@{@"handle": target.fader[@"volumeChannelHandle"], @"ok": @YES,
@@ -17423,41 +17544,47 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
                                  @"volumeDB": SpliceKit_mixerJSONDBNumberFromLinear(actual, -96.0)}];
             [completed addObject:@(failedIndex)];
         }
+        // A later channel's callbacks can invalidate an earlier strip.
+        if (!error && batch) {
+            for (NSUInteger i = 0; i < attempted; i++) {
+                if (SpliceKit_checkMixerGain(targets[i], nil)) continue;
+                failedIndex = i;
+                error = @"Mixer target or gain changed before closing the action";
+                break;
+            }
+        }
     } @catch (NSException *e) {
         error = e.reason ?: @"Volume edit failed";
     } @finally {
         if (!gesture) {
-            if (error) {
-                for (NSUInteger i = attempted; i > 0; i--)
-                    SpliceKit_restoreGain(targets[i-1].channel, targets[i-1].before);
-            }
-            if (!SpliceKit_endGainAction(owner, !error)) error = @"Volume action could not be confirmed";
+            saving = !error;
+            if (!saving) SpliceKit_restoreMixerBatch(targets, attempted, unrestored);
+            if (!SpliceKit_endGainAction(owner, saving)) error = @"Volume action could not be confirmed";
         }
     }
 
-    if (!error) {
+    if (saving && !error) {
         for (NSUInteger i = 0; i < targets.count; i++) {
-            if (!SpliceKit_gainMatchesSnapshot(targets[i].channel, targets[i].after)) {
-                failedIndex = i;
-                error = @"Committed gain differs from the verified edit";
-                break;
-            }
+            if (SpliceKit_confirmMixerGainAfterClose(targets[i], nil)) continue;
+            if (!error) failedIndex = i;
+            error = @"Committed gain or owner differs from the verified edit";
         }
     }
     if (error) {
-        NSMutableSet *unrestored = [NSMutableSet set];
         if (gesture) {
-            if ([SpliceKit_finishMixerGesture(displaced)[@"partial"] boolValue]) [unrestored addObject:@0];
+            if (sMixerGesture != gesture || [SpliceKit_finishMixerGesture(NO)[@"partial"] boolValue])
+                [unrestored addObject:@0];
         } else {
-            for (NSUInteger i = attempted; i > 0; i--) {
-                SKGainTarget *target = targets[i-1];
-                if (!SpliceKit_restoreGain(target.channel, target.before)) [unrestored addObject:@(i-1)];
-            }
+            // Recover a refused save once. A cancelled edit already had
+            // its recovery attempt inside the action. Only verify it here.
+            if (saving) SpliceKit_restoreMixerBatch(targets, attempted, unrestored);
+            for (NSUInteger i = 0; i < attempted; i++)
+                if (!SpliceKit_mixerGainMatches(targets[i], targets[i].before, nil, NO))
+                    [unrestored addObject:@(i)];
         }
         return SpliceKit_gainFailure(entries, error, failedIndex, attempted, unrestored);
     }
     if (gesture) {
-        gesture.target.after = targets.firstObject.after;
         gesture.lastActivity = NSProcessInfo.processInfo.systemUptime;
     }
     if (batch) return @{@"ok": @YES, @"status": @"ok", @"results": results,
@@ -17474,6 +17601,10 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
 static NSDictionary *SpliceKit_mixerSetGain(SKMixerSession *session, NSDictionary *params, BOOL batch, BOOL timed) {
     __block NSDictionary *result;
     SpliceKit_executeOnMainThread(^{
+        if (sMixerGesture.writing) {
+            result = SpliceKit_gainError(@"Another volume sample is in progress", NO);
+            return;
+        }
         @try {
             result = SpliceKit_applyMixerGain(session, params, batch, timed);
         } @catch (NSException *e) {
@@ -18512,10 +18643,11 @@ static NSDictionary *SpliceKit_mixerVolumeGesture(SKMixerSession *session, NSDic
             NSMutableOrderedSet *roles = nil;
             NSString *error = nil;
             SKGainTarget *target = nil;
-            if (SpliceKit_mixerBuildRoleSnapshot(SpliceKit_getActiveTimelineModule(), &sequence, &root,
+            id timeline = SpliceKit_getActiveTimelineModule();
+            if (SpliceKit_mixerBuildRoleSnapshot(timeline, &sequence, &root,
                                                   &clips, &roles, &error) &&
                 SpliceKit_mixerScopeMatches(session, params, sequence, root))
-                target = SpliceKit_resolveGainTarget(session, params, clips, roles);
+                target = SpliceKit_resolveGainTarget(session, params, timeline, sequence, root, clips, roles);
             if (!target) {
                 result = SpliceKit_gainError(error ?: @"Volume target changed. Refresh mixer.getState.", NO);
                 return;
