@@ -5828,6 +5828,43 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 }
 
 // Batch timeline/playback actions executed server-side (no per-action round-trip)
+// A timed-out dispatcher cannot interrupt a main-thread call already in
+// progress. The caller closes this request on return and every subsequent
+// mutation checks the same monotonic deadline, including after a modal UI.
+@interface SKTimelineRequest : NSObject
+@property (nonatomic) NSTimeInterval deadline;
+@property (atomic) BOOL cancelled;
+@property (atomic, copy) NSDictionary *reply, *progress;
+- (BOOL)active;
+- (NSURL *)chooseFolder;
+@end
+@implementation SKTimelineRequest
+- (instancetype)init {
+    if ((self = [super init])) _deadline = NSProcessInfo.processInfo.systemUptime + 19.5;
+    return self;
+}
+- (BOOL)active {
+    return !self.cancelled && NSProcessInfo.processInfo.systemUptime < self.deadline;
+}
+- (NSURL *)chooseFolder {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = NO;
+    panel.canChooseDirectories = YES;
+    panel.canCreateDirectories = YES;
+    panel.prompt = @"Export Here";
+    panel.message = @"Choose destination folder for batch export";
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *tick) {
+        if (![self active]) [panel cancel:nil];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSModalPanelRunLoopMode];
+    @try {
+        return [self active] && [panel runModal] == NSModalResponseOK ? panel.URL : nil;
+    } @finally {
+        [timer invalidate];
+    }
+}
+@end
+
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
     NSArray *actions = params[@"actions"];
     if (!actions || ![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
@@ -6200,7 +6237,8 @@ static NSArray *SpliceKit_prepareTargets(NSArray *targets, NSURL *folder, NSStri
 
 static BOOL SpliceKit_shareContextValid(NSDictionary *ctx) {
     SpliceKitEditSession *edit = ctx[@"edit"];
-    return [edit matches] && [ctx[@"revision"] isEqual:edit.sourceRevision] &&
+    return [(SKTimelineRequest *)ctx[@"request"] active] &&
+        [edit matches] && [ctx[@"revision"] isEqual:edit.sourceRevision] &&
         SKEditObject(edit.timeline, @"shareHelper") == ctx[@"helper"] &&
         SKEditSameItems(SKEditSelection(edit.timeline), ctx[@"selected"]) &&
         (!ctx[@"ranges"] || SKEditSameItems(SpliceKit_rangeItems(edit.timeline), ctx[@"ranges"])) &&
@@ -6245,12 +6283,24 @@ static NSString *SpliceKit_submitShare(id exporter, NSArray *sources, id dest, N
         !SKEditSameItems(targets, SpliceKit_shareTargets(batches)) || !SpliceKit_targetsMatch(targets, files) ||
         !SpliceKit_shareContextValid(ctx)) return @"Source, range, target or project changed before submission";
     ctx[@"files"] = [files valueForKey:@"path"];
+    SKTimelineRequest *request = ctx[@"request"];
+    NSMutableDictionary *attempt = [request.progress mutableCopy];
+    attempt[@"status"] = @"partial";
+    attempt[@"uncertain"] = @YES;
+    attempt[@"attemptedIndex"] = ctx[@"index"];
+    attempt[@"attemptedFiles"] = ctx[@"files"];
+    attempt[@"lastError"] = @"Queue call unconfirmed. Check the share queue before retrying";
+    request.progress = attempt;
+    if (![request active]) return @"Share request expired before queue submission";
+    ctx[@"attempted"] = @YES;
     if (signature.methodReturnType[0] == 'v') {
         ((void (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queue, batches, NO);
         ctx[@"queueConfirmed"] = @NO;
     } else {
-        if (!((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queue, batches, NO))
+        if (!((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queue, batches, NO)) {
+            [ctx removeObjectForKey:@"attempted"];
             return @"Host declined the share submission";
+        }
         ctx[@"queueConfirmed"] = @YES;
     }
     ctx[@"submitted"] = @YES;
@@ -6308,7 +6358,9 @@ static NSString *SpliceKit_queueBatchShare(NSMutableDictionary *ctx) {
     return ctx[@"failure"] ?: (ctx[@"submitted"] ? nil : @"Share submission not confirmed. Inspect the queue");
 }
 
-static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *scope, NSString *folderPath) {
+static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *scope, NSString *folderPath,
+                                          SKTimelineRequest *request) {
+    if (![request active]) return @{@"error":@"Share request expired before folder selection"};
     id helper = SKEditObject(edit.timeline, @"shareHelper");
     id destination = SKEditObject(objc_getClass("FFShareDestination"), @"defaultUserDestination");
     NSArray *selected = SKEditSelection(edit.timeline);
@@ -6333,18 +6385,10 @@ static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *
     }
     if (!clips.count || (selectionOnly && clips.count != selected.count))
         return @{@"error":@"Select exportable primary clips only"};
-    NSURL *folder = nil;
-    if (folderPath) folder = [NSURL fileURLWithPath:folderPath isDirectory:YES];
-    else {
-        NSOpenPanel *panel = [NSOpenPanel openPanel];
-        panel.canChooseFiles = NO;
-        panel.canChooseDirectories = YES;
-        panel.canCreateDirectories = YES;
-        panel.prompt = @"Export Here";
-        panel.message = @"Choose destination folder for batch export";
-        if ([panel runModal] != NSModalResponseOK) return @{@"status":@"cancelled"};
-        folder = panel.URL;
-    }
+    NSURL *folder = folderPath ? [NSURL fileURLWithPath:folderPath isDirectory:YES] : [request chooseFolder];
+    if (![request active]) return @{@"error":@"Share request expired. No clips submitted"};
+    if (!folder && !folderPath) return @{@"status":@"cancelled"};
+    context[@"request"] = request;
     if (!folder.isFileURL || !SpliceKit_shareContextValid(context))
         return @{@"error":@"Project, source, selection or destination folder changed"};
     NSError *folderError = nil;
@@ -6356,26 +6400,35 @@ static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *
     NSUInteger submitted = 0;
     BOOL confirmed = YES;
     for (NSDictionary *row in clips) {
+        NSMutableDictionary *progress = [SKBatchSummary(entries, clips.count, @"queued") mutableCopy];
+        [progress addEntriesFromDictionary:@{@"exported":@(submitted), @"total":@(clips.count),
+            @"clips":[entries copy], @"queueConfirmed":@NO, @"folder":folder.path,
+            @"lastError":@"Batch share stopped. Inspect submitted clips before retrying"}];
+        request.progress = progress;
         NSMutableDictionary *entry = [SpliceKit_exportTimes([row[@"range"] CMTimeRangeValue]) mutableCopy];
         entry[@"index"] = @(entries.count);
         entry[@"name"] = @"Untitled";
         [entries addObject:entry];
         NSMutableDictionary *ctx = [context mutableCopy];
         ctx[@"row"] = row;
+        ctx[@"index"] = entry[@"index"];
         NSString *failure = nil;
         @try {
-            if (!SpliceKit_shareContextValid(ctx)) failure = @"Timeline or selection changed";
+            if (![request active]) failure = @"Share request expired. No further submissions";
+            else if (!SpliceKit_shareContextValid(ctx)) failure = @"Timeline or selection changed";
             else {
                 id name = SKEditObject(row[@"item"], @"displayName");
                 if ([name isKindOfClass:NSString.class] && [name length]) entry[@"name"] = [name copy];
                 ctx[@"name"] = entry[@"name"];
                 failure = SpliceKit_queueBatchShare(ctx);
-                if (!failure && !SpliceKit_shareContextValid(ctx)) failure = @"Project changed after submission";
+                if (!failure && [request active] && !SpliceKit_shareContextValid(ctx))
+                    failure = @"Project changed after submission";
             }
         } @catch (NSException *e) { failure = e.reason ?: @"Share status uncertain. Inspect the queue"; }
         BOOL sent = [ctx[@"submitted"] boolValue];
         if (sent) ++submitted;
         entry[@"success"] = @(sent);
+        if (!sent && ctx[@"attempted"]) entry[@"uncertain"] = @YES;
         entry[@"status"] = sent ? @"queued" : @"error";
         entry[@"queueConfirmed"] = ctx[@"queueConfirmed"] ?: @NO;
         if (![entry[@"queueConfirmed"] boolValue]) confirmed = NO;
@@ -6397,17 +6450,20 @@ NSDictionary *SpliceKit_handleBatchExport(NSDictionary *params) {
     if (![@[@"selected", @"all"] containsObject:scope]) return @{@"error":@"Invalid batch export scope"};
     if (folder && (![folder isKindOfClass:NSString.class] || !folder.length))
         return @{@"error":@"Invalid batch export folder"};
-    __block NSDictionary *result = nil;
+    SKTimelineRequest *request = [SKTimelineRequest new];
     SpliceKit_executeOnMainThread(^{
         static BOOL exporting = NO;
-        if (exporting) { result = @{@"error":@"Batch export already in progress"}; return; }
+        if (exporting) { request.reply = @{@"error":@"Batch export already in progress"}; return; }
+        if (![request active]) return;
         exporting = YES;
         @try {
-            result = SpliceKit_batchShare([SpliceKitEditSession capture], scope, folder);
-        } @catch (NSException *e) { result = @{@"error":e.reason ?: @"Batch export failed"}; }
-        @finally { exporting = NO; }
+            request.reply = SpliceKit_batchShare([SpliceKitEditSession capture], scope, folder, request);
+        } @catch (NSException *e) {
+            request.reply = request.progress ?: @{@"error":e.reason ?: @"Batch export failed"};
+        } @finally { exporting = NO; }
     });
-    return result ?: @{@"error":@"Share submission unconfirmed. Inspect the queue before retrying"};
+    request.cancelled = YES;
+    return request.reply ?: request.progress ?: @{@"error":@"Share request expired. No submissions started"};
 }
 
 static NSDictionary *SpliceKit_handleTimelineGetState(NSDictionary *params) {

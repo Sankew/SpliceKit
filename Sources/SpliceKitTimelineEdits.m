@@ -103,7 +103,7 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
     for (NSDictionary *entry in entries) {
         NSNumber *index = entry[@"index"];
         [pending removeIndex:index.unsignedIntegerValue];
-        if ([entry[@"success"] boolValue]) changed = YES;
+        if ([entry[@"success"] boolValue] || [entry[@"uncertain"] boolValue]) changed = YES;
         if (entry[@"warning"] || entry[@"error"] || ![entry[@"success"] boolValue]) {
             if (!failure) failure = entry;
         } else [done addObject:index];
