@@ -597,8 +597,9 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
         err = @"non-finite level/pan refused";
     }
     if (err) {
-        rbm_restore(root, u, callBefore);           // leave nothing half-done (including inside beginEdit/endEdit)
+        BOOL restored = rbm_restore(root, u, callBefore);
         if (addedEditEntry) [gEditBefore removeObjectForKey:u];
+        if (!restored) return @"ERR Could not verify rollback. Check the affected bus before continuing.";
         return [@"ERR " stringByAppendingString:err];
     }
     if (root != rbm_root() || ![key isEqual:seqKeyOf(root)]) {
@@ -628,15 +629,36 @@ static NSString *rbm_setConstant(id st, double dB) {
         fabs(rbm_levelAt(st, 5) - lin) > 1e-4) return @"constant level did not stick";
     return nil;
 }
+static BOOL rbm_deletePoint(id ch, CMTime time);
+// Preserve every other key. A positive acknowledgement for the requested
+// sample alone cannot establish what happened to its neighbours.
+static NSString *rbm_writePoint(id ch, CMTime at, double value) {
+    if (!CMTIME_IS_NUMERIC(at) || at.epoch || !isfinite(value)) return @"invalid automation point";
+    NSArray *before = rbm_points(ch);
+    if (!before) return @"could not read the complete curve";
+    NSMutableArray *retained = [NSMutableArray array];
+    for (NSDictionary *point in before) {
+        if (CMTimeCompare(rbm_pointTime(point), at)) [retained addObject:point];
+        else if (!rbm_deletePoint(ch, at)) return @"could not replace the key";
+    }
+    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), value, at, 1u);
+    NSArray *after = rbm_points(ch);
+    if (after.count != retained.count + 1) return @"automation key count changed";
+    NSUInteger index = 0;
+    for (NSDictionary *point in after) {
+        if (!CMTimeCompare(rbm_pointTime(point), at)) {
+            if (fabs([point[@"linear"] doubleValue] - value) > 1e-6) return @"automation value differs";
+        } else {
+            if (index >= retained.count || CMTimeCompare(rbm_pointTime(point), rbm_pointTime(retained[index])) ||
+                ![point[@"linear"] isEqual:retained[index][@"linear"]]) return @"a neighbouring automation point changed";
+            index++;
+        }
+    }
+    return index == retained.count ? nil : @"could not confirm the complete curve";
+}
 static NSString *rbm_setKey(id st, double t, double dB) {
-    dB = rb_clampDB(dB); if (isnan(dB) || !isfinite(t)) { rb_log(@"rbm_setKey: NaN input skipped"); return @"NaN level/time skipped"; }
-    id ch = rbm_levelCh(st);
-    double value = rbm_lin(dB);
-    ((void(*)(id,SEL,double,CMTime,unsigned))objc_msgSend)(ch, SEL_("setCurveDoubleValue:atTime:options:"), value, rbm_t(t), 1u);
-    for (NSDictionary *point in rbm_points(ch))
-        if (CMTimeCompare(rbm_pointTime(point), rbm_t(t)) == 0 &&
-            fabs([point[@"linear"] doubleValue] - value) < 1e-5) return nil;
-    return @"keyframe was not saved";
+    if (!isfinite(t) || isnan(dB)) return @"invalid level or time";
+    return rbm_writePoint(rbm_levelCh(st), rbm_t(t), rbm_lin(rb_clampDB(dB)));
 }
 static BOOL rbm_deletePoint(id ch, CMTime time) {
     NSArray *before = rbm_points(ch);
@@ -1118,8 +1140,6 @@ static NSMutableDictionary *gBusObjs;
 + (NSString *)setLevelDB:(double)dB atSeconds:(double)t forRole:(NSString *)role {
     if (isnan(dB) || !isfinite(t)) { rb_log(@"setLevelDB:atSeconds: NaN skipped (%@)", role); return @"ERR NaN level/time skipped"; }
     return RBM_ON_MAIN(rbm_mutate(role, @"Set Bus Keyframe", @"keyframe", ^NSString *(id st) {
-        CMTime ex;
-        if (rbm_keyTime(st, t, &ex)) { NSString *err = rbm_removeKey(st, t); if (err) return err; }
         return rbm_setKey(st, t, dB); }));
 }
 + (NSString *)moveKeyFrom:(double)t0 to:(double)t1 toDB:(double)dB forRole:(NSString *)role {

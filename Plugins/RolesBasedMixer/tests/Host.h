@@ -138,7 +138,13 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (void)setCurveDoubleValue:(double)v atTime:(CMTime)t options:(unsigned)options {
     if (self.throwOnInsert) [NSException raise:@"Fixture" format:@"rejected insertion"];
     if (self.dropInsert == (NSInteger)self.points.count + 1) return;
-    [self.points addObject:@[@(t.value), @(t.timescale), @(v)]];
+    NSUInteger index = self.points.count;
+    while (index) {
+        NSArray *prior = self.points[index - 1];
+        if (CMTimeCompare(CMTimeMake([prior[0] longLongValue], [prior[1] intValue]), t) < 0) break;
+        --index;
+    }
+    [self.points insertObject:@[@(t.value), @(t.timescale), @(v)] atIndex:index];
 }
 - (void)removeAllEffects { self.effects = @[]; }
 - (void)addEffect:(id)effect { self.effects = [self.effects arrayByAddingObject:effect]; }
@@ -230,7 +236,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSDictionary<NSString *, FixtureRole *> *roleMap;
 @property NSUndoManager *undoManager;
 @property NSArray *selectedItems;
-@property CMTime start;
+@property CMTime start, playheadTime;
 @property BOOL isProject, allAudioLanes, expanded, throwOnRemove, isPlaying;
 @property NSInteger removalLimit, editsWithUndo, selectionDeletes, openEdits, focus, removeCalls;
 @property NSString *rejectAnchor, *rejectRole;

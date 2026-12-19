@@ -77,6 +77,44 @@ static BOOL publishGain(NSString *uid, double gain) {
     return [out writeToFile:storeFile() atomically:YES];
 }
 static void audioTests(void) {
+    test("armed levels and pan preserve adjacent 60 fps points and replace only an equal rational time", ^BOOL{
+        project(YES); host.undoManager.groupsByEvent = NO;
+        dialogue().surroundPannerEffect = [FixtureStack new];
+        [RBBusModel setArmed:YES forRole:@"dialogue"]; rbm_begin(@"ride");
+        BOOL ok = YES; host.isPlaying = YES;
+        @try {
+            for (int i = 0; i < 3; ++i) {
+                host.playheadTime = i == 2 ? CMTimeMake(24000,24000) : CMTimeMake(60 + i,60);
+                if (![[RBBusModel faderSetDB:-2-i currentDB:0 forRole:@"dialogue"] isEqual:@"edit pending"] ||
+                    ![[RBBusModel panDragTo:10+i currentPan:0 forRole:@"dialogue"] isEqual:@"edit pending"]) ok = NO;
+            }
+        } @finally { host.isPlaying = NO; [RBBusModel setArmed:NO forRole:@"dialogue"]; rbm_end(); }
+        NSArray *levels = rbm_points(dialogue()), *pan = rbm_points(dialogue().surroundPannerEffect);
+        if (!ok || levels.count != 2 || pan.count != 2 || CMTimeCompare(rbm_pointTime(levels[1]), CMTimeMake(61,60)) ||
+            fabs([levels[0][@"linear"] doubleValue] - rbm_lin(-4)) > 1e-6 ||
+            fabs([levels[1][@"linear"] doubleValue] - rbm_lin(-3)) > 1e-6 ||
+            ![pan[0][@"linear"] isEqual:@12] || ![pan[1][@"linear"] isEqual:@11]) return NO;
+        [host.undoManager undo];
+        return !dialogue().points.count && !dialogue().surroundPannerEffect.points.count;
+    });
+    test("a dropped middle point rolls back the entire unarmed level or pan move", ^BOOL{
+        for (int pan = 0; pan < 2; pan++) {
+            project(YES); host.undoManager.groupsByEvent = NO;
+            FixtureStack *ch = dialogue();
+            if (pan) ch = ch.surroundPannerEffect = [FixtureStack new];
+            ch.points = [@[@[@1,@60,@0.2], @[@2,@60,@0.4], @[@3,@60,@0.6]] mutableCopy];
+            NSArray *before = [ch.points copy]; ch.dropInsert = 2;
+            NSString *result = pan ? [RBBusModel panDragTo:10 currentPan:0 forRole:@"dialogue"] :
+                                     [RBBusModel faderSetDB:1 currentDB:0 forRole:@"dialogue"];
+            if (![result hasPrefix:@"ERR"] || ![before isEqual:ch.points] || host.undoManager.canUndo) return NO;
+            ch.dropInsert = 0;
+            result = pan ? [RBBusModel panDragTo:10 currentPan:0 forRole:@"dialogue"] :
+                           [RBBusModel faderSetDB:1 currentDB:0 forRole:@"dialogue"];
+            if (![result containsString:@" ok"] || ch.points.count != 3 ||
+                fabs([ch.points[1][2] doubleValue] - (pan ? 10.4 : 0.4 * rbm_lin(1))) > 1e-6) return NO;
+        }
+        return YES;
+    });
     test("a newer hidden curve survives Undo and Redo on the same manager", ^BOOL{
         for (int redo = 0; redo < 2; ++redo) {
             project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
