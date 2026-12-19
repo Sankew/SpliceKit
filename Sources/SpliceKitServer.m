@@ -15367,13 +15367,26 @@ static BOOL SpliceKit_gainEquals(double actual, double requested) {
                                  fabs(actual - requested) <= fmin(1.0, requested) * 0.000001));
 }
 
-static BOOL SpliceKit_hasGainKey(id channel, SpliceKit_CMTime local, double requested) {
+// Both lists are strictly ordered. Only the point at the exact converted
+// time may differ. A first armed sample explicitly starts with an empty list.
+static BOOL SpliceKit_gainPointMatches(NSArray *before, NSArray *after, SpliceKit_CMTime local, double requested) {
+    if (!before || !after) return NO;
     CMTime wanted = CMTimeMakeWithEpoch(local.value, local.timescale, local.epoch);
-    for (NSDictionary *key in SpliceKit_gainKeys(channel)) {
-        if (CMTimeCompare([key[@"time"] CMTimeValue], wanted) == 0)
-            return SpliceKit_gainEquals([key[@"gain"] doubleValue], requested);
+    NSUInteger i = 0;
+    BOOL found = NO;
+    for (NSDictionary *key in after) {
+        CMTime time = [key[@"time"] CMTimeValue];
+        if (CMTimeCompare(time, wanted) == 0) {
+            if (found || !SpliceKit_gainEquals([key[@"gain"] doubleValue], requested)) return NO;
+            found = YES;
+            if (i < before.count && CMTimeCompare([before[i][@"time"] CMTimeValue], wanted) == 0) i++;
+            continue;
+        }
+        if (i == before.count || CMTimeCompare([before[i][@"time"] CMTimeValue], time) ||
+            ![before[i][@"gain"] isEqual:key[@"gain"]]) return NO;
+        i++;
     }
-    return NO;
+    return found && i == before.count;
 }
 
 // A missing or throwing getter must never become zero.
@@ -15410,9 +15423,10 @@ static BOOL SpliceKit_gainOperation(id channel, BOOL (^edit)(void)) {
     }
 }
 
-static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time, BOOL timed, BOOL replace) {
+static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time, BOOL timed, BOOL replace,
+                                NSDictionary *before) {
     @try {
-        if (timed && !SpliceKit_canInspectGainKeys(channel)) return NO;
+        if (timed && (!before[@"keys"] || !SpliceKit_canInspectGainKeys(channel))) return NO;
         BOOL wrote = SpliceKit_gainOperation(channel, ^BOOL{
             // FCP's slider touches the value inside operationBegin/End.
             if (!isfinite(SpliceKit_checkedGain(channel, time))) return NO;
@@ -15425,7 +15439,7 @@ static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time,
         });
         if (!wrote || !SpliceKit_gainEquals(SpliceKit_checkedGain(channel, time), value)) return NO;
         if (!timed) return SpliceKit_gainKeyCount(channel) == 0;
-        return (!replace || SpliceKit_gainKeyCount(channel) == 1) && SpliceKit_hasGainKey(channel, time, value);
+        return SpliceKit_gainPointMatches(replace ? @[] : before[@"keys"], SpliceKit_gainKeys(channel), time, value);
     } @catch (NSException *e) {
         return NO;
     }
@@ -15484,6 +15498,41 @@ static BOOL SpliceKit_restoreGain(id channel, NSDictionary *before) {
         id state = before[@"state"];
         if (!state) return SpliceKit_setChannelValue(channel, [before[@"gain"] doubleValue]);
         ((void (*)(id, SEL, id))objc_msgSend)(channel, NSSelectorFromString(@"configureWithChannelState:"), state);
+        return YES;
+    });
+    return SpliceKit_gainMatchesSnapshot(channel, before);
+}
+
+// A failed insertion can leave both old and new keys. Remove only unexpected
+// times when possible, then restore the saved curve (configure merges keys).
+// Never issue a constant setter in response to a failed timed request.
+static BOOL SpliceKit_restoreTimedGain(id channel, NSDictionary *before) {
+    if (SpliceKit_gainMatchesSnapshot(channel, before)) return YES;
+    SpliceKit_gainOperation(channel, ^BOOL{
+        NSArray *keys = SpliceKit_gainKeys(channel);
+        if (!keys) return NO;
+        NSArray *original = before[@"keys"];
+        SEL remove = NSSelectorFromString(@"removeKeyframeAtTime:");
+        NSUInteger i = 0;
+        for (NSDictionary *key in keys) {
+            CMTime time = [key[@"time"] CMTimeValue];
+            while (i < original.count && CMTimeCompare([original[i][@"time"] CMTimeValue], time) < 0) i++;
+            if (i < original.count && CMTimeCompare([original[i][@"time"] CMTimeValue], time) == 0) continue;
+            if (![channel respondsToSelector:remove]) {
+                // Never erase surviving automation just to undo an insert.
+                // If the host merges instead of replacing, the final check
+                // will explicitly flag any remaining unexpected point.
+                if (!original.count && !SpliceKit_removeChannelKeyframes(channel)) return NO;
+                break;
+            }
+            if (SpliceKit_returnsBool(channel, remove))
+                ((BOOL (*)(id, SEL, CMTime))objc_msgSend)(channel, remove, time);
+            else
+                ((void (*)(id, SEL, CMTime))objc_msgSend)(channel, remove, time);
+        }
+        if (before[@"state"])
+            ((void (*)(id, SEL, id))objc_msgSend)(channel, NSSelectorFromString(@"configureWithChannelState:"),
+                                                  before[@"state"]);
         return YES;
     });
     return SpliceKit_gainMatchesSnapshot(channel, before);
@@ -15578,7 +15627,7 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double g
         return @{@"error": @"Cannot safely edit the selected clip's gain"};
     // Keep the inspector's existing constant setter. Only an explicit mixer
     // replacement clears automation before setting the new value.
-    BOOL wrote = SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO);
+    BOOL wrote = SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO, before);
     BOOL saved = SpliceKit_endGainAction(stack, wrote);
     @try {
         double actual = SpliceKit_checkedGain(channel, SKGainConstantTime);
@@ -15635,13 +15684,23 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
     if (![channel respondsToSelector:read] ||
         ![channel respondsToSelector:NSSelectorFromString(@"setCurveDoubleValue:atTime:options:")])
         return @{@"error": @"Selected clip does not support timed volume"};
-    if (!SpliceKit_canInspectGainKeys(channel) || !SpliceKit_gainKeys(channel))
-        return @{@"error": @"Cannot verify stored keyframes on this volume channel. No point written."};
-    if (!SpliceKit_writeGain(channel, gain, local, YES, NO))
-        return @{@"error": @"Timed volume write unconfirmed. Inspect the curve before retrying."};
-    double actual = ((double (*)(id, SEL, SpliceKit_CMTime))objc_msgSend)(channel, read, local);
-    if (!SpliceKit_gainEquals(actual, gain))
-        return @{@"error": @"Timed volume readback did not match the requested gain"};
+    NSDictionary *before = SpliceKit_captureGain(channel);
+    if (!before || !SpliceKit_canInspectGainKeys(channel) ||
+        ![channel respondsToSelector:NSSelectorFromString(@"removeAllKeyframes:")])
+        return @{@"error": @"Cannot verify and recover this volume curve. No point written."};
+    BOOL wrote = SpliceKit_writeGain(channel, gain, local, YES, NO, before);
+    double actual = NAN;
+    @try {
+        if (wrote) actual = SpliceKit_checkedGain(channel, local);
+    } @catch (NSException *e) {}
+    if (!wrote || !SpliceKit_gainEquals(actual, gain)) {
+        BOOL restored = SpliceKit_restoreTimedGain(channel, before);
+        return @{@"error": restored ? @"Timed volume rejected. Original curve verified."
+                                    : @"Timed volume failed and recovery is unconfirmed. Inspect the affected curve.",
+                 @"status": restored ? @"error" : @"partial", @"partial": restored ? @NO : @YES,
+                 @"clipHandle": handle ?: SpliceKit_storeHandle(clip),
+                 @"playheadTime": SpliceKit_serializeCMTime(playhead), @"localTime": SpliceKit_serializeCMTime(local)};
+    }
     return @{@"status": @"ok", @"property": @"volume", @"value": @(actual), @"atPlayhead": @YES,
              @"keyframeVerified": @YES,
              @"clipHandle": SpliceKit_storeHandle(clip), @"playheadTime": SpliceKit_serializeCMTime(playhead),
@@ -18181,13 +18240,16 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
             gesture.attempted = YES;
             // Only the first armed sample replaces a curve. Subsequent
             // samples must retain the preceding points from this pass.
-            if (!SpliceKit_writeGain(target.channel, target.requested, time, timed, !timed || !gesture.target.after)) {
+            BOOL replace = !timed || !gesture.target.after;
+            if (!SpliceKit_writeGain(target.channel, target.requested, time, timed, replace, target.before)) {
                 error = timed ? @"Automation point unconfirmed" : @"Static gain or key removal unconfirmed";
                 break;
             }
             target.after = SpliceKit_captureGain(target.channel);
             double actual = SpliceKit_checkedGain(target.channel, time);
-            if (!target.after || !SpliceKit_gainEquals(actual, target.requested)) {
+            if (!target.after || !SpliceKit_gainEquals(actual, target.requested) ||
+                (timed && !SpliceKit_gainPointMatches(replace ? @[] : target.before[@"keys"],
+                                                     target.after[@"keys"], time, target.requested))) {
                 error = @"Cannot confirm the new gain";
                 break;
             }

@@ -44,6 +44,9 @@
 @property NSUInteger begins, ends, saves, removals;
 @property BOOL rejectAction, rejectCommit, rejectRestore, rejectRemoval, missingState, replaceStackOnBegin;
 @property (copy) NSString *interpolation;
+@property (copy) NSString *timedFault;
+@property NSUInteger timedWrites;
+@property BOOL failNextSample;
 @end
 @implementation GainClip
 - (id)audioEffectsForIdentifier:(unsigned long long)identifier { return self.audio; }
@@ -76,8 +79,28 @@
     [super removeAllKeyframes:remove];
 }
 - (double)curveDoubleValueAtTime:(SpliceKit_CMTime)time {
+    if (time.timescale && self.failNextSample) {
+        self.failNextSample = NO;
+        [NSException raise:@"fixture" format:@"late read failure"];
+    }
     if (time.timescale && self.sample) return self.sample.doubleValue;
     return [super curveDoubleValueAtTime:time];
+}
+- (void)setCurveDoubleValue:(double)gain atTime:(SpliceKit_CMTime)time options:(unsigned int)options {
+    if (options) self.timedWrites++;
+    NSNumber *earliest = [self.points.allKeys sortedArrayUsingSelector:@selector(compare:)].firstObject;
+    [super setCurveDoubleValue:gain atTime:time options:options];
+    if (!options) return;
+    if ([self.timedFault isEqual:@"drop"] && earliest) [self.points removeObjectForKey:earliest];
+    if ([self.timedFault isEqual:@"change"] && earliest) self.points[earliest] = @0.625;
+    if ([self.timedFault isEqual:@"extra"]) self.points[@11] = @0.5;
+    if ([self.timedFault isEqual:@"throw"]) [NSException raise:@"fixture" format:@"late setter failure"];
+    if ([self.timedFault isEqual:@"read"]) self.failNextSample = YES;
+}
+- (BOOL)removeKeyframeAtTime:(CMTime)time {
+    if (self.rejectRemoval) return NO;
+    [self.points removeObjectForKey:@(CMTimeGetSeconds(time))];
+    return YES;
 }
 - (BOOL)getKeyframeAfterTime:(CMTime)after time:(CMTime *)time curveDoubleValue:(double *)value {
     for (NSNumber *seconds in [self.points.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
@@ -158,6 +181,56 @@ static NSMutableDictionary *gainGesture(NSDictionary *snapshot) {
               @"sessionID": snapshot[@"sessionID"], @"sequenceHandle": snapshot[@"sequenceHandle"],
               @"role": strip[@"role"], @"roleUIDs": strip[@"roleUIDs"], @"index": strip[@"index"],
               @"gestureID": NSUUID.UUID.UUIDString, @"volumeLinear": @0.125} mutableCopy];
+}
+
+static void checkGainPreservation(void) {
+    GainClip *clip = gainClip(@"Music");
+    GainTimeline *project = gainProject(@[clip]);
+    project.selectedItems = @[clip];
+    NSDictionary *original = clip.channelState;
+    NSDictionary *params = @{@"property":@"volume", @"value":@0.125, @"atPlayhead":@YES,
+                             @"clipHandle":SpliceKit_storeHandle(clip)};
+    NSDictionary *request = @{@"method":@"inspector.set", @"params":params};
+    for (NSString *fault in @[@"drop", @"change", @"extra", @"throw", @"read"]) {
+        clip.timedFault = fault;
+        NSDictionary *failure = SpliceKit_handleRequest(request)[@"error"][@"data"];
+        CHECK(failure[@"partial"] == (__bridge id)kCFBooleanFalse && [failure[@"status"] isEqual:@"error"]);
+        CHECK([failure[@"clipHandle"] isEqual:params[@"clipHandle"]] && !failure[@"keyframeVerified"]);
+        CHECK([original isEqual:clip.channelState] && !clip.staticWrites && !clip.operationDepth);
+    }
+    CHECK(clip.timedWrites == 5);
+    clip.missingState = YES;
+    CHECK(SpliceKit_handleInspectorSet(params)[@"error"] && clip.timedWrites == 5);
+    clip.missingState = NO;
+    clip.timedFault = nil;
+    CHECK([SpliceKit_handleInspectorSet(params)[@"keyframeVerified"] boolValue]);
+    CHECK([clip.points isEqual:@{@5:@1, @6:@0.125, @7:@0.5}]);
+    project.playhead = (SpliceKit_CMTime){2, 1, 1, 0};
+    CHECK([SpliceKit_handleInspectorSet(params)[@"keyframeVerified"] boolValue]);
+    CHECK([clip.points isEqual:@{@5:@1, @6:@0.125, @7:@0.125}]);
+    puts("PASS timed insert and update preserve neighbors and recover lost, changed, extra and late-failure keys");
+
+    clip.timedFault = @"drop";
+    clip.rejectRestore = YES;
+    NSDictionary *partial = SpliceKit_handleRequest(request)[@"error"][@"data"];
+    CHECK(partial[@"partial"] == (__bridge id)kCFBooleanTrue && [partial[@"status"] isEqual:@"partial"]);
+    CHECK([partial[@"localTime"][@"seconds"] isEqual:@7] && !partial[@"keyframeVerified"]);
+    CHECK([clip.points isEqual:@{@6:@0.125, @7:@0.125}] && !clip.staticWrites && !clip.operationDepth);
+    puts("PASS a failed timed recovery reports the affected clip and time without a constant setter");
+
+    clip = gainClip(@"Music");
+    project = gainProject(@[clip]);
+    original = clip.channelState;
+    NSMutableDictionary *drag = gainGesture(SpliceKit_handleMixerGetState(@{}));
+    CHECK([SpliceKit_handleMixerVolumeBegin(drag)[@"ok"] boolValue]);
+    CHECK([SpliceKit_mixerRecordGain(drag)[@"keyframeVerified"] boolValue]);
+    CHECK([clip.points isEqual:@{@6:@0.125}]);
+    clip.timedFault = @"drop";
+    project.playhead = (SpliceKit_CMTime){2, 1, 1, 0};
+    NSDictionary *failure = SpliceKit_mixerRecordGain(drag);
+    CHECK(failure[@"error"] && ![failure[@"partial"] boolValue] && !sMixerGesture);
+    CHECK([original isEqual:clip.channelState] && clip.begins == clip.ends && !clip.operationDepth);
+    puts("PASS loss of a preceding armed sample rolls the full pass back to its original automation");
 }
 
 static void checkMixerGain(void) {
