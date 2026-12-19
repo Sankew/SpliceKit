@@ -531,20 +531,49 @@ static NSString *rbn2_itemUID(id item) {
     NSString *t = x.location == NSNotFound ? r : [r substringFromIndex:x.location + 2];
     return [t stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"<>"]];
 }
+// Connected items of the spine and root, in order. Only an observed zero
+// lane is an annotation that stays with its clip. A missing or throwing
+// lane getter, or a connection without a usable global range, is unknown.
+// Items connected to a connected clip follow their parent.
+static NSArray *rbn2_connected(NSArray *spine, id root, NSUInteger *annotations) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSUInteger zero = 0;
+    @try {
+        for (id it in (root ? [spine ?: @[] arrayByAddingObject:root] : spine)) {
+            id an = [msg0(it, "anchoredItems") copy];
+            if (!an) continue;
+            if (![an conformsToProtocol:@protocol(NSFastEnumeration)]) return nil;
+            for (id a in ([an respondsToSelector:@selector(allObjects)] ? [an allObjects] : an)) {
+                if (![a respondsToSelector:SEL_("actualAnchoredLane")]) return nil;
+                if (!((long(*)(id,SEL))objc_msgSend)(a, SEL_("actualAnchoredLane"))) { zero++; continue; }
+                if (![a respondsToSelector:SEL_("clippedRangeInGlobalSpace")]) return nil;
+                CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(a, SEL_("clippedRangeInGlobalSpace"));
+                if (!CMTIMERANGE_IS_VALID(r) || !CMTIME_IS_NUMERIC(r.start) || !CMTIME_IS_NUMERIC(r.duration) ||
+                    r.start.epoch || r.duration.epoch || r.duration.value <= 0) return nil;
+                if ([out indexOfObjectIdenticalTo:a] == NSNotFound) [out addObject:a];
+            }
+        }
+    } @catch (id e) { return nil; }
+    if (annotations) *annotations = zero;
+    return out;
+}
+static BOOL rbn2_sameItems(NSArray *a, NSArray *b) {
+    if (!a || !b || a.count != b.count) return NO;
+    for (NSUInteger i = 0; i < a.count; i++) if (a[i] != b[i]) return NO;
+    return YES;
+}
 // make the whole primary storyline of root one compound clip, with Final Cut's own New Compound Clip command
 // (FFStory makeCompoundClipWithName:clips:targetEvent:playheadTime:error:, run the way the timeline runs it: inside the story's write block).
 // The project must be the one open in the timeline.
 static id rbn2_compound(id seq, id root, NSString *name, NSString **why) {
     NSArray *spine = [msg0(root, "containedItems") copy];
     if (!spine.count) { *why = @"the timeline is empty"; return nil; }
-    NSMutableArray *all = [spine mutableCopy];
     // 2026-12-05: only connected clips (lane != 0). Lane-0 anchored items are markers / keyword ranges attached to their clip; keyword ranges
     // can report 10-day source ranges, and handing them to the compound command shifted the whole a long test project edit by ~82 days inside the compound.
     NSUInteger skipped = 0;
-    for (id it in [spine arrayByAddingObject:root]) { id an = msg0(it, "anchoredItems"); for (id a in ([an respondsToSelector:@selector(allObjects)] ? [an allObjects] : an)) {
-        long ln = 0; @try { ln = ((long(*)(id,SEL))objc_msgSend)(a, SEL_("actualAnchoredLane")); } @catch (id e) {}
-        if (ln == 0) { skipped++; continue; }
-        if (![all containsObject:a]) [all addObject:a]; } }
+    NSArray *connected = rbn2_connected(spine, root, &skipped);
+    if (!connected) { *why = @"a connected item has an unreadable lane or range. Nothing was put in a compound clip"; return nil; }
+    NSArray *all = [spine arrayByAddingObjectsFromArray:connected];
     rb_log(@"native2: compound '%@': %lu lane-0 item(s) (markers, keywords) left to their clips", name, (unsigned long)skipped);
     if (!rbn2_editableCopy(seq, root)) { *why = @"cannot verify the duplicate and its Audio Lanes"; return nil; }
     id tl = activeTimeline();
@@ -556,18 +585,26 @@ static id rbn2_compound(id seq, id root, NSString *name, NSString **why) {
         @try { NSError *e = nil; res = ((id(*)(id,SEL,id,id,id,CMTime,NSError **))objc_msgSend)(story, SEL_("makeCompoundClipWithName:clips:targetEvent:playheadTime:error:"), nm, clips, ev, kCMTimeZero, &e); err = e; }
         @catch (NSException *x) { exc = x.reason; }
     };
-    if (!rbn2_editableCopy(seq, root)) { *why = @"the duplicate changed before the compound edit"; return nil; }
+    if (!rbn2_editableCopy(seq, root) || !rbn2_sameItems([msg0(root, "containedItems") copy], spine) ||
+        !rbn2_sameItems(rbn2_connected(spine, root, NULL), connected)) {
+        *why = @"the duplicate changed before the compound edit"; return nil;
+    }
     @try { ((void(*)(id,SEL,id))objc_msgSend)(story, SEL_("writeAndWaitUsingBlock:"), blk); }
     @catch (NSException *x) { exc = x.reason; }
     NSArray *after = [msg0(root, "containedItems") copy];
     rb_log(@"native2: compound '%@' result=%@ err=%@ exc=%@ items %lu (spine %lu) -> %@", name, res, err, exc, (unsigned long)all.count, (unsigned long)spine.count, [after valueForKey:@"className"]);
     if (exc) { *why = [NSString stringWithFormat:@"compound exception %@", exc]; return nil; }
-    { id an = msg0(after.firstObject, "anchoredItems"); if ([an count]) rb_log(@"native2: WARNING %lu item(s) still connected outside the compound", (unsigned long)[an count]); }
     id compoundSequence = rbn2_innerSeq(after.firstObject);
     if (err || !rbn2_copyActive(seq, root) || after.count != 1 || [spine containsObject:after.firstObject] ||
         !compoundSequence || compoundSequence == seq || compoundSequence == gRBN2Orig) {
         *why = [NSString stringWithFormat:@"Final Cut did not make one new compound clip (%@)", err.localizedDescription ?: @"no error given"];
         return nil;
+    }
+    // A connection left outside would bypass the compound's processing.
+    NSArray *outside = rbn2_connected(after, root, NULL);
+    if (!outside || outside.count) {
+        rb_log(@"native2: %@ connected item(s) outside the compound", outside ? @(outside.count) : @"unreadable");
+        *why = @"connected audio remained outside the compound clip"; return nil;
     }
     id cmp = after[0];
     // Final Cut's command takes "automatic" settings from the first clip (audio or a gap gives no video format at all):
@@ -1413,7 +1450,8 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     @try {
         NSArray *mix = [scanBusClips(root) valueForKey:@"clip"];
         [used removeAllObjects];
-        if (!mix || !rbn2_editableCopy(seq, root) ||
+        // Removal must not start while a connection's lane or range is unknown.
+        if (!mix || !rbn2_editableCopy(seq, root) || !rbn2_connected([msg0(root, "containedItems") copy], root, NULL) ||
             !rbn2_content(root, 0, used) || ![gRBNPlan[@"used"] isEqual:used] ||
             ![gRBNPlan[@"anchors"] isEqual:rbn2_liveState(rb_liveByKey(scanBusClips(root)))])
             why = @"could not inspect the duplicate";

@@ -89,6 +89,8 @@ static BOOL apply(FixtureLayout *map, long long mode, NSString *uid, BOOL mute) 
 @end
 @interface FixtureProject (Compound)
 @end
+// Each submitted clip list, so a test can check identities, not counts.
+static NSMutableArray<NSArray *> *fixtureCompoundSubmissions;
 @implementation FixtureProject (Compound)
 - (id)timelineEditor { return self; }
 - (id)story { return self; }
@@ -96,6 +98,7 @@ static BOOL apply(FixtureLayout *map, long long mode, NSString *uid, BOOL mute) 
 - (void)writeAndWaitUsingBlock:(void (^)(void))operation { operation(); }
 - (id)makeCompoundClipWithName:(NSString *)name clips:(NSArray *)clips targetEvent:(id)event
                  playheadTime:(CMTime)time error:(NSError **)error {
+    [fixtureCompoundSubmissions addObject:[clips copy]];
     FixtureCompound *compound = [FixtureCompound new];
     compound.displayName = name; compound.sequence = self; compound.isPlaybackEnabled = YES;
     compound.media = [FFAnchoredSequence new]; compound.audioComponentsLayoutMap = layout(@"dialogue");
@@ -325,6 +328,90 @@ static void nativeTests(void) {
                     clipOn(rbm_clipFor(rbm_root(), @"dialogue"))) return NO;
             } @finally {
                 copy.afterSave = nil; editor.opened = nil;
+                if (gRBNBusy) rbn_finish(@"fixture stopped", NO);
+            }
+        }
+        return YES;
+    });
+    test("compound selection reads every connected lane and range and lets a nested tail follow its parent", ^BOOL{
+        project(NO);
+        FFAnchoredClip *item = host.primaryObject.containedItems.firstObject;
+        FFAnchoredClip *tail = makeClip(@"Tail", @"alice", 1), *nested = makeClip(@"Nested", @"alice", 1), *top = makeClip(@"Top", @"alice", 1);
+        tail.actualAnchoredLane = 1; nested.actualAnchoredLane = -1; top.actualAnchoredLane = 2;
+        tail.anchoredItems = @[nested];
+        FixtureAnnotation *marker = [FixtureAnnotation new];
+        marker.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(864000, 1));
+        item.anchoredItems = @[marker, tail]; host.primaryObject.anchoredItems = [@[top] mutableCopy];
+        NSUInteger annotations = 0;
+        NSArray *spine = @[item], *found = rbn2_connected(spine, host.primaryObject, &annotations);
+        if (!rbn2_sameItems(found, (@[tail, top])) || annotations != 1) return NO;
+        // An absent getter, a throwing getter and an unusable range are
+        // unknown, never an annotation.
+        item.anchoredItems = @[marker, tail, [NSObject new]];
+        if (rbn2_connected(spine, host.primaryObject, NULL)) return NO;
+        item.anchoredItems = @[marker, tail]; tail.throwLane = YES;
+        if (rbn2_connected(spine, host.primaryObject, NULL)) return NO;
+        tail.throwLane = NO; tail.clippedRange = CMTimeRangeMake(kCMTimeZero, kCMTimeZero);
+        if (rbn2_connected(spine, host.primaryObject, NULL)) return NO;
+        tail.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1));
+        return rbn2_sameItems(rbn2_connected(spine, host.primaryObject, NULL), (@[tail, top]));
+    });
+    test("Native conversion submits no compound with an unreadable connected lane and keeps a marker with its clip", ^BOOL{
+        for (int unreadable = 0; unreadable < 2; ++unreadable) {
+            FixtureProject *source = project(YES);
+            source.primaryObject.anchoredItems[0].localAudioEffects.gain = 1;
+            source.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
+            source.primaryObject.anchoredItems[2].isPlaybackEnabled = YES;
+            source.primaryObject.anchoredItems[2].localAudioEffects.gain = 1;
+            if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+            NSDictionary *original = file();
+            NSString *why = nil;
+            NSDictionary *plan = rbn2_plan(rbm_root(), &why);
+            if (!plan || [plan[@"subs"] count]) return NO;
+            FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = source.URL; lib.projects = @[source];
+            NSMutableDictionary *ticket = [rbdup_capture(source, lib, YES) mutableCopy];
+            FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES; ticket[@"task"] = task;
+            task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+            FixtureProject *copy = project(NO); copy.URL = source.URL; copy.mediaIdentifier = @"mapped";
+            [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:source.persistentID];
+            lib.projects = @[source, copy]; host = source;
+            gRBNTransfer = ticket; gRBNPlan = plan; gRBN2Orig = source; gRBNBusy = YES;
+            FFAnchoredClip *item = copy.primaryObject.containedItems.firstObject;
+            FFAnchoredClip *tail = makeClip(@"Tail", @"alice", 1), *nested = makeClip(@"Nested", @"alice", 1);
+            for (FFAnchoredClip *clip in @[tail, nested]) {
+                clip.sequence = copy; clip.mediaIdentifier = clip.displayName;
+                clip.fileURL = [NSURL fileURLWithPath:[@"/Rushes" stringByAppendingPathComponent:clip.displayName]];
+            }
+            tail.actualAnchoredLane = 1; nested.actualAnchoredLane = -1; tail.anchoredItems = @[nested];
+            FixtureAnnotation *marker = [FixtureAnnotation new];
+            marker.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(864000, 1));
+            item.anchoredItems = @[marker, tail];
+            FixtureEditor *editor = [FixtureEditor new];
+            // The connection becomes unreadable only after the copy opens.
+            editor.opened = ^(FixtureProject *p) { if (p == copy) tail.throwLane = unreadable; };
+            NSString *path = rbdup_storeFile(copy);
+            // Without a lane fault, stop after the compound as stage 4 does.
+            if (!unreadable) copy.afterSave = ^{
+                NSMutableDictionary *newer = [file() mutableCopy];
+                newer[kPendingNative] = @"outside change";
+                [newer writeToFile:path atomically:YES];
+            };
+            fixtureCompoundSubmissions = [NSMutableArray array];
+            @try {
+                if (!rbn2_reserveCopy(copy, editor)) return NO;
+                rbn2_convertCopy(copy, lib, @"Original", @"Native", plan[@"roles"], plan[@"subs"], nil, NO, NO,
+                    ^BOOL(NSString *step) { return YES; });
+                NSDictionary *pending = [NSDictionary dictionaryWithContentsOfFile:path];
+                if (gRBNBusy || gRBNCopy || ![gRBNLast containsString:@"UNVERIFIED"] || !pending[kPendingNative] ||
+                    host != source || copy.removeCalls || rbPlaybackPlan(copy.primaryObject) ||
+                    ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]]) return NO;
+                if (unreadable) {
+                    if (fixtureCompoundSubmissions.count || ![gRBNLast containsString:@"could not inspect"] ||
+                        copy.primaryObject.containedItems.firstObject != item) return NO;
+                } else if (fixtureCompoundSubmissions.count != 1 ||
+                           !rbn2_sameItems(fixtureCompoundSubmissions.firstObject, (@[item, tail]))) return NO;
+            } @finally {
+                copy.afterSave = nil; editor.opened = nil; fixtureCompoundSubmissions = nil;
                 if (gRBNBusy) rbn_finish(@"fixture stopped", NO);
             }
         }
