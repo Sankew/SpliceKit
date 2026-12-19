@@ -603,6 +603,7 @@ int main(void) {
         checkFraming();
         checkTimedEdits();
         checkGuardedActions();
+        checkAgentActions();
         checkTranscriptPauses();
         checkOriginalMedia();
         CHECK([NSFileManager.defaultManager removeItemAtURL:timelineMedia error:nil]);

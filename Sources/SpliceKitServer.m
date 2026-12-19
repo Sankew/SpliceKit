@@ -4933,7 +4933,7 @@ static NSDictionary *SpliceKit_addMarkers(SpliceKitEditSession *edit, NSArray *m
     return result;
 }
 
-static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
+static NSDictionary *SKAddMarkersForEdit(NSDictionary *params, SpliceKitEditSession *edit) {
     NSArray *markers = params[@"markers"];
     if (!markers || ![markers isKindOfClass:[NSArray class]] || markers.count == 0) {
         return @{@"error": @"markers array required (each: {time, name, kind})"};
@@ -4949,9 +4949,13 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        result = SpliceKit_addMarkers([SpliceKitEditSession capture], markers);
+        result = SpliceKit_addMarkers(edit ?: [SpliceKitEditSession capture], markers);
     });
     return result ?: @{@"error": @"Failed to add markers"};
+}
+
+static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
+    return SKAddMarkersForEdit(params, nil);
 }
 
 // Public timed edits are relative to the start of the project. Internal
@@ -4982,7 +4986,7 @@ static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *t
     return result;
 }
 
-static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
+static NSDictionary *SKBladeForEdit(NSDictionary *params, SpliceKitEditSession *bound) {
     NSArray *times = params[@"times"];
     if (!times || ![times isKindOfClass:[NSArray class]] || times.count == 0) {
         return @{@"error": @"times array required (list of seconds, e.g. [3.0, 6.0, 9.0])"};
@@ -4994,7 +4998,7 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
     }
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+        SpliceKitEditSession *edit = bound ?: [SpliceKitEditSession capture];
         id expected = params[@"expectedSequenceHandle"], rate = params[@"expectedFrameRate"];
         if ((expected || rate) && (![expected isKindOfClass:NSString.class] || !SpliceKit_validSeconds(rate) ||
             !edit || SpliceKit_resolveHandle(expected) != edit.sequence ||
@@ -5005,6 +5009,10 @@ static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
         result = SpliceKit_bladeTimes(edit, times, YES);
     });
     return result ?: @{@"error": @"Failed to blade at times"};
+}
+
+static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
+    return SKBladeForEdit(params, nil);
 }
 
 static double SpliceKit_secondsFromTime(SpliceKit_CMTime t) {
@@ -27766,6 +27774,9 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 // works fine. The string comparisons are fast enough — we're not doing thousands per second.
 //
 
+static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMixerSession *session);
+#import "SpliceKitAgentActions.h"
+
 static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMixerSession *session) {
     NSString *method = request[@"method"];
     id rawParams = request[@"params"];
@@ -27781,6 +27792,9 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     // Capability discovery must not alter the editor or dismiss a modal sheet.
     if ([method isEqualToString:@"system.version"])
         return @{@"result": SpliceKit_handleSystemVersion(params)};
+
+    if (request[@"agentToken"])
+        return SKAgentRequest(request[@"agentToken"], method, params, session);
 
     // Native conversion is a preflight. An adapter may still be needed and
     // the conversion request must never alter the editor or dismiss a sheet.

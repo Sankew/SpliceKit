@@ -152,3 +152,77 @@ static void checkGuardedActions(void) {
     CHECK(!host.targets.count);
     puts("PASS guarded actions, project-bound plans, repeated receipts, clip traversal and nonzero frame bounds");
 }
+
+// Exercise the same dispatchers used by the local Gemma tool and by a new
+// JSON-RPC connection from the generated Apple Intelligence+ helper.
+static NSDictionary *agentCall(BOOL external, NSString *token, NSString *method, NSDictionary *params) {
+    NSDictionary *request = @{@"jsonrpc":@"2.0", @"id":@1, @"method":method, @"params":params, @"agentToken":token};
+    if (!external) return SpliceKit_handleRequest(request);
+    FILE *stream = tmpfile();
+    CHECK(stream);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    CHECK(fwrite(json.bytes, 1, json.length, stream) == json.length);
+    fputc('\n', stream);
+    rewind(stream);
+    NSDictionary *error = nil;
+    NSDictionary *decoded = SpliceKit_readRequest(stream, &error);
+    fclose(stream);
+    CHECK(!error && [decoded[@"agentToken"] isEqual:token]);
+    return SpliceKit_handleSessionRequest(decoded, [SKMixerSession new]);
+}
+
+static void checkAgentActions(void) {
+    NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
+    NSDictionary *effect = @{@"effectID":@".../Fixture"};
+    NSDictionary *menu = @{@"menuPath":@[@"Edit", @"Delete"]};
+    for (NSNumber *transport in @[@NO, @YES]) {
+        BOOL external = transport.boolValue;
+        for (NSString *event in @[@"ignored", @"lost", @"changed", @"expired", @"menu", @"ok"]) {
+            FixtureTimeline *host = editFixture();
+            NSString *token = SpliceKit_beginAgentActions();
+            host.ignoreSelection = [event isEqual:@"ignored"];
+            NSDictionary *selection = agentCall(external, token, @"timeline.action", select);
+            CHECK((selection[@"error"] != nil) == host.ignoreSelection);
+            if ([event isEqual:@"lost"]) host.selectedItems = @[host.clips.lastObject];
+            if ([event isEqual:@"changed"]) host.otherSequence = [NSObject new];
+            if ([event isEqual:@"expired"]) SKAgents()[token].deadline = 0;
+            BOOL refusedMenu = [event isEqual:@"menu"];
+            NSDictionary *r = refusedMenu ? agentCall(external, token, @"menu.execute", menu) :
+                                           agentCall(external, token, @"effects.apply", effect);
+            if ([event isEqual:@"ok"]) {
+                CHECK([r[@"result"][@"status"] isEqual:@"ok"] && host.targets.firstObject == host.clips.firstObject);
+                CHECK(!SpliceKit_endAgentActions(token));
+            } else {
+                CHECK(r[@"error"] && !host.targets.count);
+                CHECK([r[@"error"][@"data"][@"confirmedCount"] isEqual:@(host.ignoreSelection ? 0 : 1)]);
+                if (refusedMenu) CHECK([r[@"error"][@"message"] containsString:@"Menu responders"]);
+                host.ignoreSelection = NO;
+                host.otherSequence = nil;
+                CHECK(agentCall(external, token, @"timeline.action", @{@"action":@"delete"})[@"error"]);
+                CHECK(!host.deletions.count && SpliceKit_endAgentActions(token));
+            }
+            CHECK(agentCall(external, token, @"effects.apply", effect)[@"error"]);
+        }
+        FixtureTimeline *host = editFixture();
+        host.selectedItems = @[];
+        NSString *token = SpliceKit_beginAgentActions();
+        CHECK([agentCall(external, token, @"playback.getPosition", @{})[@"result"][@"seconds"] isEqual:@3]);
+        NSDictionary *freeMarker = agentCall(external, token, @"timeline.addMarkers", @{@"markers":@[@{@"time":@2}]});
+        CHECK([freeMarker[@"result"][@"applied"] isEqual:@1] && host.targets.firstObject == host.clips.firstObject);
+        CHECK(!SpliceKit_endAgentActions(token));
+        host = editFixture();
+        token = SpliceKit_beginAgentActions();
+        CHECK(agentCall(external, token, @"playback.seekToTime", @{@"seconds":@4})[@"result"]);
+        CHECK(agentCall(external, token, @"effects.apply", effect)[@"error"] && !host.targets.count);
+        CHECK(SpliceKit_endAgentActions(token));
+    }
+    FixtureTimeline *host = editFixture();
+    NSString *plan = SpliceKit_capturePalettePlan();
+    NSDictionary *pattern = @{@"type":@"repeat_pattern", @"count":@2, @"actions":@[select, @{@"type":@"effect", @"name":@"Fixture"}]};
+    CHECK([SpliceKit_executePalettePlan(plan, @[pattern])[@"executed"] isEqual:@4] && host.targets.count == 2);
+    CHECK(SpliceKit_executePalettePlan(plan, @[pattern])[@"error"] && host.targets.count == 2);
+    plan = SpliceKit_capturePalettePlan();
+    host.ignoreSelection = YES;
+    CHECK(SpliceKit_executePalettePlan(plan, @[pattern])[@"lastError"] && host.targets.count == 2);
+    puts("PASS local agent, fresh-socket helper and palette plan stop on stale, refused or expired dependencies");
+}

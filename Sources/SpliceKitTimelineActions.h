@@ -64,7 +64,7 @@ static NSDictionary *SpliceKit_applyBoundEffect(NSDictionary *, SKTimelineTarget
 static NSDictionary *SpliceKit_applyBoundTransition(NSDictionary *, SKTimelineTarget *, SKTimelineRequest *);
 
 static BOOL SKColorAction(NSString *name) {
-    return [@[@"addColorBoard", @"addColorWheels", @"addColorCurves", @"addColorAdjustment",
+    return name && [@[@"addColorBoard", @"addColorWheels", @"addColorCurves", @"addColorAdjustment",
               @"addHueSaturation", @"addEnhanceLightAndColor", @"balanceColor", @"matchColor"] containsObject:name];
 }
 

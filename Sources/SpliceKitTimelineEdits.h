@@ -49,4 +49,8 @@ NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges);
 
 // Shared entry points for native command palette batches and the bridge.
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params);
+NSString *SpliceKit_beginAgentActions(void);
+NSString *SpliceKit_endAgentActions(NSString *token);
+NSString *SpliceKit_capturePalettePlan(void);
+NSDictionary *SpliceKit_executePalettePlan(NSString *token, NSArray *actions);
 NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *action, double interval);
