@@ -3474,8 +3474,8 @@ def set_inspector_property(property: str, value: float | str | bool,
                   "handle:<handle_id>" - set any channel directly by handle
         value: New numeric value to set
         at_playhead: For volume only, write one keyframe at the playhead using
-            non-negative linear gain. Requires capabilities.volumeAtPlayhead
-            and capabilities.volumeKeyframeVerified.
+            non-negative linear gain. Requires volumeAtPlayhead,
+            volumeKeyframeVerified and volumeCurveVerified capabilities.
             The default is a constant write.
         clip_handle: Optional selected clip handle to verify for a timed write.
 
@@ -3494,7 +3494,8 @@ def set_inspector_property(property: str, value: float | str | bool,
         params["atPlayhead"] = True
         if clip_handle:
             params["clipHandle"] = clip_handle
-        r = bridge.guarded_call("inspector.set", ["volumeAtPlayhead", "volumeKeyframeVerified"], **params)
+        r = bridge.guarded_call("inspector.set", ["volumeAtPlayhead", "volumeKeyframeVerified",
+                                                  "volumeCurveVerified"], **params)
         if not isinstance(r, dict):
             return "Error: timed gain write unconfirmed. Verify the edit before retrying."
     else:
@@ -3508,7 +3509,8 @@ def set_inspector_property(property: str, value: float | str | bool,
         for key in ("playheadTime", "localTime"):
             values.append(r[key].get("seconds") if isinstance(r.get(key), dict) else None)
         if (r.get("status") != "ok" or r.get("property") != "volume" or r.get("warning") or r.get("atPlayhead") is not True
-                or r.get("keyframeVerified") is not True
+                or r.get("keyframeVerified") is not True or r.get("volumeCurveVerified") is not True
+                or r.get("partial") or r.get("uncertain") or r.get("ok") is False
                 or not isinstance(r.get("clipHandle"), str) or not r["clipHandle"]
                 or (clip_handle and r.get("clipHandle") != clip_handle)
                 or not all(type(v) in (int, float) and math.isfinite(v) for v in values)

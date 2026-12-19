@@ -62,9 +62,10 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
 @Test func timedVolumeRequiresSupportAndAConfirmedWriteWithoutFallback() async throws {
     let name = "set_inspector_property"
     let args = try arguments(name, ["property": "volume", "value": 0.5, "at_playhead": true, "clip_handle": "obj_1"])
-    let ready = reply(1, ["capabilities": ["volumeAtPlayhead": true, "volumeKeyframeVerified": true]])
+    let ready = reply(1, ["capabilities": ["volumeAtPlayhead": true, "volumeKeyframeVerified": true,
+                                             "volumeCurveVerified": true]])
     let confirmed: Value = ["status": "ok", "property": "volume", "atPlayhead": true, "keyframeVerified": true,
-                            "value": 0.5, "clipHandle": "obj_1",
+                            "value": 0.5, "clipHandle": "obj_1", "volumeCurveVerified": true,
                             "playheadTime": ["seconds": 5], "localTime": ["seconds": 2]]
     let requests = try await recordedRequests(replies: [ready, reply(2, confirmed)]) { bridge in
         let text = try await EditingWorkflows(bridge: bridge).call(name, args)
@@ -74,10 +75,14 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(requests.last?["params"] == ["property": "volume", "value": 0.5, "atPlayhead": true, "clipHandle": "obj_1"])
     var unverified = confirmed.fields
     unverified.removeValue(forKey: "keyframeVerified")
+    var missingCurve = confirmed.fields
+    missingCurve.removeValue(forKey: "volumeCurveVerified")
     var wrongProperty = confirmed.fields
     wrongProperty["property"] = "opacity"
     for replies in [[reply(1, [:])], [reply(1, ["capabilities": ["volumeAtPlayhead": 1, "volumeKeyframeVerified": true]])],
                     [reply(1, ["capabilities": ["volumeAtPlayhead": true]])],
+                    [reply(1, ["capabilities": ["volumeAtPlayhead": true, "volumeKeyframeVerified": true]])],
+                    [ready, reply(2, .object(missingCurve))],
                     [reply(1, ["capabilities": ["volumeAtPlayhead": true, "volumeKeyframeVerified": 1]])],
                     [ready, reply(2, .object(unverified))], [ready, reply(2, .object(wrongProperty))],
                     [ready, reply(2, ["status": "ok"])], [ready, reply(2, ["error": "lost reply"])]] {

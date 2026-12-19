@@ -161,8 +161,9 @@ set_inspector_property("positionX", 100.0)    # move clip position
 
 Inspector volume is linear in both directions. Convert dB to gain with
 `10 ** (dB / 20)`. Use `20 * log10(gain)` for positive gain. Zero is silence.
-Timed writes require both `capabilities.volumeAtPlayhead` and
-`capabilities.volumeKeyframeVerified`, followed by `keyframeVerified=true`.
+Timed writes require `capabilities.volumeAtPlayhead`, `capabilities.volumeKeyframeVerified`
+and `capabilities.volumeCurveVerified`, followed by both `keyframeVerified=true`
+and `volumeCurveVerified=true` on the write.
 Seek inside the selected clip and optionally pass `clip_handle` from
 `select_clip_in_lane()` to verify the target. Never retry an unconfirmed
 timed write as a constant volume change.

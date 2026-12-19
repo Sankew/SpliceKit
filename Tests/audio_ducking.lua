@@ -27,31 +27,47 @@ local function run(fault, clips, example)
         if method == "system.version" then
             if fault == "old" then return {} end
             return {capabilities = {volumeAtPlayhead = fault == "integer" and 1 or true,
+                                    duckingSnapshotVerified = fault ~= "oldSnapshot",
+                                    volumeCurveVerified = fault ~= "oldCurve",
                                     volumeKeyframeVerified = fault ~= "unverifiedHost"}}
         elseif method == "timeline.getDetailedState" then
-            return {items = clips or {
+            assert(params.duckingLane == 1)
+            local items = clips or {
                 {class = "FFAnchoredMediaComponent", lane = 0, startTime = {seconds = 2}, duration = {seconds = 1}},
                 {class = "FFAnchoredGap", start = 1, duration = 8},
                 {class = "FFAnchoredTransition", start = 1, duration = 8},
                 {lane = -1, start = 1, duration = 8},
-            }}
+            }
+            return {items = items, itemCount = #items + (fault == "incomplete" and 1 or 0),
+                    sequenceHandle = "project-A", duckingRevision = "rev-1"}
         elseif method == "timeline.selectClipInLane" then
             assert(params.lane == 1)
+            assert(params.expectedSequenceHandle == "project-A" and params.expectedDuckingRevision == "rev-1")
             local result = {status = "ok", handle = "obj_music", lane = 1,
+                            sequenceHandle = fault == "otherProject" and "project-B" or "project-A",
+                            duckingRevision = "rev-1",
                             startTime = {seconds = 1}, endTime = {seconds = 5}}
             if fault == "bounds" then result.endTime = nil end
             return result
         end
         assert(method == "inspector.set" and params.property == "volume")
         assert(params.atPlayhead == true and params.clipHandle == "obj_music")
+        assert(params.expectedSequenceHandle == "project-A" and params.expectedDuckingRevision == "rev-1")
         assert(params.expectedPlayheadSeconds == seeks[#seeks])
         writes[#writes + 1] = params.value
         assert(#seeks == #writes and seeks[#seeks] >= 1 and seeks[#seeks] < 5)
         if fault == "write" then return {error = "cannot write"} end
+        if fault == "partial" and #writes == 2 then
+            return {error = {message = "Inspect rollback", data = {partial = true}}}
+        end
         local result = {status = "ok", property = "volume", value = params.value, atPlayhead = true,
+                        sequenceHandle = "project-A", duckingRevision = "rev-1", volumeCurveVerified = true,
                         keyframeVerified = fault ~= "noKey", clipHandle = params.clipHandle,
                         playheadTime = {seconds = seeks[#seeks]}, localTime = {seconds = seeks[#seeks] - 1}}
         if fault == "wrongProperty" then result.property = "opacity" end
+        if fault == "changed" then result.duckingRevision = "rev-2" end
+        if fault == "unconfirmedCurve" then result.volumeCurveVerified = 1 end
+        if fault == "contradiction" then result.partial = true end
         if fault == "warning" then result.warning = "Inspect the curve" end
         if fault == "missing" then result.localTime = nil end
         if fault == "handle" then result.clipHandle = "obj_other" end
@@ -66,8 +82,22 @@ local function run(fault, clips, example)
     u.db_to_gain = convert
     assert(ok == (fault == nil), err or fault)
     if fault ~= "oldLibrary" then assert(calls[1] == "system.version") end
-    return calls, seeks, writes
+    return calls, seeks, writes, err
 end
+
+for _, fault in ipairs({"oldSnapshot", "oldCurve", "incomplete", "otherProject", "changed",
+                        "unconfirmedCurve", "contradiction", "partial"}) do
+    local calls, seeks, writes, err = run(fault)
+    local expected = ({oldSnapshot = 0, oldCurve = 0, incomplete = 0, otherProject = 0, partial = 2})[fault] or 1
+    assert(#writes == expected and #seeks == expected)
+    assert(#calls == ((fault == "oldSnapshot" or fault == "oldCurve") and 1 or fault == "incomplete" and 2 or 3 + expected))
+    assert(err:find("after " .. (fault == "partial" and 1 or 0) .. " confirmed points"))
+    if fault == "partial" then assert(err:find("Inspect rollback")) end
+end
+package.loaded.skducking_4_1 = function() error("Unsafe cached helper invoked") end
+local compatible, message = pcall(dofile, "Lua Scripts/examples/audio_ducking_4_1.lua")
+assert(not compatible and message:find("Update lib/skducking_4_1.lua", 1, true))
+package.loaded.skducking_4_1 = nil
 
 for _, fault in ipairs({"oldLibrary", "old", "integer", "unverifiedHost", "noKey", "unverified", "noReadback", "bounds", "seek", "stale", "edge", "noTarget",
                         "write", "missing", "handle", "constant", "gain", "moved", "wrongProperty", "warning"}) do
@@ -108,4 +138,4 @@ for _, installed in ipairs({{}, {db_to_gain = function() error("custom helper in
     assert(package.loaded.skutil == installed)
 end
 package.loaded.skutil = u
-print("PASS signed gain conversions, 20 safe stops, timed envelopes and independent versioned upgrades")
+print("PASS signed gain conversions, guarded stops, timed envelopes and independent versioned upgrades")

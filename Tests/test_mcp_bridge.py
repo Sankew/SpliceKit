@@ -55,9 +55,9 @@ class BridgeTests(unittest.TestCase):
 
     def test_timed_gain_requires_explicit_support_and_confirmation(self):
         gain = 10 ** (-6 / 20)
-        ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}
+        ready = {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True, "volumeCurveVerified": True}}
         result = {"status": "ok", "property": "volume", "value": gain, "atPlayhead": True,
-                  "clipHandle": "obj_1", "keyframeVerified": True,
+                  "clipHandle": "obj_1", "keyframeVerified": True, "volumeCurveVerified": True,
                   "playheadTime": {"seconds": 5}, "localTime": {"seconds": 2}}
         with patch.object(self.bridge, "call", side_effect=[ready, result]) as call:
             self.assertEqual(json.loads(self.server.set_inspector_property("volume", gain, True, "obj_1")), result)
@@ -67,6 +67,8 @@ class BridgeTests(unittest.TestCase):
                         [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": 1}}],
                         [ready, {"error": "lost"}], [ready, None], [ready, dict(result, warning="Verify key")],
                         [ready, dict(result, property="opacity")], [ready, dict(result, keyframeVerified=1)],
+                        [{"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}],
+                        [ready, dict(result, volumeCurveVerified=1)], [ready, dict(result, partial=True)],
                         [ready, dict(result, keyframeVerified=False)],
                         [ready, dict(result, localTime=None)], [ready, dict(result, clipHandle="obj_2")],
                         [ready, dict(result, atPlayhead=False)], [ready, dict(result, value=1)]):
@@ -143,7 +145,8 @@ class BridgeTests(unittest.TestCase):
         tool = next(t["func"] for t in self.server.mcp.tools if t["name"] == "set_inspector_property")
         data = {"partial": True, "error": "Inspect the curve"}
         failure = {"error": {"code": -32000, "message": "Gain rejected", "data": data}}
-        ready = {"result": {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True}}}
+        ready = {"result": {"capabilities": {"volumeAtPlayhead": True, "volumeKeyframeVerified": True,
+                                             "volumeCurveVerified": True}}}
         connect = self._script_replies([ready, failure])
         with self.assertRaises(self.server.BridgeError) as caught:
             tool("volume", 0.25, True, "obj_1")

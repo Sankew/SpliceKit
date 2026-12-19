@@ -21,9 +21,11 @@ struct EditingWorkflows {
             var params: [String: Value] = ["property": "volume", "value": a["value"], "atPlayhead": true]
             if a["clip_handle"].truthy { params["clipHandle"] = a["clip_handle"] }
             let result = try await bridge.guardedCall(BridgeRequest("inspector.set", params),
-                                                       requiring: ["volumeAtPlayhead", "volumeKeyframeVerified"])
+                                                       requiring: ["volumeAtPlayhead", "volumeKeyframeVerified",
+                                                                   "volumeCurveVerified"])
             guard result["status"] == "ok", result["property"] == "volume",
                   !result["warning"].truthy, result["atPlayhead"] == true,
+                  result["volumeCurveVerified"] == true, !result["partial"].truthy, !result["uncertain"].truthy,
                   result["keyframeVerified"] == true, result["clipHandle"].stringValue?.isEmpty == false,
                   !a["clip_handle"].truthy || result["clipHandle"] == a["clip_handle"],
                   numeric(result["value"]), abs(result["value"].number - a["value"].number) <= 0.000001,
