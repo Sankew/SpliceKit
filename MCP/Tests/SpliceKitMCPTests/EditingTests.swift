@@ -815,7 +815,9 @@ private func guardedResult(_ repeats: [Int]) -> Value {
             _ = try await bridge.call(BridgeRequest("fcpxml.import"))
             Issue.record("A failed import was reported as successful")
         } catch let failure as ToolFailure {
-            #expect(failure.message == "Failed to open file")
+            // An import failure returns the whole receipt so callers can inspect it.
+            let receipt = try Value.string(failure.message).decodedJSON()
+            #expect(receipt == ["status": "failed", "message": "Failed to open file"])
         }
     }
     #expect(requests.count == 1)
@@ -1294,7 +1296,9 @@ private func replacementScenarios(_ scenarios: [String], strict: Bool) async thr
         do {
             result = try await exchange.exportConverted(to: target, replace: true, rate: 0, capture: {
                 try Data(exportedXML.utf8).write(to: $0)
-            }, adapter: { params in
+            }, adapter: { fields in
+                // The adapter receives a dictionary. Read it as a Value.
+                let params = Value.object(fields)
                 try output.write(to: URL(fileURLWithPath: params["path"].text))
                 return ["status": "ok", "path": params["path"], "bytes": .int(output.count)]
             }, exchangeFiles: { stage, destination in
@@ -1404,7 +1408,9 @@ private func replacementScenarios(_ scenarios: [String], strict: Bool) async thr
                 try late.write(to: target)
                 winner = try exchange.destinationStamp(target)
             }
-        }, adapter: { request in
+        }, adapter: { fields in
+            // The adapter receives a dictionary. Read it as a Value.
+            let request = Value.object(fields)
             #expect(request["operation"] == "export")
             #expect(request["replaceExisting"] == false)
             #expect(request["rate"] == 24)
@@ -1476,7 +1482,9 @@ private func replacementScenarios(_ scenarios: [String], strict: Bool) async thr
                 do {
                     let result = try await flow.exportConverted(to: target, replace: true, rate: 0, capture: {
                         try Data(exportedXML.utf8).write(to: $0)
-                    }, adapter: { input in
+                    }, adapter: { fields in
+                        // The adapter receives a dictionary. Read it as a Value.
+                        let input = Value.object(fields)
                         let stage = URL(fileURLWithPath: input["path"].text)
                         priorStage = stage
                         try fresh.write(to: stage)
@@ -1553,7 +1561,9 @@ private func replacementScenarios(_ scenarios: [String], strict: Bool) async thr
                     if ext == "otio" {
                         result = try await flow.exportConverted(to: target, replace: false, rate: 0, capture: {
                             try Data(exportedXML.utf8).write(to: $0)
-                        }, adapter: { input in
+                        }, adapter: { fields in
+                            // The adapter receives a dictionary. Read it as a Value.
+                            let input = Value.object(fields)
                             try bytes.write(to: URL(fileURLWithPath: input["path"].text))
                             return ["status": "ok", "path": input["path"], "bytes": .int(bytes.count)]
                         })
@@ -1600,7 +1610,9 @@ private func replacementScenarios(_ scenarios: [String], strict: Bool) async thr
         do {
             _ = try await TimelineExchange(bridge: Bridge()).exportConverted(to: target, replace: false, rate: 0, capture: {
                 try Data(exportedXML.utf8).write(to: $0)
-            }, adapter: { request in
+            }, adapter: { fields in
+                // The adapter receives a dictionary. Read it as a Value.
+                let request = Value.object(fields)
                 submissions += 1
                 let output = URL(fileURLWithPath: request["path"].text)
                 let stage = output.deletingLastPathComponent().appendingPathComponent("private.otio")
@@ -1676,7 +1688,9 @@ private func replacementScenarios(_ scenarios: [String], strict: Bool) async thr
         do {
             let result = try await flow.exportConverted(to: target, replace: false, rate: 0, capture: {
                 try Data(exportedXML.utf8).write(to: $0)
-            }, adapter: { request in
+            }, adapter: { fields in
+                // The adapter receives a dictionary. Read it as a Value.
+                let request = Value.object(fields)
                 let root = URL(fileURLWithPath: request["path"].text)
                 stage = root
                 try files.createDirectory(at: root.appendingPathComponent("media"), withIntermediateDirectories: true)
@@ -1717,7 +1731,9 @@ private func replacementScenarios(_ scenarios: [String], strict: Bool) async thr
         do {
             _ = try await exchange.exportConverted(to: target, replace: true, rate: 0, capture: { source in
                 try Data(exportedXML.utf8).write(to: source)
-            }, adapter: { request in
+            }, adapter: { fields in
+                // The adapter receives a dictionary. Read it as a Value.
+                let request = Value.object(fields)
                 let stage = URL(fileURLWithPath: request["path"].text)
                 if ext == "otiod" {
                     try files.createDirectory(at: stage, withIntermediateDirectories: false)
