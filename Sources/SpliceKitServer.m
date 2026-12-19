@@ -5183,7 +5183,10 @@ static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *t
                 pending[@"uncertain"] = @YES;
                 pending[@"attemptedChange"] = change;
                 pending[@"error"] = @"Split unconfirmed. Inspect the timeline before retrying";
-                request.progress = SKBladeReceipt([results arrayByAddingObject:pending], times.count, applied);
+                NSMutableDictionary *progress = [SKBladeReceipt([results arrayByAddingObject:pending],
+                                                                   times.count, applied) mutableCopy];
+                [progress addEntriesFromDictionary:[edit mutationFailure:pending[@"error"]]];
+                request.progress = progress;
             }] : @"Cannot verify timeline layout";
         } @catch (NSException *e) { failure = e.reason ?: @"Split not confirmed"; }
         [results addObject:entry];

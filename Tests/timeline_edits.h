@@ -41,7 +41,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 
 @interface FixtureTimeline : TestTimeline
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
-@property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall, mismatchSplit;
+@property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall, mismatchSplit, expireSplit;
 @property (strong) SKTimelineRequest *bladeRequest;
 @property int32_t fps;
 @property NSInteger changeCount;
@@ -119,10 +119,16 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     c.length = t - c.left;
     self.clips = clips;
     [self.splits addObject:@(t)];
-    if (self.mismatchSplit == self.blades) {
-        FixtureAnchoredClip *sibling = self.clips.lastObject;
-        sibling.trim += 1;
-        CHECK([self.bladeRequest.progress[@"uncertainIndices"] isEqual:@[@(self.blades - 1)]]);
+    if (self.mismatchSplit == self.blades || self.expireSplit == self.blades) {
+        NSDictionary *pending = self.bladeRequest.progress;
+        CHECK([pending[@"uncertainIndices"] isEqual:@[@(self.blades - 1)]]);
+        CHECK([pending[@"verifiedChanges"] count] == self.blades - 1);
+        CHECK([pending[@"attemptedChange"][@"stage"] isEqual:@"split"]);
+        if (self.expireSplit) self.bladeRequest.deadline = 0;
+        else {
+            FixtureAnchoredClip *sibling = self.clips.lastObject;
+            sibling.trim += 1;
+        }
     }
 }
 - (void)selectClipAtPlayhead:(id)sender {
@@ -385,18 +391,20 @@ static void checkTimedEdits(void) {
         NSDictionary *stopped = SpliceKit_handleBatchActions(@{@"actions":batch});
         CHECK(stopped[@"lastError"] && !stopped[@"error"] && ![stopped[@"status"] isEqual:@"ok"] && host.clips.count == 2);
     }
-    for (NSUInteger n = 1; n <= 2; ++n) {
-        host = editFixture();
-        host.mismatchSplit = n;
-        host.bladeRequest = [SKTimelineRequest new];
-        NSDictionary *report = SKBladeForEdit(@{@"times":@[@2,@4,@6]}, nil, host.bladeRequest);
-        CHECK([report[@"status"] isEqual:@"partial"] && host.blades == n && host.clips.count == 2 + n);
-        CHECK([report[@"applied"] isEqual:@(n - 1)] && [report[@"verifiedChanges"] count] == n - 1);
-        CHECK([report[@"attemptedChange"][@"stage"] isEqual:@"split"] && [report[@"uncertain"] boolValue]);
-        CHECK([report[@"completedIndices"] isEqual:(n == 1 ? @[] : @[@0])]);
-        CHECK([report[@"attemptedIndices"] isEqual:(n == 1 ? @[@0] : @[@0,@1])]);
-        CHECK([report[@"uncertainIndices"] isEqual:@[@(n - 1)]] && [report[@"failedIndex"] isEqual:@(n - 1)]);
-        CHECK([report[@"skippedIndices"] isEqual:(n == 1 ? @[@1,@2] : @[@2])]);
+    for (NSString *failure in @[@"mismatchSplit", @"expireSplit"]) {
+        for (NSUInteger split = 1; split <= 2; ++split) {
+            host = editFixture();
+            [host setValue:@(split) forKey:failure];
+            host.bladeRequest = [SKTimelineRequest new];
+            NSDictionary *report = SKBladeForEdit(@{@"times":@[@2,@4,@6]}, nil, host.bladeRequest);
+            CHECK([report[@"status"] isEqual:@"partial"] && host.blades == split && host.clips.count == 2 + split);
+            CHECK([report[@"applied"] isEqual:@(split - 1)] && [report[@"verifiedChanges"] count] == split - 1);
+            CHECK([report[@"attemptedChange"][@"stage"] isEqual:@"split"] && [report[@"uncertain"] boolValue]);
+            CHECK([report[@"completedIndices"] isEqual:(split == 1 ? @[] : @[@0])]);
+            CHECK([report[@"attemptedIndices"] isEqual:(split == 1 ? @[@0] : @[@0,@1])]);
+            CHECK([report[@"uncertainIndices"] isEqual:@[@(split - 1)]] && [report[@"failedIndex"] isEqual:@(split - 1)]);
+            CHECK([report[@"skippedIndices"] isEqual:(split == 1 ? @[@1,@2] : @[@2])]);
+        }
     }
     host = editFixture();
     timeoutMain = YES;

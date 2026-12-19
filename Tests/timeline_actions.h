@@ -53,6 +53,7 @@ static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
 static void checkGuardedActions(void) {
     NSDictionary *capabilities = SpliceKit_handleSystemVersion(@{})[@"capabilities"];
     CHECK(capabilities[@"guardedTimelineActions"] == (__bridge id)kCFBooleanTrue);
+    CHECK(capabilities[@"guardedTimelineActionsV2"] == (__bridge id)kCFBooleanTrue);
     CHECK(capabilities[@"transcriptRevision"] == (__bridge id)kCFBooleanTrue && !capabilities[@"guardedAgentActions"]);
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
     NSDictionary *remove = @{@"action":@"delete"};
