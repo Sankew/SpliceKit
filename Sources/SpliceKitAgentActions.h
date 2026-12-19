@@ -278,11 +278,38 @@ NSString *SKValidateStandardPlan(NSArray *actions) {
     return SKValidateActions(flat, nil);
 }
 
+// Foundation collapses duplicate object keys. In this schema only action
+// objects have members. Count the separators outside JSON strings as a
+// check that parsing did not silently replace a prerequisite or option.
+static NSUInteger SKPlanMemberCount(id node) {
+    NSUInteger count = 0;
+    if ([node isKindOfClass:NSDictionary.class]) {
+        count = [node count];
+        for (id value in [node allValues]) count += SKPlanMemberCount(value);
+    } else if ([node isKindOfClass:NSArray.class]) {
+        for (id value in node) count += SKPlanMemberCount(value);
+    }
+    return count;
+}
+
+static BOOL SKPlanMembersPreserved(NSData *output, NSArray *actions) {
+    const uint8_t *bytes = output.bytes;
+    BOOL quoted = NO;
+    NSUInteger members = 0;
+    for (NSUInteger i = 0; i < output.length; ++i) {
+        if (quoted && bytes[i] == '\\') ++i;
+        else if (bytes[i] == '"') quoted = !quoted;
+        else if (!quoted && bytes[i] == ':') ++members;
+    }
+    return !quoted && members == SKPlanMemberCount(actions);
+}
+
 NSArray *SKParseStandardPlan(NSData *output, NSString *query, NSString **failure) {
-    NSArray *actions;
+    NSArray *actions = nil;
     if (output) {
         // Parse the entire reply, never a bracketed substring or a prefix.
         actions = [NSJSONSerialization JSONObjectWithData:output options:0 error:nil];
+        if (actions && !SKPlanMembersPreserved(output, actions)) actions = nil;
     } else {
         // Only exact navigation requests have a fallback when inference is
         // unavailable. A failed or invalid plan never enters this branch.
@@ -320,12 +347,21 @@ NSDictionary *SKIntervalRequest(NSString *query) {
     return @{@"action":action, @"interval":@([[q substringWithRange:[match rangeAtIndex:3]] doubleValue])};
 }
 
-NSDictionary *SKConfirmedInterval(NSString *token, NSDictionary *interval, BOOL current) {
+NSDictionary *SKPalettePreview(NSString *query, BOOL agent, NSInteger engine) {
+    NSDictionary *interval = SKIntervalRequest(query);
+    if (interval[@"error"]) return interval;
+    if (!interval && !agent) return nil;
+    return @{@"type":@"run", @"name":query, @"engine":@(engine)};
+}
+
+NSDictionary *SKConfirmedInterval(NSString *token, NSDictionary *interval, BOOL (^current)(void)) {
     SKTimelineTarget *target = SKConsumePlan(token);
-    if (!current || !target || !interval[@"action"] || interval[@"error"])
+    if ((current && !current()) || !target || !interval[@"action"] || interval[@"error"])
         return @{@"error":@"Interval request dismissed, changed or expired. No edits made"};
     NSTimeInterval deadline = MIN(target.expires, NSProcessInfo.processInfo.systemUptime + 19.5);
-    target.edit.mayEdit = ^BOOL{ return NSProcessInfo.processInfo.systemUptime < deadline; };
+    target.edit.mayEdit = ^BOOL{
+        return NSProcessInfo.processInfo.systemUptime < deadline && (!current || current());
+    };
     return SpliceKit_repeatOnTimeline(target.edit, interval[@"action"], [interval[@"interval"] doubleValue]);
 }
 

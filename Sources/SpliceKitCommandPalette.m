@@ -970,7 +970,6 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 @property (nonatomic, strong) NSString *aiCompletedQuery; // query that already has results
 @property (nonatomic, strong) NSArray<NSDictionary *> *aiResults;
 @property (nonatomic, copy) NSString *aiPlanToken;
-@property (atomic, copy) NSString *activeAgentToken;
 @property (nonatomic, strong) NSString *aiError;
 @property (nonatomic, assign) BOOL inBrowseMode;
 @property (nonatomic, copy) NSString *paletteRun;
@@ -1875,6 +1874,8 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
         // Check if this is a Gemma summary result
         if (self.aiResults.count == 1 && [self.aiResults[0][@"type"] isEqualToString:@"gemma_summary"]) {
             text = self.aiResults[0][@"summary"] ?: @"Done.";
+        } else if ([self.aiResults.firstObject[@"type"] isEqual:@"run"]) {
+            text = @"Return runs this request and may edit the timeline. Esc cancels.";
         } else {
             text = [NSString stringWithFormat:@"AI suggested %lu action%@ | Return to execute",
                     (unsigned long)self.aiResults.count, self.aiResults.count == 1 ? @"" : @"s"];
@@ -2164,6 +2165,9 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
             NSString *badge = [self aiEngineDisplayName];
             if (self.aiResults.count == 1 && [self.aiResults[0][@"type"] isEqualToString:@"gemma_summary"]) {
                 subtitle = self.aiResults[0][@"summary"] ?: @"Done.";
+            } else if ([self.aiResults.firstObject[@"type"] isEqual:@"run"]) {
+                title = self.aiResults.firstObject[@"name"];
+                subtitle = @"Press Return to run this request. It may edit the current project.";
             } else if (self.aiResults.count > 0) {
                 title = [NSString stringWithFormat:@"%lu action%@ ready",
                          (unsigned long)self.aiResults.count, self.aiResults.count == 1 ? @"" : @"s"];
@@ -2413,7 +2417,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
                 }
                 // Return -> execute
                 if (event.keyCode == 36) {
-                    [weakSelf executeSelectedCommand:nil];
+                    if (!event.isARepeat) [weakSelf executeSelectedCommand:nil];
                     return nil;
                 }
                 // Up/Down arrow -> navigate table (skip separator rows)
@@ -2482,6 +2486,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 #pragma mark - NSWindowDelegate
 
 - (void)windowWillClose:(NSNotification *)notification {
+    [self cancelPaletteRun];
     [[NSUserDefaults standardUserDefaults] setObject:[self.panel stringWithSavedFrame]
                                               forKey:@"SpliceKitCommandPaletteFrame"];
     [self stopDictation];
@@ -2644,8 +2649,7 @@ static NSString *FCPStripStopWords(NSString *query) {
                     byExtendingSelection:NO];
     }
 
-    // Search is read-only. Tab is the explicit run gesture for agent and
-    // interval commands. A standard plan still requires Return to execute.
+    // Search stays read-only. Tab previews and Return confirms.
 }
 
 - (void)controlTextDidChange:(NSNotification *)notification {
@@ -2949,6 +2953,16 @@ static NSString *FCPStripStopWords(NSString *query) {
     if ((self.aiLoading || self.aiResults.count > 0) && row == 0) {
         if (self.aiResults.count > 0) {
             NSArray *actions = self.aiResults;
+            NSDictionary *preview = actions.firstObject;
+            if ([preview[@"type"] isEqual:@"run"]) {
+                self.aiResults = nil;
+                self.aiCompletedQuery = nil;
+                if (self.panel.isVisible && [preview[@"name"] isEqual:self.searchField.stringValue] &&
+                    [preview[@"engine"] integerValue] == self.aiEngine)
+                    [self startPaletteAI:preview[@"name"]];
+                else [self refreshSearchResultsForCurrentQuery];
+                return;
+            }
             NSString *token = self.aiPlanToken;
             [self hidePalette];
             if (![actions.firstObject[@"type"] isEqual:@"gemma_summary"])
@@ -4575,6 +4589,22 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     // Don't re-trigger if we already have results for this exact query
     if ([query isEqualToString:self.aiCompletedQuery] && self.aiResults.count > 0) return;
 
+    BOOL agent = self.aiEngine == SpliceKitAIEngineAppleAgentic || self.aiEngine == SpliceKitAIEngineGemma4;
+    NSDictionary *preview = SKPalettePreview(query, agent, self.aiEngine);
+    if (preview) {
+        self.aiError = preview[@"error"];
+        self.aiResults = self.aiError ? nil : @[preview];
+        self.aiCompletedQuery = query;
+        [self.tableView reloadData];
+        [self updateStatusLabel];
+        [self updateHeroStageAnimated:YES];
+        if (self.aiResults.count) FCPSelectSingleTableRow(self.tableView, 0);
+        return;
+    }
+    [self startPaletteAI:query];
+}
+
+- (void)startPaletteAI:(NSString *)query {
     NSString *run = NSUUID.UUID.UUIDString;
     self.paletteRun = run;
     BOOL (^current)(void) = ^BOOL{
@@ -4605,7 +4635,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
     // Dispatch to Gemma 4 if selected
     if (self.aiEngine == SpliceKitAIEngineGemma4) {
-        [self executeNaturalLanguageGemma:query completion:^(NSString *summary, NSString *error) {
+        [self executeNaturalLanguageGemma:query paletteRun:run completion:^(NSString *summary, NSString *error) {
             if (!current()) return;
             self.paletteAgentToken = nil;
             self.aiLoading = NO;
@@ -4630,13 +4660,12 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                             byExtendingSelection:NO];
             }
         }];
-        self.paletteAgentToken = self.activeAgentToken;
         return;
     }
 
     // Dispatch to Apple Intelligence+ (agentic with tools)
     if (self.aiEngine == SpliceKitAIEngineAppleAgentic) {
-        [self executeNaturalLanguageAppleAgentic:query completion:^(NSString *summary, NSString *error) {
+        [self executeNaturalLanguageAppleAgentic:query paletteRun:run completion:^(NSString *summary, NSString *error) {
             if (!current()) return;
             self.paletteAgentToken = nil;
             self.aiLoading = NO;
@@ -4660,7 +4689,6 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                             byExtendingSelection:NO];
             }
         }];
-        self.paletteAgentToken = self.activeAgentToken;
         return;
     }
 
@@ -5620,12 +5648,17 @@ static NSString * const kGemmaSystemPrompt =
 
 - (void)executeNaturalLanguageGemma:(NSString *)query
                          completion:(void(^)(NSString *summary, NSString *error))completion {
+    [self executeNaturalLanguageGemma:query paletteRun:nil completion:completion];
+}
+
+- (void)executeNaturalLanguageGemma:(NSString *)query paletteRun:(NSString *)run
+                         completion:(void(^)(NSString *summary, NSString *error))completion {
 
     // Check for repeat pattern first (faster than multi-turn LLM loop)
     if ([self handleRepeatPatternIfNeeded:query current:nil completion:completion]) return;
 
     NSString *agentToken = SpliceKit_beginAgentActions();
-    self.activeAgentToken = agentToken;
+    if (run && [run isEqual:self.paletteRun]) self.paletteAgentToken = agentToken;
     self.gemmaCancelled = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *totalStart = [NSDate date];
@@ -6029,7 +6062,7 @@ static NSString * const kGemmaSystemPrompt =
     NSString *token = intervalRequest[@"error"] ? nil : SpliceKit_capturePalettePlan();
     dispatch_async(dispatch_get_main_queue(), ^{
         NSDictionary *result = intervalRequest[@"error"] ? intervalRequest :
-            SKConfirmedInterval(token, intervalRequest, !current || current());
+            SKConfirmedInterval(token, intervalRequest, current);
         if (![result[@"status"] isEqual:@"ok"]) {
             completion(nil, result[@"error"] ?: result[@"lastError"] ?: @"Interval edits unconfirmed");
             return;
@@ -6042,12 +6075,17 @@ static NSString * const kGemmaSystemPrompt =
 
 - (void)executeNaturalLanguageAppleAgentic:(NSString *)query
                                 completion:(void(^)(NSString *summary, NSString *error))completion {
+    [self executeNaturalLanguageAppleAgentic:query paletteRun:nil completion:completion];
+}
+
+- (void)executeNaturalLanguageAppleAgentic:(NSString *)query paletteRun:(NSString *)run
+                                completion:(void(^)(NSString *summary, NSString *error))completion {
 
     // Check for repeat pattern first (model can't reliably loop)
     if ([self handleRepeatPatternIfNeeded:query current:nil completion:completion]) return;
 
     NSString *agentToken = SpliceKit_beginAgentActions();
-    self.activeAgentToken = agentToken;
+    if (run && [run isEqual:self.paletteRun]) self.paletteAgentToken = agentToken;
     NSDate *totalStart = [NSDate date];
     SpliceKit_log(@"[AppleAI+] ═══ Starting query: \"%@\" ═══", query);
 

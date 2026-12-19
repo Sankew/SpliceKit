@@ -260,6 +260,7 @@ static void checkStandardPlans(void) {
             @"[{\"action\":\"selectWrong\"},{\"action\":\"delete\"}]",
             @"[null,{\"action\":\"delete\"}]", @"[{\"type\":\"seek\"},{\"action\":\"delete\"}]",
             @"[{\"action\":\"delete\",\"seconds\":2}]", @"[{\"action\":\"delete\",\"repeat\":true}]",
+            @"[{\"action\":\"selectWrong\",\"action\":\"delete\"}]",
             @"[{\"type\":\"repeat_pattern\",\"count\":2,\"actions\":[{}, {\"action\":\"delete\"}]}]"]) {
         CHECK(inferStandard(@"remove all the silences", bad)[@"error"]);
         CHECK(!host.deletions.count && !host.blades);
@@ -290,16 +291,24 @@ static void checkIntervalConfirmation(void) {
                           [event isEqual:@"negative"] ? @"Do not cut every 2 seconds" : @"Cut every 2 seconds";
         NSDictionary *interval = SKIntervalRequest(query);
         CHECK(interval && !host.blades);
-        CHECK(!SKConfirmedInterval(nil, interval, YES)[@"applied"] && !host.blades);
+        for (NSNumber *engine in @[@0, @1, @2]) {
+            NSDictionary *preview = SKPalettePreview(query, engine.boolValue, engine.integerValue);
+            if (interval[@"error"]) CHECK(preview[@"error"]);
+            else CHECK([preview[@"type"] isEqual:@"run"] && [preview[@"name"] isEqual:query]);
+            CHECK(!host.blades && !host.seeks);
+        }
+        CHECK(!SKConfirmedInterval(nil, interval, nil)[@"applied"] && !host.blades);
         NSString *token = SpliceKit_capturePalettePlan();
         if ([event isEqual:@"switched"]) host.otherSequence = [NSObject new];
         BOOL current = ![event isEqual:@"editing"] && ![event isEqual:@"hidden"];
-        NSDictionary *reply = SKConfirmedInterval(token, interval, current);
-        CHECK(SKConfirmedInterval(token, interval, YES)[@"error"]);
+        NSDictionary *reply = SKConfirmedInterval(token, interval, ^BOOL{ return current; });
+        CHECK(SKConfirmedInterval(token, interval, nil)[@"error"]);
         if ([event isEqual:@"ok"]) CHECK([reply[@"applied"] isEqual:@2] && [host.splits isEqual:@[@2,@4]]);
         else CHECK(reply[@"error"] && !host.blades);
     }
     CHECK([SKIntervalRequest(@"Add chapter markers every 3s")[@"action"] isEqual:@"addChapterMarker"]);
+    CHECK([SKPalettePreview(@"remove the opening clip", YES, 1)[@"type"] isEqual:@"run"]);
+    CHECK(!SKPalettePreview(@"remove the opening clip", NO, 0));
     puts("PASS interval confirmation, questions, negation, stale and dismissed requests and single dispatch");
 }
 
