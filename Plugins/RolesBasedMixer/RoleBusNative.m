@@ -840,6 +840,10 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
     NSMutableSet *keys = [NSMutableSet setWithArray:live.allKeys];
     if (saved) [keys addObjectsFromArray:saved.allKeys];
     NSDictionary *master = @{};
+    // Resolve parents as playback and Share do. Advertised and assigned
+    // parents must agree, and an explicit saved parent must match both.
+    NSDictionary *parents = keys.count ? rb_audioParents(root) : @{};
+    if (!parents) { *failure = @"Could not read every mix, audio role, effect stack and mute state"; return nil; }
     for (NSString *uid in keys) {
         id clip = live[uid], entry = saved[uid];
         id st = clip ? msg0(clip, "localAudioEffects") : entry[@"stack"];
@@ -858,6 +862,13 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
         }
         if (!isMaster && (sub == [main isEqual:uid] || (clip && ![main isEqual:mainUUIDOfClip(clip)]))) {
             *failure = [NSString stringWithFormat:@"Cannot resolve the role for %@", name]; return nil;
+        }
+        NSString *savedMain = entry[@"main"], *diskMain = disk[@"busses"][uid][@"main"];
+        if (!isMaster && ((parents[uid] && ![parents[uid] isEqual:main]) ||
+                          (savedMain && ![savedMain isEqual:main]) || (diskMain && ![diskMain isEqual:main]))) {
+            *failure = [NSString stringWithFormat:@"The saved parent role of %@ differs from its current assignment. "
+                        "Restore the role layout that matches the saved mix, then check playback before converting", name];
+            return nil;
         }
         // The playback fast path has a small display tolerance. For a
         // permanent conversion omit only a proven flat, unity bus.

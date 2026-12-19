@@ -666,6 +666,40 @@ static void nativeTests(void) {
         plan = rbn2_plan(root, &failure);
         return !failure && [plan[@"subs"][@"alice"][@"silent"] boolValue] && plan[@"master"][@"stack"];
     });
+    test("Native Mix refuses a hidden subrole whose saved parent contradicts its assignment, as playback does", ^BOOL{
+        project(YES);
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        NSString *failure = nil;
+        NSDictionary *matching = file(), *plan = rbn2_plan(rbm_root(), &failure);
+        if (!plan || failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] ||
+            ![matching[@"busses"][@"alice"][@"subMix"] boolValue]) return NO;
+        for (int legacy = 0; legacy < 2; ++legacy) {
+            // An explicit different parent, for example after restoring a
+            // prior role layout, versus a legacy entry without one.
+            NSMutableDictionary *disk = [matching mutableCopy], *buses = [disk[@"busses"] mutableCopy];
+            NSMutableDictionary *alice = [buses[@"alice"] mutableCopy];
+            if (legacy) [alice removeObjectForKey:@"main"]; else alice[@"main"] = @"music";
+            buses[@"alice"] = alice; disk[@"busses"] = buses;
+            if (![disk writeToFile:storeFile() atomically:YES]) return NO;
+            [gStore removeAllObjects]; failure = nil;
+            NSData *bytes = [NSData dataWithContentsOfFile:storeFile()];
+            plan = rbn2_plan(rbm_root(), &failure);
+            if (legacy) {
+                if (!plan || failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] ||
+                    !rbPlaybackPlan(rbm_root())) return NO;
+                continue;
+            }
+            if (plan || ![failure containsString:@"parent role"] || rbPlaybackPlan(rbm_root()) ||
+                rbPlanForRequest(rbm_root(), YES)) return NO;
+            // The controller stops before Duplicate, without a transfer or
+            // a store write, and reports the reason.
+            NSString *result = rbn2_run(NO);
+            if (gRBNBusy || gRBNTransfer || gRBN2Orig || ![result containsString:@"parent role"] ||
+                ![result containsString:@"Nothing was converted"] || host.removeCalls ||
+                ![bytes isEqual:[NSData dataWithContentsOfFile:storeFile()]]) return NO;
+        }
+        return YES;
+    });
     test("native preflight skips exact unity, retains a small change and refuses a missing assignment", ^BOOL{
         project(YES);
         FFAnchoredClip *bus = rbm_clipFor(rbm_root(), @"dialogue");
