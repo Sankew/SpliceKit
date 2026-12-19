@@ -197,10 +197,13 @@ static BOOL rbg_extendInPlace(id root) {
     if (!fix.count) return NO;
     id seq = activeSequence(); BOOL ok = NO; BOOL grouped = NO; BOOL completed = NO;
     id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
-    BOOL dis = um && [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
+    if (![um isKindOfClass:NSUndoManager.class] || [um isUndoing] || [um isRedoing] || !rb_liveByKey(mixes)) return NO;
+    for (id m in fix) if (!rb_removable(m, seq)) return NO;
+    BOOL dis = [(NSUndoManager *)um isUndoRegistrationEnabled]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
     BOOL prevOwn = gOwnEdit; gOwnEdit = YES;
     @try {
-        @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Fit Role Mixes"); grouped = YES; } @catch (id e) {}
+        grouped = rb_beginAction(seq, @"Fit Role Mixes");
+        if (!grouped || root != rbm_root()) return NO;
         for (id m in fix) { CMTimeRange r = ((CMTimeRange(*)(id,SEL))objc_msgSend)(m, SEL_("clippedRange")); r.duration = sd; ((void(*)(id,SEL,CMTimeRange))objc_msgSend)(m, SEL_("setClippedRange:"), r); }
         completed = YES;
         ok = YES;
@@ -210,7 +213,7 @@ static BOOL rbg_extendInPlace(id root) {
             NSError *err = nil;
             @try {
                 BOOL endOk = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Fit Role Mixes", completed, &err);
-                if (completed) ok = endOk;
+                if (completed) ok = endOk && !err;
             } @catch (id e2) { rb_log(@"extend actionEnd exception %@", e2); ok = NO; }
         }
         gOwnEdit = prevOwn;
@@ -221,29 +224,23 @@ static BOOL rbg_extendInPlace(id root) {
 }
 static void rbg_enforceNow(void) {
     gEnfPending = NO;
-    if (!gEnabled || gEnforcing || rb_idleHere()) return;
-    id root = rbm_root(); if (!root) return;
+    if (!gEnabled || gEnforcing || gOwnEdit || rb_idleHere()) return;
+    id root = rbm_root(); if (!root || rb_restorePending(root)) return;
     @try {
         NSString *sk = seqKeyOf(root);
         if (sk && ![sk isEqual:gEnfSeqKey]) { gEnfSeqKey = sk; gEnfCount = 0; }
         if (!findBusClips(root).count || !rbg_laneViolation(root)) { gEnfCount = 0; return; }
         if (gEnfCount++ > 150) return;      // safety (scoped to active sequence; resets on clean state)
-        if (rbg_extendInPlace(root)) { gEnfCount = 0; return; }      // v238
-        if (!rbg_mixViolation(root) && rbl_repair(root) && !rbl_violations(root).count) { gEnfCount = 0; return; }      // v386: order repaired in place (replant, undo off, no churn)
-        { BOOL allSoft = !rbg_mixViolation(root); for (NSDictionary *d in rbl_violations(root)) if (![d[@"soft"] boolValue]) allSoft = NO; if (allSoft) { rb_log(@"lanes: only the role-mix-above-sub-mixes rule is violated and the in-place repair did not settle it; no Hide+Show"); return; } }      // v480
-        if (!rbg_mixViolation(root)) { static double lastNote; double nw = CACurrentMediaTime(); if (nw - lastNote > 30) { lastNote = nw; rb_log(@"lanes: lane order not settled by the in-place repair; no Hide+Show (it re-anchors the same way and closes open effect windows)"); } return; }      // 2026-12-17: Hide+Show only for start/length/duplicate problems
         gEnforcing = YES;
-        rb_log(@"lanes: a mix clip is no longer the lowest in its role; re-placing mixes");
-        id seq = activeSequence();
-        id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
-        BOOL dis = um && [um isKindOfClass:[NSUndoManager class]];
-        if (dis) [(NSUndoManager *)um disableUndoRegistration];      // placement is bookkeeping: must not appear in the user's undo history
-        NSString *h = nil, *sh = nil;
-        gOwnEdit = YES;
-        @try { h = doHide(); if ([h hasPrefix:@"hidden"]) sh = doShow(); } @finally { gOwnEdit = NO; if (dis) [(NSUndoManager *)um enableUndoRegistration]; }
-        rb_log(@"lanes: hide=%@ show=%@", h, sh);
+        @try {
+            if (rbl_violations(root).count) rbl_repair(root);
+            if (rbg_mixViolation(root)) rbg_extendInPlace(root);
+            // Duplicate identities and independently moved starts cannot be
+            // repaired by a lane setter. Keep all live edits on the timeline.
+            if (rbg_mixViolation(root)) rb_log(@"lanes: unresolved mix position or duration. Check the mix before Hide and Show.");
+            else if (!rbl_violations(root).count) gEnfCount = 0;
+        } @finally { gEnforcing = NO; }
     } @catch (id e) { rb_log(@"enforce exception %@", e); }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ gEnforcing = NO; });
 }
 static void rbg_scheduleEnforce(void) {
     if (gEnfPending || gEnforcing) return; gEnfPending = YES;

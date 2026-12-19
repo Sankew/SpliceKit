@@ -2,8 +2,8 @@
 // RoleBusOrderFix (v386): the lane ORDER of mix clips must HOLD, not only at creation.
 //  - subrole mix: above every clip of its own subrole (its group = that subrole);
 //  - role mix: above everything of its main role (clips and subrole mixes) while the subrole lanes are COLLAPSED (expanded: the role mix has its own child lane, nothing to compare).
-// Violation = a clip of the group at or above the mix lane. Repair = replant the mix (remove + anchor at the group's top lane + resolve conflicts excluding the mix, so the clips move down),
-// undo registration off, no selection calls, removed objects kept in rbGrave. Subrole mixes first, then the role mix. Checked after undo-group close, project open, expand/collapse.
+// Resolve lane conflicts with the original mix excluded from the sort.
+// Never detach, re-anchor or reassign a live bus to change its lane.
 static BOOL rbst_moveUp(id clip);
 static long rbl_topSubMixLane(id root, NSString *mu) { long t = LONG_MIN; for (NSDictionary *d in rbg_allAnchored(root)) { id m = d[@"item"]; if (isSubMixClip(m) && [mainUUIDOfClip(m) isEqual:mu]) { long l = rbg_lane(m); if (l > t) t = l; } } return t; }
 static int gOFFixes; static NSString *gOFFixKey; static BOOL gOFBusy; static NSString *gOFSig; static int gOFSigTries; static double gOFNextRetryAt;
@@ -52,23 +52,101 @@ static NSArray *rbl_violations(id root) {
     [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { if (a[@"mv"] || b[@"mv"]) return (a[@"mv"] ? 1 : 0) == (b[@"mv"] ? 1 : 0) ? NSOrderedSame : (a[@"mv"] ? NSOrderedDescending : NSOrderedAscending); return [a[@"isSub"] boolValue] == [b[@"isSub"] boolValue] ? NSOrderedSame : ([a[@"isSub"] boolValue] ? NSOrderedAscending : NSOrderedDescending); }];      // subrole mixes first, role mixes last
     return out;
 }
-static BOOL gRBLBatch;      /* 2026-12-13: ONE lane sort for all replants: measured WRONG (13 of 16 subrole mixes left too low), off; kept for tests: rb_ol_batch:YES */
+static BOOL gRBLBatch;
 static NSString *rbl_pBatch(id s, SEL c, BOOL on) { gRBLBatch = on; return on ? @"batch on" : @"batch off"; }
+static NSDictionary *rbl_mixState(id root) {
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (!live.count) return nil;
+    NSMutableDictionary *state = [NSMutableDictionary dictionary];
+    for (NSString *uid in live) {
+        id clip = live[uid];
+        NSString *role = uidOfRole(rbFirstRole(clip));
+        NSNumber *on = rb_playback(clip);
+        NSDictionary *stack = rbm_stackState(msg0(clip, "localAudioEffects"));
+        if (!on || !role || !stack || !rbMediaIsSilence(clip)) return nil;
+        state[uid] = @[clip, [role copy], on, stack];
+    }
+    return state;
+}
+static BOOL rbl_stateMatches(id root, NSString *key, NSDictionary *before) {
+    if (root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return NO;
+    NSDictionary *after = rbl_mixState(root);
+    if (![before isEqual:after]) return NO;
+    for (NSString *uid in before) if (before[uid][0] != after[uid][0]) return NO;
+    return YES;
+}
+static BOOL rbl_resolve(id seq, id container, NSArray *clips) {
+    NSError *error = nil;
+    return ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq,
+        SEL_("actionResolveLaneConflictsInContainer:excludedItems:error:"), container, clips, &error) && !error;
+}
+static NSUInteger rbl_moveInPlace(id root, NSArray *moves) {
+    if (!moves.count || !root || root != rbm_root() || gOFBusy || gNoReplant ||
+        rb_restorePending(root) || rb_idleHere()) return 0;
+    id seq = activeSequence();
+    NSUndoManager *um = seqUndoManager();
+    NSString *key = seqKeyOf(root);
+    if (!um || um.isUndoing || um.isRedoing || !key || ![seq respondsToSelector:
+        SEL_("actionResolveLaneConflictsInContainer:excludedItems:error:")]) return 0;
+    NSDictionary *before = rbl_mixState(root);
+    if (!before) return 0;
+    BOOL was = gOwnEdit, dis = um.isUndoRegistrationEnabled, begun = NO, complete = NO;
+    NSString *title = @"Order Role Mixes";
+    NSMutableArray *batch = [NSMutableArray array];
+    gOwnEdit = YES; gOFBusy = YES;
+    if (dis) [um disableUndoRegistration];
+    @try {
+        begun = rb_beginAction(seq, title);
+        if (!begun || !rbl_stateMatches(root, key, before)) return 0;
+        for (NSDictionary *move in moves) {
+            if (root != rbm_root() || activeSequence() != seq) return 0;
+            id x = move[@"mv"];
+            if (x) {
+                NSString *mu = mainUUIDOfClip(x);
+                if (!mu || msg0(x, "sequence") != seq || isBusClip(x)) return 0;
+                for (int i = 0; i < 8 && rbg_lane(x) <= rbl_topSubMixLane(root, mu); i++)
+                    if (root != rbm_root() || !rbst_moveUp(x)) return 0;
+                if (rbg_lane(x) <= rbl_topSubMixLane(root, mu)) return 0;
+                continue;
+            }
+            id clip = move[@"clip"];
+            NSString *uid = move[@"key"];
+            long lane = [move[@"top"] longValue];
+            if (!uid || before[uid][0] != clip || lane >= 0 || ![clip respondsToSelector:SEL_("setAnchoredLane:")] ||
+                ![before[uid][1] isEqual:uidOfRole(move[@"role"])] || !rb_removable(clip, seq)) return 0;
+            id parent = nil;
+            for (NSDictionary *record in scanBusClips(root)) if (record[@"clip"] == clip) parent = record[@"parent"];
+            if (!parent) return 0;
+            ((void(*)(id,SEL,long))objc_msgSend)(clip, SEL_("setAnchoredLane:"), lane);
+            if (root != rbm_root() || rbg_lane(clip) != lane || ![uid isEqual:busKeyOfClip(clip)]) return 0;
+            if (gRBLBatch && parent == root) [batch addObject:clip];
+            else if (!rbl_resolve(seq, parent, @[clip])) return 0;
+        }
+        if (batch.count && !rbl_resolve(seq, root, batch)) return 0;
+        complete = rbl_stateMatches(root, key, before);
+        for (NSDictionary *move in moves)
+            if (move[@"clip"] && rbg_lane(move[@"clip"]) != [move[@"top"] longValue]) complete = NO;
+    } @catch (id e) { complete = NO; rb_log(@"order: lane change refused %@", e); }
+    @finally {
+        if (begun) @try {
+            NSError *error = nil;
+            BOOL saved = ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq,
+                SEL_("actionEnd:save:error:"), title, complete, &error);
+            complete = complete && saved && !error;
+        } @catch (id e) { complete = NO; rb_log(@"order: end failed %@", e); }
+        gOwnEdit = was; gOFBusy = NO;
+        if (dis) [um enableUndoRegistration];
+    }
+    if (!complete || !rbl_stateMatches(root, key, before)) return 0;
+    for (NSDictionary *move in moves)
+        if (move[@"clip"] && rbg_lane(move[@"clip"]) != [move[@"top"] longValue]) return 0;
+    return moves.count;
+}
 static NSUInteger rbl_repair(id root) {
-    NSArray *v = rbl_violations(root); if (!v.count || !root) return 0;
-    id seq = activeSequence(); id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {}
-    BOOL dis = [um isKindOfClass:[NSUndoManager class]] && [(NSUndoManager *)um isUndoRegistrationEnabled]; if (dis) [(NSUndoManager *)um disableUndoRegistration];
-    BOOL w = gOwnEdit; gOwnEdit = YES; gOFBusy = YES; NSUInteger n = 0;
-    BOOL grouped = NO; if (!gRBLInGroup) { @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Order Role Mixes"); grouped = YES; } @catch (id e) {} }      // 2026-11-23: ONE model edit for all replants (was one FCP update per mix: 12 x 1.4 s beachball on a long test project)
-    double t0 = CACurrentMediaTime(); BOOL batch = rbod_on() && gRBLBatch; if (batch) gReplantBatch = [NSMutableArray array];
-    @try { for (NSDictionary *d in v) { if (d[@"mv"]) { id x = d[@"mv"]; NSString *mu = mainUUIDOfClip(x); for (int i = 0; i < 8 && mu && rbg_lane(x) <= rbl_topSubMixLane(root, mu); i++) { long before = rbg_lane(x); if (!rbst_moveUp(x) || rbg_lane(x) == before) break; } n++; gOFFixes++; continue; } gReplantLane = [d[@"top"] longValue]; rbsm_replant(seq, root, d[@"clip"], d[@"key"], [d[@"role"] isKindOfClass:[NSNull class]] ? nil : d[@"role"], ![d[@"isSub"] boolValue]); n++; gOFFixes++; } }
-    @catch (id e) { rb_log(@"order fix exception %@", e); }
-    if (batch) { NSArray *mv = gReplantBatch; gReplantBatch = nil;
-        if (mv.count) { NSError *e3 = nil; BOOL r3 = NO; double t1 = CACurrentMediaTime(); @try { r3 = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionResolveLaneConflictsInContainer:excludedItems:error:"), root, mv, &e3); } @catch (id e) { rb_log(@"order: lane sort exception %@", e); }
-            rb_log(@"order: one lane sort for %lu re-anchored mix(es) ok=%d err=%@ %.0f ms (moves %.0f ms)", (unsigned long)mv.count, r3, e3, (CACurrentMediaTime() - t1) * 1000, (t1 - t0) * 1000); } }
-    if (grouped) { NSError *gerr = nil; @try { ((BOOL(*)(id,SEL,id,BOOL,NSError **))objc_msgSend)(seq, SEL_("actionEnd:save:error:"), @"Order Role Mixes", YES, &gerr); } @catch (id e) { rb_log(@"order group end exception %@", e); } }
-    gReplantLane = 0; gOwnEdit = w; gOFBusy = NO; if (dis) [(NSUndoManager *)um enableUndoRegistration];
-    rb_log(@"order: repaired %lu mix clip(s); violations now %lu", (unsigned long)n, (unsigned long)rbl_violations(root).count);
+    if (!root || root != rbm_root() || gOFBusy) return 0;
+    NSUInteger n = rbl_moveInPlace(root, rbl_violations(root));
+    if (!n || rbl_violations(root).count) return 0;
+    gOFFixes += (int)n;
     return n;
 }
 // poll (1 s): look every few seconds, and at once when the expand state, the project or the number of items changed
@@ -119,8 +197,11 @@ static NSString *rbl_fix(id s, SEL c, NSString *pid) { return RBM_ON_MAIN(({ NSS
 // v481 test probe: put the role mix of a main role at an explicit lane (breaks the order on purpose so the checker/repair can be exercised)
 static NSString *rbl_break(id s, SEL c, NSString *pid, NSString *clipName, int lane) { return RBM_ON_MAIN(({ NSString *r; id root = rbm_root(), seq = activeSequence();
     if (![str(msg0(seq, "mediaIdentifier")) isEqual:pid]) r = @"REFUSED: wrong project"; else { id clip = nil; for (NSDictionary *d in findBusClips(root)) if ([str(msg0(d[@"clip"], "displayName")) isEqual:clipName]) clip = d[@"clip"];
-        if (!clip) r = @"mix not found"; else { id um = nil; @try { um = msg0(msg0(seq, "undoHandler"), "undoManager"); } @catch (id e) {} BOOL dis = [um isKindOfClass:[NSUndoManager class]]; if (dis) [(NSUndoManager *)um disableUndoRegistration]; BOOL w = gOwnEdit; gOwnEdit = YES; gOFBusy = YES;
-            gReplantLane = lane; NSString *key = busKeyOfClip(clip); rbsm_replant(seq, root, clip, key, rbFirstRole(clip), !isSubMixClip(clip)); gReplantLane = 0; gOFBusy = NO; gOwnEdit = w; if (dis) [(NSUndoManager *)um enableUndoRegistration]; r = [NSString stringWithFormat:@"lane now %ld", rbg_lane(clip)]; } }
+        if (!clip || !busKeyOfClip(clip) || !rbFirstRole(clip)) r = @"mix not found";
+        else {
+            NSUInteger n = rbl_moveInPlace(root, @[@{@"clip":clip, @"key":busKeyOfClip(clip), @"role":rbFirstRole(clip), @"top":@(lane)}]);
+            r = n ? [NSString stringWithFormat:@"lane now %ld", rbg_lane(clip)] : @"lane change refused";
+        } }
     r; })); }
 // v503 (Brian 2026-11-21: after expanding/collapsing a role's subroles, e.g. Effects, a clip of the role sat ABOVE its mix for ~1-3 s until the poll repaired it).
 // Measured with the real row button: ~0.3 s after the collapse FCP runs its own lane-conflict pass (operationResolveLaneConflictsAfterUIChangeInContainer:excludedItems:error:)

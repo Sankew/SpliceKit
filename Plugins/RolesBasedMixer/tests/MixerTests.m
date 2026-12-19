@@ -278,6 +278,32 @@ static void switchTests(void) {
         host.rejectFocus = NO; rb_sweepWhileOff();
         return rb_flagged(storeFile()) && host.focus == 2 && host.allAudioLanes && host.expanded;
     });
+    test("lane repair keeps the same edited object even if all re-anchors are refused", ^BOOL{
+        project(YES); host.rejectAnchor = kRoleMixName;
+        FFAnchoredClip *mix = host.primaryObject.anchoredItems[1];
+        mix.actualAnchoredLane = -3; mix.localAudioEffects.gain = 0.81;
+        NSArray *moves = @[@{@"clip":mix, @"key":@"dialogue", @"role":rbFirstRole(mix), @"top":@(-1)}];
+        return rbl_moveInPlace(rbm_root(), moves) == 1 && mix.actualAnchoredLane == -1 &&
+            host.sortCalls == 1 && !host.removeCalls && !host.anchorCalls && !host.openEdits &&
+            host.primaryObject.anchoredItems[1] == mix && intactLevels(0.81, 0.25) && host.undoManager.undoRegistrationEnabled;
+    });
+    test("refused group, failed resolve, role drift and refused save leave the live lane and undo state intact", ^BOOL{
+        project(YES);
+        FFAnchoredClip *mix = host.primaryObject.anchoredItems[1]; mix.actualAnchoredLane = -3;
+        mix.localAudioEffects.gain = 0.91;
+        NSArray *moves = @[@{@"clip":mix, @"key":@"dialogue", @"role":rbFirstRole(mix), @"top":@(-1)}];
+        [host.undoManager disableUndoRegistration];
+        for (NSString *key in @[@"rejectBegin", @"rejectSort", @"throwSort", @"changeRoleOnSort", @"rejectSave"]) {
+            [host setValue:@YES forKey:key];
+            if (rbl_moveInPlace(rbm_root(), moves) || !intactLevels(0.91, 0.25) || host.openEdits ||
+                host.anchorCalls || host.removeCalls || host.undoManager.undoRegistrationEnabled || gOFBusy || gOwnEdit ||
+                mix.actualAnchoredLane != -3 || (host.lastSave && !host.rejectSave)) return NO;
+            [host setValue:@NO forKey:key];
+        }
+        [host.undoManager enableUndoRegistration];
+        host.undoManager = nil;
+        return !rbl_moveInPlace(rbm_root(), moves) && host.sortCalls == 4 && !host.removeCalls;
+    });
     test("manual Hide retries only refused fields before Show and the second Hide restores every field", ^BOOL{
         project(NO); host.focus = 2; host.expanded = YES;
         rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());

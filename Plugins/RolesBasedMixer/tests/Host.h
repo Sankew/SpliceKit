@@ -159,6 +159,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     if (self.throwPlayback) [NSException raise:@"Fixture" format:@"playback unavailable"];
     return _isPlaybackEnabled;
 }
+- (void)setAnchoredLane:(long)lane { self.actualAnchoredLane = lane; }
 - (NSArray *)assetRefs { return self.refs ?: (self.mediaIdentifier ? @[self] : @[]); }
 - (NSArray *)assets { return self.sources ?: @[self]; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
@@ -220,6 +221,9 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL sawSnapshot;
 @property BOOL rejectSave, rejectToggle, loseLevelOnSave;
 @property BOOL delayLanes, rejectComponents, rejectFocus, throwFocus;
+@property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
+@property NSInteger sortCalls, anchorCalls;
+@property NSArray *previousRoles, *previousLanes;
 @end
 static FixtureProject *host;
 id SpliceKit_getActiveTimelineModule(void) { return host; }
@@ -258,15 +262,36 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     }
     return YES;
 }
-- (void)actionBegin:(id)title { self.openEdits++; }
+- (BOOL)actionBegin:(id)title {
+    if (self.rejectBegin) return NO;
+    self.openEdits++;
+    if ([title isEqual:@"Order Role Mixes"]) {
+        self.previousRoles = [self.primaryObject.anchoredItems valueForKey:@"roles"];
+        self.previousLanes = [self.primaryObject.anchoredItems valueForKey:@"actualAnchoredLane"];
+    }
+    return YES;
+}
+- (BOOL)actionResolveLaneConflictsInContainer:(id)parent excludedItems:(NSArray *)clips error:(NSError **)error {
+    self.sortCalls++;
+    if (self.throwSort) [NSException raise:@"Fixture" format:@"sort unavailable"];
+    if (self.changeRoleOnSort) [(FFAnchoredClip *)clips.firstObject setRoles:[NSSet setWithObject:self.roleMap[@"alice"]]];
+    return !self.rejectSort;
+}
 - (BOOL)actionEnd:(id)title save:(BOOL)save error:(NSError **)error {
-    self.openEdits--;
+    self.openEdits--; self.lastSave = save;
+    if ((!save || self.rejectSave) && [title isEqual:@"Order Role Mixes"]) {
+        for (NSUInteger i = 0; i < self.previousLanes.count; i++) {
+            self.primaryObject.anchoredItems[i].roles = self.previousRoles[i];
+            self.primaryObject.anchoredItems[i].actualAnchoredLane = [self.previousLanes[i] longValue];
+        }
+    }
     if (self.loseLevelOnSave) self.primaryObject.anchoredItems.lastObject.localAudioEffects.gain = 0.98;
     return !self.rejectSave;
 }
 - (BOOL)actionAnchorItem:(FFAnchoredClip *)clip withAnchorInLocalTime:(CMTime)a atTime:(CMTime)b
              inContainer:(id)root inContainerAnchorLane:(long)lane error:(NSError **)err {
     [self recordEdit];
+    self.anchorCalls++;
     if ([self.rejectAnchor isEqual:clip.displayName]) return NO;
     clip.sequence = self; clip.actualAnchoredLane = lane;
     [self.primaryObject.anchoredItems addObject:clip];

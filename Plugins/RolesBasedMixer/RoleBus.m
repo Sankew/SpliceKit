@@ -206,7 +206,7 @@ static BOOL rbsm_expanded(NSString *mainUID);      // RoleBusSubMix.m
 static void rbc_paintCurves(void); static void rbl_poll(void);
 static void rbst_poll(void); static void rbst_register(Class meta);      // RoleBusStyle.m (v393) static void rbl_register(Class meta);
 static NSArray *gFakeSel; static int gSelFreeze, gSelAllow;      // v337 virtual selection / selection freeze (RoleBusFocus.m)
-static BOOL rbsm_isDialogueMain(id role); static BOOL rbsm_subMixMain(id role); static void rbsm_raise(id clip, NSString *key, BOOL main); static void rbsm_replant(id seq, id container, id clip, NSString *key, id role, BOOL main); static void rbsm_setClipOn(id seq, id clip, BOOL on);
+static BOOL rbsm_isDialogueMain(id role); static BOOL rbsm_subMixMain(id role); static void rbsm_raise(id clip, NSString *key, BOOL main); static void rbsm_setClipOn(id seq, id clip, BOOL on);
 static void rbsm_reconcile(void); static void rbrm_reconcile(void); static NSString *rbsel_keep(NSString *(^op)(void));
 static void rbg_lateInstall(void); static void rbg_pollMixes(void); static void rbmn_syncButton(void); static NSMutableDictionary *rbui_state(NSString *key); static BOOL rbui_inSubsView(id root); static NSString *rbui_mixTitle(BOOL opt); static BOOL gRBFNoFocus;
 static BOOL rbsw_on(void); static void rbsw_tile(NSString *uid, int mode); static void rbsw_poll(void); static void rbsw_setStyle(BOOL single); static void rbsw_prepareShow(id root); static NSSet *rbsw_hiddenSet(id root); static BOOL rbsw_subVisible(id root, NSString *uid); static BOOL rbsw_anySub(id root); static NSString *rbsw_optSwitch(id root); static NSString *rbsw_optShow(id root); static int rbsw_focusMaster(void); static BOOL rbsw_preMinimize(void); static void rbsw_preMinimizeUndo(void); static NSDictionary *gSWPreSaved; static NSSet *gUIExpandOnly; static void rbfm_beforeShow(void); static void rbfm_onShow(id root); static BOOL rbfm_onHide(id root); static void rbmn_mixTitleNow(void);      // RoleBusSingle.m
@@ -1505,10 +1505,27 @@ static void rbPreRole(id clip, id role) { if (gPreRoleOff || !clip || !role) ret
 static BOOL rbHasRole(id clip, id role) { if (gPreRoleOff || !clip || !role) return NO; @try { id rs = msg0(clip, "roles"); if (![rs respondsToSelector:@selector(containsObject:)]) return NO; if ([rs containsObject:role]) return YES;
     id u = [role respondsToSelector:SEL_("uuid")] ? msg0(role, "uuid") : nil; if (u) for (id r in rs) if ([r respondsToSelector:SEL_("uuid")] && [msg0(r, "uuid") isEqual:u]) return YES; } @catch (id e) {} return NO; }
 static int gPreRoleHits, gPreRoleMiss;
-static NSString *doShowCore(void); static NSString *rbsm_addInShow(id root); static NSUInteger rbl_repair(id root); static BOOL gRBLInGroup;      /* set while rbl_repair runs inside Show's own action group */ static void rbfm_onShow(id root); static BOOL gShowFocusIn, gShowFocusDone, gShowFocusSync = NO;
+static NSString *doShowCore(void); static NSString *rbsm_addInShow(id root); static NSUInteger rbl_repair(id root); static void rbfm_onShow(id root); static BOOL gShowFocusIn, gShowFocusDone, gShowFocusSync = NO;
 static NSString *doShow(void) { if (rbIsNative(seqKeyOf(msg0(activeSequence(), "primaryObject")))) { rb_log(@"show refused: Native Mix project"); return @"This is a Native Mix project: its mix lives in its compound clips, so it gets no role mixes."; } BOOL was = gOwnEdit; gOwnEdit = YES; @try { return doShowCore(); } @finally { gOwnEdit = was; } }
 static NSString *rbrg_heal(void);
 static BOOL rb_removeClips(id seq, id root, NSArray *items);
+static BOOL rb_restorePending(id root);
+// Host versions expose a void begin or an explicit success flag. Never
+// mutate after a refused begin, or if the matching end is unavailable.
+static BOOL rb_beginAction(id seq, NSString *name) {
+    SEL begin = SEL_("actionBegin:");
+    if (![seq respondsToSelector:begin] || ![seq respondsToSelector:SEL_("actionEnd:save:error:")]) return NO;
+    NSMethodSignature *sig = [seq methodSignatureForSelector:begin];
+    if (!sig || sig.numberOfArguments != 3) return NO;
+    const char *type = sig.methodReturnType;
+    if (!strcmp(type, @encode(void))) {
+        ((void(*)(id,SEL,id))objc_msgSend)(seq, begin, name);
+        return YES;
+    }
+    if (!strcmp(type, @encode(BOOL))) return ((BOOL(*)(id,SEL,id))objc_msgSend)(seq, begin, name);
+    if (!strcmp(type, @encode(char))) return ((char(*)(id,SEL,id))objc_msgSend)(seq, begin, name) != 0;
+    return NO;
+}
 static __weak id gAnchorRollback;
 // Track the exact new objects and their expected state through actionEnd.
 // An old, still-live role may contain legitimate edits made while switched off.
@@ -1649,7 +1666,7 @@ static NSString *doShowCore(void) {
     int made = 0, restored = 0, failed = 0;
     id container = root;
     NSString *actName = gRBFNoFocus ? @"Show Subrole Mixes" : @"Show Role Mixes"; BOOL grouped = NO;
-    @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), actName); grouped = YES; } @catch (id e) { rb_log(@"group begin exception %@", e); }
+    @try { grouped = rb_beginAction(seq, actName); } @catch (id e) { rb_log(@"group begin exception %@", e); }
     if (!grouped) return @"could not start mix edit";
     rb_beginShow(root);
     @try {
@@ -1689,17 +1706,18 @@ static NSString *doShowCore(void) {
                 (seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, container, rb_nextLane(&lane, u), &err);
         } @catch (id e) { rb_log(@"anchor exception %@", e); }
         if (ok) ok = rb_finishAnchor(seq, root, clip, subRoleFor[u], u, saved[u]);
-        if (ok && ![u isEqual:kMasterUID]) rbsm_replant(seq, container, clip, u, subRoleFor[u], YES);
         rb_log(@"show: %@ lane %ld saved=%d ok=%d err=%@", msg0(clip, "displayName"), lane, wasSaved, ok, err);
         if (ok) noteMedia(clip);
         if (!ok) failed++; else if (wasSaved) restored++; else made++;
     }
     if (activeSequence() == seq && (made || restored || shownNow.count)) { @try { NSString *sr = rbsm_addInShow(root); if (sr.length) rb_log(@"show (same edit): %@", sr); } @catch (id e) { rb_log(@"show: sub mixes exception %@", e); } }      // v512
-    if (activeSequence() == seq && (made || restored)) { @try { gRBLInGroup = YES; NSUInteger nfix = 0; @try { nfix = rbl_repair(root); } @finally { gRBLInGroup = NO; } if (nfix) rb_log(@"show (same edit): lane order repaired for %lu mix clip(s)", (unsigned long)nfix); } @catch (id e) { rb_log(@"show: order repair exception %@", e); } }      // 2026-11-22: re-anchoring the role mixes pushes subrole mixes down a lane (expanded roles); fixed in the same edit instead of 2 s later by the poll (Brian saw Interview A above its subrole mix, then a jump)
     } @finally {
         rb_endShow(seq, root, actName);
     }
     if ([gUnconfirmedShows containsObject:root]) return @"could not confirm the mix edit was saved";
+    if ((made || restored) && !failed && activeSequence() == seq && msg0(seq, "primaryObject") == root) {
+        @try { rbl_repair(root); } @catch (id e) { rb_log(@"show: lane repair deferred %@", e); }
+    }
     if (!made && !restored && !failed) return @"busses are already shown";
     return [NSString stringWithFormat:@"shown: %d restored, %d new, %d failed", restored, made, failed];
 }
