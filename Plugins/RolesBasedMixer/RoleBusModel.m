@@ -823,29 +823,38 @@ static OSStatus rbm_renderSamples(void *refp, AudioUnitRenderActionFlags *flags,
     float tgt = (ref->gen <= sl->trimGen) ? (float)sl->trim : 1.0f;
     if (ref->gen < sl->firstGen) return noErr;
     if (!isfinite(tgt) || tgt < 0) tgt = 1.0f;
-    if (tgt != 1.0f || ref->cur != 1.0f) {
-        if (io->mNumberBuffers >= 2) {
-            float c0 = ref->cur, c = c0;
-            for (UInt32 b = 0; b < io->mNumberBuffers; b++) { float *x = (float *)io->mBuffers[b].mData; if (!x) continue; UInt32 m = io->mBuffers[b].mDataByteSize / sizeof(float); if (n && m > n) m = n; c = c0; rbm_trimBuf(x, m, 1, &c, tgt); }
-            ref->cur = c;
-        } else {
-            float *x = (float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (m > (uint64_t)n * nc) m = n * nc;
-            if (x) rbm_trimBuf(x, m, nc, &ref->cur, tgt);
-        }
-    }
-    if (!gBusMeter) return noErr;
+    // Each AudioBuffer can contain a group of interleaved channels. Start
+    // every group on the same gain trajectory and advance by frames, once.
+    BOOL meter = gBusMeter, trim = tgt != 1.0f || ref->cur != 1.0f;
+    if (!meter && !trim) return noErr;
     double sum[2] = {0, 0}; float pk[2] = {0, 0}; UInt32 cnt[2] = {0, 0};
-    if (io->mNumberBuffers >= 2) {                       // non-interleaved: buffer 0 = L, buffer 1 = R
-        for (UInt32 b = 0; b < 2; b++) {
-            const float *x = (const float *)io->mBuffers[b].mData; UInt32 m = io->mBuffers[b].mDataByteSize / sizeof(float); if (n && m > n) m = n; if (!x) continue;      // v377: only the frames of THIS render call (a larger buffer holds stale/zero frames and read ~3 dB low)
-            for (UInt32 i = 0; i < m; i++) { if (!isfinite(x[i])) continue; float a = fabsf(x[i]); if (a > pk[b]) pk[b] = a; sum[b] += (double)x[i] * x[i]; cnt[b]++; }
+    float initial = ref->cur;
+    UInt32 longest = 0, first = 0;
+    for (UInt32 b = 0; b < io->mNumberBuffers; b++) {
+        AudioBuffer *buffer = &io->mBuffers[b];
+        UInt32 nc = buffer->mNumberChannels;
+        if (!nc) continue;
+        float *x = (float *)buffer->mData;
+        UInt32 frames = x ? MIN(n, buffer->mDataByteSize / sizeof(float) / nc) : 0;
+        if (trim && frames) {
+            float gain = initial;
+            rbm_trimBuf(x, frames * nc, nc, &gain, tgt);
+            if (frames > longest) { longest = frames; ref->cur = gain; }
         }
-    } else {
-        const float *x = (const float *)io->mBuffers[0].mData; UInt32 nc = io->mBuffers[0].mNumberChannels ?: 1, m = io->mBuffers[0].mDataByteSize / sizeof(float); if (m > (uint64_t)n * nc) m = n * nc; if (!x) return noErr;
-        for (UInt32 i = 0; i < m; i++) { UInt32 c = nc >= 2 ? (i % nc) : 0; if (c > 1 || !isfinite(x[i])) continue; float a = fabsf(x[i]); if (a > pk[c]) pk[c] = a; sum[c] += (double)x[i] * x[i]; cnt[c]++; }
-        if (nc < 2) { pk[1] = pk[0]; sum[1] = sum[0]; cnt[1] = cnt[0]; }
+        // The pane displays the first two channels in stream order.
+        if (meter) for (UInt32 lane = 0; lane < nc && lane + first < 2; ++lane) {
+            UInt32 c = first + lane;
+            for (UInt32 frame = 0; frame < frames; ++frame) {
+                float sample = x[frame * nc + lane];
+                if (!isfinite(sample)) continue;
+                pk[c] = fmaxf(pk[c], fabsf(sample));
+                sum[c] += (double)sample * sample; cnt[c]++;
+            }
+        }
+        first = MIN(2u, first + MIN(2u, nc));
     }
     if (!cnt[0]) return noErr;
+    if (first == 1) { pk[1] = pk[0]; sum[1] = sum[0]; cnt[1] = cnt[0]; }
     double rl = sqrt(sum[0] / cnt[0]), rr = cnt[1] ? sqrt(sum[1] / cnt[1]) : rl;
     sl->rmsL = sl->rmsL * 0.5 + rl * 0.5; sl->rmsR = sl->rmsR * 0.5 + rr * 0.5;
     sl->pkL = fmax((double)pk[0], sl->pkL * 0.97); sl->pkR = fmax((double)pk[1], sl->pkR * 0.97);

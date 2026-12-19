@@ -77,6 +77,23 @@ static BOOL publishGain(NSString *uid, double gain) {
     return [out writeToFile:storeFile() atomically:YES];
 }
 static void audioTests(void) {
+    test("grouped stereo and planar buffers share one gain per frame with bounded writes", ^BOOL{
+        for (UInt32 nc = 1; nc <= 2; ++nc) {
+            RBMeterSlot slot = {0}; slot.trimGen = 1;
+            RBMeterRef ref = {&slot, 1, 1};
+            float a[] = {1,1,1,1,1,1,1,1,3}, b[] = {-2,-2,-2,-2,-2,-2,-2,-2,4};
+            struct { UInt32 count; AudioBuffer buffers[2]; } group =
+                {2, {{nc, sizeof a, a}, {nc, (UInt32)(4 * nc * sizeof(float)), b}}};
+            AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
+            rbm_renderSamples(&ref, &flags, NULL, 0, 4, (AudioBufferList *)&group);
+            for (UInt32 i = 0; i < 4 * nc; ++i) {
+                if (a[i] >= 1 || b[i] != -2 * a[i] || a[i] != a[i - i % nc]) return NO;
+            }
+            if (a[3 * nc] >= a[0] || ref.cur != a[3 * nc] || a[8] != 3 || b[8] != 4 ||
+                slot.pkR != slot.pkL * (nc == 1 ? 2 : 1) || !slot.pkL) return NO;
+        }
+        return YES;
+    });
     test("armed levels and pan preserve adjacent 60 fps points and replace only an equal rational time", ^BOOL{
         project(YES); host.undoManager.groupsByEvent = NO;
         dialogue().surroundPannerEffect = [FixtureStack new];
@@ -101,7 +118,7 @@ static void audioTests(void) {
         for (int pan = 0; pan < 2; pan++) {
             project(YES); host.undoManager.groupsByEvent = NO;
             FixtureStack *ch = dialogue();
-            if (pan) ch = ch.surroundPannerEffect = [FixtureStack new];
+            if (pan) { ch.surroundPannerEffect = [FixtureStack new]; ch = ch.surroundPannerEffect; }
             ch.points = [@[@[@1,@60,@0.2], @[@2,@60,@0.4], @[@3,@60,@0.6]] mutableCopy];
             NSArray *before = [ch.points copy]; ch.dropInsert = 2;
             NSString *result = pan ? [RBBusModel panDragTo:10 currentPan:0 forRole:@"dialogue"] :
