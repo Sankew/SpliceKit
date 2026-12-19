@@ -110,6 +110,40 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
     });
 }
 static void audioTests(void) {
+    test("a foreign marker or populated mix cannot change live playback, Share, Duplicate or either file", ^BOOL{
+        FixtureProject *foreign = project(YES);
+        foreign.mediaIdentifier = @"other-id";
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        NSString *other = storeFile(); NSDictionary *populated = file();
+        FixtureProject *p = project(YES); p.URL = foreign.URL;
+        NSString *here = storeFile();
+        NSDictionary *marker = @{@"native":@YES, @"id":other, @"busses":@{}};
+        if (![marker writeToFile:other atomically:YES]) return NO;
+        for (NSDictionary *wrong in @[marker, populated]) {
+            if (![wrong writeToFile:here atomically:YES] || rbIsNative(here) || rbPlaybackPlan(rbm_root()) ||
+                rbPlanForRequest(rbm_root(), YES) || loadStoreFile(here) || rb_storeForUpdate(here, nil) ||
+                rb_publishStore(here, @{@"id":here, @"busses":@{}}, wrong)) return NO;
+            if (!fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+                for (int i = 0; i < 2; ++i) { opts.isForPlayback = i; if (fixtureRequest(src, opts)) return NO; }
+                return !fixtureChildren.count;
+            })) return NO;
+            rbdup_copyFile(other, here, p);
+            if (![file() isEqual:wrong] || ![[NSDictionary dictionaryWithContentsOfFile:other] isEqual:marker]) return NO;
+        }
+        [p.primaryObject.anchoredItems removeAllObjects]; ++gRBGen;
+        if (rbPlaybackPlan(rbm_root()) || rbPlanForRequest(rbm_root(), YES)) return NO;
+        return rbIsNative(other) && [rbPlaybackPlan(foreign.primaryObject) isEqual:@{}];
+    });
+    test("moving a library preserves the project-specific path and absent legacy IDs remain readable", ^BOOL{
+        project(YES); if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        NSURL *from = host.URL, *to = [from.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"Relocated.fcpbundle"];
+        if (![NSFileManager.defaultManager moveItemAtURL:from toURL:to error:nil]) return NO;
+        host.URL = to;
+        if (stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) != 0.5 || !loadStoreFile(storeFile())) return NO;
+        NSMutableDictionary *legacy = [file() mutableCopy]; [legacy removeObjectForKey:@"id"];
+        if (![legacy writeToFile:storeFile() atomically:YES] || !loadStoreFile(storeFile())) return NO;
+        return stackVolume(playDialogue(rbPlanForRequest(rbm_root(), YES))) == 0.5;
+    });
     test("Undo and Redo restore bypass masks across visible, hidden and family edits without losing other UI changes", ^BOOL{
         for (int hidden = 0; hidden < 2; ++hidden) for (int family = 0; family < 2; ++family) {
             project(YES); NSUndoManager *um = host.undoManager; um.groupsByEvent = NO;

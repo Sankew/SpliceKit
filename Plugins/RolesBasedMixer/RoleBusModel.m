@@ -154,7 +154,7 @@ static BOOL rbm_controlTarget(id root, NSString *uid, id *out) {
     id clip = live[uid];
     if ((blocked && !clip) || (clip && objc_getAssociatedObject(clip, &rbPendingBusUID))) return NO;
     NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:seqKeyOf(root)];
-    if ((blocked && !rb_validStore(file)) || (file[kVerifyAnchors] &&
+    if (((blocked || file) && !rb_validStore(file, seqKeyOf(root))) || (file[kVerifyAnchors] &&
         (![file[kVerifyAnchors] isKindOfClass:NSArray.class] || [file[kVerifyAnchors] containsObject:uid]))) return NO;
     if (clip && (msg0(clip, "sequence") != activeSequence() || !rbMediaIsSilence(clip))) return NO;
     if (clip != rbm_clipFor(root, uid)) gRBGen++;
@@ -553,7 +553,7 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
         if (!manager || manager != seqUndoManager() || ![key isEqual:seqKeyOf(root)] ||
             gUndoEditingKey || rb_editingStore(key)) return;
         NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:key];
-        if (disk ? (!rb_validStore(disk) || !rb_matchingStart(disk, activeSequence()) || !savedBusses(key, nil))
+        if (disk ? (!rb_validStore(disk, key) || !rb_matchingStart(disk, activeSequence()) || !savedBusses(key, nil))
                  : !rb_verifiedAbsent(key)) return;
         if (!rbm_masksMatch(disk, masks[1]) || ![expected isEqual:rbm_undoImage(root, states.allKeys)]) {
             rb_log(@"Undo refused: the edited mix or project time changed");

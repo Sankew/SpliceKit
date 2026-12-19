@@ -1493,7 +1493,8 @@ static NSString *rbn_c_probe(id s, SEL c, NSString *name) {
 static NSString *rbn_c_markNative(id s, SEL c) {
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); NSString *sf = rbdup_storeFile(seq);
     if (!seq || !sf) return @"no project";
-    [@{ @"id": sf, @"project": str(msg0(seq, "displayName")) ?: @"", @"native": @YES, @"busses": @{} } writeToFile:sf atomically:YES];
+    NSDictionary *marker = @{ @"id": sf, @"project": str(msg0(seq, "displayName")) ?: @"", @"native": @YES, @"busses": @{} };
+    if (!rb_publishStore(sf, marker, [NSDictionary dictionaryWithContentsOfFile:sf])) return @"could not save native marker";
     @synchronized (gStore) { [gStore removeObjectForKey:sf]; } rbNativeForget(sf); gRBGen++;
     NSArray *mix = [findBusClips(root) valueForKey:@"clip"]; BOOL ok = YES; NSError *e = nil;
     if (mix.count) ok = rb_removeClips(seq, root, mix);

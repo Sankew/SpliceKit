@@ -52,7 +52,7 @@ static BOOL rbdup_isNativeFile(NSString *path) {
     if (gRBNNativeFiles && [gRBNNativeFiles containsObject:path]) return YES;
     if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return NO;
     NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:path];
-    return [o isKindOfClass:[NSDictionary class]] && [o[@"native"] boolValue];
+    return rb_validStore(o, path) && [o[@"native"] boolValue];
 }
 static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSString *dst, id newSeq, BOOL move, BOOL *copied) {
     if (copied) *copied = NO;
@@ -60,6 +60,7 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
     if ([src isEqual:dst]) return @"same project id";
     NSFileManager *fm = [NSFileManager defaultManager];
     if (!snapshot) return [NSString stringWithFormat:@"source had no verified mix at copy time (%@)", src.lastPathComponent];
+    if (!rb_validStore(snapshot, src)) return @"source mix or project identity unverified";
     if (rbdup_isNativeFile(dst)) return @"target is a Native Mix copy, kept without busses";
     if ([fm fileExistsAtPath:dst] && ![NSDictionary dictionaryWithContentsOfFile:dst]) return @"target unreadable, kept";
     if (rbdup_hasPopulatedBusses(dst)) {       // only a file that already holds populated busses is kept (view-state-only or empty files are filled)
@@ -171,6 +172,7 @@ static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
             // cause a second read of a source that the editor has changed.
             NSDictionary *snapshot = [NSDictionary dictionaryWithContentsOfFile:src];
             if (snapshot) {
+                if (!rb_validStore(snapshot, src)) return nil;
                 if (![snapshot[@"startTime"] isKindOfClass:NSDictionary.class] && !snapshot[@"startTC"]) {
                     NSDictionary *time = msg0(seq, "startTimeDict");
                     CMTime base = rbs_time(time);

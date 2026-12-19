@@ -393,8 +393,16 @@ static BOOL rb_sanitizeStack(id st, NSString *why) {
     } @catch (id e) { rb_log(@"sanitize exception %@", e); }
     return fixed;
 }
+// The library can be moved or renamed. The project-specific filename
+// must still match. Older files did not record a path at all.
+static BOOL rb_storeIdentity(NSDictionary *file, NSString *key) {
+    if (![file isKindOfClass:NSDictionary.class] || !key.length) return NO;
+    NSString *stored = file[@"id"];
+    return !stored || ([stored isKindOfClass:NSString.class] && [stored.lastPathComponent isEqual:key.lastPathComponent]);
+}
+static BOOL rb_validStore(NSDictionary *file, NSString *key);
 static NSMutableDictionary *rb_decodeStore(NSString *path, NSDictionary *file) {
-    if (![file[@"busses"] isKindOfClass:[NSDictionary class]]) return nil;
+    if (!rb_validStore(file, path)) return nil;
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
     [file[@"busses"] enumerateKeysAndObjectsUsingBlock:^(NSString *uuid, NSDictionary *e, BOOL *stop) {
         if (![e isKindOfClass:[NSDictionary class]] || ![e[@"stackData"] isKindOfClass:[NSData class]]) return;
@@ -413,7 +421,6 @@ static NSMutableDictionary *loadStoreFile(NSString *path) {
     return rb_decodeStore(path, [NSDictionary dictionaryWithContentsOfFile:path]);
 }
 static NSArray *rb_fileStamp(NSString *key);
-static BOOL rb_validStore(NSDictionary *file);
 static BOOL rb_flagged(NSString *key);
 // 2026-12-05: a project made by Convert to Native Mix carries its mix in compound clips. Its store file says native=YES:
 // no saved busses, no Show, no bus engine there (with the plugin installed it would otherwise play the mix twice).
@@ -426,7 +433,7 @@ static BOOL rbIsNative(NSString *key) {
         NSArray *stamp = rb_fileStamp(key) ?: @[];
         if (c && now - [c[1] doubleValue] < 2.0 && [stamp isEqual:c[2]]) return [c[0] boolValue];
         id d = [NSDictionary dictionaryWithContentsOfFile:key];
-        BOOL n = rb_validStore(d) && [d[@"native"] boolValue];
+        BOOL n = rb_validStore(d, key) && [d[@"native"] boolValue];
         gNativeCache[key] = @[@(n), @(now), stamp];
         return n;
     }
@@ -501,8 +508,8 @@ static BOOL rb_optionalFlag(id value) {
     return !value || ([value isKindOfClass:NSNumber.class] && ([value isEqual:@YES] || [value isEqual:@NO]));
 }
 static NSString *const kVerifyAnchors = @"verifyAnchors";
-static BOOL rb_validStore(NSDictionary *file) {
-    if (![file isKindOfClass:NSDictionary.class] || ![file[@"busses"] isKindOfClass:NSDictionary.class] ||
+static BOOL rb_validStore(NSDictionary *file, NSString *key) {
+    if (!rb_storeIdentity(file, key) || ![file[@"busses"] isKindOfClass:NSDictionary.class] ||
         !rb_optionalFlag(file[@"native"]) || ([file[@"native"] boolValue] && [file[@"busses"] count])) return NO;
     id verify = file[kVerifyAnchors];
     if (verify && ![verify isKindOfClass:NSArray.class]) return NO;
@@ -531,7 +538,7 @@ static void rb_rememberStore(NSString *key, NSDictionary *file, NSArray *owner, 
     rb_revisions()[key] = @{@"image":rb_mixImage(file), @"owner":owner ?: @[], @"stamp":stamp ?: @[]};
 }
 static BOOL rb_cacheMatches(NSString *key, NSDictionary *file) {
-    if (file && !rb_validStore(file)) return NO;
+    if (file && !rb_validStore(file, key)) return NO;
     NSDictionary *record = key ? rb_revisions()[key] : nil;
     NSArray *owner = key ? rb_storeOwner(key) : nil;
     if (!record) return !file || ![file[@"busses"] count];
@@ -549,7 +556,7 @@ static NSDictionary *savedBusses(NSString *seqID, NSString *seqName) {
         BOOL same = [record[@"owner"] isEqual:owner];
         if (cached && same && (!stamp || [record[@"stamp"] isEqual:stamp])) return [cached copy];
         NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:seqID];
-        if ((file ? !rb_validStore(file) : !rb_verifiedAbsent(seqID)) ||
+        if ((file ? !rb_validStore(file, seqID) : !rb_verifiedAbsent(seqID)) ||
             (stamp && ![stamp isEqual:rb_fileStamp(seqID)])) return nil;
         if (cached && same && [record[@"image"] isEqual:rb_mixImage(file)]) {
             rb_rememberStore(seqID, file, owner, stamp);
@@ -570,7 +577,7 @@ static NSDictionary *savedBusses(NSString *seqID, NSString *seqName) {
 // Check the whole preimage inside the coordinated write, including when
 // the only intended change is to a presentation or recovery field.
 static BOOL rb_publishStore(NSString *key, NSDictionary *file, NSDictionary *before) {
-    if (!key.length || !file) return NO;
+    if (!rb_validStore(file, key) || (before && !rb_storeIdentity(before, key))) return NO;
     NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
     __block BOOL written = NO;
     NSError *error = nil;
@@ -602,7 +609,7 @@ static NSMutableDictionary *rb_storeForUpdate(NSString *key, NSString *name) {
     NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
     if (file) {
         rb_expectedStore(key, YES);
-        if (!rb_validStore(file)) return nil;
+        if (!rb_validStore(file, key)) return nil;
         NSMutableDictionary *edit = [file mutableCopy];
         objc_setAssociatedObject(edit, &rbStorePreimage, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return edit;
@@ -993,7 +1000,7 @@ static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
         if (stamp) rb_expectedStore(key, YES);
         else if (!rb_verifiedAbsent(key)) return nil;
         NSDictionary *disk = stamp ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
-        if (stamp && !rb_validStore(disk)) return nil;
+        if (stamp && !rb_validStore(disk, key)) return nil;
         NSDictionary *plan = [disk[@"native"] boolValue] ? @{} : rb_planSnapshot(root, exporting, key, disk);
         if (![key isEqual:seqKeyOf(root)]) return nil;
         if (stamp ? [stamp isEqual:rb_fileStamp(key)] : rb_verifiedAbsent(key)) return plan;
