@@ -40,8 +40,9 @@ extension EditingWorkflows {
         let plan = try await rpc("command.ai", ["query": .string(query), "engine": "standard"])
         guard !plan.rejectsEdit, let actions = plan["actions"].arrayValue else { throw ToolFailure(try plan.json()) }
         guard !actions.isEmpty else { return "No actions determined from query." }
-        guard let token = plan["planToken"].stringValue, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ToolFailure("Missing guarded AI plan token. No actions submitted.")
+        guard let token = plan["planToken"].stringValue, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              plan["seekTimebase"] == "project" else {
+            throw ToolFailure("Missing guarded AI plan token or project timebase. No actions submitted.")
         }
         if actions.count == 1, let entry = actions.first, ["scene_detect", "scene_markers"].contains(entry["type"].text) {
             guard (entry.fields["repeat"] ?? 1).intValue == 1 else { throw ToolFailure("Scene plans require one action.") }

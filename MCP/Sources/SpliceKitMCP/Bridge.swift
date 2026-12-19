@@ -63,6 +63,17 @@ actor Bridge {
         return try exchange(request)
     }
 
+    func importProject(_ request: BridgeRequest, collection: Bool) throws -> (Value, Bool) {
+        let version = try call(BridgeRequest("system.version"))
+        let caps = version["capabilities"]
+        let verified = caps["fcpxmlImportDestinationVerified"] == true
+        guard !version.rejectsEdit, caps["fcpxmlImportAcknowledgement"] == true,
+              caps["fcpxmlProjectReceiptVerified"] == true, !collection || verified else {
+            throw ToolFailure("Update the SpliceKit bridge before importing these projects.")
+        }
+        return (try exchange(request), verified)
+    }
+
     func exportIfSupported(_ request: BridgeRequest, requiring keys: [String]) throws -> Value? {
         let version = try call(BridgeRequest("system.version"))
         guard !version.rejectsEdit else { throw ToolFailure("Cannot verify export support.") }
@@ -78,7 +89,8 @@ actor Bridge {
             }
         }
         if request.needsGuardedTimeline {
-            return try guardedCall(request, requiring: ["guardedTimelineActions"])
+            let keys = request.needsCurrentActions ? ["guardedTimelineActions", "guardedTimelineActionsV2"] : ["guardedTimelineActions"]
+            return try guardedCall(request, requiring: keys)
         }
         if request.isTranscriptEdit {
             guard let revision = request.parameters["expectedRevision"]?.stringValue,
@@ -125,18 +137,32 @@ actor Bridge {
                         }
                         throw RPCFailure(message: message)
                     }
-                    guard let result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
+                    guard var result = message.objectValue?["result"] else { throw ToolFailure("Missing bridge result.") }
+                    // Older provisional share replies copied the pre-queue skipped list.
+                    if request.method == "timeline.batchExport", result["uncertain"] == true,
+                       result.fields["attemptedIndices"] == nil, let index = result["attemptedIndex"].intValue,
+                       result["skippedIndices"].list.contains(.int(index)) {
+                        var fields = result.fields
+                        fields["attemptedIndices"] = .array(result["completedIndices"].list + [.int(index)])
+                        fields["uncertainIndices"] = [.int(index)]
+                        fields["skippedIndices"] = .array(result["skippedIndices"].list.filter { $0 != .int(index) })
+                        result = .object(fields)
+                    }
                     if request.method == "timeline.batchExport", let submitted = result["exported"].intValue, submitted > 0,
                        result["queueConfirmed"] != true || result["clips"].list.contains(where: {
                            $0["status"] == "queued" && $0["queueConfirmed"] != true
                        }) {
                         throw RPCFailure(message: "\(submitted) submitted and unconfirmed. Check Final Cut Pro before retrying. \(try result.json())")
                     }
-                    if request.isTranscriptEdit || request.method == "timeline.batchActions",
+                    if request.isTranscriptEdit || request.defaultTransition || ["timeline.batchActions", "transitions.apply"].contains(request.method),
                        result["status"] != "ok" || result.rejectsEdit || !request.confirms(result) {
                         throw RPCFailure(message: try result.json())
                     }
                     if ["command.ai", "command.aiGemma"].contains(request.method), result.rejectsEdit {
+                        throw RPCFailure(message: try result.json())
+                    }
+                    if ["timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport", "fcpxml.import"].contains(request.method),
+                       result.rejectsEdit {
                         throw RPCFailure(message: try result.json())
                     }
                     if let error = result.objectValue?["error"], !error.isNull {
@@ -173,6 +199,10 @@ actor Bridge {
 }
 
 extension Value {
+    var isDefaultTransition: Bool { self == "addTransition" || self == "addTransitionToAll" }
+
+    var isTransitionStep: Bool { self["type"] == "transition" || self["action"].isDefaultTransition }
+
     var rejectsEdit: Bool {
         !self["error"].isNull || ["failed", "error", "partial", "cancelled", "canceled"].contains(self["status"].text) ||
             ["warning", "lastError", "partial", "uncertain", "cancelled", "canceled", "failed"].contains { self[$0].truthy } ||
@@ -183,16 +213,55 @@ extension Value {
     var isFiniteNumber: Bool {
         (intValue != nil || doubleValue != nil) && number.isFinite
     }
+
+    func confirmsAttempts(_ count: Int) -> Bool {
+        if fields["attemptedIndices"] == nil && fields["uncertainIndices"] == nil { return true }
+        guard self["uncertainIndices"].arrayValue == [], let attempted = self["attemptedIndices"].arrayValue,
+              attempted.count == count else { return false }
+        return attempted.compactMap(\.intValue).sorted() == Array(0..<count)
+    }
 }
 
 private extension BridgeRequest {
+    var defaultTransition: Bool {
+        method == "timeline.action" && parameters["dry_run"] != true && parameters["action"]?.isDefaultTransition == true
+    }
+
     var needsGuardedTimeline: Bool {
         switch method {
-        case "timeline.batchActions", "timeline.addMarkers", "timeline.bladeAtTimes", "command.ai": return true
-        case "timeline.action": return parameters["action"] == "selectClipAtPlayhead" && parameters["dry_run"] != true
+        case "timeline.batchActions", "timeline.addMarkers", "timeline.bladeAtTimes", "timeline.captureBladeTarget",
+             "command.ai", "command.aiGemma", "transitions.apply": return true
+        case "timeline.action": return defaultTransition || (parameters["action"] == "selectClipAtPlayhead" && parameters["dry_run"] != true)
         case "scene.detect": return parameters["threshold"]?.number == 0 || parameters["expectedPlanToken"] != nil
         default: return false
         }
+    }
+
+    var needsCurrentActions: Bool {
+        if defaultTransition || ["command.ai", "command.aiGemma", "transitions.apply", "timeline.captureBladeTarget"].contains(method) ||
+            parameters["expectedPlanToken"] != nil || parameters["expectedRevision"] != nil { return true }
+        // V1 can act on a selection left behind by navigation.
+        var moved = false
+        for entry in parameters["actions"]?.list ?? [] {
+            let type = entry["type"].stringValue ?? "timeline"
+            let action = entry["action"].text
+            if entry.isTransitionStep { return true }
+            if type == "seek" || type == "playback" ||
+                ["blade", "nextEdit", "previousEdit", "nextMarker", "previousMarker", "nextKeyframe", "previousKeyframe"].contains(action) {
+                moved = true
+            } else if moved && type != "wait" && !["selectClipAtPlayhead", "addMarker", "addTodoMarker", "addChapterMarker"].contains(action) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func confirmsTransition(_ receipt: Value, requested: Value) -> Bool {
+        !receipt.rejectsEdit && receipt["freezeExtendRequested"] == requested &&
+            (receipt["freezeExtended"] == false || (requested == true && receipt["freezeExtended"] == true)) &&
+            !receipt["promptObserved"].truthy && receipt["rippleTrimmed"] == false && receipt["timingChanged"] == false &&
+            receipt["durationBefore"].isFiniteNumber && receipt["durationAfter"].isFiniteNumber &&
+            receipt["durationBefore"].number == receipt["durationAfter"].number
     }
 
     var isTranscriptEdit: Bool {
@@ -202,16 +271,23 @@ private extension BridgeRequest {
     /// Validate a native result before any workflow can treat it as a prerequisite.
     func confirms(_ result: Value) -> Bool {
         switch method {
+        case "transitions.apply":
+            return confirmsTransition(result, requested: parameters["freezeExtend"] ?? true)
         case "timeline.batchActions":
             guard let actions = parameters["actions"]?.arrayValue, !actions.isEmpty, result["guarded"] == true,
                   let receipts = result["receipts"].arrayValue, let results = result["results"].arrayValue else { return false }
             let traversal = parameters["clipCount"]?.intValue
             let count = traversal == nil ? actions.count : result["count"].intValue ?? 0
             guard (1...1000).contains(count), traversal == nil || traversal == 0 || traversal == count,
-                  receipts.count == count, results.count == count, results.allSatisfy({ $0.stringValue != nil }),
+                  result.confirmsAttempts(count), receipts.count == count, results.count == count, results.allSatisfy({ $0.stringValue != nil }),
                   result["executed"].intValue == count, result["skippedIndices"].arrayValue == [],
                   result["completedIndices"].arrayValue == (0..<count).map(Value.int) else { return false }
             for (index, receipt) in receipts.enumerated() {
+                let step = actions[traversal == nil ? index : 0]
+                let freeze = step.fields["freezeExtend"] ?? .bool(step["type"] == "transition")
+                if step.isTransitionStep && !confirmsTransition(receipt, requested: freeze) {
+                    return false
+                }
                 let expected = traversal == nil ? actions[index]["repeat"].intValue ?? 1 : 1
                 guard !receipt.rejectsEdit, receipt["index"].intValue == index,
                       receipt["confirmed"] == true, receipt["uncertain"] == false,
@@ -236,6 +312,7 @@ private extension BridgeRequest {
                 actual.isFiniteNumber && live.isFiniteNumber && abs(actual.number - live.number) <= 0.000001
         case "timeline.action", "playback.action":
             if parameters["dry_run"] == true { return true }
+            if defaultTransition { return confirmsTransition(result, requested: parameters["freezeExtend"] ?? false) }
             if needsGuardedTimeline { return result["status"] == "ok" && !result.rejectsEdit && result["verified"] == true }
             // The bridge can report the dispatched selector (e.g. gotoStart:) for an alias.
             return result["status"] == "ok" && !result["warning"].truthy && result["success"] != false
@@ -263,16 +340,16 @@ private extension BridgeRequest {
             let share = method == "timeline.batchExport"
             let marker = method == "timeline.addMarkers"
             let items = result[share ? "clips" : marker ? "markers" : "cuts"].list
-            guard share || !result.rejectsEdit, result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
+            guard !result.rejectsEdit, result["status"] == (share ? "queued" : "ok"), result["failedIndex"].isNull,
                   !result["warning"].truthy, result["skippedIndices"].arrayValue == [],
                   let count = result[share ? "total" : "count"].intValue, count > 0, items.count == count,
                   share || parameters[marker ? "markers" : "times"]?.arrayValue?.count == count,
                   result[share ? "exported" : "applied"].intValue == count,
-                  result["completedIndices"].list.count == count,
+                  result.confirmsAttempts(count), result["completedIndices"].list.count == count,
                   result["completedIndices"].list.compactMap(\.intValue).sorted() == Array(0..<count) else { return false }
             return items.allSatisfy { item in
-                !item["error"].truthy && !item["warning"].truthy &&
-                    item["success"] == true && (share ? item["status"] == "queued" : !item.rejectsEdit && item["timelineTime"].isFiniteNumber)
+                !item.rejectsEdit && item["success"] == true &&
+                    (share ? item["status"] == "queued" : item["timelineTime"].isFiniteNumber)
             }
         case "mixer.setVolume", "mixer.volumeBegin", "mixer.volumeEnd":
             return result["ok"] == true && !result["partial"].truthy && !result["warning"].truthy &&

@@ -1,7 +1,11 @@
 """Optional OpenTimelineIO conversion for SpliceKit. Reads and writes JSON on standard I/O."""
 
+from contextlib import contextmanager
+import hashlib
 import json
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
@@ -17,6 +21,15 @@ def _otio_prepare_for_fcp(timeline):
     import opentimelineio as otio
     if not isinstance(timeline, otio.schema.Timeline):
         return timeline
+    # The FCPXML writer cannot represent notes on containers. Refuse the
+    # conversion before handing a silently changed timeline to the editor.
+    containers = [timeline.tracks]
+    while containers:
+        container = containers.pop()
+        if getattr(container, "markers", None):
+            raise ValueError("Track and Stack markers cannot be preserved in FCPXML")
+        containers.extend(child for child in container
+                          if isinstance(child, (otio.schema.Track, otio.schema.Stack)))
     for track in timeline.tracks:
         for i, item in enumerate(list(track)):
             if (isinstance(item, otio.schema.Clip) and
@@ -239,23 +252,85 @@ def _otio_normalize_rate(rate):
     return rate_map.get(rate, rate)
 
 
-def _write_timeline(timeline, path, **options):
-    """Publish only complete conversions. Some writers truncate before failing."""
-    import opentimelineio as otio
+def file_identity(path):
+    """Bind approval to bytes even when an in-place save keeps both file times."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Expected a regular file without aliases: {path}")
+    digest = hashlib.sha256()
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if not os.path.samestat(info, opened) or opened.st_size != info.st_size:
+            raise ValueError("Output changed before reading its contents")
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    current = path.lstat()
+    if (not os.path.samestat(info, current) or current.st_nlink != 1 or info.st_size != current.st_size
+            or info.st_mtime_ns != current.st_mtime_ns or info.st_ctime_ns != current.st_ctime_ns):
+        raise ValueError("Output changed while reading its contents")
+    return {"device": info.st_dev, "inode": info.st_ino, "size": info.st_size,
+            "mtimeNS": info.st_mtime_ns, "ctimeNS": info.st_ctime_ns, "sha256": digest.hexdigest()}
 
+
+def _publish_directory(staged, target):
+    """A plain POSIX rename can silently replace a late empty directory."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        result = libc.renamex_np(os.fsencode(staged), os.fsencode(target), 4)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, os.fsencode(staged), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
+    elif os.name == "nt":
+        return staged.rename(target)  # Windows rename refuses existing destinations.
+    else:
+        raise OSError("This volume needs exclusive directory rename for bundle export")
+    if result:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(target))
+
+
+@contextmanager
+def staged_output(path, replace_existing=False, *, source=None):
+    """Get consent before conversion. Only the final publication sees the approved name."""
+    if type(replace_existing) is not bool:
+        raise ValueError("replaceExisting must be a Boolean")
     target = Path(path)
     suffix = target.suffix.lower()
-    if suffix in (".otiod", ".otioz") and target.exists():
-        raise FileExistsError(f"Bundle already exists: {target}")
+    parent = target.parent.stat()
+    if any(p.suffix.lower() == ".fcpxmld" for p in (*target.parents, *target.resolve().parents)):
+        raise ValueError("Cannot write an adapter output inside an FCPXML package")
+    before = file_identity(target)
+    if before is not None:
+        if not replace_existing or suffix not in (".otio", ".edl", ".aaf", ".fcpxml", ".xml"):
+            raise FileExistsError(f"Destination already exists: {target}")
+        if source is not None and target.samefile(source):
+            raise ValueError("Cannot replace the conversion source")
+    if source is not None and Path(source).resolve() in target.resolve().parents:
+        raise ValueError("Cannot write inside the conversion source")
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".splicekit-") as folder:
         staged = Path(folder) / target.with_suffix(suffix).name
-        otio.adapters.write_to_file(timeline, str(staged), **options)
-        size = (sum(item.stat().st_size for item in staged.rglob("*") if item.is_file())
-                if staged.is_dir() else staged.stat().st_size)
-        if not size:
+        yield staged
+        if not os.path.samestat(parent, target.parent.stat()):
+            raise ValueError("Destination directory changed during conversion")
+        if suffix == ".otiod":
+            if not stat.S_ISDIR(staged.lstat().st_mode) or not any(staged.iterdir()):
+                raise ValueError("The adapter produced no timeline bundle")
+            _publish_directory(staged, target)
+            return
+        generated = staged.lstat()
+        if not stat.S_ISREG(generated.st_mode) or generated.st_nlink != 1 or not generated.st_size:
             raise ValueError("The adapter produced an empty timeline")
-        staged.replace(target)
-        return size
+        if before is None:
+            os.link(staged, target, follow_symlinks=False)
+        elif file_identity(target) == before:
+            staged.replace(target)
+        else:
+            raise ValueError("Destination changed during conversion")
 
 
 def _read_timeline(path, rate=0):
@@ -279,10 +354,16 @@ def convert(request):
     rate = request.get("rate") or 0
     extension = Path(path).suffix.lower()
     if request["operation"] == "export":
-        timeline = _otio_first_timeline(_otio_read_fcpx_string(_otio_read_fcpx_document(request["source"])))
-        options = {"rate": _otio_normalize_rate(rate) if rate > 0 else _otio_detect_rate(timeline)} if extension == ".edl" else {}
-        summary = _otio_timeline_summary(timeline)
-        size = _write_timeline(timeline, path, **options)
+        source = request["source"]
+        with staged_output(path, request.get("replaceExisting", False), source=source) as staged:
+            timeline = _otio_first_timeline(_otio_read_fcpx_string(_otio_read_fcpx_document(source)))
+            options = {"rate": _otio_normalize_rate(rate) if rate > 0 else _otio_detect_rate(timeline)} if extension == ".edl" else {}
+            summary = _otio_timeline_summary(timeline)
+            otio.adapters.write_to_file(timeline, str(staged), **options)
+            size = (sum(item.stat().st_size for item in staged.rglob("*") if item.is_file())
+                    if staged.is_dir() else staged.stat().st_size)
+            if not size:
+                raise ValueError("The adapter produced an empty timeline")
         return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size}
 
     if request["operation"] != "import":
@@ -304,24 +385,33 @@ def convert(request):
     return documents
 
 
+def _single_xml(source):
+    timelines = _otio_all_timelines(_read_timeline(source), collection_fallback=False)
+    if len(timelines) != 1:
+        raise ValueError("This menu needs a single timeline. Use import_otio for collections.")
+    return _otio_write_fcpx_string(_otio_prepare_for_fcp(timelines[0]))
+
+
+def convert_file(operation, source, destination, replace_existing=False):
+    if operation == "export":
+        return convert({"operation": "export", "source": source, "path": destination,
+                        "replaceExisting": replace_existing})
+    if operation != "import":
+        raise ValueError("Unknown adapter operation")
+    with staged_output(destination, replace_existing, source=source) as staged:
+        staged.write_text(_single_xml(source), encoding="utf-8")
+
+
 if __name__ == "__main__":
     try:
         if len(sys.argv) == 1:
             json.dump(convert(json.load(sys.stdin)), sys.stdout)
-        elif len(sys.argv) == 4 and sys.argv[1] == "export":
-            convert({"operation": "export", "source": sys.argv[2], "path": sys.argv[3]})
-        elif len(sys.argv) == 4 and sys.argv[1] == "import":
-            timelines = _otio_all_timelines(_read_timeline(sys.argv[2]), collection_fallback=False)
-            if len(timelines) != 1:
-                raise ValueError("This menu needs a single timeline. Use import_otio for collections.")
-            xml = _otio_write_fcpx_string(_otio_prepare_for_fcp(timelines[0]))
-            destination = Path(sys.argv[3])
-            with tempfile.TemporaryDirectory(dir=destination.parent) as folder:
-                staged = Path(folder) / destination.name
-                staged.write_text(xml, encoding="utf-8")
-                staged.replace(destination)
+        elif len(sys.argv) == 4 and sys.argv[1] == "import" and os.environ.get("SPLICEKIT_OTIO_MENU_XML") == "1":
+            json.dump({"fcpxml": _single_xml(sys.argv[2])}, sys.stdout)
+        elif len(sys.argv) == 4 or (len(sys.argv) == 5 and sys.argv[4] == "--replace-existing"):
+            convert_file(*sys.argv[1:4], replace_existing=len(sys.argv) == 5)
         else:
-            raise ValueError("Expected JSON on stdin or import/export <source> <destination>")
+            raise ValueError("Expected JSON on stdin or import/export <source> <destination> [--replace-existing]")
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         sys.exit(1)

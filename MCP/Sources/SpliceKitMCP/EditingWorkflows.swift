@@ -158,6 +158,11 @@ struct EditingWorkflows {
                     parameters["name"] = .string(name)
                 default: throw ToolFailure("Unknown action type '\(type)'.")
                 }
+                if entry.fields["freeze_extend"] != nil { throw ToolFailure("Use freezeExtend in a batch.") }
+                if entry.isTransitionStep, let freeze = entry.fields["freezeExtend"] {
+                    guard freeze == true || freeze == false else { throw ToolFailure("freezeExtend must be a Boolean.") }
+                    parameters["freezeExtend"] = freeze
+                }
                 actions.append(.object(parameters))
             }
         }
@@ -165,6 +170,7 @@ struct EditingWorkflows {
         var params: [String: Value] = ["actions": .array(actions)]
         params["expectedPlanToken"] = token
         let result = try await rpc("timeline.batchActions", params)
+        if actions.contains(where: \.isTransitionStep) { return try result.json() }
         let title = token == nil ? "Executed" : "AI executed"
         return (["\(title) \(actions.count) actions:"] + result["results"].list.map(\.text)).joined(separator: "\n")
     }

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import wave
@@ -19,12 +20,14 @@ else:
 
 PROJECT = '<fcpxml><event><project name="京都"><sequence duration="0s"><spine/></sequence></project></event></fcpxml>'
 READY = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
+                          "fcpxmlImportDestinationVerified": True, "otioTimelineConversionV4": True,
                           "otioTimelineConversionV3": True, "otioTimelineConversionV2": True,
-                          "fcpxmlVerifiedPublication": True}}
+                          "fcpxmlVerifiedPublication": True, "fcpxmlStructureVerified": True, "fileRevisionVerified": True}}
 XML_RECEIPT = {"status": "ok", "projectName": "京都", "durationSeconds": 0, "durationValue": 0, "durationTimescale": 24}
-MUSIC_READY = {"capabilities": {"flexMusicSafePublication": True, "flexMusicVerifiedDuration": True}}
-IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1}
-ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted"}
+MUSIC_READY = {"capabilities": {"flexMusicSafePublication": True, "flexMusicVerifiedDuration": True, "fileRevisionVerified": True}}
+IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1,
+            "destinationToken": "Event-A"}
+ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted", "destinationToken": "Event-A"}
 
 
 class FakeTrack(list):
@@ -91,6 +94,7 @@ class OTIOCompatTests(unittest.TestCase):
                 Timeline=FakeTimeline,
                 SerializableCollection=FakeSerializableCollection,
                 Track=FakeTrack,
+                Stack=FakeTrack,
                 Gap=FakeGap,
                 Clip=FakeClip,
                 GeneratorReference=FakeGeneratorReference,
@@ -149,7 +153,8 @@ class OTIOCompatTests(unittest.TestCase):
                 if method == "fcpxml.export":
                     Path(params["path"]).parent.mkdir(exist_ok=True)
                     Path(params["path"]).write_text(xml, encoding="utf-8")
-                    return {**XML_RECEIPT, "bytes": len(xml.encode()), "path": params["path"]}
+                    return {**XML_RECEIPT, "bytes": len(xml.encode()), "path": params["path"],
+                            "fileIdentity": self.module._destination_stamp(Path(params["path"]))}
                 else:
                     self.assertEqual(method, "fcpxml.import")
                     self.assertEqual(params, {"xml": xml, "internal": True, "requireProject": True})
@@ -194,6 +199,9 @@ class OTIOCompatTests(unittest.TestCase):
     def test_project_receipts_fail_closed_and_never_replay_after_cancellation(self):
         docs = [{"xml": PROJECT}, {"xml": PROJECT}, {"xml": PROJECT}]
         for bad in (dict(ACCEPTED, accepted=False), dict(ACCEPTED, status="cancelled"),
+                    dict(IMPORTED, imported=False), dict(IMPORTED, parseOK=False), dict(ACCEPTED, parseOK=False),
+                    dict(IMPORTED, destinationToken="event-a"), dict(ACCEPTED, destinationToken=""),
+                    {"error": {"message": "Parse veto", "code": -1, "data": {"parseOK": False, "importOK": False}}},
                     dict(ACCEPTED, status="failed"), dict(ACCEPTED, cancelled=True),
                     dict(ACCEPTED, success=False), dict(ACCEPTED, status="imported"),
                     dict(IMPORTED, verifiedProjectCount=True), dict(IMPORTED, verifiedProjectCount=2),
@@ -207,6 +215,10 @@ class OTIOCompatTests(unittest.TestCase):
                                  ("partial", 1, 0))
                 self.assertEqual(report["skippedIndices"], [2])
                 self.assertEqual(call.call_count, 4)
+                self.assertEqual(call.call_args.kwargs["expectedDestinationToken"], "Event-A")
+                self.assertEqual(report["details"][0]["destinationToken"], "Event-A")
+                if isinstance(bad.get("error"), dict):
+                    self.assertIn("parseOK", report["details"][1]["error"])
         two = PROJECT.replace("</event>", '<project name="京都"><sequence><spine/></sequence></project></event>')
         for n in (1, 2, 3):
             with patch.object(self.module.bridge, "call", side_effect=[READY, dict(IMPORTED, verifiedProjectCount=n)]) as call:
@@ -219,11 +231,43 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(json.loads(self.module.import_fcpxml(PROJECT, internal=False)), ACCEPTED)
             self.assertEqual(call.call_count, 2)
 
+    def test_collection_uses_first_destination_and_legacy_allows_only_a_single_handoff(self):
+        docs = [{"xml": PROJECT}, {"xml": PROJECT}]
+        with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
+                patch.object(self.module.bridge, "call", side_effect=[READY, ACCEPTED, READY, IMPORTED]) as call:
+            report = json.loads(self.module.import_otio(path="collection.aaf"))
+            self.assertEqual((report["timelines_accepted"], report["timelines_imported"]), (1, 1))
+            first, second = [c.kwargs for c in call.call_args_list if c.args[0] == "fcpxml.import"]
+            self.assertNotIn("expectedDestinationToken", first)
+            self.assertEqual(second["expectedDestinationToken"], "Event-A")
+            self.assertIs(first["allowFileFallback"], False)
+            self.assertIs(second["allowFileFallback"], False)
+        legacy = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True}}
+        with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
+                patch.object(self.module.bridge, "call", side_effect=[legacy, legacy, IMPORTED]) as call:
+            self.assertIn("Update", self.module.import_otio(path="collection.aaf"))
+            result = json.loads(self.module.import_fcpxml(PROJECT))
+            self.assertEqual(result["status"], "accepted")
+            self.assertIs(result["imported"], False)
+            self.assertNotIn("verifiedProjectCount", result)
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "system.version", "fcpxml.import"])
+
+    def test_adapter_refuses_container_marks_before_any_import(self):
+        with self.fake_otio() as otio, patch.object(self.module.bridge, "call") as call:
+            for index in range(3):
+                track = FakeTrack()
+                nested = FakeTrack([track])
+                stack = FakeTrack([nested])
+                (stack, nested, track)[index].markers = ["Keep this note"]
+                otio.adapters.read_from_file = Mock(return_value=FakeTimeline(stack))
+                self.assertIn("Track and Stack markers", self.module.import_otio(path="collection.aaf"))
+            call.assert_not_called()
+
     def test_adapter_only_host_accepts_without_claiming_completion(self):
         timeline = '<asset-clip duration="300/30s"><audio lane="-1" ref="music" duration="240/24s"/></asset-clip>'
         xml = PROJECT.replace("<spine/>", "<spine>" + timeline + "</spine>")
         probe = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
-                                  "otioTimelineConversionV2": True, "otioTimelineConversionV3": 1}}
+                                  "otioTimelineConversionV3": True, "otioTimelineConversionV4": 1}}
         docs = [{"summary": {"name": "Mixed"}, "xml": xml}]
         with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
                 patch.object(self.module.bridge, "call", side_effect=[probe, probe, ACCEPTED]) as call:
@@ -262,6 +306,180 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(result["skippedIndices"], [2])
             self.assertEqual(bridge.call_count, 2)
 
+    def test_adapter_requires_explicit_boolean_consent_before_converting(self):
+        with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Source.fcpxml"
+            source.write_text(PROJECT)
+            otio.adapters.read_from_string = Mock(return_value=object())
+
+            def write(timeline, path, **options):
+                self.assertNotEqual(Path(path), target)
+                Path(path).write_bytes(b"converted")
+
+            otio.adapters.write_to_file = Mock(side_effect=write)
+            for suffix in (".otio", ".edl", ".aaf", ".otioz"):
+                target = Path(folder) / ("Cut" + suffix)
+                request = {"operation": "export", "source": str(source), "path": str(target)}
+                with self.subTest(suffix=suffix):
+                    first = self.module.otio_adapter.convert(request)
+                    self.assertEqual((first["path"], first["bytes"], target.read_bytes()), (str(target), 9, b"converted"))
+                    target.write_bytes(b"edit")
+                    original = target.lstat()
+                    otio.adapters.read_from_string.reset_mock()
+                    otio.adapters.write_to_file.reset_mock()
+                    for fields in ({}, {"replaceExisting": False}, {"replaceExisting": "true"},
+                                   {"replaceExisting": 1}, {"replaceExisting": None}):
+                        with self.assertRaises((FileExistsError, ValueError)):
+                            self.module.otio_adapter.convert({**request, **fields})
+                        self.assertEqual(target.read_bytes(), b"edit")
+                        self.assertTrue(os.path.samestat(original, target.lstat()))
+                    otio.adapters.read_from_string.assert_not_called()
+                    otio.adapters.write_to_file.assert_not_called()
+                    if suffix == ".otioz":
+                        with self.assertRaises(FileExistsError):
+                            self.module.otio_adapter.convert(dict(request, replaceExisting=True))
+                        self.assertEqual(target.read_bytes(), b"edit")
+                    else:
+                        self.module.otio_adapter.convert(dict(request, replaceExisting=True))
+                        self.assertEqual(target.read_bytes(), b"converted")
+                        otio.adapters.write_to_file.assert_called_once()
+
+    def test_both_file_conversions_preserve_late_files_even_with_consent(self):
+        adapter = self.module.otio_adapter
+        link = os.link
+        with self.fake_otio(write_to_string=lambda *a: PROJECT) as otio, tempfile.TemporaryDirectory() as folder:
+            otio.adapters.read_from_string = Mock(return_value=object())
+            otio.adapters.write_to_file = Mock(side_effect=lambda tl, path: Path(path).write_bytes(b"converted"))
+            otio.adapters.read_from_file = Mock(return_value=FakeTimeline())
+            xml, edit = Path(folder) / "Cut.fcpxml", Path(folder) / "Cut.otio"
+            archive = Path(folder) / "Cut.otioz"
+            for op, source, target in (("export", xml, archive), ("export", xml, edit), ("import", edit, xml)):
+                source.write_text(PROJECT if op == "export" else "source edit")
+                original = source.read_bytes()
+                for replace in (False, True):
+                    target.unlink(missing_ok=True)
+
+                    def race(staged, destination, **options):
+                        self.assertEqual(destination, target)
+                        target.write_text("late edit")
+                        identities.append(target.lstat())
+                        return link(staged, destination, **options)
+
+                    identities = []
+                    with self.subTest(op=op, replace=replace), patch.object(os, "link", side_effect=race) as publish:
+                        with self.assertRaises(FileExistsError):
+                            adapter.convert_file(op, str(source), str(target), replace)
+                        publish.assert_called_once()
+                        self.assertEqual(target.read_text(), "late edit")
+                        self.assertTrue(os.path.samestat(target.lstat(), identities[0]))
+                        self.assertEqual(source.read_bytes(), original)
+                with self.assertRaises(FileExistsError):
+                    adapter.convert_file(op, str(source), str(target))
+                if target == archive:
+                    with self.assertRaises(FileExistsError):
+                        adapter.convert_file(op, str(source), str(target), True)
+                    target.unlink()
+                    continue
+                adapter.convert_file(op, str(source), str(target), True)
+                self.assertEqual(target.read_text(), "converted" if op == "export" else PROJECT)
+                self.assertEqual(source.read_bytes(), original)
+                self.assertEqual(set(Path(folder).iterdir()), {source, target})
+
+    def test_adapter_does_not_replace_a_late_empty_bundle_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "Cut.otiod"
+            with self.assertRaises(OSError):
+                with self.module.otio_adapter.staged_output(target, True) as stage:
+                    stage.mkdir()
+                    (stage / "content.otio").write_text("new timeline")
+                    target.mkdir()
+                    original = target.lstat()
+            self.assertTrue(os.path.samestat(target.lstat(), original))
+            self.assertEqual(list(target.iterdir()), [])
+            self.assertEqual(list(Path(folder).iterdir()), [target])
+
+    def test_adapter_refuses_sources_aliases_and_replaced_destinations(self):
+        adapter = self.module.otio_adapter
+        with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "Cut.fcpxml"
+            source.write_text(PROJECT)
+            alias = Path(folder) / "Alias.otio"
+            target = Path(folder) / "Cut.otio"
+            otio.adapters.read_from_string = Mock(return_value=object())
+            for operation in ("export", "import"):
+                for kind in ("same", "symlink", "hardlink"):
+                    if kind == "symlink":
+                        alias.symlink_to(source)
+                    if kind == "hardlink":
+                        os.link(source, alias)
+                    with self.subTest(operation=operation, kind=kind), self.assertRaises((FileExistsError, ValueError)):
+                        adapter.convert_file(operation, str(source), str(source if kind == "same" else alias))
+                    with self.subTest(operation=operation, kind=kind), self.assertRaises(ValueError):
+                        adapter.convert_file(operation, str(source), str(source if kind == "same" else alias), True)
+                    self.assertEqual(source.read_text(), PROJECT)
+                    alias.unlink(missing_ok=True)
+            target.write_bytes(b"old")
+
+            def change(timeline, path):
+                Path(path).write_bytes(b"converted")
+                replacement = Path(folder) / "new"
+                replacement.write_bytes(b"new")
+                replacement.replace(target)
+
+            otio.adapters.write_to_file = Mock(side_effect=change)
+            with self.assertRaisesRegex(ValueError, "changed"):
+                adapter.convert_file("export", str(source), str(target), True)
+            self.assertEqual(target.read_bytes(), b"new")
+            self.assertEqual(source.read_text(), PROJECT)
+
+    def test_client_contains_legacy_converter_and_guards_before_bridge_capture(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "Cut.otio"
+            target.write_text("edit")
+            winner = [target.lstat()]
+
+            def capture(source, replace):
+                self.assertIs(replace, False)
+                source.write_text(PROJECT)
+                if outcome == "during capture":
+                    target.write_text("late")
+                    winner.append(target.lstat())
+
+            def legacy(request):
+                self.assertIs(request["replaceExisting"], False)
+                self.assertEqual(Path(request["source"]).read_text(), PROJECT)
+                stage = Path(request["path"])
+                self.assertNotEqual(stage, target)
+                self.assertFalse(stage.exists())
+                stage.write_text("converted")
+                if outcome == "during conversion":
+                    target.write_text("late")
+                    winner.append(target.lstat())
+                return {"path": str(stage), "status": "ok", "bytes": 7 if outcome == "wrong bytes" else 9}
+
+            with patch.object(self.module, "_native_output", side_effect=capture) as native, \
+                    patch.object(self.module.otio_adapter, "convert", side_effect=legacy) as converter:
+                for options in ({}, {"replace_existing": False}, {"replace_existing": 1}):
+                    self.assertIn("Error:", self.module.export_otio(str(target), **options))
+                    self.assertEqual(target.read_text(), "edit")
+                    self.assertTrue(os.path.samestat(target.lstat(), winner[0]))
+                native.assert_not_called()
+                converter.assert_not_called()
+                for outcome in ("wrong bytes", "replace", "new", "during capture", "during conversion"):
+                    if outcome in ("new", "during capture", "during conversion"):
+                        target.unlink()
+                    with self.subTest(outcome=outcome):
+                        result = self.module.export_otio(str(target), replace_existing=outcome != "new")
+                        if outcome in ("replace", "new"):
+                            self.assertEqual(json.loads(result)["path"], str(target))
+                            self.assertEqual(target.read_text(), "converted")
+                        else:
+                            self.assertIn("Error:", result)
+                            self.assertEqual(target.read_text(), "edit" if outcome == "wrong bytes" else "late")
+                            self.assertTrue(os.path.samestat(target.lstat(), winner[-1]))
+                        self.assertEqual(list(Path(folder).iterdir()), [target])
+                self.assertEqual(converter.call_count, 5)
+
     def test_failed_export_preserves_destination_and_cleans_intermediates(self):
         with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:
             destination = Path(folder) / "New cut 🎥.otio"
@@ -274,7 +492,8 @@ class OTIOCompatTests(unittest.TestCase):
                 source = Path(params["path"])
                 sources.append(source)
                 source.write_text(PROJECT)
-                return {**XML_RECEIPT, "bytes": len(PROJECT.encode()), "path": str(source)}
+                return {**XML_RECEIPT, "bytes": len(PROJECT.encode()), "path": str(source),
+                        "fileIdentity": self.module._destination_stamp(source)}
 
             def fail(timeline, path):
                 Path(path).write_text("partial")
@@ -284,7 +503,7 @@ class OTIOCompatTests(unittest.TestCase):
             with patch.object(self.module.bridge, "call", export), \
                     patch.object(self.module.otio_adapter, "_otio_read_fcpx_string", return_value=object()):
                 for _ in range(2):
-                    self.assertIn("write failed", self.module.export_otio(str(destination)))
+                    self.assertIn("write failed", self.module.export_otio(str(destination), replace_existing=True))
             self.assertEqual(destination.read_text(), "original")
             self.assertEqual(len(set(sources)), 2)
             self.assertTrue(all(not source.exists() for source in sources))
@@ -298,7 +517,7 @@ class OTIOCompatTests(unittest.TestCase):
                     path.mkdir()
                     (path / "sidecar").write_text("keep")
                 target = path / "Info.fcpxml" if package else path
-                for outcome in ("lost", "truncated", "wrong path", "zero bytes", "wrong project", "dangling", "raced", "ok"):
+                for outcome in ("lost", "truncated", "wrong path", "zero bytes", "wrong project", "dangling", "raced", "swap", "ok"):
                     def export(method, **params):
                         if method == "system.version":
                             return {"capabilities": {"otioTimelineConversionV2": True}}
@@ -306,6 +525,7 @@ class OTIOCompatTests(unittest.TestCase):
                             return {"sequenceName": "Other" if outcome == "wrong project" else "京都", "itemCount": 0}
                         staged = Path(params["path"])
                         self.assertNotEqual(staged, target)
+                        self.assertNotIn(".fcpxmld", {p.suffix for p in staged.parents})
                         self.assertIs(params["replaceExisting"], False)
                         self.assertFalse(staged.exists())
                         xml = PROJECT
@@ -318,13 +538,18 @@ class OTIOCompatTests(unittest.TestCase):
                             return {"error": "lost reply"}
                         if outcome == "raced":
                             target.write_text("newer export")
+                        identity = self.module._destination_stamp(staged)
+                        identity.pop("sha256")  # Previous protected bridge.
+                        if outcome == "swap":
+                            identity["inode"] += 1
                         return {"status": "ok", "path": str(target if outcome == "wrong path" else staged),
-                                "bytes": 0 if outcome == "zero bytes" else staged.stat().st_size}
+                                "bytes": 0 if outcome == "zero bytes" else staged.stat().st_size, "fileIdentity": identity}
                     with self.subTest(package=package, outcome=outcome), patch.object(self.module.bridge, "call", side_effect=export) as call:
                         result = self.module.export_xml(str(path), replace_existing=True)
                         self.assertEqual(call.call_count, 3)
                         if outcome == "ok":
                             self.assertEqual(json.loads(result)["path"], str(target))
+                            self.assertNotIn("fileIdentity", json.loads(result))
                             self.assertEqual(target.read_text(), PROJECT)
                         else:
                             self.assertIn("Error:", result)
@@ -371,9 +596,53 @@ class OTIOCompatTests(unittest.TestCase):
                         valid.replace("25/25s", "26/25s"), valid.replace("25/25s", "0s"), valid.replace("25/25s", "1/0s")):
                 output.write_text(xml)
                 with self.subTest(xml=xml), self.assertRaises(self.module.BridgeError):
-                    self.module._validate_output(dict(receipt, bytes=output.stat().st_size), output, {})
+                    self.module._validate_output(dict(receipt, bytes=output.stat().st_size,
+                                                      fileIdentity=self.module._destination_stamp(output)), output, {})
             output.write_text(valid)
-            self.module._validate_output(dict(receipt, bytes=output.stat().st_size), output, {})
+            self.module._validate_output(dict(receipt, bytes=output.stat().st_size,
+                                              fileIdentity=self.module._destination_stamp(output)), output, {})
+
+    def test_legacy_package_refuses_invalid_child_times_and_reachable_cycles(self):
+        gap = '<gap duration="2s"/>'
+        ref = '<ref-clip ref="m" duration="2s"/>'
+
+        def project(spine, media="", second=""):
+            def resource(name, child):
+                return f'<media id="{name}"><sequence duration="2s"><spine>{child}</spine></sequence></media>' if child else ""
+            return (f'<fcpxml><resources>{resource("m", media)}{resource("n", second)}</resources>'
+                    f'<project name="Cut"><sequence duration="2s"><spine>{spine}</spine></sequence></project></fcpxml>')
+
+        connected = '<gap duration="2s"><ref-clip ref="m" lane="1" offset="0s" duration="2s"/>' \
+                    '<ref-clip ref="m" lane="2" offset="0s" duration="2s"/></gap>'
+        invalid = [project(ref, ref), project(ref, ref.replace('"m"', '"n"'), ref),
+                   project('<gap/>'), project('<transition/>'), project('<gap duration="1/0s"/>'),
+                   project('<gap duration="-1s"/>'), project('<gap duration="2s" offset="1/2147483648s"/>'),
+                   project('<gap duration="2s" frameDuration="0s"/>'), project('<timept time="2s"/>'),
+                   project('<keyframe time="bogus" value="1dB"/>')]
+        with tempfile.TemporaryDirectory() as folder:
+            package = Path(folder) / "Edit.fcpxmld"
+            package.mkdir()
+            sidecar, target = package / "notes", package / "Info.fcpxml"
+            sidecar.write_text("keep")
+            for xml in invalid + [project(gap), project(connected, gap)]:
+                def capture(method, **params):
+                    if method == "system.version":
+                        return {"capabilities": {"fcpxmlVerifiedPublication": True}}
+                    if method == "timeline.getDetailedState":
+                        return {"sequenceName": "Cut", "duration": {"seconds": 2}}
+                    stage = Path(params["path"])
+                    stage.write_text(xml)
+                    return {"status": "ok", "path": str(stage), "bytes": stage.stat().st_size}
+                with self.subTest(xml=xml), patch.object(self.module.bridge, "call", side_effect=capture):
+                    result = self.module.export_xml(str(package))
+                    if xml in invalid:
+                        self.assertIn("Error:", result)
+                        self.assertFalse(target.exists())
+                    else:
+                        self.assertEqual(json.loads(result)["path"], str(target))
+                        self.assertEqual(target.read_text(), xml)
+                        target.unlink()
+                    self.assertEqual(sidecar.read_text(), "keep")
 
     def test_xml_destination_change_during_probe_never_becomes_permission_to_overwrite(self):
         for existing in (False, True):
@@ -393,6 +662,52 @@ class OTIOCompatTests(unittest.TestCase):
                     call.assert_called_once_with("system.version")
                     self.assertIn("東京", target.read_text())
 
+    def test_equal_stat_fields_do_not_authorize_a_second_save(self):
+        with tempfile.TemporaryDirectory() as folder:
+            xml, edit = Path(folder) / "Cut.fcpxml", Path(folder) / "Cut.otio"
+            xml.write_text(PROJECT)
+            edit.write_bytes(b"old")
+            fixed = {p: p.lstat() for p in (xml, edit)}
+            lstat = Path.lstat
+
+            def change(method):
+                xml.write_text(PROJECT.replace("京都", "東京"))
+                return READY
+
+            with patch.object(Path, "lstat", lambda p: fixed[p] if p in fixed else lstat(p)):
+                with patch.object(self.module.bridge, "call", side_effect=change) as call:
+                    self.assertIn("changed", self.module.export_xml(str(xml), True))
+                    call.assert_called_once_with("system.version")
+                with self.assertRaisesRegex(ValueError, "changed"):
+                    with self.module.otio_adapter.staged_output(edit, True) as staged:
+                        staged.write_bytes(b"converted")
+                        edit.write_bytes(b"new")
+            self.assertIn("東京", xml.read_text())
+            self.assertEqual(edit.read_bytes(), b"new")
+
+    def test_final_xml_and_music_receipts_must_identify_the_file_still_present(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for audio in (False, True):
+                target = Path(folder) / ("Edit.wav" if audio else "Edit.fcpxml")
+                original = b"audio" if audio else PROJECT.encode()
+                other = b"other" if audio else PROJECT.replace('"', "'").encode()
+                target.write_bytes(original)
+                stamp = self.module._destination_stamp(target)
+                params = {"format": "wav", "durationSeconds": 2} if audio else {}
+                fields = dict(params, fileSizeBytes=len(original), requestedDurationSeconds=2, fittedDurationSeconds=2,
+                              actualDurationSeconds=2, durationToleranceSeconds=0.1) if audio else dict(XML_RECEIPT, bytes=len(original))
+                receipt = dict(fields, status="ok", path=str(target), fileIdentity=stamp)
+                self.assertEqual(self.module._validate_output(receipt, target, params), receipt)
+                for bad in (None, dict(stamp, mtimeNS=stamp["mtimeNS"] + 1), dict(stamp, sha256="0" * 64)):
+                    with self.subTest(audio=audio, bad=bad), self.assertRaises(self.module.BridgeError):
+                        self.module._validate_output(dict(receipt, fileIdentity=bad), target, params)
+                replacement = Path(folder) / "replacement"
+                replacement.write_bytes(other)
+                replacement.replace(target)
+                with self.assertRaises(self.module.BridgeError):
+                    self.module._validate_output(receipt, target, params)
+                self.assertEqual(target.read_bytes(), other)
+
     def test_verified_package_publication_sends_recorded_file_identity(self):
         module = load_server_module()
         sock = Mock()
@@ -404,7 +719,8 @@ class OTIOCompatTests(unittest.TestCase):
             (package / "sidecar").write_text("keep")
             original = target.lstat()
             expected = {"device": original.st_dev, "inode": original.st_ino, "size": original.st_size,
-                        "mtimeNS": original.st_mtime_ns, "ctimeNS": original.st_ctime_ns}
+                        "mtimeNS": original.st_mtime_ns, "ctimeNS": original.st_ctime_ns,
+                        "sha256": hashlib.sha256(target.read_bytes()).hexdigest()}
             def recv(_size):
                 request = json.loads(sock.sendall.call_args.args[0])
                 if request["id"] == 1:
@@ -413,7 +729,8 @@ class OTIOCompatTests(unittest.TestCase):
                     replacement = package / ".replacement"
                     replacement.write_text(PROJECT)
                     os.replace(replacement, target)
-                    response = dict(XML_RECEIPT, path=str(target), bytes=target.stat().st_size)
+                    response = dict(XML_RECEIPT, path=str(target), bytes=target.stat().st_size,
+                                    fileIdentity=module._destination_stamp(target))
                 return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": response}).encode() + b"\n"
             sock.recv.side_effect = recv
             with patch("socket.create_connection", return_value=sock):
@@ -423,7 +740,8 @@ class OTIOCompatTests(unittest.TestCase):
             request = json.loads(sock.sendall.call_args.args[0])
             self.assertEqual(request["method"], "fcpxml.export")
             self.assertEqual(request["params"], {"path": str(target), "replaceExisting": True, "expectedDestination": expected})
-            self.assertTrue(all(type(v) is int for v in request["params"]["expectedDestination"].values()))
+            self.assertTrue(all(type(v) is int for k, v in request["params"]["expectedDestination"].items()
+                                if k != "sha256"))
             self.assertEqual((package / "sidecar").read_text(), "keep")
 
     def test_verified_project_publication_preserves_nanoseconds_through_json_rpc(self):
@@ -471,7 +789,8 @@ class OTIOCompatTests(unittest.TestCase):
                 target = Path(params["path"])
                 self.assertFalse(target.exists())
                 target.write_text(PROJECT)
-                return {**XML_RECEIPT, "path": str(target), "bytes": target.stat().st_size}
+                return {**XML_RECEIPT, "path": str(target), "bytes": target.stat().st_size,
+                        "fileIdentity": self.module._destination_stamp(target)}
             with patch.object(self.module.bridge, "call", side_effect=export) as call:
                 paths = [json.loads(self.module.export_xml())["path"] for _ in range(2)]
                 self.assertNotEqual(*paths)
@@ -489,7 +808,7 @@ class OTIOCompatTests(unittest.TestCase):
                 for path, replace in ((target, False), (target, 1), (link, True), (folder, True)):
                     self.assertIn("Error:", render("song", 2, str(path), "wav", replace))
                 call.assert_not_called()
-            for key in ("flexMusicSafePublication", "flexMusicVerifiedDuration"):
+            for key in MUSIC_READY["capabilities"]:
                 for flag in (None, False, "true", 1):
                     caps = dict(MUSIC_READY["capabilities"])
                     if flag is None:
@@ -513,7 +832,7 @@ class OTIOCompatTests(unittest.TestCase):
                 if outcome == "lost":
                     return {"error": "lost reply"}
                 target.write_bytes(b"new audio")
-                return {"status": "ok", "path": str(target), "format": "wav",
+                return {"status": "ok", "path": str(target), "format": "wav", "fileIdentity": self.module._destination_stamp(target),
                         "durationSeconds": 2, "requestedDurationSeconds": 2, "fittedDurationSeconds": 2,
                         "actualDurationSeconds": 2.05, "durationToleranceSeconds": 0.1, "fileSizeBytes": target.stat().st_size}
             for outcome in ("rejected", "lost", "ok"):
@@ -532,6 +851,7 @@ class OTIOCompatTests(unittest.TestCase):
             path.write_bytes(b"render")
             params = {"format": "wav", "durationSeconds": 10}
             reply = dict(params, status="ok", path=str(path), fileSizeBytes=6, requestedDurationSeconds=10,
+                         fileIdentity=self.module._destination_stamp(path),
                          fittedDurationSeconds=10, actualDurationSeconds=10.05, durationToleranceSeconds=0.1)
             for change in ({"requestedDurationSeconds": 9}, {"fittedDurationSeconds": 1}, {"actualDurationSeconds": 1},
                            {"actualDurationSeconds": None}, {"actualDurationSeconds": True}, {"actualDurationSeconds": float("nan")},

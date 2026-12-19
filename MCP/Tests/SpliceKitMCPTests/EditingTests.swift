@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import MCP
@@ -192,7 +193,7 @@ private func recordedRequests(replies: [Value], inspectWire: ((Data) throws -> V
     #expect(legacy.count == 1)
 }
 
-private let timelineReady: Value = ["capabilities": ["guardedTimelineActions": true]]
+private let timelineReady: Value = ["capabilities": ["guardedTimelineActions": true, "guardedTimelineActionsV2": true]]
 
 private func guardedResult(_ repeats: [Int]) -> Value {
     let receipts: [Value] = repeats.enumerated().map { i, count in
@@ -270,7 +271,7 @@ private func guardedResult(_ repeats: [Int]) -> Value {
 
 @Test func aiEffectPlanIsSingleUseAndGemmaIsExplicit() async throws {
     let effect: Value = ["type": "effect", "name": "Blur"]
-    let plan: Value = ["planToken": "once", "actions": [["type": "repeat_pattern", "count": 2, "actions": [effect]]]]
+    let plan: Value = ["seekTimebase": "project", "planToken": "once", "actions": [["type": "repeat_pattern", "count": 2, "actions": [effect]]]]
     let args = try arguments("ai_command", ["query": "blur"])
     for reason in ["selection ignored", "project changed", "token consumed"] {
         let replies: [Value] = [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady),
@@ -287,18 +288,97 @@ private func guardedResult(_ repeats: [Int]) -> Value {
         await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("ai_command", args) }
     }
     #expect(missing.count == 2)
-    let gemma = try await recordedRequests(replies: [reply(1, ["summary": "done"]), reply(2, ["status": "partial", "steps": [1]])]) { bridge in
+    let gemma = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, ["summary": "done"]),
+                                                     reply(3, timelineReady), reply(4, ["status": "partial", "steps": [1]])]) { bridge in
         let flow = EditingWorkflows(bridge: bridge)
         let explicit = try arguments("ai_command_gemma", ["query": "blur", "model": "model"])
         let success = try await flow.call("ai_command_gemma", explicit)
         #expect(success == "done")
         await #expect(throws: ToolFailure.self) { try await flow.call("ai_command_gemma", explicit) }
     }
-    #expect(gemma.map { $0["method"].text } == ["command.aiGemma", "command.aiGemma"])
+    #expect(gemma.map { $0["method"].text } == ["system.version", "command.aiGemma", "system.version", "command.aiGemma"])
+}
+
+@Test func projectSeekAndDependentNavigationRequireCurrentGuardsAndCompletePlans() async throws {
+    let steps: Value = [["type": "seek", "seconds": 3], ["type": "timeline", "action": "blade", "repeat": 1]]
+    let old: Value = ["capabilities": ["guardedTimelineActions": true]]
+    let legacy = try await recordedRequests(replies: (1...4).map { reply($0, old) }) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        await #expect(throws: ToolFailure.self) { try await flow.aiCommand("remove first 2s") }
+        let gemma = try arguments("ai_command_gemma", ["query": "cut"])
+        await #expect(throws: ToolFailure.self) { try await flow.call("ai_command_gemma", gemma) }
+        await #expect(throws: ToolFailure.self) { try await flow.guardedActions([["type": "seek", "seconds": 2], ["action": "delete"]]) }
+        let transition = try arguments("apply_transition", ["name": "Flow"])
+        await #expect(throws: ToolFailure.self) { try await flow.call("apply_transition", transition) }
+    }
+    #expect(legacy.map { $0["method"].text } == Array(repeating: "system.version", count: 4))
+    for bad: Value in [["actions": steps, "planToken": "one"],
+                       ["actions": steps, "planToken": "one", "seekTimebase": "absolute"],
+                       ["actions": [["type": "unknown"], ["action": "delete"]], "planToken": "one", "seekTimebase": "project"],
+                       ["error": "ambiguous removal"]] {
+        let refused = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, bad)]) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).aiCommand("remove first 2s") }
+        }
+        #expect(refused.count == 2)
+    }
+    let plan: Value = ["actions": steps, "planToken": "one", "seekTimebase": "project"]
+    let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady),
+                                                        reply(4, guardedResult([1, 1]))]) { bridge in
+        let result = try await EditingWorkflows(bridge: bridge).aiCommand("cut at 3s")
+        #expect(result.contains("AI executed 2"))
+    }
+    #expect(requests.last?["params"] == ["actions": steps, "expectedPlanToken": "one"])
+}
+
+@Test func transitionRequestsKeepFalseAndReportTimingOrPromptFailures() async throws {
+    let good: Value = ["status": "ok", "freezeExtendRequested": false, "freezeExtended": false,
+                       "timingChanged": false, "rippleTrimmed": false, "durationBefore": 10, "durationAfter": 10]
+    let trim: Value = .object(good.fields.merging(["status": "partial", "lastError": "Trim", "timingChanged": true,
+                                                  "rippleTrimmed": true, "durationAfter": 9]) { _, new in new })
+    for choice: Value in [.null, false, true] {
+        var fields = good.fields
+        fields["freezeExtendRequested"] = choice.isNull ? true : choice
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, .object(fields))]) { bridge in
+            var input: [String: Value] = ["name": "Flow"]
+            if !choice.isNull { input["freeze_extend"] = choice }
+            let text = try await EditingWorkflows(bridge: bridge).call("apply_transition", arguments("apply_transition", input))
+            #expect(try Value.string(text).decodedJSON() == .object(fields))
+        }
+        #expect(requests.last?["params"]["freezeExtend"] == fields["freezeExtendRequested"])
+    }
+    for result in [trim, Value.object(good.fields.merging(["promptObserved": true]) { _, new in new })] {
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, result)]) { bridge in
+            let args = try arguments("apply_transition", ["name": "Flow", "freeze_extend": false])
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call("apply_transition", args)
+                Issue.record("Transition timing or prompt ignored")
+            } catch let failure as ToolFailure {
+                #expect(try Value.string(failure.message).decodedJSON() == result)
+            }
+        }
+        #expect(requests.count == 2)
+    }
+    let step: Value = ["type": "transition", "name": "Flow", "freezeExtend": false]
+    for receipt in [good, trim] {
+        let success = guardedResult([1])
+        var batch = success.fields
+        let first = try #require(success["receipts"].list.first)
+        batch["receipts"] = [.object(first.fields.merging(receipt.fields) { _, new in new })]
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, .object(batch))]) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            if receipt == good {
+                let text = try await flow.guardedActions([step])
+                #expect(try Value.string(text).decodedJSON() == .object(batch))
+            } else {
+                await #expect(throws: ToolFailure.self) { try await flow.guardedActions([step]) }
+            }
+        }
+        #expect(requests.count == 2 && requests.last?["params"]["actions"] == [step])
+    }
 }
 
 @Test func aConsumedPlanStopsWithoutAnIndependentFallback() async throws {
-    let plan: Value = ["planToken": "once", "actions": [["type": "effect", "name": "Blur"]]]
+    let plan: Value = ["seekTimebase": "project", "planToken": "once", "actions": [["type": "effect", "name": "Blur"]]]
     let replies: [Value] = [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady), reply(4, guardedResult([1])),
                             reply(5, timelineReady), reply(6, plan), reply(7, timelineReady),
                             ["id": 8, "error": ["message": "token consumed"]], reply(9, timelineReady), reply(10, ["status": "ok"])]
@@ -342,7 +422,7 @@ private func guardedResult(_ repeats: [Int]) -> Value {
                         "sceneChanges": [], "threshold": 0]
     var other = empty.fields
     other["threshold"] = 0.35
-    let plan: Value = ["actions": [["type": "scene_markers"]], "planToken": "scene"]
+    let plan: Value = ["actions": [["type": "scene_markers"]], "seekTimebase": "project", "planToken": "scene"]
     let replies = [reply(1, timelineReady), reply(2, empty), reply(3, timelineReady), reply(4, .object(other)),
                    reply(5, timelineReady), reply(6, plan), reply(7, timelineReady), reply(8, .object(other))]
     let requests = try await recordedRequests(replies: replies) { bridge in
@@ -388,6 +468,82 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     _ = try await recordedRequests(replies: [reply(1, queued)]) { bridge in
         let result = try await EditingWorkflows(bridge: bridge).call("batch_export", arguments("batch_export"))
         #expect(try Value.string(result).decodedJSON() == queued)
+    }
+}
+
+@Test func firstSplitAndPendingQueueKeepDisjointDiagnosticsWithoutReplay() async throws {
+    for share in [false, true] {
+        let change: Value = ["stage": share ? "queue" : "blade", "index": 0, "files": share ? ["A.mov"] : []]
+        let entry: Value = ["index": 0, "success": false, "attempted": true, "uncertain": true, "attemptedChange": change]
+        var pending: [String: Value] = ["status": "partial", "attemptedIndices": [0], "uncertainIndices": [0],
+                                        "failedIndex": 0, "skippedIndices": [1], "completedIndices": [], "uncertain": true,
+                                        "attemptedChange": change, "lastError": "inspection required"]
+        pending[share ? "total" : "count"] = 2
+        pending[share ? "exported" : "applied"] = 0
+        pending[share ? "clips" : "cuts"] = [entry]
+        let reports = share ? [reply(1, .object(pending))] : [reply(1, timelineReady), reply(2, .object(pending))]
+        let requests = try await recordedRequests(replies: reports) { bridge in
+            let name = share ? "batch_export" : "blade_at_times"
+            let args = try arguments(name, share ? [:] : ["times": "[1,2]"])
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call(name, args)
+                Issue.record("Pending write reported success")
+            } catch let failure as ToolFailure {
+                #expect(try Value.string(failure.message).decodedJSON() == .object(pending))
+            }
+        }
+        #expect(requests.count == reports.count)
+    }
+    let split: Value = ["status": "partial", "count": 3, "applied": 1, "completedIndices": [0], "attemptedIndices": [0, 1],
+                        "uncertainIndices": [1], "skippedIndices": [2], "failedIndex": 1, "uncertain": true,
+                        "verifiedChanges": [["stage": "blade", "timelineTime": 3601]],
+                        "attemptedChange": ["stage": "blade", "timelineTime": 3602], "lastError": "unconfirmed split"]
+    let cuts = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, split)]) { bridge in
+        do {
+            _ = try await bridge.call(BridgeRequest("timeline.bladeAtTimes", ["times": [1, 2, 3]]))
+            Issue.record("Unconfirmed split reported success")
+        } catch let failure as ToolFailure {
+            #expect(try Value.string(failure.message).decodedJSON() == split)
+        }
+    }
+    #expect(cuts.count == 2)
+    let old: Value = ["status": "partial", "attemptedIndex": 0, "attemptedFiles": ["A.mov"], "uncertain": true,
+                      "completedIndices": [], "skippedIndices": [0, 1], "exported": 0, "total": 2]
+    let late: Value = ["status": "partial", "exported": 1, "queueConfirmed": false, "uncertainIndices": [0],
+                       "clips": [["status": "queued", "warning": "late", "uncertain": true, "queueConfirmed": false]],
+                       "attemptedChange": ["stage": "queue", "index": 0, "files": ["A.mov"]]]
+    for result in [old, late] {
+        let requests = try await recordedRequests(replies: [reply(1, result)]) { bridge in
+            do {
+                _ = try await bridge.call(BridgeRequest("timeline.batchExport"))
+                Issue.record("Unconfirmed queue reported success")
+            } catch let failure as ToolFailure {
+                if result == old {
+                    let report = try Value.string(failure.message).decodedJSON()
+                    #expect(report["attemptedIndices"] == [0] && report["uncertainIndices"] == [0])
+                    #expect(report["skippedIndices"] == [1] && report["attemptedFiles"] == ["A.mov"])
+                } else {
+                    #expect(failure.message.contains("submitted and unconfirmed") && failure.message.contains("attemptedChange"))
+                }
+            }
+        }
+        #expect(requests.count == 1)
+    }
+    let good: Value = ["status": "ok", "count": 2, "applied": 2, "completedIndices": [1, 0], "skippedIndices": [],
+                       "attemptedIndices": [1, 0], "uncertainIndices": [],
+                       "cuts": [["success": true, "timelineTime": 3601], ["success": true, "timelineTime": 3602]]]
+    for changes: [String: Value] in [[:], ["uncertainIndices": [1]], ["attemptedIndices": [1, 1]]] {
+        let result = Value.object(good.fields.merging(changes) { _, new in new })
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, result)]) { bridge in
+            let request = BridgeRequest("timeline.bladeAtTimes", ["times": [2, 1]])
+            if changes.isEmpty {
+                let received = try await bridge.call(request)
+                #expect(received == good)
+            } else {
+                await #expect(throws: ToolFailure.self) { try await bridge.call(request) }
+            }
+        }
+        #expect(requests.count == 2)
     }
 }
 
@@ -552,8 +708,10 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     #expect(requests.count == 1)
 }
 
-private let importReady: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true, "fcpxmlProjectReceiptVerified": true]]
-private let importedProject: Value = ["status": "imported", "importOK": true, "importKind": "project", "verifiedProjectCount": 1]
+private let importReady: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true, "fcpxmlProjectReceiptVerified": true,
+                                                   "fcpxmlImportDestinationVerified": true]]
+private let importedProject: Value = ["status": "imported", "importOK": true, "importKind": "project", "verifiedProjectCount": 1,
+                                      "destinationToken": "Event-A"]
 private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"
 
 @Test func internalProjectImportsProbeCapabilitiesAndValidateReceipts() async throws {
@@ -586,8 +744,10 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
 
 @Test func cancelledOrIncompleteProjectReceiptsStopTheCollectionWithoutReplay() async throws {
     let documents: Value = [["xml": projectXML], ["xml": projectXML], ["xml": projectXML]]
-    let accepted: Value = ["status": "accepted", "importOK": true, "importKind": "project"]
+    let accepted: Value = ["status": "accepted", "importOK": true, "importKind": "project", "destinationToken": "Event-A"]
     let failures: [[String: Value]] = [
+        ["parseOK": false], ["destinationToken": "event-a"], ["destinationToken": ""],
+        ["status": "imported", "verifiedProjectCount": 1, "imported": false],
         ["status": "cancelled"], ["status": "failed"], ["accepted": false], ["success": false], ["cancelled": true],
         ["status": "imported"], ["status": "imported", "verifiedProjectCount": true],
         ["status": "imported", "verifiedProjectCount": 2], ["uncertain": true], ["error": "lost reply"]
@@ -604,9 +764,11 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
                 #expect(report["status"] == "partial")
                 #expect(report["timelines_imported"] == 1 && report["timelines_accepted"] == 0)
                 #expect(report["skippedIndices"] == [2])
+                #expect(report["details"].list.first?["destinationToken"] == "Event-A")
             }
         }
         #expect(requests.count == 4)
+        #expect(requests.last?["params"]["expectedDestinationToken"] == "Event-A")
     }
     let legacy: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true]]
     let requests = try await recordedRequests(replies: [reply(1, legacy), reply(2, accepted)]) { bridge in
@@ -617,6 +779,60 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         #expect(try Value.string(result).decodedJSON() == accepted)
     }
     #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+}
+
+@Test func collectionBindsTheFirstDestinationAndRetainsThePrefixOnCancellation() async throws {
+    let docs: Value = [["xml": projectXML], ["xml": projectXML]]
+    let accepted: Value = ["importOK": true, "importKind": "project", "status": "accepted",
+                           "destinationToken": "Event-A", "imported": false]
+    let replies = [reply(1, importReady), reply(2, accepted), reply(3, importReady), reply(4, importedProject)]
+    let completed = try await recordedRequests(replies: replies) { bridge in
+        let text = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf")
+        let report = try Value.string(text).decodedJSON()
+        #expect(report["timelines_imported"] == 1 && report["timelines_accepted"] == 1)
+    }
+    #expect(completed.count == 4)
+    #expect(completed[1]["params"]["expectedDestinationToken"].isNull)
+    #expect(completed[3]["params"]["expectedDestinationToken"] == "Event-A")
+    #expect(completed[1]["params"]["allowFileFallback"] == false && completed[3]["params"]["allowFileFallback"] == false)
+    let cancelled = try await recordedRequests(replies: Array(replies.prefix(2))) { bridge in
+        do {
+            _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf") { index in
+                if index == 1 { throw CancellationError() }
+            }
+            Issue.record("Cancellation reported success")
+        } catch let failure as ToolFailure {
+            let report = try Value.string(failure.message).decodedJSON()
+            #expect(report["status"] == "partial" && report["timelines_accepted"] == 1)
+            #expect(report["details"].list.first?["destinationToken"] == "Event-A")
+            #expect(report["details"].list.last?["cancelled"] == true)
+        }
+    }
+    #expect(cancelled.count == 2)
+    let veto: Value = ["jsonrpc": "2.0", "id": 4, "error": ["code": -1, "message": "Parse veto",
+                                                             "data": ["parseOK": false, "importOK": false]]]
+    let rejected = try await recordedRequests(replies: Array(replies.prefix(3)) + [veto]) { bridge in
+        do {
+            _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf")
+            Issue.record("Parse failure reported success")
+        } catch let failure as ToolFailure {
+            let report = try Value.string(failure.message).decodedJSON()
+            #expect(report["status"] == "partial" && report["timelines_accepted"] == 1)
+            let detail = try #require(report["details"].list.last?["error"].stringValue)
+            #expect(detail.contains("Parse veto") && detail.contains("parseOK"))
+        }
+    }
+    #expect(rejected.count == 4)
+    let old: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true, "fcpxmlProjectReceiptVerified": true]]
+    let legacy = try await recordedRequests(replies: [reply(1, old), reply(2, old), reply(3, importedProject)]) { bridge in
+        let flow = TimelineExchange(bridge: bridge)
+        await #expect(throws: ToolFailure.self) { try await flow.importDocuments(docs, format: "aaf") }
+        let text = try await flow.importDocuments([["xml": projectXML]], format: "aaf")
+        let report = try Value.string(text).decodedJSON()
+        #expect(report["timelines_imported"] == 0 && report["timelines_accepted"] == 1)
+        #expect(report["details"].list.first?["verifiedProjectCount"].isNull == true)
+    }
+    #expect(legacy.map { $0["method"].text } == ["system.version", "system.version", "fcpxml.import"])
 }
 
 @Test func adapterOutputRequiresAnIndependentImportProbe() async throws {
@@ -630,7 +846,7 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         }
         #expect(requests.map { $0["method"].text } == ["system.version"])
     }
-    let accepted: Value = ["importOK": true, "importKind": "project", "status": "accepted"]
+    let accepted: Value = ["importOK": true, "importKind": "project", "status": "accepted", "destinationToken": "Event-A"]
     let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, accepted)]) { bridge in
         let result = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl")
         let report = try Value.string(result).decodedJSON()
@@ -640,10 +856,11 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(requests.last?["params"]["requireProject"] == true)
 }
 
-@Test func nativeConversionRequiresV3AndNeverReplaysAnAmbiguousImport() async throws {
-    let flags: Value = ["capabilities": ["otioTimelineConversionV3": true]]
+@Test func nativeConversionRequiresV4AndNeverReplaysAnAmbiguousImport() async throws {
+    let flags: Value = ["capabilities": ["otioTimelineConversionV4": true]]
     let converted: Value = ["status": "ok", "fcpxml": projectXML]
-    for result: Value in [["status": "accepted", "importOK": true, "importKind": "project"], ["error": "lost reply"]] {
+    for result: Value in [["status": "accepted", "importOK": true, "importKind": "project", "destinationToken": "Event-A"],
+                          ["error": "lost reply"]] {
         let replies = [reply(1, flags), reply(2, converted), reply(3, importReady), reply(4, result)]
         let requests = try await recordedRequests(replies: replies) { bridge in
             let args = try arguments("import_otio", ["otio_json": "{}"])
@@ -711,6 +928,129 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
 }
 
+@Test func convertedExportRefusesAnExistingEditBeforeCapturingXML() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let original = Data("edit".utf8)
+    for ext in ["otio", "edl", "aaf", "otioz"] {
+        let target = folder.appendingPathComponent("Edit." + ext)
+        try original.write(to: target)
+        let exchange = TimelineExchange(bridge: Bridge())
+        let before = try exchange.destinationStamp(target)
+        let requests = try await recordedRequests(replies: []) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            let flags: [Value] = ext == "otioz" ? [.null, false, true] : [.null, false]
+            for flag in flags {
+                var input: [String: Value] = ["path": .string(target.path)]
+                if !flag.isNull { input["replace_existing"] = flag }
+                let args = try arguments("export_otio", input)
+                await #expect(throws: ToolFailure.self) { try await flow.call("export_otio", args) }
+            }
+        }
+        #expect(requests.isEmpty)
+        #expect(try Data(contentsOf: target) == original)
+        #expect(try exchange.destinationStamp(target) == before)
+    }
+}
+
+@Test func convertedExportContainsLegacyWritersAndProtectsLateDestinations() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge())
+    let target = folder.appendingPathComponent("Été 京都.otio")
+    let original = Data("old".utf8), late = Data("new".utf8), output = Data("converted".utf8)
+    var winner: Value?
+    func convertEdit(_ scenario: String, replace: Bool) async throws -> Value {
+        try await exchange.exportConverted(to: target, replace: replace, rate: 24, capture: { source in
+            try Data(exportedXML.utf8).write(to: source)
+            if scenario == "capture" {
+                try late.write(to: target)
+                winner = try exchange.destinationStamp(target)
+            }
+        }, adapter: { request in
+            #expect(request["operation"] == "export")
+            #expect(request["replaceExisting"] == false)
+            #expect(request["rate"] == 24)
+            let source = URL(fileURLWithPath: request["source"].text)
+            #expect(try Data(contentsOf: source) == Data(exportedXML.utf8))
+            let staged = URL(fileURLWithPath: request["path"].text)
+            #expect(staged != target)
+            #expect(!files.fileExists(atPath: staged.path))
+            // Simulate a legacy executable that always overwrites the supplied path.
+            try output.write(to: staged)
+            if scenario == "conversion" {
+                try late.write(to: target, options: .atomic)
+                winner = try exchange.destinationStamp(target)
+            }
+            return ["status": "ok", "path": request["path"], "bytes": .int(scenario == "bad size" ? 1 : output.count)]
+        })
+    }
+    for scenario in ["capture", "conversion"] {
+        for replace in [false, true] {
+            await #expect(throws: ToolFailure.self) { try await convertEdit(scenario, replace: replace) }
+            #expect(try Data(contentsOf: target) == late)
+            #expect(try exchange.destinationStamp(target) == winner)
+            try files.removeItem(at: target)
+        }
+    }
+    let created = try await convertEdit("new", replace: false)
+    #expect(created["path"].text == target.path)
+    #expect(try Data(contentsOf: target) == output)
+    try original.write(to: target)
+    await #expect(throws: ToolFailure.self) { try await convertEdit("bad size", replace: true) }
+    #expect(try Data(contentsOf: target) == original)
+    await #expect(throws: ToolFailure.self) { try await convertEdit("conversion", replace: true) }
+    #expect(try Data(contentsOf: target) == late)
+    #expect(try exchange.destinationStamp(target) == winner)
+    let replaced = try await convertEdit("replace", replace: true)
+    #expect(replaced["path"].text == target.path)
+    #expect(try Data(contentsOf: target) == output)
+    #expect(try files.contentsOfDirectory(atPath: folder.path).count == 1)
+}
+
+@Test func convertedBundlesRefuseLateArchivesAndEvenEmptyDirectories() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge())
+    for ext in ["otiod", "otioz"] {
+        let target = folder.appendingPathComponent("Late." + ext)
+        var winner: stat?
+        do {
+            _ = try await exchange.exportConverted(to: target, replace: true, rate: 0, capture: { source in
+                try Data(exportedXML.utf8).write(to: source)
+            }, adapter: { request in
+                let stage = URL(fileURLWithPath: request["path"].text)
+                if ext == "otiod" {
+                    try files.createDirectory(at: stage, withIntermediateDirectories: false)
+                    try Data("new".utf8).write(to: stage.appendingPathComponent("content.otio"))
+                    try files.createDirectory(at: target, withIntermediateDirectories: false)
+                } else {
+                    try Data("new".utf8).write(to: stage)
+                    try Data("late".utf8).write(to: target)
+                }
+                winner = try TimelineExchange.readFileInfo(target)
+                return ["status": "ok", "path": request["path"], "bytes": 3]
+            })
+            Issue.record("Late OTIO bundle displaced")
+        } catch is ToolFailure {
+            let before = try #require(winner)
+            let after = try #require(try TimelineExchange.readFileInfo(target))
+            #expect(before.st_dev == after.st_dev && before.st_ino == after.st_ino)
+            if ext == "otiod" {
+                #expect(try files.contentsOfDirectory(atPath: target.path).isEmpty)
+            } else {
+                #expect(try Data(contentsOf: target) == Data("late".utf8))
+            }
+        }
+    }
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SPLICEKIT_OTIO_PYTHON"] != nil))
 func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws {
     let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -722,6 +1062,12 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     let export: Value = ["operation": "export", "source": .string(fixture.path), "path": .string(output.path)]
     _ = try await CompanionTools.run(package.appendingPathComponent("otio-adapter"), arguments: [],
                                      input: JSONEncoder().encode(export))
+    let exchange = TimelineExchange(bridge: Bridge())
+    let replaced = try await exchange.exportConverted(to: output, replace: true, rate: 0, capture: { source in
+        try FileManager.default.copyItem(at: fixture, to: source)
+    }, adapter: exchange.convert)
+    #expect(replaced["path"].text == output.path)
+    #expect(replaced["clips"].intValue == 3)
     let replies = [reply(1, importReady), reply(2, importReady), reply(3, importedProject)]
     let requests = try await recordedRequests(replies: replies) { bridge in
         let args = try arguments("import_otio", ["path": .string(output.path)])
@@ -815,20 +1161,145 @@ private let exportedXML = """
     _ = try exchange.publish(receipt(empty.count), staged: stage, to: newFile, project: ["projectName": "Cut", "durationSeconds": 0])
 }
 
+@Test func legacyPackageCaptureStaysOutsideThePackageAndChecksAvailableIdentity() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let package = folder.appendingPathComponent("Edit.fcpxmld")
+    try files.createDirectory(at: package, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: folder) }
+    let target = package.appendingPathComponent("Info.fcpxml")
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    let state: Value = ["sequenceName": "Cut", "duration": ["seconds": 1]]
+    let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, state), reply(3, ["error": "lost"])]) { bridge in
+        let args = try arguments("export_xml", ["path": .string(package.path)])
+        await #expect(throws: ToolFailure.self) { try await TimelineExchange(bridge: bridge).run("export_xml", args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "timeline.getDetailedState", "fcpxml.export"])
+    let privateName = try #require(requests.last?["params"]["path"].stringValue)
+    #expect(!privateName.contains(".fcpxmld/") && privateName.hasSuffix("/Info.fcpxml"))
+    #expect(!files.fileExists(atPath: target.path))
+    let exchange = TimelineExchange(bridge: Bridge())
+    let stage = folder.appendingPathComponent("private.fcpxml")
+    let data = Data(exportedXML.utf8)
+    try data.write(to: stage)
+    let stamp = try #require(try exchange.destinationStamp(stage))
+    let recorded = stamp.fields.filter { $0.key != "sha256" }
+    var replyFields: [String: Value] = ["status": "ok", "path": .string(stage.path), "bytes": .int(data.count)]
+    let project: Value = ["projectName": "Cut", "durationSeconds": 1]
+    replyFields["fileIdentity"] = .object(recorded.merging(["inode": -1]) { _, new in new })
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(.object(replyFields), staged: stage, to: target, project: project)
+    }
+    #expect(!files.fileExists(atPath: target.path))
+    replyFields["fileIdentity"] = .object(recorded)
+    let report = try exchange.publish(.object(replyFields), staged: stage, to: target, project: project)
+    #expect(report["fileIdentity"].isNull && report["path"].text == target.path)
+    #expect(try Data(contentsOf: target) == data)
+}
+
+@Test func legacyXMLChecksChildTimesAndFiniteCompoundExpansion() throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let package = folder.appendingPathComponent("Edit.fcpxmld")
+    try files.createDirectory(at: package, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: folder) }
+    let staged = folder.appendingPathComponent("stage.fcpxml")
+    let target = package.appendingPathComponent("Info.fcpxml")
+    let notes = package.appendingPathComponent("notes")
+    try Data("keep".utf8).write(to: notes)
+    let exchange = TimelineExchange(bridge: Bridge())
+    let gap = "<gap duration='2s'/>", ref = "<ref-clip ref='m' duration='2s'/>"
+    func project(_ spine: String, _ media: String = "", _ second: String = "") -> String {
+        func resource(_ name: String, _ child: String) -> String {
+            child.isEmpty ? "" : "<media id='\(name)'><sequence duration='2s'><spine>\(child)</spine></sequence></media>"
+        }
+        let resources = resource("m", media) + resource("n", second)
+        return "<fcpxml><resources>\(resources)</resources><project name='Cut'><sequence duration='2s'><spine>\(spine)</spine></sequence></project></fcpxml>"
+    }
+    let connected = "<gap duration='2s'><ref-clip ref='m' lane='1' offset='0s' duration='2s'/>" +
+                    "<ref-clip ref='m' lane='2' offset='0s' duration='2s'/></gap>"
+    let invalid = [project(ref, ref), project(ref, "<ref-clip ref='n' duration='2s'/>", ref),
+                   project("<gap/>"), project("<transition/>"), project("<gap duration='1/0s'/>"),
+                   project("<gap duration='-1s'/>"), project("<gap duration='2s' offset='1/2147483648s'/>"),
+                   project("<gap duration='2s' frameDuration='0s'/>"), project("<timept time='2s'/>"),
+                   project("<keyframe time='bogus' value='1dB'/>")]
+    for xml in invalid + [project(gap), project(connected, gap)] {
+        let data = Data(xml.utf8)
+        try data.write(to: staged)
+        let result: Value = ["status": "ok", "path": .string(staged.path), "bytes": .int(data.count)]
+        let expected: Value = ["projectName": "Cut", "durationSeconds": 2]
+        if invalid.contains(xml) {
+            #expect(throws: ToolFailure.self) { try exchange.publish(result, staged: staged, to: target, project: expected) }
+            #expect(!files.fileExists(atPath: target.path))
+        } else {
+            _ = try exchange.publish(result, staged: staged, to: target, project: expected)
+            #expect(try Data(contentsOf: target) == data)
+            try files.removeItem(at: target)
+        }
+        #expect(try Data(contentsOf: notes) == Data("keep".utf8))
+    }
+}
+
 @Test func nativeReceiptChecksRationalDurationAndProjectIdentity() throws {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".xml")
     defer { try? FileManager.default.removeItem(at: url) }
     let data = Data(exportedXML.utf8)
     try data.write(to: url)
-    let receipt: Value = ["status": "ok", "path": .string(url.path), "bytes": .int(data.count),
-                          "projectName": "Cut", "durationValue": 24, "durationTimescale": 24, "durationSeconds": 1]
     let exchange = TimelineExchange(bridge: Bridge())
+    let stamp = try #require(try exchange.destinationStamp(url))
+    let receipt: Value = ["status": "ok", "path": .string(url.path), "bytes": .int(data.count), "fileIdentity": stamp,
+                          "projectName": "Cut", "durationValue": 24, "durationTimescale": 24, "durationSeconds": 1]
     #expect(try exchange.verifyOutput(receipt, url: url, audio: nil) == receipt)
     let incorrect: [[String: Value]] = [["projectName": "Other"], ["projectUID": "wrong"], ["durationValue": 25],
                                         ["durationTimescale": 0], ["durationSeconds": 0], ["status": "cancelled"]]
     for update in incorrect {
         let bad = Value.object(receipt.fields.merging(update) { _, new in new })
         #expect(throws: ToolFailure.self) { try exchange.verifyOutput(bad, url: url, audio: nil) }
+    }
+}
+
+@Test func fileRevisionsDetectChangedBytesAndSubstitutedXMLAndMusic() throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge()) { url in
+        guard var info = try TimelineExchange.readFileInfo(url) else { return nil }
+        info.st_mtimespec = timespec(tv_sec: 1_700_000_000, tv_nsec: 0)
+        info.st_ctimespec = info.st_mtimespec
+        return info
+    }
+    for audio in [false, true] {
+        let url = folder.appendingPathComponent(audio ? "Edit.wav" : "Edit.fcpxml")
+        let original = Data((audio ? "audio" : exportedXML).utf8)
+        let other = Data((audio ? "other" : exportedXML.replacingOccurrences(of: "25/25s", with: "24/24s")).utf8)
+        try original.write(to: url)
+        let stamp = try #require(try exchange.destinationStamp(url))
+        let params: [String: Value]? = audio ? ["format": "wav", "durationSeconds": 2] : nil
+        var reply: [String: Value] = ["status": "ok", "path": .string(url.path), "fileIdentity": stamp]
+        let fields: [String: Value] = audio
+            ? ["format": "wav", "durationSeconds": 2, "fileSizeBytes": .int(original.count), "durationToleranceSeconds": 0.1,
+               "requestedDurationSeconds": 2, "fittedDurationSeconds": 2, "actualDurationSeconds": 2]
+            : ["projectName": "Cut", "durationSeconds": 1, "durationValue": 1, "durationTimescale": 1, "bytes": .int(original.count)]
+        reply.merge(fields) { _, new in new }
+        let receipt = Value.object(reply)
+        #expect(try exchange.verifyOutput(receipt, url: url, audio: params) == receipt)
+        var changed = stamp.fields
+        changed["ctimeNS"] = .int(1_700_000_000_000_000_001)
+        for bad: Value in [.null, .object(changed)] {
+            reply["fileIdentity"] = bad
+            #expect(throws: ToolFailure.self) { try exchange.verifyOutput(.object(reply), url: url, audio: params) }
+        }
+        let writer = try FileHandle(forWritingTo: url)
+        try writer.write(contentsOf: other)
+        try writer.close()
+        let revised = try #require(try exchange.destinationStamp(url))
+        #expect(revised["sha256"] != stamp["sha256"])
+        #expect(revised.fields.filter { $0.key != "sha256" } == stamp.fields.filter { $0.key != "sha256" })
+        #expect(throws: ToolFailure.self) { try exchange.verifyOutput(receipt, url: url, audio: params) }
+        try original.write(to: url, options: .atomic)
+        #expect(throws: ToolFailure.self) { try exchange.verifyOutput(receipt, url: url, audio: params) }
+        #expect(try Data(contentsOf: url) == original)
     }
 }
 
@@ -867,9 +1338,14 @@ private let exportedXML = """
     }
 }
 
-private func destinationOnWire(_ data: Data) throws -> [String: Int] {
+private struct WireDestination: Decodable {
+    let device, inode, size, mtimeNS, ctimeNS: Int
+    let sha256: String
+}
+
+private func destinationOnWire(_ data: Data) throws -> WireDestination {
     struct Envelope: Decodable {
-        struct Params: Decodable { let expectedDestination: [String: Int] }
+        struct Params: Decodable { let expectedDestination: WireDestination }
         let params: Params
     }
     let line = try #require(data.split(separator: 10).last)
@@ -892,10 +1368,14 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
     let expected = ["device": Int(info.st_dev), "inode": Int(info.st_ino), "size": Int(info.st_size),
                     "mtimeNS": info.st_mtimespec.tv_sec * 1_000_000_000 + info.st_mtimespec.tv_nsec,
                     "ctimeNS": info.st_ctimespec.tv_sec * 1_000_000_000 + info.st_ctimespec.tv_nsec]
-    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true, "fcpxmlStructureVerified": true,
+                                          "fileRevisionVerified": true]]
     let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
                                                inspectWire: { data in
-        #expect(try destinationOnWire(data) == expected)
+        let stamp = try destinationOnWire(data)
+        #expect(["device": stamp.device, "inode": stamp.inode, "size": stamp.size,
+                 "mtimeNS": stamp.mtimeNS, "ctimeNS": stamp.ctimeNS] == expected)
+        #expect(stamp.sha256 == SHA256.hash(data: original).map { String(format: "%02x", $0) }.joined())
     }) { bridge in
         let args = try arguments("export_xml", ["path": .string(package.path), "replace_existing": true])
         await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("export_xml", args) }
@@ -926,12 +1406,13 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
     let ctimeNS = 1_700_000_000_123_456_790
     #expect(Int(Double(mtimeNS)) != mtimeNS)
     #expect(Int(Double(ctimeNS)) != ctimeNS)
-    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true, "fcpxmlStructureVerified": true,
+                                          "fileRevisionVerified": true]]
     let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, ["error": "Destination changed"])],
                                                inspectWire: { data in
         let stamp = try destinationOnWire(data)
-        #expect(stamp["mtimeNS"] == mtimeNS)
-        #expect(stamp["ctimeNS"] == ctimeNS)
+        #expect(stamp.mtimeNS == mtimeNS)
+        #expect(stamp.ctimeNS == ctimeNS)
     }) { bridge in
         let exchange = TimelineExchange(bridge: bridge) { url in
             guard var info = try TimelineExchange.readFileInfo(url) else { return nil }
@@ -996,7 +1477,8 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
         }
         #expect(requests.map { $0["method"].text } == ["system.version"])
     }
-    let protected: Value = ["capabilities": ["flexMusicSafePublication": true, "flexMusicVerifiedDuration": true]]
+    let protected: Value = ["capabilities": ["flexMusicSafePublication": true, "flexMusicVerifiedDuration": true,
+                                              "fileRevisionVerified": true]]
     let rejected: Value = ["error": "Cannot render over source media"]
     let outcomes: [[Value]] = [[reply(2, rejected)], []]
     for tail in outcomes {
@@ -1008,10 +1490,12 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
         #expect(requests.last?["params"]["outputPath"].text == output.path)
         #expect(try Data(contentsOf: output) == audio)
     }
+    let exchange = TimelineExchange(bridge: Bridge())
+    let stamp = try #require(try exchange.destinationStamp(output))
     let receipt: Value = ["status": "ok", "path": .string(output.path), "format": "wav", "durationSeconds": 2,
+                          "fileIdentity": stamp,
                           "requestedDurationSeconds": 2, "fittedDurationSeconds": 2, "actualDurationSeconds": 2.05,
                           "durationToleranceSeconds": 0.1, "fileSizeBytes": .int(audio.count)]
-    let exchange = TimelineExchange(bridge: Bridge())
     let params: [String: Value] = ["format": "wav", "durationSeconds": 2]
     #expect(try exchange.verifyOutput(receipt, url: output, audio: params) == receipt)
     let invalid: [[String: Value]] = [["requestedDurationSeconds": 1], ["fittedDurationSeconds": 1],
@@ -1027,7 +1511,6 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
         await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, explicit) }
     }
     #expect(requests.last?["params"]["outputPath"].text == output.path)
-    let stamp = try exchange.destinationStamp(output)
     #expect(requests.last?["params"]["expectedDestination"] == stamp)
 }
 
@@ -1061,17 +1544,67 @@ private func destinationOnWire(_ data: Data) throws -> [String: Int] {
     #expect(requests[1]["params"]["actions"] == actions)
 }
 
+private let bladeTarget: Value = ["status": "ok", "frameRate": 50, "sequenceHandle": "P", "revision": "layout",
+                                  "startSeconds": 3600, "endSeconds": 3610]
+
 @Test func shiftedBeatsRespectProjectRateAndRequestedRange() async throws {
-    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50, "sequenceHandle": "P"]), reply(2, timelineReady),
-        reply(3, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [],
+    let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, bladeTarget), reply(3, timelineReady),
+        reply(4, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [],
                   "cuts": [["success": true, "timelineTime": 3601.1]]])]) { bridge in
         let args = try arguments("beat_sync_blade", ["file_path": "音楽.wav", "offset_frames": 5, "range_end": 2])
-        _ = try await AudioWorkflows(bridge: bridge).blade(args, ["bars": [1, 2]], "音楽")
+        let text = try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { _, _ in Data(#"{"bars":[1,2]}"#.utf8) }
+        #expect(text.contains("Applied 1/1"))
     }
-    #expect(requests.map { $0["method"].text } == ["playback.getPosition", "system.version", "timeline.bladeAtTimes"])
+    #expect(requests.map { $0["method"].text } == ["system.version", "timeline.captureBladeTarget", "system.version", "timeline.bladeAtTimes"])
     #expect(requests.last?["params"]["expectedSequenceHandle"] == "P")
     #expect(requests.last?["params"]["expectedFrameRate"] == 50)
+    #expect(requests.last?["params"]["expectedRevision"] == "layout")
     #expect(requests.last?["params"]["times"] == [1.1])
+}
+
+@Test func beatAnalysisCannotSwitchTargetsAtZeroOrNonzeroShift() async throws {
+    for shift in [0, 5] {
+        let replies = [reply(1, timelineReady), reply(2, bladeTarget), reply(3, ["analyzing": true]),
+                       reply(4, timelineReady), reply(5, ["error": "layout switched"])]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let args = try arguments("beat_sync_blade", ["file_path": "song.wav", "offset_frames": .int(shift)])
+            do {
+                _ = try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { helper, _ in
+                    #expect(helper == "structure-analyzer")
+                    let barrier = try await bridge.call(BridgeRequest("fixture.analysis"))
+                    #expect(barrier["analyzing"] == true)
+                    return Data(#"{"bars":[1]}"#.utf8)
+                }
+                Issue.record("A changed beat target was accepted")
+            } catch let failure as ToolFailure {
+                #expect(failure.message.contains("layout switched"))
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "timeline.captureBladeTarget", "fixture.analysis",
+                                                       "system.version", "timeline.bladeAtTimes"])
+        #expect(requests.last?["params"]["expectedSequenceHandle"] == "P")
+        #expect(requests.last?["params"]["expectedRevision"] == "layout")
+        #expect(requests.last?["params"]["times"].list.first?.number == 1 + Double(shift) / 50)
+    }
+    let old: Value = ["capabilities": ["guardedTimelineActions": true]]
+    for replies in [[reply(1, old)], [reply(1, timelineReady), reply(2, ["status": "ok", "frameRate": 50])]] {
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let args = try arguments("beat_sync_blade", ["file_path": "song.wav"])
+            await #expect(throws: ToolFailure.self) {
+                try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { _, _ in
+                    Issue.record("Analyzer ran before binding a project")
+                    return Data()
+                }
+            }
+        }
+        #expect(requests.count == replies.count)
+    }
+    let offline = try await recordedRequests(replies: []) { bridge in
+        let args = try arguments("beat_sync_blade", ["file_path": "song.wav", "dry_run": true])
+        let text = try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { _, _ in Data(#"{"bars":[1]}"#.utf8) }
+        #expect(text.contains("Planned cuts"))
+    }
+    #expect(offline.isEmpty)
 }
 
 @Test func subprocessFailuresPreserveDiagnosticsAndStatus() async throws {

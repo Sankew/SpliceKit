@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 if __package__:
     from .mcp_support import load_server_module
@@ -91,6 +92,73 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
                                     timeout=30, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(ET.parse(xml).findall(".//transition")), 2)
+
+    def test_real_adapter_preserves_edits_and_requires_explicit_replacement_both_ways(self):
+        executable = self.fixture_root.parents[2] / "MCP" / "otio-adapter"
+        env = {**os.environ, "SPLICEKIT_OTIO_PYTHON": sys.executable}
+
+        def invoke(*args, request=None, success=False):
+            result = subprocess.run([executable, *args], env=env, capture_output=True, text=True,
+                                    input=json.dumps(request) if request else None, timeout=30)
+            self.assertEqual(result.returncode == 0, success, result.stderr or result.stdout)
+            return result
+
+        with tempfile.TemporaryDirectory() as folder:
+            xml, edit = Path(folder) / "Cut.fcpxml", Path(folder) / "Cut.otio"
+            xml.write_bytes(self.transitions_fixture.read_bytes())
+            edit.write_bytes(b"existing edit")
+            request = {"operation": "export", "source": str(xml), "path": str(edit)}
+            for fields in ({}, {"replaceExisting": False}):
+                invoke(request={**request, **fields})
+                self.assertEqual(edit.read_bytes(), b"existing edit")
+            invoke("export", xml, edit)
+            self.assertEqual(edit.read_bytes(), b"existing edit")
+            result = invoke(request=dict(request, replaceExisting=True), success=True)
+            self.assertEqual(json.loads(result.stdout)["bytes"], edit.stat().st_size)
+            self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
+            edit.write_bytes(b"approved positional edit")
+            invoke("export", xml, edit, "--replace-existing", success=True)
+            self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
+            saved = edit.read_bytes()
+            for operation, source in (("export", xml), ("import", edit)):
+                before = source.read_bytes()
+                invoke(operation, source, source)
+                self.assertEqual(source.read_bytes(), before)
+                invoke(operation, source, source, "--replace-existing")
+                self.assertEqual(source.read_bytes(), before)
+            xml.write_bytes(b"another edit")
+            invoke("import", edit, xml)
+            self.assertEqual(xml.read_bytes(), b"another edit")
+            fresh = Path(folder) / "Fresh.fcpxml"
+            invoke("import", edit, fresh, success=True)
+            self.assertEqual(len(ET.parse(fresh).findall(".//transition")), 2)
+            self.assertEqual(edit.read_bytes(), saved)
+            env["SPLICEKIT_OTIO_MENU_XML"] = "1"
+            captured = invoke("import", edit, xml, success=True)
+            self.assertEqual(len(ET.fromstring(json.loads(captured.stdout)["fcpxml"]).findall(".//transition")), 2)
+            self.assertEqual(xml.read_bytes(), b"another edit")
+            del env["SPLICEKIT_OTIO_MENU_XML"]
+            invoke("import", edit, xml, "--replace-existing", success=True)
+            self.assertEqual(len(ET.parse(xml).findall(".//transition")), 2)
+            self.assertEqual(edit.read_bytes(), saved)
+            imported = invoke(request={"operation": "import", "path": str(edit)}, success=True)
+            self.assertEqual(len(ET.fromstring(json.loads(imported.stdout)[0]["xml"]).findall(".//transition")), 2)
+            self.assertEqual(edit.read_bytes(), saved)
+
+    def test_real_adapter_export_through_python_client_protects_an_edit(self):
+        def capture(source, replace):
+            self.assertIs(replace, False)
+            source.write_bytes(self.transitions_fixture.read_bytes())
+
+        with tempfile.TemporaryDirectory() as folder, patch.object(self.module, "_native_output", side_effect=capture):
+            edit = Path(folder) / "Cut.otio"
+            edit.write_bytes(b"existing edit")
+            for fields in ({}, {"replace_existing": False}):
+                self.assertIn("Error:", self.module.export_otio(str(edit), **fields))
+                self.assertEqual(edit.read_bytes(), b"existing edit")
+            report = json.loads(self.module.export_otio(str(edit), replace_existing=True))
+            self.assertEqual((report["path"], report["bytes"]), (str(edit), edit.stat().st_size))
+            self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
 
     def test_title_parameters_in_real_otio_dictionary(self):
         ref = otio.schema.GeneratorReference(generator_kind="custom", parameters={"text_xml": ["<text/>"]})
