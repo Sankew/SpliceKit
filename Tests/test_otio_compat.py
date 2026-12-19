@@ -352,7 +352,8 @@ class OTIOCompatTests(unittest.TestCase):
             otio.adapters.write_to_file = Mock(side_effect=lambda tl, path: Path(path).write_bytes(b"converted"))
             otio.adapters.read_from_file = Mock(return_value=FakeTimeline())
             xml, edit = Path(folder) / "Cut.fcpxml", Path(folder) / "Cut.otio"
-            for op, source, target in (("export", xml, edit), ("import", edit, xml)):
+            archive = Path(folder) / "Cut.otioz"
+            for op, source, target in (("export", xml, archive), ("export", xml, edit), ("import", edit, xml)):
                 source.write_text(PROJECT if op == "export" else "source edit")
                 original = source.read_bytes()
                 for replace in (False, True):
@@ -361,16 +362,24 @@ class OTIOCompatTests(unittest.TestCase):
                     def race(staged, destination, **options):
                         self.assertEqual(destination, target)
                         target.write_text("late edit")
+                        identities.append(target.lstat())
                         return link(staged, destination, **options)
 
+                    identities = []
                     with self.subTest(op=op, replace=replace), patch.object(os, "link", side_effect=race) as publish:
                         with self.assertRaises(FileExistsError):
                             adapter.convert_file(op, str(source), str(target), replace)
                         publish.assert_called_once()
                         self.assertEqual(target.read_text(), "late edit")
+                        self.assertTrue(os.path.samestat(target.lstat(), identities[0]))
                         self.assertEqual(source.read_bytes(), original)
                 with self.assertRaises(FileExistsError):
                     adapter.convert_file(op, str(source), str(target))
+                if target == archive:
+                    with self.assertRaises(FileExistsError):
+                        adapter.convert_file(op, str(source), str(target), True)
+                    target.unlink()
+                    continue
                 adapter.convert_file(op, str(source), str(target), True)
                 self.assertEqual(target.read_text(), "converted" if op == "export" else PROJECT)
                 self.assertEqual(source.read_bytes(), original)
@@ -427,12 +436,14 @@ class OTIOCompatTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "Cut.otio"
             target.write_text("edit")
+            winner = [target.lstat()]
 
             def capture(source, replace):
                 self.assertIs(replace, False)
                 source.write_text(PROJECT)
                 if outcome == "during capture":
                     target.write_text("late")
+                    winner.append(target.lstat())
 
             def legacy(request):
                 self.assertIs(request["replaceExisting"], False)
@@ -443,6 +454,7 @@ class OTIOCompatTests(unittest.TestCase):
                 stage.write_text("converted")
                 if outcome == "during conversion":
                     target.write_text("late")
+                    winner.append(target.lstat())
                 return {"path": str(stage), "status": "ok", "bytes": 7 if outcome == "wrong bytes" else 9}
 
             with patch.object(self.module, "_native_output", side_effect=capture) as native, \
@@ -450,6 +462,7 @@ class OTIOCompatTests(unittest.TestCase):
                 for options in ({}, {"replace_existing": False}, {"replace_existing": 1}):
                     self.assertIn("Error:", self.module.export_otio(str(target), **options))
                     self.assertEqual(target.read_text(), "edit")
+                    self.assertTrue(os.path.samestat(target.lstat(), winner[0]))
                 native.assert_not_called()
                 converter.assert_not_called()
                 for outcome in ("wrong bytes", "replace", "new", "during capture", "during conversion"):
@@ -463,6 +476,7 @@ class OTIOCompatTests(unittest.TestCase):
                         else:
                             self.assertIn("Error:", result)
                             self.assertEqual(target.read_text(), "edit" if outcome == "wrong bytes" else "late")
+                            self.assertTrue(os.path.samestat(target.lstat(), winner[-1]))
                         self.assertEqual(list(Path(folder).iterdir()), [target])
                 self.assertEqual(converter.call_count, 5)
 

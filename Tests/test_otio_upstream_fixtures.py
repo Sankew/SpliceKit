@@ -116,6 +116,9 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             result = invoke(request=dict(request, replaceExisting=True), success=True)
             self.assertEqual(json.loads(result.stdout)["bytes"], edit.stat().st_size)
             self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
+            edit.write_bytes(b"approved positional edit")
+            invoke("export", xml, edit, "--replace-existing", success=True)
+            self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
             saved = edit.read_bytes()
             for operation, source in (("export", xml), ("import", edit)):
                 before = source.read_bytes()
@@ -126,6 +129,10 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             xml.write_bytes(b"another edit")
             invoke("import", edit, xml)
             self.assertEqual(xml.read_bytes(), b"another edit")
+            fresh = Path(folder) / "Fresh.fcpxml"
+            invoke("import", edit, fresh, success=True)
+            self.assertEqual(len(ET.parse(fresh).findall(".//transition")), 2)
+            self.assertEqual(edit.read_bytes(), saved)
             env["SPLICEKIT_OTIO_MENU_XML"] = "1"
             captured = invoke("import", edit, xml, success=True)
             self.assertEqual(len(ET.fromstring(json.loads(captured.stdout)["fcpxml"]).findall(".//transition")), 2)

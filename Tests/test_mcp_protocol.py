@@ -53,6 +53,17 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                         result = await session.call_tool(name, args)
                         self.assertTrue(result.isError, name)
                         self.assertIn("Lost reply", result.content[0].text)
+                ready = {"capabilities": {"guardedTimelineActions": True, "guardedTimelineActionsV2": True}}
+                trim = {"status": "partial", "freezeExtendRequested": False, "freezeExtended": False, "rippleTrimmed": True,
+                        "timingChanged": True, "durationBefore": 10, "durationAfter": 9, "lastError": "Trim prompt"}
+                with patch.object(server.bridge, "call", side_effect=[ready, trim]) as call:
+                    result = await session.call_tool("apply_transition", {"name": "Flow", "freeze_extend": False})
+                    self.assertIs(result.isError, True)
+                    message = result.content[0].text
+                    details, _ = json.JSONDecoder().raw_decode(message[message.index("{"):])
+                    self.assertEqual({k: details[k] for k in trim}, trim)
+                    self.assertEqual(call.call_count, 2)
+                    self.assertIs(call.call_args.kwargs["freezeExtend"], False)
                 documents = [{"summary": {"name": "A"}, "xml": "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"},
                              {"summary": {"name": "B"}, "error": "Bad source"}]
                 with patch.object(server.otio_adapter, "convert", return_value=documents), \

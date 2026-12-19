@@ -494,6 +494,19 @@ private func guardedResult(_ repeats: [Int]) -> Value {
         }
         #expect(requests.count == reports.count)
     }
+    let split: Value = ["status": "partial", "count": 3, "applied": 1, "completedIndices": [0], "attemptedIndices": [0, 1],
+                        "uncertainIndices": [1], "skippedIndices": [2], "failedIndex": 1, "uncertain": true,
+                        "verifiedChanges": [["stage": "blade", "timelineTime": 3601]],
+                        "attemptedChange": ["stage": "blade", "timelineTime": 3602], "lastError": "unconfirmed split"]
+    let cuts = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, split)]) { bridge in
+        do {
+            _ = try await bridge.call(BridgeRequest("timeline.bladeAtTimes", ["times": [1, 2, 3]]))
+            Issue.record("Unconfirmed split reported success")
+        } catch let failure as ToolFailure {
+            #expect(try Value.string(failure.message).decodedJSON() == split)
+        }
+    }
+    #expect(cuts.count == 2)
     let old: Value = ["status": "partial", "attemptedIndex": 0, "attemptedFiles": ["A.mov"], "uncertain": true,
                       "completedIndices": [], "skippedIndices": [0, 1], "exported": 0, "total": 2]
     let late: Value = ["status": "partial", "exported": 1, "queueConfirmed": false, "uncertainIndices": [0],
@@ -950,10 +963,14 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     let exchange = TimelineExchange(bridge: Bridge())
     let target = folder.appendingPathComponent("Été 京都.otio")
     let original = Data("old".utf8), late = Data("new".utf8), output = Data("converted".utf8)
+    var winner: Value?
     func convertEdit(_ scenario: String, replace: Bool) async throws -> Value {
         try await exchange.exportConverted(to: target, replace: replace, rate: 24, capture: { source in
             try Data(exportedXML.utf8).write(to: source)
-            if scenario == "capture" { try late.write(to: target) }
+            if scenario == "capture" {
+                try late.write(to: target)
+                winner = try exchange.destinationStamp(target)
+            }
         }, adapter: { request in
             #expect(request["operation"] == "export")
             #expect(request["replaceExisting"] == false)
@@ -965,7 +982,10 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
             #expect(!files.fileExists(atPath: staged.path))
             // Simulate a legacy executable that always overwrites the supplied path.
             try output.write(to: staged)
-            if scenario == "conversion" { try late.write(to: target, options: .atomic) }
+            if scenario == "conversion" {
+                try late.write(to: target, options: .atomic)
+                winner = try exchange.destinationStamp(target)
+            }
             return ["status": "ok", "path": request["path"], "bytes": .int(scenario == "bad size" ? 1 : output.count)]
         })
     }
@@ -973,6 +993,7 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         for replace in [false, true] {
             await #expect(throws: ToolFailure.self) { try await convertEdit(scenario, replace: replace) }
             #expect(try Data(contentsOf: target) == late)
+            #expect(try exchange.destinationStamp(target) == winner)
             try files.removeItem(at: target)
         }
     }
@@ -984,10 +1005,50 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(try Data(contentsOf: target) == original)
     await #expect(throws: ToolFailure.self) { try await convertEdit("conversion", replace: true) }
     #expect(try Data(contentsOf: target) == late)
+    #expect(try exchange.destinationStamp(target) == winner)
     let replaced = try await convertEdit("replace", replace: true)
     #expect(replaced["path"].text == target.path)
     #expect(try Data(contentsOf: target) == output)
     #expect(try files.contentsOfDirectory(atPath: folder.path).count == 1)
+}
+
+@Test func convertedBundlesRefuseLateArchivesAndEvenEmptyDirectories() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge())
+    for ext in ["otiod", "otioz"] {
+        let target = folder.appendingPathComponent("Late." + ext)
+        var winner: stat?
+        do {
+            _ = try await exchange.exportConverted(to: target, replace: true, rate: 0, capture: { source in
+                try Data(exportedXML.utf8).write(to: source)
+            }, adapter: { request in
+                let stage = URL(fileURLWithPath: request["path"].text)
+                if ext == "otiod" {
+                    try files.createDirectory(at: stage, withIntermediateDirectories: false)
+                    try Data("new".utf8).write(to: stage.appendingPathComponent("content.otio"))
+                    try files.createDirectory(at: target, withIntermediateDirectories: false)
+                } else {
+                    try Data("new".utf8).write(to: stage)
+                    try Data("late".utf8).write(to: target)
+                }
+                winner = try TimelineExchange.readFileInfo(target)
+                return ["status": "ok", "path": request["path"], "bytes": 3]
+            })
+            Issue.record("Late OTIO bundle displaced")
+        } catch is ToolFailure {
+            let before = try #require(winner)
+            let after = try #require(try TimelineExchange.readFileInfo(target))
+            #expect(before.st_dev == after.st_dev && before.st_ino == after.st_ino)
+            if ext == "otiod" {
+                #expect(try files.contentsOfDirectory(atPath: target.path).isEmpty)
+            } else {
+                #expect(try Data(contentsOf: target) == Data("late".utf8))
+            }
+        }
+    }
 }
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SPLICEKIT_OTIO_PYTHON"] != nil))

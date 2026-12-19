@@ -477,6 +477,15 @@ class BridgeTests(unittest.TestCase):
                 self.assertIsInstance(result, self.server.FailedResult)
                 self.assertEqual(json.loads(result), pending)
                 self.assertEqual(call.call_count, 1 if share else 2)
+        split = {"status": "partial", "count": 3, "applied": 1, "completedIndices": [0], "attemptedIndices": [0, 1],
+                 "uncertainIndices": [1], "skippedIndices": [2], "failedIndex": 1, "uncertain": True,
+                 "verifiedChanges": [{"stage": "blade", "timelineTime": 3601}],
+                 "attemptedChange": {"stage": "blade", "timelineTime": 3602}, "lastError": "unconfirmed split"}
+        with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, split]) as call:
+            result = self.server.blade_at_times("[1, 2, 3]")
+            self.assertIsInstance(result, self.server.FailedResult)
+            self.assertEqual(json.loads(result), split)
+            self.assertEqual(call.call_count, 2)
         old = {"status": "partial", "attemptedIndex": 0, "attemptedFiles": ["A.mov"], "uncertain": True,
                "completedIndices": [], "skippedIndices": [0, 1], "exported": 0, "total": 2}
         with patch.object(self.bridge, "call", return_value=old) as call:
