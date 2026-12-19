@@ -250,6 +250,10 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property (copy) void (^afterSave)(void);
 @property (copy) void (^readingFocus)(void);
 @property BOOL missingManager;
+@property BOOL ignoreLaneToggle, throwLaneToggle;
+@property NSInteger laneToggles;
+@property FixtureProject *extraLane;
+@property NSString *laneUID;
 @property BOOL hideDedicatedRole;
 @property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
 @property NSInteger sortCalls, anchorCalls;
@@ -344,13 +348,16 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (id)timelineItemAppearanceTable { return self; }
 - (id)laneManager { return self.missingManager ? nil : self; }
 - (id)storylineLaneFolderAudio { return @"folder"; }
-- (NSArray *)childLanesForOrganizedLane:(id)lane { return self.delayLanes || lane == self ? @[] : @[self]; }
-- (NSString *)laneID { return @"dialogue"; }
+- (NSArray *)childLanesForOrganizedLane:(id)lane {
+    if (self.delayLanes || lane == self || lane == self.extraLane) return @[];
+    return self.extraLane ? @[self, self.extraLane] : @[self];
+}
+- (NSString *)laneID { return self.laneUID ?: @"dialogue"; }
 - (void)beginTransaction {}
 - (void)endTransaction {}
 - (void)persistLaneStatesToSequence {}
 - (void)_storyPresentationChanged:(id)note {}
-- (BOOL)arrangedStateForOrganizedLane:(id)lane { return self.allAudioLanes; }
+- (BOOL)arrangedStateForOrganizedLane:(id)lane { return [(FixtureProject *)lane allAudioLanes]; }
 - (void)setArrangedState:(BOOL)v forOrganizedLane:(id)lane { self.allAudioLanes = v; }
 - (BOOL)showsComponentsForOrganizedLane:(id)lane { return self.expanded; }
 - (void)setShowsComponents:(BOOL)v forOrganizedLane:(id)lane { if (!self.rejectComponents) self.expanded = v; }
@@ -359,7 +366,13 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     if (self.throwFocus) [NSException raise:@"Fixture" format:@"lane unavailable"];
     if (!self.rejectFocus) self.focus = v;
 }
-- (void)toggleAllAudioLanes:(id)sender { self.allAudioLanes = !self.allAudioLanes; }
+- (void)toggleAllAudioLanes:(id)sender {
+    self.laneToggles++;
+    if (self.throwLaneToggle) [NSException raise:@"Fixture" format:@"lane toggle unavailable"];
+    if (self.ignoreLaneToggle) return;
+    self.allAudioLanes = !self.allAudioLanes;
+    self.extraLane.allAudioLanes = self.allAudioLanes;
+}
 @end
 
 static FFAnchoredClip *makeClip(NSString *title, NSString *uid, double gain) {

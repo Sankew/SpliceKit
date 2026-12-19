@@ -1,4 +1,5 @@
 static int rbfm_put(NSDictionary *m);
+static BOOL rbn2_copyActive(id seq, id root);
 // RoleBusNative.m — Splices > Role Bus > "Convert to Native Mix…" (2026-12-05)
 // Makes a NEW project that plays the role mix with no plugin: the edit inside compound clips, the busses on the compounds' audio components.
 //   project -> ref-clip "Mix" (roles view: role busses on its role components, Master bus on the clip itself)
@@ -537,7 +538,7 @@ static id rbn2_compound(id seq, id root, NSString *name, NSString **why) {
         if (ln == 0) { skipped++; continue; }
         if (![all containsObject:a]) [all addObject:a]; } }
     rb_log(@"native2: compound '%@': %lu lane-0 item(s) (markers, keywords) left to their clips", name, (unsigned long)skipped);
-    if (activeSequence() != seq) { *why = @"the copy is not the project open in the timeline"; return nil; }
+    if (!rbn2_editableCopy(seq, root)) { *why = @"cannot verify the duplicate and its Audio Lanes"; return nil; }
     id tl = activeTimeline();
     id story = msg0(msg0(msg0(tl, "timelineEditor"), "storyPresentation"), "story");
     if (!story) { *why = @"Final Cut's story object was not found"; return nil; }
@@ -547,6 +548,7 @@ static id rbn2_compound(id seq, id root, NSString *name, NSString **why) {
         @try { NSError *e = nil; res = ((id(*)(id,SEL,id,id,id,CMTime,NSError **))objc_msgSend)(story, SEL_("makeCompoundClipWithName:clips:targetEvent:playheadTime:error:"), nm, clips, ev, kCMTimeZero, &e); err = e; }
         @catch (NSException *x) { exc = x.reason; }
     };
+    if (!rbn2_editableCopy(seq, root)) { *why = @"the duplicate changed before the compound edit"; return nil; }
     @try { ((void(*)(id,SEL,id))objc_msgSend)(story, SEL_("writeAndWaitUsingBlock:"), blk); }
     @catch (NSException *x) { exc = x.reason; }
     NSArray *after = [msg0(root, "containedItems") copy];
@@ -554,7 +556,7 @@ static id rbn2_compound(id seq, id root, NSString *name, NSString **why) {
     if (exc) { *why = [NSString stringWithFormat:@"compound exception %@", exc]; return nil; }
     { id an = msg0(after.firstObject, "anchoredItems"); if ([an count]) rb_log(@"native2: WARNING %lu item(s) still connected outside the compound", (unsigned long)[an count]); }
     id compoundSequence = rbn2_innerSeq(after.firstObject);
-    if (err || after.count != 1 || [spine containsObject:after.firstObject] ||
+    if (err || !rbn2_copyActive(seq, root) || after.count != 1 || [spine containsObject:after.firstObject] ||
         !compoundSequence || compoundSequence == seq || compoundSequence == gRBN2Orig) {
         *why = [NSString stringWithFormat:@"Final Cut did not make one new compound clip (%@)", err.localizedDescription ?: @"no error given"];
         return nil;
@@ -1086,8 +1088,66 @@ static id rbn2_copyCandidate(id lib, NSSet *before, id original) {
 }
 // 2026-12-05 (crash 11:15/11:28 in TLKReloadLayoutGraphOperation insertItemComponent: during the compound command): the timeline view still held the plugin's
 // filtered layout (hidden subrole mixes, Hide Clips). With gRBNBusy set every filter passes through; one synchronous full reload makes the view match the model again.
-static NSUInteger rbm_lanesOff(void);      // RoleBusMinimize.m
-static void rbn2_fullReload(NSString *why) { @try { NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) { double t0 = CACurrentMediaTime(); ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); [CATransaction flush]; rb_log(@"native2: full timeline reload (%@) %.0f ms", why, (CACurrentMediaTime() - t0) * 1000); } } @catch (id e) { rb_log(@"native2: reload (%@) threw %@", why, e); } }
+static NSDictionary *rbfm_lanes(id mgr);
+static int rbfm_mode(id mgr, id lane);
+static int rbln_allLanes(void);
+static BOOL rbn2_fullReload(NSString *why) {
+    @try {
+        NSView *tv = rbl2_tv();
+        if (![tv respondsToSelector:SEL_("reloadData")]) return NO;
+        ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData"));
+        [CATransaction flush];
+        return tv == rbl2_tv();
+    } @catch (id e) { rb_log(@"native2: reload (%@) threw %@", why, e); return NO; }
+}
+static BOOL rbn2_copyActive(id seq, id root) {
+    NSString *src = rbdup_storeFile(gRBN2Orig);
+    if (!gRBNBusy || !src || !seq || seq == gRBN2Orig || seq != gRBNConvertingSequence ||
+        gRBNTransfer[@"sources"][src] != gRBN2Orig || !root || seq != activeSequence() ||
+        ![gRBNConvertingFile isEqual:rbdup_storeFile(seq)] || [src isEqual:gRBNConvertingFile] ||
+        ![libPathOfSeq(seq) isEqual:libPathOfSeq(gRBN2Orig)]) return NO;
+    id pr = rbdup_completed(gRBNTransfer)[src];
+    return msg0(pr, "sequence") == seq && msg0(seq, "primaryObject") == root && activeSequence() == seq;
+}
+// -1 is unknown, 0 is a complete off state, 1 requires a toggle. A single
+// unarranged lane says nothing about another role or an expanded child.
+static int rbn2_laneState(id root, BOOL checkFocus) {
+    id mgr = rbl2_laneMgr();
+    NSDictionary *lanes = rbfm_lanes(mgr);
+    int all = rbln_allLanes();
+    if (!lanes.count || all < 0 || root != rbm_root()) return -1;
+    for (NSDictionary *role in rbm_roleList(root)) if (!lanes[role[@"uuid"]]) return -1;
+    for (NSString *uid in gRBNPlan[@"used"])
+        if ([uid isEqual:gRBNPlan[@"used"][uid]] && !lanes[uid]) return -1;
+    BOOL on = all != 0;
+    for (id lane in lanes.allValues) {
+        if (checkFocus && rbfm_mode(mgr, lane) != 0) return -1;
+        if (((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("arrangedStateForOrganizedLane:"), lane)) on = YES;
+    }
+    return mgr == rbl2_laneMgr() && root == rbm_root() ? (int)on : -1;
+}
+static BOOL rbn2_editableCopy(id seq, id root) {
+    @try {
+        return rbn2_copyActive(seq, root) && rbn2_laneState(root, YES) == 0 && rbn2_copyActive(seq, root);
+    } @catch (id e) { return NO; }
+}
+static BOOL rbn2_prepareLanes(id seq, id root, BOOL (^reload)(NSString *)) {
+    @try {
+        for (int attempts = 0; attempts <= 2; attempts++) {
+            if (!rbn2_copyActive(seq, root) || !reload(attempts ? @"after Audio Lanes" : @"copy opened") ||
+                !rbn2_copyActive(seq, root)) return NO;
+            int state = rbn2_laneState(root, NO);
+            if (state < 0 || !rbn2_copyActive(seq, root)) return NO;
+            if (!state) {
+                rbfm_put(@{});
+                return rbn2_editableCopy(seq, root);
+            }
+            if (attempts == 2) return NO;
+            ((void(*)(id,SEL,id))objc_msgSend)(activeTimeline(), SEL_("toggleAllAudioLanes:"), nil);
+        }
+    } @catch (id e) { rb_log(@"native2: cannot confirm Audio Lanes %@", e); }
+    return NO;
+}
 static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newName, NSDictionary *roleB, NSDictionary *subB, id masterStack, BOOL masterSilent, BOOL alert);
 static void rbn2_waitCopy(id lib, NSSet *before, NSString *origName, NSString *newName, NSDictionary *roleB, NSDictionary *subB, id masterStack, BOOL masterSilent, BOOL alert, int tries) {
     @try {
@@ -1155,18 +1215,14 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
         ![gRBNPlan[@"anchors"] isEqual:rbn2_liveState(rb_liveByKey(scanBusClips(root)))]) {
         rbn_finish(@"The duplicate's roles or mix changed. Nothing was converted.", alert); return;
     }
-    rbn2_fullReload(@"copy opened");      // view = model (no plugin filters while busy) before the first edit
-    // 2026-12-05 (third a long test project crash, 11:45, same place: insertItemComponent:inGroupedItemComponentsWithEventType: during the compound command, with every plugin
-    // view hook passing through): the grouped item components are FCP's Audio Lanes. Turn Audio Lanes OFF in the copy before any edit (view setting of the copy only).
-    @try { int tg = 0; while (tg < 2 && rbm_lanesOff() == 0) { ((void(*)(id,SEL,id))objc_msgSend)(activeTimeline(), SEL_("toggleAllAudioLanes:"), nil); tg++; }
-        rb_log(@"native2: Audio Lanes in the copy: %d toggle(s), lanes off now %lu, organized %d", tg, (unsigned long)rbm_lanesOff(), rbl2_organized()); if (tg) rbn2_fullReload(@"audio lanes off"); } @catch (id e) { rb_log(@"native2: audio lanes off threw %@", e); }
-    // 2026-12-16: the copy inherits the original's lane focus (Marcus Mode: Master Mix focused, every other lane minimized). With the mix clips gone that
-    // leaves every clip a hairline and the plugin's focus check fighting it; clear the focus in the copy.
-    @try { int fc = rbfm_put(@{}); rb_log(@"native2: lane focus cleared in the copy (%d lane(s))", fc); } @catch (id e) { rb_log(@"native2: focus clear threw %@", e); }
+    if (!rbn2_prepareLanes(seq, root, ^BOOL(NSString *stage) { return rbn2_fullReload(stage); })) {
+        rbn_finish(@"Could not confirm the duplicate with Audio Lanes off. No mix clips were removed. Check the copy and retry from the original.", alert);
+        return;
+    }
     @try {
         NSArray *mix = [scanBusClips(root) valueForKey:@"clip"];
         [used removeAllObjects];
-        if (!mix || activeSequence() != seq || msg0(seq, "primaryObject") != root ||
+        if (!mix || !rbn2_editableCopy(seq, root) ||
             !rbn2_content(root, 0, used) || ![gRBNPlan[@"used"] isEqual:used] ||
             ![gRBNPlan[@"anchors"] isEqual:rbn2_liveState(rb_liveByKey(scanBusClips(root)))])
             why = @"could not inspect the duplicate";
@@ -1174,7 +1230,8 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
             BOOL removed = rb_removeClips(seq, root, mix);
             NSArray *left = scanBusClips(root);
             if (!removed || !left || left.count) why = @"the mix clips could not be taken out of the copy";
-            rbn2_fullReload(@"mix clips removed");
+            if (!why && (!rbn2_fullReload(@"mix clips removed") || !rbn2_editableCopy(seq, root)))
+                why = @"could not recheck the duplicate and its Audio Lanes after removal";
         }
         // 2. inner compound (subrole busses) and outer compound (role busses + Master)
         if (!why && subB.count) {

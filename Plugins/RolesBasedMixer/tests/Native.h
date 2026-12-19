@@ -100,6 +100,43 @@ static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
         ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
 }
 static void nativeTests(void) {
+    test("conversion needs a mapped duplicate, a reloaded complete tree and every audio lane off", ^BOOL{
+        FixtureProject *original = project(YES);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = original.URL; lib.projects = @[original];
+        NSMutableDictionary *ticket = [rbdup_capture(original, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; task.isFinished = YES;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        FixtureProject *copy = project(YES); copy.URL = original.URL; copy.mediaIdentifier = @"new";
+        [task.oldMediaPersistentIDToNewClipMap setObject:copy forKey:original.persistentID];
+        ticket[@"task"] = task; lib.projects = @[original, copy];
+        gRBNTransfer = ticket; gRBN2Orig = original; gRBNBusy = YES;
+        rbn_beginCopy(copy, storeFile());
+        id root = copy.primaryObject;
+        BOOL (^reload)(NSString *) = ^BOOL(NSString *why) { return YES; };
+        @try {
+            copy.allAudioLanes = YES; copy.focus = 2; copy.ignoreLaneToggle = YES;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.laneToggles != 2 || copy.focus != 2) return NO;
+            NSString *why = nil;
+            if (rb_removeClips(copy, root, [copy.primaryObject.anchoredItems copy]) ||
+                rbn2_compound(copy, root, @"No edit", &why) || ![why containsString:@"Audio Lanes"]) return NO;
+            copy.throwLaneToggle = YES;
+            if (rbn2_prepareLanes(copy, root, reload)) return NO;
+            copy.throwLaneToggle = NO; copy.missingManager = YES;
+            if (rbn2_prepareLanes(copy, root, reload)) return NO;
+            copy.missingManager = NO; copy.allAudioLanes = NO;
+            copy.extraLane = [FixtureProject new]; copy.extraLane.laneUID = @"music";
+            copy.extraLane.allAudioLanes = YES;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls || !intact(0.5)) return NO;
+            copy.ignoreLaneToggle = NO;
+            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { return NO; })) return NO;
+            if (rbn2_prepareLanes(copy, root, ^BOOL(NSString *s) { host = original; return YES; })) return NO;
+            host = copy;
+            if (!rbn2_prepareLanes(copy, root, reload) || copy.focus || copy.allAudioLanes ||
+                copy.extraLane.allAudioLanes || !rbn2_editableCopy(copy, root)) return NO;
+            task.isCancelled = YES;
+            return !rbn2_editableCopy(copy, root) && !copy.removeCalls && !original.removeCalls && intact(0.5);
+        } @finally { rbn_finish(@"fixture", NO); }
+    });
     test("each wrapper must carry audio and video and cannot acquire another edit", ^BOOL{
         NSXMLDocument *doc = fixtureNestedExport();
         if (!fixtureExportStatus(doc, YES)) return NO;

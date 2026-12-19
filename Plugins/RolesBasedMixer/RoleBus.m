@@ -2359,6 +2359,7 @@ static BOOL rb_removable(id clip, id seq) {
     for (NSDictionary *record in scanBusClips(root)) if (record[@"clip"] == clip) hits++;
     return hits == 1 && rbMediaIsSilence(clip);
 }
+static BOOL rbn2_editableCopy(id seq, id root);
 static BOOL rb_removeChecked(id seq, id root, NSArray *items, NSDictionary *saved) {
     if (!items.count || activeSequence() != seq || msg0(seq, "primaryObject") != root) return NO;
     for (id item in items) if (!rb_removable(item, seq)) return NO;
@@ -2395,6 +2396,7 @@ static BOOL rb_removeChecked(id seq, id root, NSArray *items, NSDictionary *save
             }
         }
         if (activeSequence() != seq || msg0(seq, "primaryObject") != root || !rb_verifiedSilence(YES)) return NO;
+        if (objc_getAssociatedObject(seq, &rbConversion) && !rbn2_editableCopy(seq, root)) return NO;
         NSError *error = nil;
         BOOL ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)
             (seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), items, NO, 0, root, &error);
