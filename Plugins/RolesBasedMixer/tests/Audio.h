@@ -11,6 +11,7 @@ static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", 
 @interface FixtureGraph : NSObject
 @property (copy) NSSet *playRoles;
 @property id audioEffects;
+@property BOOL isForPlayback;
 @end
 @implementation FixtureGraph
 - (void)addStreamAudioFlags:(int)flags {}
@@ -40,6 +41,7 @@ static void audioTests(void) {
         FixtureProject *src = project(YES);
         rbRefreshLiveMix();
         FixtureProject *copy = project(NO); copy.URL = src.URL;
+        host = src; // an export copy is never the open editor
         NSDictionary *plan = rbPlaybackPlan(copy.primaryObject);
         FixtureStack *stack = playDialogue(plan);
         host = src;
@@ -48,6 +50,33 @@ static void audioTests(void) {
         FixtureProject *other = project(NO); showFixture(0.9); rbRefreshLiveMix();
         return stack.gain == 0.5 && !playDialogue(rbPlaybackPlan(copy.primaryObject)) &&
             playDialogue(rbPlaybackPlan(other.primaryObject)).gain == 0.9;
+    });
+    test("a stale generation cannot win an export even with a stale visible copy", ^BOOL{
+        FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
+        rbRefreshLiveMix(); dialogue().gain = 0.72; gRBGen++;
+        __block NSDictionary *stale = nil;
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            stale = rbPlanForRequest(copy.primaryObject, YES);
+        });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        if (stale || playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain != 0.72) return NO;
+        if (!rbx_setMuted(@"dialogue", YES)) return NO;
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            stale = rbPlanForRequest(copy.primaryObject, YES);
+        });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        for (NSDictionary *bus in stale[@"busses"]) if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"])
+            return [bus[@"silent"] boolValue] && clipOn(copy.primaryObject.anchoredItems[1]);
+        return NO;
+    });
+    test("hidden publication suppresses stale export anchors and an invalid refresh cannot reuse a mix", ^BOOL{
+        FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
+        dialogue().gain = 0.64; rbRefreshLiveMix();
+        FFAnchoredClip *mix = src.primaryObject.anchoredItems[1]; mix.throwPlayback = YES;
+        if (rbPlanForRequest(copy.primaryObject, YES)) return NO;
+        mix.throwPlayback = NO; doHideUser();
+        return !countMixes() && playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain == 0.64;
     });
     test("graph builders see private whole saved revisions while the editor commits and undoes", ^BOOL{
         project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
@@ -187,6 +216,26 @@ static void audioTests(void) {
             if (rbm_enterRender(cookie)) return NO;
         }
         return YES;
+    });
+    test("simultaneous same-project exports never receive the editor fader trim", ^BOOL{
+        FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
+        FixtureGraph *opts = [FixtureGraph new];
+        if (rb_meterForPlayback(src.primaryObject, opts, @"dialogue")) return NO;
+        opts.isForPlayback = YES;
+        uintptr_t playing = rbm_reserveMeter(rb_meterForPlayback(src.primaryObject, opts, @"dialogue"), gStreamEpoch);
+        // Even a mislabelled second playback root is isolated from this edit.
+        uintptr_t exporting = rbm_reserveMeter(rb_meterForPlayback(copy.primaryObject, opts, @"dialogue"), gStreamEpoch);
+        @try {
+            if (!playing || !exporting || !rbm_trimBegin(@"dialogue")) return NO;
+            rbm_trimSet(@"dialogue", 0.5);
+            float a[] = {1,1,1}, b[] = {1,1,1};
+            AudioBufferList list = {.mNumberBuffers=1, .mBuffers={{1,sizeof a,a}}};
+            AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
+            rbm_meterNotify((void *)playing, &flags, NULL, 0, 3, &list);
+            list.mBuffers[0].mData = b;
+            rbm_meterNotify((void *)exporting, &flags, NULL, 0, 3, &list);
+            return a[2] < 1 && b[0] == 1 && b[1] == 1 && b[2] == 1;
+        } @finally { rbm_trimClear(@"dialogue"); rbm_retire(playing); rbm_retire(exporting); }
     });
     test("a zero-frame render never changes spare buffer capacity", ^BOOL{
         RBMeterSlot slot = {0}; slot.trimGen = 1;

@@ -689,16 +689,23 @@ static long gLiveGen;
 static void rbRefreshLiveMix(void) {
     if (![NSThread isMainThread]) return;
     id root = msg0(activeSequence(), "primaryObject");
-    NSString *key = gEnabled ? seqKeyOf(root) : nil;
+    NSString *key = gEnabled && !rb_idleHere() ? seqKeyOf(root) : nil;
     long gen = gRBGen;
+    // Invalidate first. A failed archive or a reentrant project switch
+    // must not leave the preceding owner's mix available under this key.
+    os_unfair_lock_lock(&gLiveMixLock);
+    gLiveMix = nil; gLiveRoot = root; gLiveMixKey = key; gLiveGen = gen;
+    os_unfair_lock_unlock(&gLiveMixLock);
     NSMutableDictionary *next = [NSMutableDictionary dictionary];
     if (key) {
+        if (rb_editingStore(key)) return;
         NSDictionary *live = rb_liveByKey(scanBusClips(root));
+        if (!live) return;
         for (NSString *uid in live) {
             id clip = live[uid]; NSData *stack = archive(msg0(clip, "localAudioEffects"));
             NSNumber *on = rb_playback(clip); NSString *main = mainUUIDOfClip(clip);
             NSData *owner = archive(clip);
-            if (!stack || !on || !main || !owner) { [next removeAllObjects]; break; }
+            if (!stack || !on || !main || !owner || !rbm_channelsMatch(unarchive(stack), msg0(clip, "localAudioEffects"))) return;
             next[[uid copy]] = @{@"stackData":[stack copy], @"clipData":[owner copy], @"enabled":on,
                                  @"main":[main copy], @"subMix":@(isSubMixClip(clip))};
         }
@@ -706,22 +713,42 @@ static void rbRefreshLiveMix(void) {
     }
     NSDictionary *snapshot = [next copy];
     os_unfair_lock_lock(&gLiveMixLock);
-    gLiveMix = snapshot; gLiveRoot = root; gLiveMixKey = key; gLiveGen = gen;
+    if (root == gLiveRoot && key == gLiveMixKey && gen == gRBGen && gen == gLiveGen) gLiveMix = snapshot;
     os_unfair_lock_unlock(&gLiveMixLock);
 }
 static void rbRefreshChangedMix(id root) {
+    NSString *key = gEnabled && !rb_idleHere() ? seqKeyOf(root) : nil;
     os_unfair_lock_lock(&gLiveMixLock);
-    BOOL changed = root != gLiveRoot || gLiveGen != gRBGen || !gLiveMixKey;
+    BOOL changed = root != gLiveRoot || gLiveGen != gRBGen || !gLiveMix ||
+        (key != gLiveMixKey && ![key isEqual:gLiveMixKey]);
     os_unfair_lock_unlock(&gLiveMixLock);
     if (changed) rbRefreshLiveMix();
 }
-static NSDictionary *rbExportMix(id root, NSString *key) {
+static NSDictionary *rbExportMix(id root, NSString *key, BOOL exporting, BOOL *blocked) {
+    if ([NSThread isMainThread]) {
+        id active = msg0(activeSequence(), "primaryObject");
+        if ((active != root || exporting) && [key isEqual:seqKeyOf(active)]) rbRefreshLiveMix();
+        else rbRefreshChangedMix(active);
+    }
     os_unfair_lock_lock(&gLiveMixLock);
     NSDictionary *live = gLiveMix;
     NSString *path = gLiveMixKey;
     id owner = gLiveRoot;
+    long generation = gLiveGen;
     os_unfair_lock_unlock(&gLiveMixLock);
-    return owner && root != owner && [key isEqual:path] ? live : nil;
+    if ((!exporting && owner == root) || ![key isEqual:path]) return nil;
+    if (!owner || !live || generation != gRBGen) {
+        *blocked = YES;
+        rb_log(@"Export paused. No current snapshot for %@.", key.lastPathComponent);
+        return nil;
+    }
+    return live;
+}
+static BOOL rb_stillPublished(NSDictionary *snapshot) {
+    os_unfair_lock_lock(&gLiveMixLock);
+    BOOL current = snapshot == gLiveMix && gLiveRoot && gLiveGen == gRBGen;
+    os_unfair_lock_unlock(&gLiveMixLock);
+    return current;
 }
 static _Atomic(BOOL) gRBNoOwnerFix;
 static void rbEnsureOwner(id stack, NSDictionary *entry) {
@@ -746,18 +773,22 @@ static NSString *seqIDOf(id obj) { return str(msg0(msg0(obj, "sequence"), "media
 // One immutable input per graph, including Master. The host still owns
 // the local shown clips and their running native AU editors. Hidden and
 // export stacks are always decoded privately for this graph.
-static NSDictionary *rbPlaybackPlan(id root) {
+static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
     NSString *key = seqKeyOf(root);
     NSDictionary *disk = key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
     if ([disk[@"native"] boolValue]) return @{};
     NSDictionary *saved = [disk[@"busses"] isKindOfClass:NSDictionary.class] ? disk[@"busses"] : @{};
-    NSDictionary *published = rbExportMix(root, key);
+    BOOL blocked = NO;
+    NSDictionary *published = rbExportMix(root, key, exporting, &blocked);
+    if (blocked) return nil;
     NSMutableDictionary *local = [NSMutableDictionary dictionary];
-    if (!published.count) {
+    if (!published) {
         // A temporarily unreadable survivor cannot mask its last durable
         // stack, or force unrelated roles and Master to play dry.
         NSMutableSet *seen = [NSMutableSet set];
-        for (NSDictionary *record in scanBusClips(root)) {
+        NSArray *clips = scanBusClips(root);
+        if (!clips) return nil;
+        for (NSDictionary *record in clips) {
             if (record[@"conflict"]) return nil;
             id clip = record[@"clip"];
             NSString *uid = busKeyOfClip(clip);
@@ -783,6 +814,12 @@ static NSDictionary *rbPlaybackPlan(id root) {
         if (!silent) {
             if (clip) stack = msg0(clip, "localAudioEffects");
             else if ([entry[@"stackData"] isKindOfClass:NSData.class]) stack = unarchive(entry[@"stackData"]);
+            if (clip && exporting) {
+                id copy = unarchive(archive(stack));
+                if (!rbm_channelsMatch(copy, stack)) return nil;
+                stack = copy;
+            }
+            if (!stack && (exporting || published[uid])) return nil;
             if (!stackActive(stack)) continue;
             if (!clip) rbEnsureOwner(stack, entry);
         }
@@ -801,8 +838,10 @@ static NSDictionary *rbPlaybackPlan(id root) {
         [busses addObject:[bus copy]];
     }
     plan[@"busses"] = [busses copy];
+    if (published && !rb_stillPublished(published)) return nil;
     return [plan copy];
 }
+static NSDictionary *rbPlaybackPlan(id root) { return rbPlanForRequest(root, NO); }
 static NSArray *bussesFor(id root, BOOL *fromClips) {
     NSDictionary *plan = rbPlaybackPlan(root);
     if (fromClips) *fromClips = [plan[@"shown"] boolValue];
@@ -857,6 +896,7 @@ static _Atomic(unsigned long) gStreamEpoch = 1;
 static void rbSetEngineEnabled(BOOL enabled) {
     gEnabled = NO;
     ++gStreamEpoch;
+    ++gRBGen;
     gEnabled = enabled;
 }
 static NSObject *rbSourceToken(id src) {
@@ -928,6 +968,9 @@ static void *rb_adjust(id self, SEL _cmd, id opts) {
 }
 
 static NSString *rbm_meterKey(id root, NSString *uuid);
+static NSString *rb_meterForPlayback(id root, id opts, NSString *uid) {
+    return bool0(opts, "isForPlayback") ? rbm_meterKey(root, uid) : nil;
+}
 static void rbm_attachMeter(id child, NSString *uuid, unsigned long epoch);     // RoleBusModel.m
 static void rbm_attachMeterAU(AudioUnit au, NSString *uuid, id stream, unsigned long epoch);
 static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *roleCfg, unsigned long epoch);
@@ -965,7 +1008,7 @@ static void *rbConnectChildren(id src, SEL _cmd, void *ctx, id opts, NSArray *cf
             int err = G_ConnectExt(graph, mixNode, ptr0(child, "graph"), ptr0(child, "pullNode"), idx,
                                ((unsigned(*)(id,SEL))objc_msgSend)(child, SEL_("pullElem")));
             if (err) { rb_log(@"child %u connect err=%d", idx, err); return NULL; }
-            if (cfg[@"meter"] && cfg[@"roles"]) rbm_attachMeter(child, rbm_meterKey(msg0(src, "anchoredObject"), cfg[@"uuid"] ?: mainUUIDOfRole([cfg[@"roles"] anyObject])), epoch);
+            if (cfg[@"meter"] && cfg[@"roles"]) rbm_attachMeter(child, rb_meterForPlayback(msg0(src, "anchoredObject"), opts, cfg[@"uuid"] ?: mainUUIDOfRole([cfg[@"roles"] anyObject])), epoch);
             [children addObject:child]; idx++;
         }
         rb_log(@"  %@ %u ch %.0f Hz, %u children connected", tag, ch, sr, idx);
@@ -999,7 +1042,7 @@ static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray
 #ifdef ROLEBUS_TEST_ACCESSORS
         AudioUnitAddRenderNotify(au, meterNotify, NULL);
 #endif
-        if (!tMasterOuter && !tNoMasterMeter) rbm_attachMeterAU(au, rbm_meterKey(msg0(src, "anchoredObject"), kMasterUID), mix, epoch);        // no master bus: master meter = the mix itself
+        if (!tMasterOuter && !tNoMasterMeter) rbm_attachMeterAU(au, rb_meterForPlayback(msg0(src, "anchoredObject"), opts, kMasterUID), mix, epoch);        // no master bus: master meter = the mix itself
     }
     G_BeginFmt(graph);
     for (unsigned i = 0; i < count; i++) G_ChangeInFmt(graph, mixNode, sr, ch, i);
@@ -1120,7 +1163,8 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                         if (r) return r;
                     }
                 } else {
-                    NSDictionary *plan = gIgnoreStacks ? @{} : rbPlaybackPlan(obj);
+                    NSDictionary *plan = gIgnoreStacks ? @{} : rbPlanForRequest(obj, !bool0(opts, "isForPlayback"));
+                    if (!plan) return NULL;
                     BOOL fromClips = [plan[@"shown"] boolValue];
                     NSArray *busses = plan[@"busses"] ?: @[];
                     id master = nil; NSSet *masterRoles = nil;
@@ -1161,7 +1205,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                                 }
                             }
                             rb_log(@"master bus built: outer stream %p", r);
-                            if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rbm_meterKey(obj, kMasterUID), os, epoch); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
+                            if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rb_meterForPlayback(obj, opts, kMasterUID), os, epoch); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
                             return r;
                         } else {
                             tBuildDepth++; void *r = NULL; @try { r = buildMix(self, _cmd, ctx, opts, obj, busses, [plan[@"silent"] boolValue], epoch); } @finally { tBuildDepth--; }
@@ -1509,8 +1553,10 @@ static void invalidateBusClipsNow(void) {
     } @catch (id e) { gInvalidating = NO; rb_log(@"invalidate exception %@", e); }
 }
 static void rangeNote(id self, SEL _cmd, id n) {
-    if (!gWave || !gEnabled || gInvalidating) return;
-    gInvalSeen++; gRBGen++;      // 2026-12-06: drop per-generation caches (mix hash memo) immediately, not only after the 0.4 s debounce
+    if (!gEnabled || gInvalidating) return;
+    gRBGen++;
+    if (!gWave) return;
+    gInvalSeen++;      // 2026-12-06: drop per-generation caches (mix hash memo) immediately, not only after the 0.4 s debounce
     id obj = [n respondsToSelector:@selector(object)] ? [n object] : nil;
     if (isBusClip(obj) || gInvalPending) return;
     gInvalPending = YES;
@@ -1876,7 +1922,8 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
             }
         }
     }
-    if (!bad.count && saved && !err && after) return YES;
+    gRBGen++;
+    if (!bad.count && saved && !err && after) { rbRefreshLiveMix(); return YES; }
     if (!gUnconfirmedShows) gUnconfirmedShows = [NSHashTable weakObjectsHashTable];
     [gUnconfirmedShows addObject:root];
     objc_setAssociatedObject(root, &rbRefusedAnchors, bad, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2108,6 +2155,7 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
     NSDictionary *remaining = rb_liveByKey(scanBusClips(root));
     if (!remaining || (switchingOff && remaining.count)) return @"busses saved, removal unconfirmed";
     for (NSString *u in requested) if (remaining[u]) return @"busses saved, removal incomplete";
+    rbRefreshLiveMix();
     return [NSString stringWithFormat:@"hidden: %lu busses saved", (unsigned long)entries.count];
 }
 static NSString *hideClips(NSArray *clips) { return rb_hideClips(clips, NO); }
@@ -2505,6 +2553,7 @@ static void rb_startWantPoll(void) {
             BOOL want = gEnabled && ([[RBMixerCtl shared] mixerOn] || (rbRowFaderOn() && [[RBRoleCtl shared] all].count > 0) || [RBLane shownRoles].count > 0);
             if (want != gWantMeters) { gWantMeters = want; rb_log(@"wantMeters=%d", want); if (rbm_root()) rbm_rebuild(); }
             static BOOL idleWas; BOOL idle = gEnabled && rb_idleHere(); if (idle != idleWas) { idleWas = idle; rb_log(@"poll: %@", idle ? @"idle (Native Mix project or inside a compound clip)" : @"active again"); }
+            if (idle) rbRefreshChangedMix(rbm_root());
             if (gEnabled && !idle) { id r0 = rbm_root(); if (r0) (void)rbs_sync(seqKeyOf(r0), activeSequence()); rbRefreshChangedMix(r0);
 #define RBT(call) { double t0_ = CACurrentMediaTime(); call; if (gPollLog) { double d_ = (CACurrentMediaTime() - t0_) * 1000; gPollAcc[gPollIdx] += d_; if (d_ > gPollMax[gPollIdx]) gPollMax[gPollIdx] = d_; } gPollIdx++; }
                 gPollIdx = 0; RBT(rbrg_healIfNeeded()) RBT(rb_restoreOnOpen()) RBT(rbo_subLanePoll()) RBT(rbrm_reconcile()) RBT(rbsm_reconcile()) RBT(rbg_pollMixes()) RBT(rbl_poll()) RBT(rbc_paintCurves()) RBT(rbst_poll()) rbsw_poll(); gPollN++; } else if (!gEnabled) rb_sweepWhileOff(); rbmn_syncButton(); rbg_lateInstall();   // v162: notices a changed start timecode

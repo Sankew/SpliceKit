@@ -298,6 +298,7 @@ static NSString *doShowUser(void) {
                 id root = rbm_root();
                 if (findBusClips(root).count) { @try { rbfm_onShow(root); } @catch (id e) {} }
                 else { gRBFBefore = nil; rbln_restore(); }
+                if ([r hasPrefix:@"shown"]) rbRefreshLiveMix();
                 if (gODTx && gODUseFull && swPre && [r hasPrefix:@"shown"]) gODFull = YES;
             });
             if (swPre && [r hasPrefix:@"shown"] && (!rbod_on() || gODFull)) { gODFull = NO; double t0 = CACurrentMediaTime(); BOOL did = rbui_applyFilter(@"single: show"); rb_log(@"single: timeline reloaded at the end of Show (%d) %.0f ms", did, (CACurrentMediaTime() - t0) * 1000); }      /* 2026-12-07: clips inside connected storylines only take the minimized look on a FULL reload; the filter's first look did it 0.6 s later (Music full, then collapsed) */

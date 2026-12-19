@@ -430,6 +430,7 @@ static BOOL rbm_afterChange(NSArray *uuids, NSString *what) {
         else rbm_markDirty(st); } }
     if (defer && gRBDeferDirty.count) { rb_log(@"rbm: parameter-only change during playback, save mark deferred until stop (no stream rebuild)");
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ rbm_flushDeferredDirty(); }); }
+    gRBGen++;
     rbRefreshLiveMix();
     BOOL rb = rbm_rebuild();
     rbm_notify(what, uuids);
@@ -565,7 +566,7 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
     if (gEditDepth == 0) {
         NSString *failure = rbm_commit(@{ u: callBefore }, action, what);
         if (failure) return failure;
-    } else return @"edit pending";
+    } else { gRBGen++; return @"edit pending"; }
 
     return [NSString stringWithFormat:@"%@ ok: fx=%lu lvl0=%.2fdB keys=%@", rbm_nameOf(root, u), (unsigned long)[msg0(st, "effects") count], rbm_dB(rbm_levelAt(st, 0)), rbm_keysStr(st)];
 }
@@ -727,7 +728,18 @@ static NSString *rbm_meterKey(id root, NSString *uuid) {
     id seq = msg0(root, "sequence");
     NSString *lib = libPathOfSeq(seq), *sid = str(msg0(seq, "mediaIdentifier"));
     if (!lib.length || !sid.length || !uuid.length) return nil;
-    return [NSString stringWithFormat:@"%@|%@|%@", lib, sid, uuid];
+    // Export copies can share both the library path and the project ID.
+    // Only a graph from this editor root may receive a live drag.
+    static char sessionTag;
+    NSString *session;
+    @synchronized (root) {
+        session = objc_getAssociatedObject(root, &sessionTag);
+        if (!session) {
+            session = NSUUID.UUID.UUIDString;
+            objc_setAssociatedObject(root, &sessionTag, session, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return [NSString stringWithFormat:@"%@|%@|%@|%@", session, lib, sid, uuid];
 }
 typedef struct { void *sl; long gen; float cur; } RBMeterRef;
 #define RB_SLOTS 128
@@ -910,6 +922,7 @@ static void rbm_trimClear(NSString *uuid) {
 }
 // called from buildMix for each bus child
 static void rbm_attachMeter(id child, NSString *uuid, unsigned long epoch) {
+    if (!uuid) return;
     @try {
         AudioUnit au = G_GetAU(ptr0(child, "graph"), ptr0(child, "pullNode"));
         if (!au) { rb_log(@"rbm: no AudioUnit for bus child meter"); return; }
