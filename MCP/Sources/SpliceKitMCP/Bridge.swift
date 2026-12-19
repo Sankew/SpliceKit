@@ -311,11 +311,17 @@ private extension BridgeRequest {
                 abs(result["seconds"].number - requested.number) <= 0.000001 &&
                 actual.isFiniteNumber && live.isFiniteNumber && abs(actual.number - live.number) <= 0.000001
         case "timeline.action", "playback.action":
-            if parameters["dry_run"] == true { return true }
+            if parameters["dry_run"] == true {
+                return !result.rejectsEdit && result["status"] != "dispatched" &&
+                    result["dry_run"] == true && result["would_fire"].boolValue != nil
+            }
+            if result["dry_run"] == true || result.rejectsEdit { return false }
             if defaultTransition { return confirmsTransition(result, requested: parameters["freezeExtend"] ?? false) }
             if needsGuardedTimeline { return result["status"] == "ok" && !result.rejectsEdit && result["verified"] == true }
             // The bridge can report the dispatched selector (e.g. gotoStart:) for an alias.
             return result["status"] == "ok" && !result["warning"].truthy && result["success"] != false
+        case "command.execute":
+            return !result.rejectsEdit && result["status"] != "dispatched"
         case "effects.apply":
             return result["status"] == "ok"
         case "timeline.setRange":

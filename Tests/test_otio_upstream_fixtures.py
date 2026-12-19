@@ -2,11 +2,13 @@
 import errno
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,13 +24,19 @@ except ImportError:  # pragma: no cover - exercised via skip
     otio = None
 
 
+REQUIRE_REAL_EXCHANGE = os.environ.get("SPLICEKIT_REQUIRE_REAL_EXCHANGE") == "1"
+HAS_FCPXML = otio is not None and "fcpxml" in otio.adapters.available_adapter_names()
+
+
 @unittest.skipUnless(
-    otio is not None and "fcpxml" in otio.adapters.available_adapter_names(),
+    HAS_FCPXML or REQUIRE_REAL_EXCHANGE,
     "These FCPXML 1.14 fixtures require the fcpxml adapter (see the fixture README)",
 )
 class OTIOUpstreamFixtureTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        if not HAS_FCPXML:
+            raise AssertionError("The physical exchange run requires OpenTimelineIO and its fcpxml adapter")
         cls.module = load_server_module()
         cls.fixture_root = Path(__file__).resolve().parent / "fixtures" / "upstream_otio_fcpxml"
         cls.transitions_fixture = cls.fixture_root / "fcpx_transitions.fcpxml"
@@ -40,9 +48,107 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             left.write_bytes(b"a")
             right.write_bytes(b"b")
             code = self.module.otio_adapter._exchange_files(left, right)
+            if REQUIRE_REAL_EXCHANGE:
+                self.assertEqual(code, 0, "The focused exchange requires native RENAME_SWAP")
             self.assertIn(code, (0, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL))
             self.assertEqual((left.read_bytes(), right.read_bytes()), (b"b", b"a") if not code else (b"a", b"b"))
             return code == 0
+
+    def directory_record(self, path):
+        info = path.lstat()
+        self.assertTrue(stat.S_ISDIR(info.st_mode))
+        self.assertEqual(path, path.resolve(strict=True))
+        return {"path": str(path), "device": info.st_dev, "inode": info.st_ino}
+
+    @contextmanager
+    def exchange_fixture(self, client):
+        if not REQUIRE_REAL_EXCHANGE:
+            with tempfile.TemporaryDirectory() as folder:
+                yield folder
+            return
+        self.assertEqual(sys.platform, "darwin")
+        root = Path(tempfile.gettempdir()).resolve(strict=True)
+        approved = {"path": os.environ["SPLICEKIT_EXCHANGE_ROOT"],
+                    "device": int(os.environ["SPLICEKIT_EXCHANGE_DEVICE"]),
+                    "inode": int(os.environ["SPLICEKIT_EXCHANGE_INODE"])}
+        self.assertEqual(self.directory_record(root), approved)
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            child = Path(folder)
+            directory = self.directory_record(child)
+            self.assertEqual(child.parent, root)
+            self.assertEqual(directory["device"], approved["device"])
+            yield folder
+            # Record direct syscall results in this process, independently of
+            # the CLI receipts and the unsupported-volume discovery controls.
+            for scenario in ("approved", "competitor"):
+                self.assertEqual(self.directory_record(root), approved)
+                self.assertEqual(self.directory_record(child), directory)
+                observation = self.real_exchange(child, client, scenario)
+                self.assertEqual(self.directory_record(root), approved)
+                self.assertEqual(self.directory_record(child), directory)
+                print("SPLICEKIT_EXCHANGE " + json.dumps(dict(observation, root=approved, directory=directory),
+                                                          separators=(",", ":")), flush=True)
+
+    def real_exchange(self, folder, client, scenario):
+        adapter = self.module.otio_adapter
+        native = adapter._exchange_files
+        target = folder / f"{scenario}.otio"
+        target.write_bytes(b"old")
+        competing = scenario == "competitor"
+        calls = []
+
+        def record(path):
+            stamp = adapter.file_identity(path)
+            self.assertIsNotNone(stamp)
+            self.assertEqual(stamp["device"], folder.lstat().st_dev)
+            self.assertEqual(path, path.resolve(strict=True))
+            return {"path": str(path), **{key: stamp[key] for key in ("device", "inode", "sha256")}}
+
+        original = record(target)
+
+        def observe(stage, output):
+            self.assertEqual(output, target)
+            self.assertEqual(stage.parent.parent, folder)
+            self.assertEqual(record(target), original)
+            candidate = record(stage)
+            if competing:
+                other = folder / "save"
+                other.write_bytes(b"new")
+                other.replace(target)
+            displaced = record(target)
+            self.assertEqual(displaced["inode"] != original["inode"], competing)
+            code = native(stage, output)
+            calls.append((code, candidate, displaced))
+            return code
+
+        with patch.object(adapter, "_exchange_files", new=observe):
+            if client == "adapter":
+                try:
+                    receipt = adapter.convert_file("export", str(self.transitions_fixture), str(target), True)
+                    self.assertFalse(competing)
+                except ValueError as error:
+                    self.assertTrue(competing)
+                    receipt = json.loads(str(error))
+            else:
+                text = self.module.export_otio(str(target), replace_existing=True)
+                self.assertEqual(text.startswith("Error:"), competing)
+                receipt = json.loads(text[text.index("{"):])
+        (code, candidate, displaced), = calls
+        self.assertEqual(code, 0)
+        self.assertEqual(receipt["path"], str(target))
+        self.assertEqual(receipt["status"], "error" if competing else "ok")
+        self.assertIs(receipt["fileExchangeVerified"], not competing)
+        self.assertIs(receipt.get("uncertain", False), competing)
+        recovery = Path(receipt["recoveryPath"])
+        self.assertEqual(str(recovery), candidate["path"])
+        output, retained = record(target), record(recovery)
+        self.assertEqual(output, dict(candidate, path=str(target)))
+        self.assertEqual(retained, dict(displaced, path=str(recovery)))
+        self.assertEqual(recovery.read_bytes(), b"new" if competing else b"old")
+        self.assertEqual(otio.adapters.read_from_file(str(target)).name, "Transitions_Test_Project")
+        return {"client": client, "scenario": scenario, "nativeResult": code, "output": output,
+                "recovery": retained, "displaced": displaced, "fileExchangeVerified": receipt["fileExchangeVerified"],
+                "uncertain": receipt.get("uncertain", False)}
 
     def test_transition_fixture_preserves_dissolves(self):
         result = self.module.otio_adapter._otio_read_fcpx_string(
@@ -114,7 +220,7 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             self.assertEqual(result.returncode == 0, success, result.stderr or result.stdout)
             return result
 
-        with tempfile.TemporaryDirectory() as folder:
+        with self.exchange_fixture("adapter") as folder:
             xml, edit = Path(folder) / "Cut.fcpxml", Path(folder) / "Cut.otio"
             supported = self.exchange_supported(folder)
 
@@ -187,9 +293,10 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             self.assertIs(replace, False)
             source.write_bytes(self.transitions_fixture.read_bytes())
 
-        with tempfile.TemporaryDirectory() as folder, patch.object(self.module, "_native_output", side_effect=capture):
+        with patch.object(self.module, "_native_output", side_effect=capture), self.exchange_fixture("python") as folder:
             edit = Path(folder) / "Cut.otio"
             edit.write_bytes(b"existing edit")
+            original = edit.lstat()
             for fields in ({}, {"replace_existing": False}):
                 self.assertIn("Error:", self.module.export_otio(str(edit), **fields))
                 self.assertEqual(edit.read_bytes(), b"existing edit")
@@ -198,6 +305,7 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             if supported:
                 report = json.loads(result)
                 self.assertIs(report["fileExchangeVerified"], True)
+                self.assertTrue(os.path.samestat(original, Path(report["recoveryPath"]).lstat()))
                 self.assertEqual(Path(report["recoveryPath"]).read_bytes(), b"existing edit")
             else:
                 self.assertIn("fresh filename", result)

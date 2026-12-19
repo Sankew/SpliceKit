@@ -42,7 +42,10 @@ class BridgeTests(unittest.TestCase):
             b'{"id":1}\n{"id":2,"result":{"status":"failed","message":"Failed to open file"}}\n'
         )
         self.assertIn("error", self.bridge.call("system.version"))
-        self.assertEqual(self.server.import_fcpxml("<fcpxml><asset-clip/></fcpxml>", internal=False), "Error: Failed to open file")
+        # A failed handoff keeps the native message but cannot prove nothing was imported.
+        result = self.server.import_fcpxml("<fcpxml><asset-clip/></fcpxml>", internal=False)
+        self.assertTrue(result.startswith("Error: Unconfirmed clips import. Check Final Cut Pro before retrying"))
+        self.assertIn("Failed to open file", result)
 
     def test_lost_reply_closes_connection_without_replaying_edit(self):
         self.bridge.sock = self.sock
@@ -375,6 +378,120 @@ class BridgeTests(unittest.TestCase):
             with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, self.guarded_result(1, 1)]) as call:
                 self.assertIn("Executed 2 actions", self.server.batch_timeline_actions(json.dumps(steps)))
                 call.assert_called_with("timeline.batchActions", actions=expected)
+                self.assertEqual(call.call_count, 2)
+
+    def test_command_aliases_check_every_field_before_dispatch_and_keep_previews(self):
+        invalid = [
+            '{"type":"timeline","action":"delete","start":2,"end":4}',
+            '{"action":"delete","start":2,"end":4,"dry_run":true}',
+            '{"action":"delete","dry_run":"true"}',
+            '{"action":"delete","repeat":2}',
+            '{"action":"delete","repeat":true}',
+            '{"action":"delete","freezeExtend":false}',
+            '{"action":"addTransition","freezeExtend":0}',
+            '{"action":"delete","type":"timeline","target":"obj_1"}',
+            '{"action":"copy","action":"delete"}',
+            r'{"action":"copy","\u0061ction":"delete"}',
+            '{"action":"delete","dry_run":true,"dry_run":false}',
+            '{"type":"playback","action":"playPause","dry_run":true}',
+            '{"type":"playback","action":"playPause","start":2}',
+            '{"action":" "}',
+            '{"action":"selectClipAtPlayhead","start":2}',
+            '{"action":"selectClipAtPlayhead","dry_run":true,"target":"obj_1"}',
+            '{"action":"addTransition","freezeExtend":false,"start":1}',
+            '{"action":"addTransitionToAll","freeze_extend":false}',
+        ]
+        with patch.object(self.bridge, "call") as call:
+            for params in invalid:
+                for method in ("command.execute", "timeline.action"):
+                    with self.subTest(method=method, params=params):
+                        result = self.server.raw_call(method, params)
+                        self.assertTrue(result.startswith(("Error:", "Invalid JSON params:")))
+            for tool, kwargs in ((self.server.execute_command, {"action": "playPause", "type": "playback", "dry_run": True}),
+                                 (self.server.execute_command, {"action": "delete", "freeze_extend": False}),
+                                 (self.server.timeline_action, {"action": "blade", "freeze_extend": True}),
+                                 (self.server.timeline_action, {"action": "delete", "dry_run": 1})):
+                with self.subTest(tool=tool.__name__, kwargs=kwargs):
+                    self.assertTrue(tool(**kwargs).startswith("Error:"))
+            call.assert_not_called()
+
+        preview = {"dry_run": True, "would_fire": False, "selector": "delete:", "note": "No action was performed."}
+        edit = {"status": "ok", "action": "delete:"}
+        queued = {"status": "dispatched", "correlation_id": "c-1", "method": "timeline.action"}
+        replies = [preview, preview, preview, dict(preview, would_fire="yes"), edit, queued,
+                   dict(queued, correlation_id=""), edit, {"status": "ok", "type": "playback"}, queued]
+        with patch.object(self.bridge, "call", side_effect=replies) as call:
+            for result in (self.server.raw_call("command.execute", '{"action":"delete","dry_run":true}'),
+                           self.server.execute_command("delete", dry_run=True),
+                           self.server.timeline_destructive_action("delete", dry_run=True)):
+                self.assertEqual(json.loads(result), preview)
+            # A malformed preview or an ordinary edit reply is never a preview.
+            self.assertIsInstance(self.server.raw_call("timeline.action", '{"action":"delete","dry_run":true}'),
+                                  self.server.FailedResult)
+            self.assertIsInstance(self.server.timeline_action("delete", dry_run=True), self.server.FailedResult)
+            # An asynchronous acknowledgement is only a submission receipt.
+            self.assertEqual(json.loads(self.server.raw_call("command.execute", '{"action":"blade","async":true}')), queued)
+            self.assertIsInstance(self.server.raw_call("timeline.action", '{"action":"blade","async":true}'),
+                                  self.server.FailedResult)
+            # The plain whole-selection delete and an ordinary palette command still work.
+            self.assertEqual(json.loads(self.server.execute_command("delete")), edit)
+            self.assertEqual(json.loads(self.server.execute_command("playPause", type="playback"))["type"], "playback")
+            self.assertIsInstance(self.server.timeline_action("delete"), self.server.FailedResult)
+        self.assertEqual([(c.args[0], c.kwargs) for c in call.call_args_list], [
+            ("timeline.action", {"action": "delete", "dry_run": True}),
+            ("timeline.action", {"action": "delete", "type": "timeline", "dry_run": True}),
+            ("timeline.action", {"action": "delete", "dry_run": True}),
+            ("timeline.action", {"action": "delete", "dry_run": True}),
+            ("timeline.action", {"action": "delete", "dry_run": True}),
+            ("timeline.action", {"action": "blade", "async": True}),
+            ("timeline.action", {"action": "blade", "async": True}),
+            ("timeline.action", {"action": "delete", "type": "timeline"}),
+            ("command.execute", {"action": "playPause", "type": "playback"}),
+            ("timeline.action", {"action": "delete", "dry_run": False}),
+        ])
+        # Former raw shortcuts dropped dry_run for selection and re-sent transitions.
+        with patch.object(self.bridge, "call", side_effect=[preview, preview, preview]) as call:
+            for params in ('{"action":"selectClipAtPlayhead","dry_run":true}',
+                           '{"type":"timeline","action":"addTransition","dry_run":true,"freezeExtend":false}',
+                           '{"action":"addTransitionToAll","dry_run":true,"freezeExtend":false}'):
+                self.assertEqual(json.loads(self.server.raw_call("command.execute", params)), preview)
+        self.assertEqual([(c.args[0], c.kwargs) for c in call.call_args_list], [
+            ("timeline.action", {"action": "selectClipAtPlayhead", "dry_run": True}),
+            ("timeline.action", {"type": "timeline", "action": "addTransition", "dry_run": True, "freezeExtend": False}),
+            ("timeline.action", {"action": "addTransitionToAll", "dry_run": True, "freezeExtend": False}),
+        ])
+
+    def test_default_transitions_keep_explicit_false_through_every_client_route(self):
+        good = {"status": "ok", "freezeExtendRequested": False, "freezeExtended": False, "rippleTrimmed": False,
+                "timingChanged": False, "durationBefore": 10, "durationAfter": 10}
+        extended = dict(good, freezeExtendRequested=True)
+        routes = [
+            (lambda: self.server.execute_command("addTransition", freeze_extend=False), good, False),
+            (lambda: self.server.timeline_action("addTransitionToAll", freeze_extend=False), good, False),
+            (lambda: self.server.raw_call("command.execute", '{"action":"addTransitionToAll","freezeExtend":false}'), good, False),
+            (lambda: self.server.raw_call("timeline.action", '{"action":"addTransition","freezeExtend":false}'), extended, None),
+            (lambda: self.server.execute_command("addTransition", freeze_extend=True), extended, True),
+        ]
+        for route, receipt, expected in routes:
+            with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, receipt]) as call:
+                result = route()
+                if expected is None:
+                    self.assertIsInstance(result, self.server.FailedResult)
+                else:
+                    self.assertEqual(json.loads(result), receipt)
+                self.assertEqual(call.call_args_list[0].args, ("system.version",))
+                self.assertEqual(call.call_args.args, ("timeline.action",))
+                self.assertIs(call.call_args.kwargs["freezeExtend"], expected is not False and expected is not None)
+        steps = [{"action": "addTransition", "freezeExtend": False}, {"action": "addTransitionToAll", "freezeExtend": False}]
+        for fields in (good, extended):
+            result = self.guarded_result(1, 1)
+            for receipt in result["receipts"]:
+                receipt.update(fields)
+            with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, result]) as call:
+                report = self.server.batch_timeline_actions(json.dumps(steps))
+                self.assertEqual(isinstance(report, self.server.FailedResult), fields is extended)
+                call.assert_called_with("timeline.batchActions", actions=[{"type": "timeline", **s, "repeat": 1}
+                                                                          for s in steps])
                 self.assertEqual(call.call_count, 2)
 
     def test_unconfirmed_prerequisite_never_dispatches_independent_delete(self):

@@ -282,13 +282,13 @@ def _otio_normalize_rate(rate):
     return rate_map.get(rate, rate)
 
 
-def file_identity(path):
+def file_identity(path, *, links=1):
     """Bind approval to bytes even when an in-place save keeps both file times."""
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != links:
         raise ValueError(f"Expected a regular file without aliases: {path}")
     digest = hashlib.sha256()
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -299,7 +299,7 @@ def file_identity(path):
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     current = path.lstat()
-    if (not os.path.samestat(info, current) or current.st_nlink != 1 or info.st_size != current.st_size
+    if (not os.path.samestat(info, current) or current.st_nlink != links or info.st_size != current.st_size
             or info.st_mtime_ns != current.st_mtime_ns or info.st_ctime_ns != current.st_ctime_ns):
         raise ValueError("Output changed while reading its contents")
     return {"device": info.st_dev, "inode": info.st_ino, "size": info.st_size,
@@ -324,26 +324,57 @@ def _rename_exclusive(staged, target):
         raise OSError(code, os.strerror(code), str(target))
 
 
-def publish_new_file(staged, target):
+class RetainedOutput(ValueError):
+    """Preserve a nested writer's output when unwinding an outer conversion."""
+
+
+class UnconfirmedPublication(RetainedOutput):
+    """A publication may have committed. Preserve both names for inspection."""
+
+    def __init__(self, staged, target):
+        super().__init__(json.dumps({
+            "status": "error", "uncertain": True, "path": str(target.absolute()),
+            "stagingPath": str(staged.absolute()),
+            "error": "Cannot verify the new output. Inspect the destination and any retained staging file before continuing.",
+        }))
+
+
+def publish_new_file(staged, target, candidate):
     """Never retry an occupied name or fall back to overwriting it."""
-    original = staged.lstat()
+    def check_refusal():
+        # A failed syscall with a changed or missing stage can still mean a
+        # publication. Never try a second primitive against an unknown entry.
+        with suppress(OSError, ValueError):
+            if file_identity(staged) == candidate:
+                return
+        raise UnconfirmedPublication(staged, target)
+
     unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EINVAL)
     try:
         os.link(staged, target, follow_symlinks=False)
     except OSError as exc:
+        check_refusal()
         if exc.errno not in unsupported:
             raise
         try:
             _rename_exclusive(staged, target)
         except OSError as move:
+            check_refusal()
             if move.errno not in unsupported:
                 raise
             raise OSError(move.errno, "Exclusive publication unavailable. Choose another volume", str(target)) from move
     else:
-        if os.path.samestat(original, staged.lstat()):
+        # Linking changes ctime and leaves two names for the same inode. Only
+        # drop our private link while both names still identify the candidate.
+        try:
+            if (not matches_exchanged_file(staged, candidate, links=2)
+                    or not os.path.samestat(staged.lstat(), target.lstat())):
+                raise UnconfirmedPublication(staged, target)
             staged.unlink()
-    if not os.path.samestat(original, target.lstat()):
-        raise ValueError(f"Published file changed. Inspect {target} before continuing")
+        except OSError as exc:
+            raise UnconfirmedPublication(staged, target) from exc
+    if not matches_exchanged_file(target, candidate):
+        raise UnconfirmedPublication(staged, target)
 
 
 def _exchange_files(staged, target):
@@ -360,15 +391,47 @@ def _exchange_files(staged, target):
     return (ctypes.get_errno() or errno.EIO) if result else 0
 
 
-def matches_exchanged_file(path, expected):
-    # Renaming can advance ctime. Compare all six fields before the swap,
-    # then identify each exchanged entry by its inode, bytes and mtime.
+def matches_exchanged_file(path, expected, *, links=1):
+    # Both renames and link changes can advance ctime. Verify the moved
+    # revision using its original inode, length, bytes and mtime.
     try:
-        current = file_identity(path)
+        current = file_identity(path, links=links)
     except (OSError, ValueError):
         return False
     return current is not None and all(current[key] == expected[key]
                                        for key in ("device", "inode", "size", "mtimeNS", "sha256"))
+
+
+def _bundle_revision(root):
+    """Compare relative entries without rewriting the timeline's media URLs."""
+    entries = {}
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        relative = path.relative_to(root)
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            entries[relative] = {"device": info.st_dev, "inode": info.st_ino}
+            pending.extend(path.iterdir())
+        else:
+            stamp = file_identity(path)
+            if not stamp:
+                raise ValueError(f"Missing bundle member: {path}")
+            stamp.pop("ctimeNS")
+            entries[relative] = stamp
+    if not entries.get(Path("content.otio"), {}).get("size"):
+        raise ValueError("The adapter produced no timeline in the bundle")
+    current = root.lstat()
+    if (current.st_dev, current.st_ino) != (entries[Path(".")]["device"], entries[Path(".")]["inode"]):
+        raise ValueError("Timeline bundle changed during verification")
+    return entries
+
+
+def _matches_bundle(root, expected):
+    try:
+        return _bundle_revision(root) == expected
+    except (OSError, ValueError):
+        return False
 
 
 @contextmanager
@@ -398,10 +461,29 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
         if not os.path.samestat(parent, target.parent.stat()) or not os.path.samestat(private, folder.lstat()):
             raise ValueError("Destination directory changed during conversion")
         if suffix == ".otiod":
-            if not stat.S_ISDIR(staged.lstat().st_mode) or not any(staged.iterdir()):
-                raise ValueError("The adapter produced no timeline bundle")
-            _rename_exclusive(staged, target)
+            bundle = _bundle_revision(staged)
+            if receipt is not None and "bytes" in receipt:
+                if sum(item.get("size", 0) for item in bundle.values()) != receipt["bytes"]:
+                    raise ValueError("Incomplete timeline bundle")
             retain = True
+            try:
+                _rename_exclusive(staged, target)
+            except OSError as exc:
+                if not _matches_bundle(staged, bundle):
+                    raise UnconfirmedPublication(staged, target) from exc
+                # No recursive cleanup of a possibly reoccupied directory.
+                # Only the unchanged stage and its known members belong to us.
+                if os.path.samestat(private, folder.lstat()):
+                    for relative, entry in reversed(bundle.items()):
+                        with suppress(OSError):
+                            member = staged / relative
+                            if "size" in entry:
+                                member.unlink()
+                            else:
+                                member.rmdir()
+                raise
+            if not _matches_bundle(target, bundle):
+                raise UnconfirmedPublication(staged, target)
             return
         generated = staged.lstat()
         if not stat.S_ISREG(generated.st_mode) or generated.st_nlink != 1 or not generated.st_size:
@@ -422,7 +504,7 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
         if before is None:
             retain = True
             try:
-                publish_new_file(staged, target)
+                publish_new_file(staged, target, candidate)
             except OSError:
                 discard_candidate()
                 raise
@@ -442,6 +524,11 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
                                          "error": "Save conflict. Inspect both files before continuing."}))
         if receipt is not None:
             receipt.update(fileExchangeVerified=True, recoveryPath=recovery)
+    except RetainedOutput:
+        # The MCP wrapper can itself be staging an adapter publication.
+        # Never recursively clean up an uncertain result in that inner call.
+        retain = True
+        raise
     finally:
         with suppress(OSError):
             if os.path.samestat(private, folder.lstat()):
@@ -484,6 +571,8 @@ def convert(request):
                     if staged.is_dir() else staged.stat().st_size)
             if not size:
                 raise ValueError("The adapter produced an empty timeline")
+            if extension == ".otiod":
+                publication["bytes"] = size
         return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size, **publication}
 
     if request["operation"] != "import":

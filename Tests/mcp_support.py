@@ -1,5 +1,9 @@
 """Load the developer server offline without requiring the optional MCP SDK."""
 import importlib.util
+# Keep json loaded outside the module patch below. Python 3.13 resolves
+# json.decoder.JSONDecodeError lazily from C. If patch.dict evicted json,
+# that lookup would import a second class the server could not catch.
+import json  # noqa: F401
 import sys
 import types
 from pathlib import Path

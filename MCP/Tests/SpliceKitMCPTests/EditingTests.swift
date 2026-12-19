@@ -447,6 +447,69 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     #expect(requests[7]["params"]["expectedPlanToken"] == "once")
 }
 
+@Test func commandToolsCheckSiblingFieldsBeforeProjectionAndKeepPreviews() async throws {
+    let rejected: [(String, [String: Value])] = [
+        ("timeline_destructive_action", ["action": "delete", "start": 2, "end": 4]),
+        ("timeline_action", ["action": "delete", "start": 2, "dry_run": true]),
+        ("execute_command", ["action": "delete", "end": 4]),
+        ("execute_command", ["action": "delete", "type": "timeline", "freeze_extend": false]),
+        ("execute_command", ["action": "addTransition", "freezeExtend": false]),
+        ("execute_command", ["action": "playPause", "type": "playback", "dry_run": true]),
+        ("timeline_navigation_action", ["action": "nextEdit", "dry_run": true]),
+        ("history_action", ["action": "undo", "start": 2]),
+        ("execute_command", ["action": " "])
+    ]
+    let refused = try await recordedRequests(replies: []) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        for (name, values) in rejected {
+            let args = try arguments(name, values)
+            #expect(throws: ToolFailure.self) { try editingRequest(name, args) }
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, args) }
+        }
+    }
+    #expect(refused.isEmpty)
+    #expect(throws: ToolFailure.self) { try arguments("timeline_action", ["action": "delete", "dry_run": "true"]) }
+
+    let preview: Value = ["dry_run": true, "would_fire": true, "selector": "delete:"]
+    let edit: Value = ["status": "ok", "action": "delete:"]
+    let transition: Value = ["status": "ok", "freezeExtendRequested": false, "freezeExtended": false, "rippleTrimmed": false,
+                             "timingChanged": false, "durationBefore": 10, "durationAfter": 10]
+    var extended = transition.fields
+    extended["freezeExtendRequested"] = true
+    let replies = [reply(1, preview), reply(2, preview), reply(3, edit), reply(4, edit), reply(5, ["status": "ok"]),
+                   reply(6, timelineReady), reply(7, transition), reply(8, timelineReady), reply(9, .object(extended)),
+                   reply(10, preview)]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        _ = try await flow.call("execute_command", arguments("execute_command", ["action": "delete", "dry_run": true]))
+        _ = try await flow.call("timeline_destructive_action",
+                                arguments("timeline_destructive_action", ["action": "delete", "dry_run": true]))
+        // An ordinary edit reply never confirms a preview.
+        let check = try arguments("timeline_action", ["action": "delete", "dry_run": true])
+        await #expect(throws: ToolFailure.self) { try await flow.call("timeline_action", check) }
+        _ = try await flow.call("execute_command", arguments("execute_command", ["action": "delete"]))
+        _ = try await flow.call("execute_command", arguments("execute_command", ["action": "playPause", "type": "playback"]))
+        _ = try await flow.call("execute_command",
+                                arguments("execute_command", ["action": "addTransition", "freeze_extend": false]))
+        let all = try arguments("timeline_action", ["action": "addTransitionToAll", "freeze_extend": false])
+        await #expect(throws: ToolFailure.self) { try await flow.call("timeline_action", all) }
+        // A selection preview keeps dry_run and needs no guarded probe.
+        _ = try await flow.call("execute_command",
+                                arguments("execute_command", ["action": "selectClipAtPlayhead", "dry_run": true]))
+    }
+    #expect(requests.map { $0["method"].text } == ["timeline.action", "timeline.action", "timeline.action", "timeline.action",
+                                                   "command.execute", "system.version", "timeline.action",
+                                                   "system.version", "timeline.action", "timeline.action"])
+    #expect(requests[9]["params"] == ["action": "selectClipAtPlayhead", "type": "timeline", "dry_run": true])
+    #expect(requests[0]["params"] == ["action": "delete", "type": "timeline", "dry_run": true])
+    #expect(requests[1]["params"] == ["action": "delete", "dry_run": true])
+    #expect(requests[2]["params"] == ["action": "delete", "dry_run": true])
+    #expect(requests[3]["params"] == ["action": "delete", "type": "timeline"])
+    #expect(requests[4]["params"] == ["action": "playPause", "type": "playback"])
+    #expect(requests[6]["params"] == ["action": "addTransition", "type": "timeline", "freezeExtend": false])
+    #expect(requests[8]["params"] == ["action": "addTransitionToAll", "dry_run": false, "freezeExtend": false])
+}
+
 @Test func clipTraversalRequiresOneConfirmedReceiptPerClip() async throws {
     let cases: [(String, [String: Value], Value)] = [
         ("batch_apply_effect", ["effectID": "blur"], ["type": "effect", "effectID": "blur"]),
@@ -1177,19 +1240,53 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
 }
 
 @Test func convertedReplacementChecksBothEntriesAfterTheLastComparison() async throws {
+    let strict = ProcessInfo.processInfo.environment["SPLICEKIT_REQUIRE_REAL_EXCHANGE"] == "1"
+    try await replacementScenarios(["native", "native race"], strict: strict)
+}
+
+@Test func convertedReplacementModelsConflictsUnsupportedVolumesAndOpenWriters() async throws {
+    try await replacementScenarios(["new inode", "in place", "later save", "unsupported", "open writer", "unconfirmed"],
+                                   strict: false)
+}
+
+private func exchangeDirectory(_ url: URL) throws -> Value {
+    let info = try #require(try TimelineExchange.readFileInfo(url))
+    try #require(info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR))
+    try #require(url.path == url.resolvingSymlinksInPath().path)
+    let inode = try #require(Int(exactly: info.st_ino))
+    return ["path": .string(url.path), "device": .int(Int(info.st_dev)), "inode": .int(inode)]
+}
+
+private func replacementScenarios(_ scenarios: [String], strict: Bool) async throws {
     let files = FileManager.default
-    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let root = files.temporaryDirectory.resolvingSymlinksInPath()
+    let approved = try exchangeDirectory(root)
+    if strict {
+        let env = ProcessInfo.processInfo.environment
+        try #require(env["SPLICEKIT_EXCHANGE_ROOT"] == root.path)
+        try #require(Int(env["SPLICEKIT_EXCHANGE_DEVICE"] ?? "") == approved["device"].intValue)
+        try #require(Int(env["SPLICEKIT_EXCHANGE_INODE"] ?? "") == approved["inode"].intValue)
+    }
+    let folder = root.appendingPathComponent(UUID().uuidString)
     try files.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? files.removeItem(at: folder) }
-    let target = folder.appendingPathComponent("Cut.otio")
+    let directory = try exchangeDirectory(folder)
+    try #require(directory["device"] == approved["device"])
+    try #require(folder.deletingLastPathComponent().path == root.path)
     let exchange = TimelineExchange(bridge: Bridge())
     let old = Data("old".utf8), saved = Data("new".utf8), output = Data("converted".utf8)
-    for scenario in ["new inode", "in place", "later save", "unsupported", "open writer", "native", "native race", "unconfirmed"] {
+    for scenario in scenarios {
+        let race = scenario == "native race"
+        let label = race ? "competitor" : "approved"
+        let target = folder.appendingPathComponent((strict ? label : "Cut") + ".otio")
+        try #require(try exchangeDirectory(root) == approved)
+        try #require(try exchangeDirectory(folder) == directory)
         try old.write(to: target)
         let original = try #require(try exchange.destinationStamp(target))
         let writer = try FileHandle(forWritingTo: target)
         defer { try? writer.close() }
         var displaced: Value?
+        var candidate: Value?
         var sidecar: URL?
         var attempts = 0
         var code: Int32 = 0
@@ -1203,6 +1300,7 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
             }, exchangeFiles: { stage, destination in
                 attempts += 1
                 #expect(try exchange.destinationStamp(destination) == original)
+                candidate = try exchange.destinationStamp(stage)
                 if scenario == "new inode" || scenario == "native race" { try saved.write(to: destination, options: .atomic) }
                 if scenario == "in place" {
                     try writer.write(contentsOf: saved)
@@ -1225,6 +1323,7 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
             #expect(result["fileExchangeVerified"] == true)
         } catch let failure as ToolFailure {
             if code != 0 {
+                try #require(!strict, "The focused exchange requires native RENAME_SWAP")
                 #expect(scenario == "unsupported" || scenario.hasPrefix("native"))
                 #expect([ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(code))
                 #expect(failure.message.contains("fresh filename"))
@@ -1256,6 +1355,36 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
         #expect(try Data(contentsOf: recovery) == expected)
         #expect(try Data(contentsOf: target) == (scenario == "later save" ? saved : output))
         #expect(try files.contentsOfDirectory(atPath: recovery.deletingLastPathComponent().path) == [target.lastPathComponent])
+        if strict {
+            try #require(scenario == "native" || race)
+            try #require(code == 0 && attempts == 1)
+            try #require(try exchangeDirectory(root) == approved)
+            try #require(try exchangeDirectory(folder) == directory)
+            try #require(recovery.deletingLastPathComponent().deletingLastPathComponent().path == folder.path)
+            let moved = try #require(displaced)
+            let staged = try #require(candidate)
+            let delivered = try #require(try exchange.destinationStamp(target))
+            try #require((moved["inode"] != original["inode"]) == race)
+            try #require(result["fileExchangeVerified"] == .bool(!race))
+            try #require((result.fields["uncertain"] ?? false) == .bool(race))
+            try #require(result["status"].text == (race ? "error" : "ok"))
+            try #require(try Data(contentsOf: recovery) == expected)
+            try #require(try Data(contentsOf: target) == output)
+            for key in ["device", "inode", "sha256"] {
+                try #require(previous[key] == moved[key])
+                try #require(delivered[key] == staged[key])
+            }
+            func record(_ url: URL, _ stamp: Value) throws -> Value {
+                try #require(url.resolvingSymlinksInPath().path == url.path)
+                try #require(stamp["device"] == approved["device"])
+                return ["path": .string(url.path), "device": stamp["device"], "inode": stamp["inode"], "sha256": stamp["sha256"]]
+            }
+            let evidence: Value = ["client": "swift", "scenario": .string(label), "nativeResult": .int(Int(code)),
+                                   "root": approved, "directory": directory, "output": try record(target, delivered),
+                                   "recovery": try record(recovery, previous), "displaced": try record(target, moved),
+                                   "fileExchangeVerified": result["fileExchangeVerified"], "uncertain": .bool(race)]
+            print("SPLICEKIT_EXCHANGE " + String(decoding: try JSONEncoder().encode(evidence), as: UTF8.self))
+        }
     }
 }
 
@@ -1369,6 +1498,209 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
                 }
                 try files.removeItem(at: target)
             }
+        }
+    }
+}
+
+@Test func freshPublicationsVerifyDeliveredBytesAndIdentityAfterLinkAndRename() async throws {
+    let files = FileManager.default
+    for ext in ["otio", "fcpxml", "wav"] {
+        let bytes = ext == "wav" ? waveData(seconds: 1) : Data((ext == "otio" ? "converted" : exportedXML).utf8)
+        for rename in [false, true] {
+            for edit in ["truncate", "rewrite", "substitute", "ok"] {
+                let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                try files.createDirectory(at: folder, withIntermediateDirectories: false)
+                defer { try? files.removeItem(at: folder) }
+                let target = folder.appendingPathComponent("Cut." + ext)
+                let witness = folder.appendingPathComponent("committed")
+                let expected = edit == "truncate" ? Data() : edit == "rewrite" ? Data(repeating: 120, count: bytes.count) : bytes
+                @Sendable func afterCommit(_ stage: URL, _ output: URL) throws {
+                    try Data(stage.path.utf8).write(to: witness, options: .withoutOverwriting)
+                    let before = try #require(try TimelineExchange.readFileInfo(output))
+                    if edit == "substitute" {
+                        try bytes.write(to: output, options: .atomic)
+                    } else if edit != "ok" {
+                        let writer = try FileHandle(forWritingTo: output)
+                        if edit == "truncate" { try writer.truncate(atOffset: 0) }
+                        else { try writer.write(contentsOf: expected) }
+                        try writer.synchronize()
+                        let code = futimens(writer.fileDescriptor, [before.st_atimespec, before.st_mtimespec])
+                        #expect(code == 0)
+                        try writer.close()
+                    }
+                    let after = try #require(try TimelineExchange.readFileInfo(output))
+                    #expect((before.st_ino == after.st_ino) == (edit != "substitute"))
+                    if edit == "rewrite" {
+                        #expect(before.st_mtimespec.tv_sec == after.st_mtimespec.tv_sec)
+                        #expect(before.st_mtimespec.tv_nsec == after.st_mtimespec.tv_nsec)
+                    }
+                    if rename { try Data("new occupant".utf8).write(to: stage, options: .withoutOverwriting) }
+                }
+                let flow = TimelineExchange(bridge: Bridge(), linkFile: { stage, output in
+                    #expect(!FileManager.default.fileExists(atPath: witness.path))
+                    if rename { return ENOTSUP }
+                    guard Darwin.link(stage.path, output.path) == 0 else { return errno }
+                    try afterCommit(stage, output)
+                    return 0
+                }, moveExclusive: { stage, output in
+                    #expect(rename && !FileManager.default.fileExists(atPath: witness.path))
+                    guard renamex_np(stage.path, output.path, UInt32(RENAME_EXCL)) == 0 else { return errno }
+                    try afterCommit(stage, output)
+                    return 0
+                })
+                let result: Value
+                do {
+                    if ext == "otio" {
+                        result = try await flow.exportConverted(to: target, replace: false, rate: 0, capture: {
+                            try Data(exportedXML.utf8).write(to: $0)
+                        }, adapter: { input in
+                            try bytes.write(to: URL(fileURLWithPath: input["path"].text))
+                            return ["status": "ok", "path": input["path"], "bytes": .int(bytes.count)]
+                        })
+                    } else {
+                        let stage = folder.appendingPathComponent("stage." + ext)
+                        try bytes.write(to: stage)
+                        let receipt: Value = ["status": "ok", "path": .string(stage.path), "bytes": .int(bytes.count),
+                                              "fileSizeBytes": .int(bytes.count), "durationSeconds": 1, "format": "wav"]
+                        result = try flow.publish(receipt, staged: stage, to: target,
+                                                  audio: ext == "wav" ? ["format": "wav", "durationSeconds": 1] : nil,
+                                                  project: ["projectName": "Cut", "durationSeconds": 1])
+                    }
+                    #expect(edit == "ok")
+                } catch let failure as ToolFailure {
+                    result = try Value.string(failure.message).decodedJSON()
+                    #expect(edit != "ok")
+                }
+                let stage = URL(fileURLWithPath: try String(contentsOf: witness, encoding: .utf8))
+                #expect(result["path"].text == target.path)
+                #expect(try Data(contentsOf: target) == expected)
+                if edit == "ok" {
+                    #expect(result["status"] == "ok")
+                    #expect(try TimelineExchange.readFileInfo(target)?.st_nlink == 1)
+                    if !rename { #expect(!files.fileExists(atPath: stage.path)) }
+                } else {
+                    #expect(result["status"] == "error" && result["uncertain"] == true)
+                    #expect(result["stagingPath"].text == stage.path)
+                    #expect(files.fileExists(atPath: stage.path))
+                }
+                if rename { #expect(try Data(contentsOf: stage) == Data("new occupant".utf8)) }
+            }
+        }
+    }
+}
+
+@Test func outerConversionPreservesAnUnconfirmedAdapterOutput() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let target = folder.appendingPathComponent("Cut.otio")
+    for returned in [false, true] {
+        var submissions = 0
+        do {
+            _ = try await TimelineExchange(bridge: Bridge()).exportConverted(to: target, replace: false, rate: 0, capture: {
+                try Data(exportedXML.utf8).write(to: $0)
+            }, adapter: { request in
+                submissions += 1
+                let output = URL(fileURLWithPath: request["path"].text)
+                let stage = output.deletingLastPathComponent().appendingPathComponent("private.otio")
+                try Data("competing".utf8).write(to: output)
+                try files.linkItem(at: output, to: stage)
+                let failure: Value = ["status": "error", "uncertain": true, "path": request["path"],
+                                      "stagingPath": .string(stage.path)]
+                if returned { return failure }
+                throw ToolFailure(try failure.json())
+            })
+            Issue.record("Unconfirmed adapter output was published")
+        } catch let failure as ToolFailure {
+            let details = try Value.string(failure.message).decodedJSON()
+            #expect(details["uncertain"] == true)
+            for field in ["path", "stagingPath"] {
+                #expect(try Data(contentsOf: URL(fileURLWithPath: details[field].text)) == Data("competing".utf8))
+            }
+        }
+        #expect(submissions == 1)
+        #expect(!files.fileExists(atPath: target.path))
+    }
+}
+
+@Test func convertedBundlesVerifyRootAndRelativeContentsAfterExclusiveRename() async throws {
+    let files = FileManager.default
+    let timeline = Data(#"{"target_url":"media/camera.mov"}"#.utf8)
+    for edit in ["substitute", "empty", "truncate", "rewrite", "refused", "ok"] {
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: folder) }
+        let target = folder.appendingPathComponent("Cut.otiod")
+        let displaced = folder.appendingPathComponent("displaced")
+        let witness = folder.appendingPathComponent("witness")
+        let flow = TimelineExchange(bridge: Bridge(), moveExclusive: { stage, output in
+            let manager = FileManager.default
+            #expect(!manager.fileExists(atPath: witness.path))
+            if edit == "refused" {
+                try manager.createDirectory(at: output, withIntermediateDirectories: false)
+                try manager.moveItem(at: stage, to: displaced)
+            } else {
+                guard renamex_np(stage.path, output.path, UInt32(RENAME_EXCL)) == 0 else { return errno }
+                if edit == "substitute" || edit == "empty" {
+                    if edit == "substitute" {
+                        try manager.moveItem(at: output, to: displaced)
+                        try manager.createDirectory(at: output, withIntermediateDirectories: false)
+                    } else {
+                        try manager.createDirectory(at: displaced, withIntermediateDirectories: false)
+                    }
+                    let from = edit == "empty" ? output : displaced
+                    let to = edit == "empty" ? displaced : output
+                    for name in try manager.contentsOfDirectory(atPath: from.path) {
+                        try manager.moveItem(at: from.appendingPathComponent(name), to: to.appendingPathComponent(name))
+                    }
+                } else if edit == "truncate" {
+                    try Data().write(to: output.appendingPathComponent("content.otio"))
+                } else if edit == "rewrite" {
+                    let media = output.appendingPathComponent("media/camera.mov")
+                    let before = try #require(try TimelineExchange.readFileInfo(media))
+                    let handle = try FileHandle(forWritingTo: media)
+                    try handle.write(contentsOf: Data("modified".utf8))
+                    let code = futimens(handle.fileDescriptor, [before.st_atimespec, before.st_mtimespec])
+                    #expect(code == 0)
+                    try handle.close()
+                }
+            }
+            let info = try #require(try TimelineExchange.readFileInfo(output))
+            try Data(String(info.st_ino).utf8).write(to: witness, options: .withoutOverwriting)
+            try manager.createDirectory(at: stage, withIntermediateDirectories: false)
+            try Data("new occupant".utf8).write(to: stage.appendingPathComponent("keep"))
+            return edit == "refused" ? EEXIST : 0
+        })
+        var stage: URL?
+        do {
+            let result = try await flow.exportConverted(to: target, replace: false, rate: 0, capture: {
+                try Data(exportedXML.utf8).write(to: $0)
+            }, adapter: { request in
+                let root = URL(fileURLWithPath: request["path"].text)
+                stage = root
+                try files.createDirectory(at: root.appendingPathComponent("media"), withIntermediateDirectories: true)
+                try timeline.write(to: root.appendingPathComponent("content.otio"))
+                try Data("original".utf8).write(to: root.appendingPathComponent("media/camera.mov"))
+                return ["status": "ok", "path": request["path"], "bytes": .int(timeline.count + 8)]
+            })
+            #expect(edit == "ok" && result["status"] == "ok")
+            #expect(result["path"].text == target.path && result["bytes"].intValue == timeline.count + 8)
+        } catch let failure as ToolFailure {
+            let result = try Value.string(failure.message).decodedJSON()
+            #expect(edit != "ok" && result["status"] == "error" && result["uncertain"] == true)
+            #expect(result["path"].text == target.path && result["stagingPath"].text == stage?.path)
+        }
+        let info = try #require(try TimelineExchange.readFileInfo(target))
+        #expect(try String(contentsOf: witness, encoding: .utf8) == String(info.st_ino))
+        let keep = try #require(stage).appendingPathComponent("keep")
+        #expect(try Data(contentsOf: keep) == Data("new occupant".utf8))
+        if edit == "refused" || edit == "empty" {
+            #expect(try files.contentsOfDirectory(atPath: target.path).isEmpty)
+        } else {
+            #expect(try Data(contentsOf: target.appendingPathComponent("content.otio")) == (edit == "truncate" ? Data() : timeline))
+            let media = try Data(contentsOf: target.appendingPathComponent("media/camera.mov"))
+            #expect(media == Data((edit == "rewrite" ? "modified" : "original").utf8))
         }
     }
 }
@@ -1719,6 +2051,47 @@ private let exportedXML = """
             #expect(requests.map { $0["method"].text } == ["system.version"])
             #expect(try Data(contentsOf: target) == original)
         }
+    }
+}
+
+@Test func retainedNativeStageSurvivesTheClientErrorPathWithoutReplay() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let flags: Value = ["fileRevisionVerified": true, "fcpxmlVerifiedPublication": true,
+                        "fcpxmlStructureVerified": true, "flexMusicSafePublication": true,
+                        "flexMusicVerifiedDuration": true, "fileExchangeVerified": true]
+    for name in ["export_xml", "flexmusic_render_to_file", "export_otio"] {
+        let audio = name == "flexmusic_render_to_file"
+        let target = folder.appendingPathComponent(audio ? "Cut.wav" : name == "export_otio" ? "Cut.otio" : "Cut.fcpxml")
+        let stage = folder.appendingPathComponent(".retained-" + target.lastPathComponent)
+        let bytes = audio ? Data("unverified render".utf8) : Data()
+        try bytes.write(to: stage)
+        try Data(exportedXML.utf8).write(to: target)
+        let before = try TimelineExchange.readFileInfo(target)
+        let message = "Could not verify output. Inspect \(stage.path)"
+        let details: Value = ["error": .string(message), "stagingPath": .string(stage.path)]
+        let error: Value = ["jsonrpc": "2.0", "id": 2, "error": ["code": -32000, "message": .string(message), "data": details]]
+        let input: [String: Value] = audio
+            ? ["song_uid": "song", "duration_seconds": 1, "format": "wav", "output_path": .string(target.path), "replace_existing": true]
+            : ["path": .string(target.path), "replace_existing": true]
+        let args = try arguments(name, input)
+        let requests = try await recordedRequests(replies: [reply(1, ["capabilities": flags]), error]) { bridge in
+            do {
+                _ = try await TimelineExchange(bridge: bridge).run(name, args)
+                Issue.record("A retained staging file was reported as a successful export")
+            } catch let failure as ToolFailure {
+                let lines = failure.message.split(separator: "\n", maxSplits: 1)
+                #expect(lines.first == message[...])
+                let data = try #require(lines.last)
+                #expect(try Value.string(String(data)).decodedJSON() == details)
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", audio ? "flexmusic.renderToFile" : "fcpxml.export"])
+        #expect(try Data(contentsOf: stage) == bytes)
+        #expect(try TimelineExchange.readFileInfo(target)?.st_ino == before?.st_ino)
+        #expect(try Data(contentsOf: target) == Data(exportedXML.utf8))
     }
 }
 
