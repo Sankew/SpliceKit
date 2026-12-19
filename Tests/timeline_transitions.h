@@ -105,6 +105,23 @@ static void checkTransitionDecisions(void) {
             if ([@[@"short", @"switch", @"expired", @"trim", @"other"] containsObject:mode]) CHECK(alertCalls == 1);
         }
     }
+    for (NSString *name in @[@"addTransition", @"addTransitionToAll"]) {
+        for (NSString *method in @[@"timeline.batchActions", @"command.execute"]) {
+            for (NSNumber *freeze in @[@NO, @YES]) {
+                FixtureTimeline *original = transitionHost(@"ok");
+                NSDictionary *step = @{@"type":@"timeline", @"action":name, @"freezeExtend":freeze};
+                BOOL batch = [method isEqual:@"timeline.batchActions"];
+                NSDictionary *params = batch ? @{@"actions":@[step]} : step;
+                NSDictionary *reply = SpliceKit_handleRequest(@{@"method":method, @"params":params})[@"result"];
+                CHECK([reply[@"status"] isEqual:@"ok"] && transitionCalls == 1 && !alertCalls && !repairCalls);
+                NSDictionary *receipt = batch ? reply[@"receipts"][0] : reply;
+                CHECK([receipt[@"freezeExtendRequested"] isEqual:freeze] && [receipt[@"freezeExtended"] isEqual:@NO]);
+                CHECK([receipt[@"timingChanged"] isEqual:@NO] && [receipt[@"rippleTrimmed"] isEqual:@NO]);
+                CHECK([receipt[@"durationBefore"] isEqual:@6] && [receipt[@"durationAfter"] isEqual:@6]);
+                CHECK(original.clips.count == 3 && !original.selectedItems.count);
+            }
+        }
+    }
     FixtureTimeline *host = transitionHost(@"ok");
     CHECK(SpliceKit_handleTransitionsApply(@{@"name":@"Fixture Transition", @"freezeExtend":@0})[@"error"]);
     CHECK(SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":@"addMarker"},

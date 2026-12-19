@@ -155,14 +155,19 @@ static SpliceKitTranscriptWord *SpliceKitTranscript_wordFromDictionary(NSDiction
     return word;
 }
 
-// A clip the engine couldn't transcribe, keyed by source media so its timeline
-// range can be recomputed after edits (see -remapUntranscribedRangesToClips:).
+// Keep the resolved original, like SKEditMediaURL. Subsequent edits compare
+// this captured identity directly, even if the link is later retargeted.
+static NSURL *SKTranscriptOriginalURL(NSURL *url) {
+    return url.isFileURL ? url.URLByResolvingSymlinksInPath : url;
+}
+
+// A clip the engine couldn't transcribe, keyed by source time and occurrence.
 // trimStart/duration are in FCP's timecode space, as returned by
 // -collectClipInfosForSequence:primaryObject:errorMessage:.
 static NSDictionary *SpliceKitTranscript_untranscribedEntryForSourceRange(NSDictionary *clipInfo,
                                                                          double sourceStart,
                                                                          double sourceEnd) {
-    NSURL *mediaURL = clipInfo[@"mediaURL"];
+    NSURL *mediaURL = SKTranscriptOriginalURL(clipInfo[@"mediaURL"]);
     double trimStart = [clipInfo[@"trimStart"] doubleValue];
     double timelineStart = [clipInfo[@"timelineStart"] doubleValue] + (sourceStart - trimStart);
     return @{
@@ -221,6 +226,7 @@ static SpliceKitTranscriptWord *SKTranscriptWordInRange(double start, double end
 static NSUInteger SKProjectParakeetWords(NSArray *words, NSDictionary *clip,
                                           NSMutableArray *output, NSMutableArray *unknown) {
     NSUInteger before = output.count;
+    NSString *path = SKTranscriptOriginalURL(clip[@"mediaURL"]).path;
     double origin = [clip[@"mediaOrigin"] doubleValue], trim = [clip[@"trimStart"] doubleValue];
     double duration = [clip[@"duration"] doubleValue], timeline = [clip[@"timelineStart"] doubleValue];
     BOOL invalid = NO;
@@ -238,7 +244,7 @@ static NSUInteger SKProjectParakeetWords(NSArray *words, NSDictionary *clip,
         word.text = raw[@"word"];
         word.confidence = [raw[@"confidence"] doubleValue];
         word.clipHandle = clip[@"handle"];
-        word.sourceMediaPath = [clip[@"mediaURL"] path];
+        word.sourceMediaPath = path;
         NSString *speaker = raw[@"speaker"] ?: @"Unknown";
         word.speaker = speaker.length <= 3 && [speaker hasPrefix:@"S"]
             ? [@"Speaker " stringByAppendingString:[speaker substringFromIndex:1]] : speaker;
@@ -600,6 +606,8 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
 // never reports pauses inside these, so "delete silences" can't remove footage just
 // because its transcription failed.
 @property (nonatomic, copy) NSArray<NSArray<NSNumber *> *> *untranscribedRanges;
+- (BOOL)wordMatchesSource:(SpliceKitTranscriptWord *)word;
+- (BOOL)remapUnknownRemoving:(NSArray *)removed insertion:(NSNumber *)insertion length:(double)length;
 // Apple Speech collects failures here while clips transcribe one by one.
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *pendingUntranscribedClips;
 @property (nonatomic, readwrite, copy) NSString *fullText;
@@ -1309,6 +1317,24 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
         }
     }
     self.untranscribedClips = restoredClips;
+    // Format 5 could cache link spellings and an empty derived range list.
+    // An alias is usable only in its saved project, library and media revision.
+    if (self.editRevision) {
+        BOOL intact = [self.editRevision isEqual:self.editSession.sourceRevision] &&
+            (!transcript[@"untranscribedRanges"] || rangeList) && (!transcript[@"untranscribedClips"] || clipList) &&
+            restoredRanges.count == rangeList.count && restoredClips.count == clipList.count &&
+            self.mutableWords.count == wordDicts.count;
+        NSMutableDictionary *paths = [NSMutableDictionary dictionary];
+        for (SpliceKitTranscriptWord *word in self.mutableWords) {
+            if (!intact) break;
+            NSString *path = word.sourceMediaPath;
+            if (![path isKindOfClass:NSString.class] || !path.isAbsolutePath) { intact = NO; break; }
+            if (!paths[path]) paths[path] = SKTranscriptOriginalURL([NSURL fileURLWithPath:path]).path;
+            word.sourceMediaPath = paths[path];
+            if (![self wordMatchesSource:word]) intact = NO;
+        }
+        if (!intact || ![self remapUnknownRemoving:nil insertion:nil length:0]) self.editRevision = nil;
+    }
 
     if ([engineName isEqualToString:@"fcpNative"]) {
         self.engine = SpliceKitTranscriptEngineFCPNative;
@@ -2107,7 +2133,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
 
     NSURL *mediaURL = [self getMediaURLForClip:clip];
     if (mediaURL) {
-        info[@"mediaURL"] = mediaURL;
+        info[@"mediaURL"] = SKTranscriptOriginalURL(mediaURL);
     }
 
     SpliceKit_log(@"[Transcript] Clip at %.2fs (dur=%.2fs, trim=%.2fs, mediaOrigin=%.2fs): %@ -> %@",
@@ -2202,14 +2228,12 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     // We replicate that exact pattern here.
     __block NSArray *assetArray = nil;
     __block NSArray *occurrences = nil;
-    __block NSMapTable *clipInfosByAsset = nil;
-    __block NSDictionary<NSString *, NSArray<NSDictionary *> *> *clipInfosByPath = nil;
-    // Source ranges ([start, end], FCP timecode space) actually submitted for
-    // transcription, per media path. FCP only transcribes the range of each clip it
-    // is given, so a clip skipped by the dedup below is only partly (or not at all)
-    // covered by the transcript of its file.
-    __block NSMutableDictionary<NSString *, NSMutableArray<NSArray<NSNumber *> *> *> *submittedSourceRanges =
-        [NSMutableDictionary dictionary];
+    // One record per submitted item: the result keys that identify it (the
+    // item and its assets), its occurrence and the source range ([start, end],
+    // FCP timecode space) FCP was asked to transcribe. FCP only transcribes the
+    // range of each clip it is given, so another reference to the same file
+    // is covered only where a result for its own submission says so.
+    __block NSMutableArray<NSDictionary *> *submissions = [NSMutableArray array];
     __block BOOL submittedWholeSequence = NO;
 
     SpliceKit_executeOnMainThread(^{
@@ -2252,8 +2276,6 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             // Also include the sequence itself as a fallback.
             NSMutableOrderedSet *clipObjects = [NSMutableOrderedSet orderedSet];
             SEL assetsSel = NSSelectorFromString(@"assets");
-            clipInfosByAsset = [NSMapTable strongToStrongObjectsMapTable];
-            NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *mutableClipInfosByPath = [NSMutableDictionary dictionary];
 
             // Track which FFAsset objects we've already seen so we don't send
             // the same source file to modalTranscriptsForClips twice (v1 + a1
@@ -2261,16 +2283,6 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             NSMutableSet *seenAssets = [NSMutableSet set];
 
             for (NSDictionary *clipInfo in clipInfos) {
-                NSURL *mediaURL = clipInfo[@"mediaURL"];
-                if (mediaURL.path.length > 0) {
-                    NSMutableArray *clipsForPath = mutableClipInfosByPath[mediaURL.path];
-                    if (!clipsForPath) {
-                        clipsForPath = [NSMutableArray array];
-                        mutableClipInfosByPath[mediaURL.path] = clipsForPath;
-                    }
-                    [clipsForPath addObject:clipInfo];
-                }
-
                 id candidate = [self transcriptAssetCandidateForClipInfo:clipInfo assetsSelector:assetsSel];
                 if (candidate) {
                     id itemAssets = ((id (*)(id, SEL))objc_msgSend)(candidate, assetsSel);
@@ -2291,38 +2303,19 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                         }
 
                         [clipObjects addObject:candidate];
-                        if (mediaURL.path.length > 0) {
-                            NSMutableArray *ranges = submittedSourceRanges[mediaURL.path];
-                            if (!ranges) {
-                                ranges = [NSMutableArray array];
-                                submittedSourceRanges[mediaURL.path] = ranges;
-                            }
-                            double ts = [clipInfo[@"trimStart"] doubleValue];
-                            [ranges addObject:@[@(ts), @(ts + [clipInfo[@"duration"] doubleValue])]];
-                        }
                         SpliceKit_log(@"[Transcript] Item %@ has %lu assets",
                             NSStringFromClass([candidate class]), (unsigned long)[(NSSet *)itemAssets count]);
 
-                        // Map by FFAsset objects (what we expect as result keys)
+                        // Result keys are FFAsset objects or, depending on the FCP
+                        // version, the candidate itself (e.g. FFAnchoredCollection).
+                        NSMutableArray *keys = [NSMutableArray arrayWithObject:candidate];
                         for (id asset in (NSSet *)itemAssets) {
                             [seenAssets addObject:asset];
-                            NSMutableArray *clipsForAsset = [clipInfosByAsset objectForKey:asset];
-                            if (!clipsForAsset) {
-                                clipsForAsset = [NSMutableArray array];
-                                [clipInfosByAsset setObject:clipsForAsset forKey:asset];
-                            }
-                            [clipsForAsset addObject:clipInfo];
+                            [keys addObject:asset];
                         }
-
-                        // Also map by candidate object itself — modalTranscriptsForClips
-                        // may return the candidate (e.g. FFAnchoredCollection) as the key
-                        // rather than the FFAsset, depending on FCP version.
-                        NSMutableArray *clipsForCandidate = [clipInfosByAsset objectForKey:candidate];
-                        if (!clipsForCandidate) {
-                            clipsForCandidate = [NSMutableArray array];
-                            [clipInfosByAsset setObject:clipsForCandidate forKey:candidate];
-                        }
-                        [clipsForCandidate addObject:clipInfo];
+                        double ts = [clipInfo[@"trimStart"] doubleValue];
+                        [submissions addObject:@{@"keys":[keys copy], @"clipInfo":clipInfo, @"start":@(ts),
+                                                 @"end":@(ts + [clipInfo[@"duration"] doubleValue])}];
                     }
                 }
             }
@@ -2335,7 +2328,6 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             }
 
             assetArray = [clipObjects array];
-            clipInfosByPath = [mutableClipInfosByPath copy];
             SpliceKit_log(@"[Transcript] Collected %lu clip objects for transcription",
                           (unsigned long)assetArray.count);
 
@@ -2426,25 +2418,74 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             self.progressBar.doubleValue = 0.5;
         });
 
-        [self processNativeResults:resultMap occurrences:occurrences byAsset:clipInfosByAsset
-                            byPath:clipInfosByPath submittedRanges:submittedSourceRanges
+        [self processNativeResults:resultMap occurrences:occurrences submissions:[submissions copy]
                      wholeSequence:submittedWholeSequence started:diagStartTime];
     } @catch (NSException *e) {
         [self setErrorState:[NSString stringWithFormat:@"FCP Native error: %@. Try Apple Speech engine.", e.reason]];
     }
 }
 
+// Remove each [start, end] range from a list of source intervals.
+static NSArray<NSArray<NSNumber *> *> *SKSubtractSourceRanges(NSArray<NSArray<NSNumber *> *> *pieces,
+                                                             NSArray<NSArray<NSNumber *> *> *ranges) {
+    for (NSArray<NSNumber *> *range in ranges) {
+        double rs = range[0].doubleValue, re = range[1].doubleValue;
+        NSMutableArray<NSArray<NSNumber *> *> *next = [NSMutableArray array];
+        for (NSArray<NSNumber *> *piece in pieces) {
+            double ps = piece[0].doubleValue, pe = piece[1].doubleValue;
+            if (re <= ps || rs >= pe) { [next addObject:piece]; continue; }
+            if (rs > ps) [next addObject:@[@(ps), @(rs)]];
+            if (re < pe) [next addObject:@[@(re), @(pe)]];
+        }
+        pieces = next;
+    }
+    return pieces;
+}
+
+static BOOL SKSourceRangesContain(NSArray<NSArray<NSNumber *> *> *ranges, double time) {
+    for (NSArray<NSNumber *> *range in ranges)
+        if (time >= range[0].doubleValue && time < range[1].doubleValue) return YES;
+    return NO;
+}
+
 - (void)processNativeResults:(NSMapTable *)resultMap occurrences:(NSArray *)occurrences
-                     byAsset:(NSMapTable *)clipInfosByAsset byPath:(NSDictionary *)clipInfosByPath
-             submittedRanges:(NSDictionary *)submittedSourceRanges wholeSequence:(BOOL)submittedWholeSequence
+                 submissions:(NSArray<NSDictionary *> *)submissions wholeSequence:(BOOL)submittedWholeSequence
                      started:(NSDate *)diagStartTime {
     @try {
         // Projection deduplication and safe coverage are separate. A decoded
         // neighbor cannot locate a missing phrase in a trimmed or reused file.
+        // A result certifies only the source interval of the submission that
+        // produced it. Another asset at the same path keeps its own result, an
+        // overlap is projected once, and any unreturned interval stays unknown.
         NSUInteger totalWords = 0;
-        NSHashTable *coveredClipInfos = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        NSPointerFunctionsOptions identity = NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality;
+        NSMapTable *proven = [NSMapTable mapTableWithKeyOptions:identity valueOptions:NSPointerFunctionsStrongMemory];
+        NSMapTable *taken = [NSMapTable mapTableWithKeyOptions:identity valueOptions:NSPointerFunctionsStrongMemory];
         NSHashTable *incomplete = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
-        NSMutableArray<NSDictionary *> *partiallyUntranscribed = [NSMutableArray array];
+        NSHashTable *projectedInto = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        NSMapTable *submissionsByKey = [NSMapTable strongToStrongObjectsMapTable];
+        NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *submissionsByPath = [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *occurrencesByPath = [NSMutableDictionary dictionary];
+        for (NSDictionary *clipInfo in occurrences) {
+            NSString *path = ((NSURL *)clipInfo[@"mediaURL"]).path;
+            if (!path.length) continue;
+            if (!occurrencesByPath[path]) occurrencesByPath[path] = [NSMutableArray array];
+            [occurrencesByPath[path] addObject:clipInfo];
+        }
+        for (NSDictionary *submission in submissions) {
+            for (id key in submission[@"keys"]) {
+                NSMutableArray *list = [submissionsByKey objectForKey:key];
+                if (!list) {
+                    list = [NSMutableArray array];
+                    [submissionsByKey setObject:list forKey:key];
+                }
+                if ([list indexOfObjectIdenticalTo:submission] == NSNotFound) [list addObject:submission];
+            }
+            NSString *path = ((NSURL *)submission[@"clipInfo"][@"mediaURL"]).path;
+            if (!path.length) continue;
+            if (!submissionsByPath[path]) submissionsByPath[path] = [NSMutableArray array];
+            [submissionsByPath[path] addObject:submission];
+        }
 
         @try {
             // NSMapTable enumeration
@@ -2457,28 +2498,42 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                     NSSelectorFromString(@"objectForKey:"), asset);
                 if (!transcript) continue;
 
-                NSArray<NSDictionary *> *matchingClipInfos = [clipInfosByAsset objectForKey:asset];
+                NSMutableArray<NSDictionary *> *sources =
+                    [NSMutableArray arrayWithArray:[submissionsByKey objectForKey:asset] ?: @[]];
 
                 // FCP may return clip objects (FFAnchoredCollection) as keys, not FFAsset.
                 // Try resolving the clip's .assets and matching each one.
-                if (matchingClipInfos.count == 0 && [asset respondsToSelector:NSSelectorFromString(@"assets")]) {
+                if (sources.count == 0 && [asset respondsToSelector:NSSelectorFromString(@"assets")]) {
                     id innerAssets = ((id (*)(id, SEL))objc_msgSend)(asset, NSSelectorFromString(@"assets"));
                     if ([innerAssets isKindOfClass:[NSSet class]]) {
                         for (id innerAsset in (NSSet *)innerAssets) {
-                            matchingClipInfos = [clipInfosByAsset objectForKey:innerAsset];
-                            if (matchingClipInfos.count > 0) break;
+                            for (NSDictionary *submission in [submissionsByKey objectForKey:innerAsset])
+                                if ([sources indexOfObjectIdenticalTo:submission] == NSNotFound)
+                                    [sources addObject:submission];
                         }
                     }
                 }
 
-                // Fallback: match by media file path
-                if (matchingClipInfos.count == 0) {
-                    NSString *assetPath = [self mediaPathForTranscriptAsset:asset];
-                    if (assetPath.length > 0) {
-                        matchingClipInfos = clipInfosByPath[assetPath];
+                // Fallback: match by media file path, only when one submission
+                // could have produced this result.
+                NSString *assetPath = nil;
+                if (sources.count == 0) {
+                    NSString *rawPath = [self mediaPathForTranscriptAsset:asset];
+                    if (rawPath.length > 0)
+                        assetPath = SKTranscriptOriginalURL([NSURL fileURLWithPath:rawPath]).path;
+                    NSArray *atPath = assetPath.length > 0 ? submissionsByPath[assetPath] : nil;
+                    if (atPath.count == 1) [sources addObject:atPath.firstObject];
+                    else if (atPath.count > 1) {
+                        SpliceKit_log(@"[Transcript] FCP transcript asset %@ matches %lu submissions of %@ "
+                                      "by path only; leaving their coverage unknown",
+                                      NSStringFromClass([asset class]), (unsigned long)atPath.count,
+                                      assetPath.lastPathComponent);
+                        continue;
                     }
                 }
-                if (matchingClipInfos.count == 0) {
+                BOOL wholeFile = sources.count == 0 && submittedWholeSequence && assetPath.length > 0 &&
+                    occurrencesByPath[assetPath].count > 0;
+                if (sources.count == 0 && !wholeFile) {
                     SpliceKit_log(@"[Transcript] No clip mapping found for FCP transcript asset %@ — "
                                   "tried direct lookup, .assets lookup, and media path fallback",
                                   NSStringFromClass([asset class]));
@@ -2486,46 +2541,53 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                 }
                 BOOL complete;
                 NSArray *assetWords = SKDecodeNativeWords(transcript, &complete);
-                // Include every occurrence of a shared asset, even those
-                // skipped during request deduplication.
-                NSMutableArray<NSDictionary *> *targetClipInfos = [NSMutableArray array];
-                for (NSDictionary *matched in matchingClipInfos) {
-                    NSString *matchedPath = ((NSURL *)matched[@"mediaURL"]).path;
-                    NSArray *siblings = matchedPath.length > 0 ? clipInfosByPath[matchedPath] : nil;
-                    for (NSDictionary *candidate in [@[matched] arrayByAddingObjectsFromArray:siblings ?: @[]]) {
-                        if (!complete) [incomplete addObject:candidate];
-                        if ([coveredClipInfos containsObject:candidate] || (!complete && !assetWords.count)) continue;
-                        [coveredClipInfos addObject:candidate];
-                        [targetClipInfos addObject:candidate];
-                        if (!complete) continue; // The entire occurrence is already unknown.
 
-                        // Any part of this clip's source range outside what was submitted
-                        // was never transcribed: keep it out of silence detection.
-                        NSString *candidatePath = ((NSURL *)candidate[@"mediaURL"]).path;
-                        if (submittedWholeSequence || candidatePath.length == 0) continue;
-                        double cs = [candidate[@"trimStart"] doubleValue];
-                        double ce = cs + [candidate[@"duration"] doubleValue];
-                        NSMutableArray<NSArray<NSNumber *> *> *pieces = [NSMutableArray arrayWithObject:@[@(cs), @(ce)]];
-                        for (NSArray<NSNumber *> *sub in submittedSourceRanges[candidatePath]) {
-                            double ss = sub[0].doubleValue, se = sub[1].doubleValue;
-                            NSMutableArray<NSArray<NSNumber *> *> *next = [NSMutableArray array];
-                            for (NSArray<NSNumber *> *piece in pieces) {
-                                double ps = piece[0].doubleValue, pe = piece[1].doubleValue;
-                                if (se <= ps || ss >= pe) { [next addObject:piece]; continue; }
-                                if (ss > ps) [next addObject:@[@(ps), @(ss)]];
-                                if (se < pe) [next addObject:@[@(se), @(pe)]];
-                            }
-                            pieces = next;
-                        }
-                        for (NSArray<NSNumber *> *piece in pieces) {
-                            if (piece[1].doubleValue <= piece[0].doubleValue) continue;
-                            [partiallyUntranscribed addObject:SpliceKitTranscript_untranscribedEntryForSourceRange(
-                                candidate, piece[0].doubleValue, piece[1].doubleValue)];
-                        }
+                // Every occurrence of the submitted file receives this result,
+                // including those skipped during request deduplication, but
+                // only over the source intervals that were actually submitted.
+                NSMapTable *targets = [NSMapTable mapTableWithKeyOptions:identity valueOptions:NSPointerFunctionsStrongMemory];
+                void (^cover)(NSDictionary *, double, double) = ^(NSDictionary *clipInfo, double start, double end) {
+                    double cs = [clipInfo[@"trimStart"] doubleValue];
+                    double ce = cs + [clipInfo[@"duration"] doubleValue];
+                    double lo = MAX(start, cs), hi = MIN(end, ce);
+                    if (!isfinite(lo) || !isfinite(hi) || !(hi > lo)) return;
+                    NSMutableArray *ranges = [targets objectForKey:clipInfo];
+                    if (!ranges) {
+                        ranges = [NSMutableArray array];
+                        [targets setObject:ranges forKey:clipInfo];
                     }
+                    [ranges addObject:@[@(lo), @(hi)]];
+                };
+                for (NSDictionary *submission in sources) {
+                    NSDictionary *submitted = submission[@"clipInfo"];
+                    NSString *path = ((NSURL *)submitted[@"mediaURL"]).path;
+                    double start = [submission[@"start"] doubleValue], end = [submission[@"end"] doubleValue];
+                    for (NSDictionary *clipInfo in path.length > 0 ? occurrencesByPath[path] : @[submitted])
+                        cover(clipInfo, start, end);
                 }
+                if (wholeFile)
+                    for (NSDictionary *clipInfo in occurrencesByPath[assetPath]) cover(clipInfo, -INFINITY, INFINITY);
 
-                for (NSDictionary *clipInfo in targetClipInfos) {
+                for (NSDictionary *clipInfo in occurrences) {
+                    NSArray<NSArray<NSNumber *> *> *ranges = [targets objectForKey:clipInfo];
+                    if (!ranges) continue;
+                    if (!complete) [incomplete addObject:clipInfo];
+                    NSMutableArray *earlier = [taken objectForKey:clipInfo];
+                    if (!earlier) {
+                        earlier = [NSMutableArray array];
+                        [taken setObject:earlier forKey:clipInfo];
+                    }
+                    NSArray *before = [earlier copy];
+                    [earlier addObjectsFromArray:ranges];
+                    if (complete) {
+                        NSMutableArray *known = [proven objectForKey:clipInfo];
+                        if (!known) {
+                            known = [NSMutableArray array];
+                            [proven setObject:known forKey:clipInfo];
+                        }
+                        [known addObjectsFromArray:ranges];
+                    }
+
                     double timelineStart = [clipInfo[@"timelineStart"] doubleValue];
                     double trimStart = [clipInfo[@"trimStart"] doubleValue];
                     double clipDuration = [clipInfo[@"duration"] doubleValue];
@@ -2533,14 +2595,19 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                     NSURL *mediaURL = clipInfo[@"mediaURL"];
                     NSString *sourcePath = mediaURL.path ?: [self mediaPathForTranscriptAsset:asset];
 
-                    BOOL projected = NO;
                     for (NSDictionary *assetWord in assetWords) {
                         double startTime = [assetWord[@"startTime"] doubleValue];
                         double duration = [assetWord[@"duration"] doubleValue];
+                        // Take a word that reaches into this result's interval, unless
+                        // an earlier result for this occurrence already supplied it.
+                        BOOL inside = NO;
+                        for (NSArray<NSNumber *> *range in ranges)
+                            if (startTime < range[1].doubleValue && startTime + duration > range[0].doubleValue) inside = YES;
+                        if (!inside || SKSourceRangesContain(before, startTime)) continue;
                         SpliceKitTranscriptWord *word = SKTranscriptWordInRange(startTime, startTime + duration,
                             trimStart, clipDuration, timelineStart);
                         if (!word) continue;
-                        projected = YES;
+                        [projectedInto addObject:clipInfo];
                         word.text = assetWord[@"text"] ?: @"";
                         word.confidence = 1.0;
                         word.clipHandle = clipHandle;
@@ -2552,7 +2619,6 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                         }
                         totalWords++;
                     }
-                    if (!projected && clipDuration < 0.5) [coveredClipInfos removeObject:clipInfo];
                 }
             }
         } @catch (NSException *e) {
@@ -2564,16 +2630,27 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
         SpliceKit_log(@"[Transcript] Extracted %lu words from FCP native transcription", (unsigned long)totalWords);
 
         // Clips FCP returned no transcript for are unknown content, not silence, as
-        // are the parts of clips outside the source ranges FCP was asked to transcribe.
-        NSMutableArray<NSDictionary *> *failedClips = [partiallyUntranscribed mutableCopy];
-        for (NSDictionary *partial in partiallyUntranscribed) {
-            SpliceKit_log(@"[Transcript] %@ source %.2f-%.2fs was not submitted for transcription; "
-                          "excluding it from silence detection", partial[@"name"],
-                          [partial[@"sourceStart"] doubleValue], [partial[@"sourceEnd"] doubleValue]);
-        }
+        // are the parts of clips outside the source ranges a returned result covers.
+        // A tiny occurrence may be below the engine's usable audio window.
+        NSMutableArray<NSDictionary *> *failedClips = [NSMutableArray array];
         for (NSDictionary *clipInfo in occurrences) {
-            if (![coveredClipInfos containsObject:clipInfo] || [incomplete containsObject:clipInfo])
+            NSArray *known = [proven objectForKey:clipInfo];
+            double cs = [clipInfo[@"trimStart"] doubleValue];
+            double duration = [clipInfo[@"duration"] doubleValue];
+            if (!known.count || [incomplete containsObject:clipInfo] ||
+                (duration < 0.5 && ![projectedInto containsObject:clipInfo])) {
                 [failedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
+                continue;
+            }
+            for (NSArray<NSNumber *> *piece in SKSubtractSourceRanges(@[@[@(cs), @(cs + duration)]], known)) {
+                if (piece[1].doubleValue <= piece[0].doubleValue) continue;
+                NSDictionary *partial = SpliceKitTranscript_untranscribedEntryForSourceRange(
+                    clipInfo, piece[0].doubleValue, piece[1].doubleValue);
+                SpliceKit_log(@"[Transcript] %@ source %.2f-%.2fs has no returned transcript; "
+                              "excluding it from silence detection", partial[@"name"],
+                              [partial[@"sourceStart"] doubleValue], [partial[@"sourceEnd"] doubleValue]);
+                [failedClips addObject:partial];
+            }
         }
 
         dispatch_block_t finalize = ^{
@@ -3533,35 +3610,43 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     }
 }
 
-// After an edit, find where each untranscribed clip's source range now sits on
-// the timeline. Use the same path and source time as the word refresh.
-- (void)remapUntranscribedRangesToClips:(NSArray<NSDictionary *> *)actualClips {
-    if (self.untranscribedClips.count == 0) return;
-    NSMutableArray<NSArray<NSNumber *> *> *ranges = [NSMutableArray array];
-    for (NSDictionary *failed in self.untranscribedClips) {
-        NSString *path = failed[@"path"];
-        double srcStart = [failed[@"sourceStart"] doubleValue];
-        double srcEnd = [failed[@"sourceEnd"] doubleValue];
-        if (path.length == 0) {
-            // No source identity to rematch with; keep the last known range.
-            [ranges addObject:@[failed[@"timelineStart"] ?: @0, failed[@"timelineEnd"] ?: @0]];
-            continue;
+// Unknown speech cannot be removed by a verified edit. Follow each occurrence
+// through the same ripple and insertion as the words, then prove the entire
+// interval against its live row. Another use of the file is not a substitute.
+- (BOOL)remapUnknownRemoving:(NSArray *)removed insertion:(NSNumber *)insertion length:(double)length {
+    BOOL restoring = !removed;
+    NSMutableArray *clips = [NSMutableArray array], *ranges = [NSMutableArray array];
+    for (NSDictionary *entry in self.untranscribedClips) {
+        NSString *path = entry[@"path"];
+        if (!path.isAbsolutePath) return NO;
+        if (restoring) path = SKTranscriptOriginalURL([NSURL fileURLWithPath:path]).path;
+        for (NSString *key in @[@"sourceStart", @"sourceEnd", @"timelineStart", @"timelineEnd"]) {
+            id value = entry[key];
+            if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID() ||
+                !isfinite([value doubleValue])) return NO;
         }
-        for (NSDictionary *clip in actualClips) {
-            if (![clip[@"path"] isEqualToString:path]) continue;
-            double clipTrimStart = [clip[@"trimStart"] doubleValue];
-            double clipEnd = clipTrimStart + [clip[@"duration"] doubleValue];
-            double overlapStart = MAX(srcStart, clipTrimStart);
-            double overlapEnd = MIN(srcEnd, clipEnd);
-            if (overlapEnd <= overlapStart) continue;
-            double clipTimelineStart = [clip[@"timelineStart"] doubleValue];
-            [ranges addObject:@[@(clipTimelineStart + (overlapStart - clipTrimStart)),
-                                @(clipTimelineStart + (overlapEnd - clipTrimStart))]];
-        }
+        double src = [entry[@"sourceStart"] doubleValue], duration = [entry[@"sourceEnd"] doubleValue] - src;
+        double start = SKEditRippleTime([entry[@"timelineStart"] doubleValue], removed);
+        double end = SKEditRippleTime([entry[@"timelineEnd"] doubleValue], removed);
+        if (duration <= 0 || fabs(end - start - duration) > 1e-6) return NO;
+        if (insertion && start >= insertion.doubleValue - 1e-6) { start += length; end += length; }
+        NSDictionary *row = [self.editSession rowAt:start], *source = row[@"source"];
+        double mapped = [source[@"origin"] doubleValue] + [source[@"trim"] doubleValue] +
+                        start - [row[@"start"] doubleValue];
+        if (![source[@"linear"] boolValue] || ![path isEqual:source[@"path"]] ||
+            fabs(src - mapped) > 1e-6 || end > [row[@"end"] doubleValue] + 1e-6) return NO;
+        NSMutableDictionary *current = [entry mutableCopy];
+        current[@"path"] = path;
+        current[@"timelineStart"] = @(start);
+        current[@"timelineEnd"] = @(end);
+        [clips addObject:current];
+        [ranges addObject:@[@(start), @(end)]];
     }
+    if (restoring && ![[NSSet setWithArray:self.untranscribedRanges] isSubsetOfSet:[NSSet setWithArray:ranges]])
+        return NO;
+    self.untranscribedClips = clips;
     self.untranscribedRanges = ranges;
-    SpliceKit_log(@"[Transcript] Resync: %lu untranscribed clip(s) now cover %lu timeline range(s)",
-                  (unsigned long)self.untranscribedClips.count, (unsigned long)ranges.count);
+    return YES;
 }
 
 - (NSString *)untranscribedStatusSuffix {
@@ -4669,37 +4754,27 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     NSDictionary *row = [self.editSession rowAt:word.startTime];
     NSDictionary *source = row[@"source"];
     double offset = [source[@"origin"] doubleValue] + [source[@"trim"] doubleValue];
-    return [source[@"linear"] boolValue] && [source[@"path"] isEqual:word.sourceMediaPath.stringByResolvingSymlinksInPath] &&
+    return [source[@"linear"] boolValue] && [source[@"path"] isEqual:word.sourceMediaPath] &&
            isfinite(word.duration) && word.duration > 0 && word.endTime <= [row[@"end"] doubleValue] + 1e-6 &&
            fabs(word.sourceMediaTime - offset - (word.startTime - [row[@"start"] doubleValue])) < 1e-6;
 }
 
 // Rebind by predicted position AND immutable file time. Reused media can
 // contain several occurrences of exactly the same source time.
-- (BOOL)refreshAfterEdits {
-    if (![self.editSession matches]) return NO;
-    NSMutableArray *clips = [NSMutableArray array];
-    for (NSDictionary *row in self.editSession.rows) {
-        NSDictionary *source = row[@"source"];
-        if (![source[@"linear"] boolValue]) continue;
-        [clips addObject:@{@"timelineStart":row[@"start"], @"path":source[@"path"],
-            @"trimStart":@([source[@"origin"] doubleValue] + [source[@"trim"] doubleValue]),
-            @"duration":@([row[@"end"] doubleValue] - [row[@"start"] doubleValue])}];
-    }
+- (BOOL)refreshAfterRemoving:(NSArray *)removed insertion:(NSNumber *)insertion length:(double)length {
+    self.editRevision = nil;
+    if (![self.editSession matches] ||
+        ![self remapUnknownRemoving:removed insertion:insertion length:length]) return NO;
     for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
         SpliceKitTranscriptWord *word = self.mutableWords[i];
         word.wordIndex = i;
-        if (![self wordMatchesSource:word]) {
-            self.editRevision = nil;
-            return NO;
-        }
+        if (![self wordMatchesSource:word]) return NO;
         NSDictionary *row = [self.editSession rowAt:word.startTime];
         word.clipTimelineStart = [row[@"start"] doubleValue];
         word.sourceMediaOffset = [row[@"source"][@"origin"] doubleValue] + [row[@"source"][@"trim"] doubleValue];
         word.clipHandle = SpliceKit_storeHandle(row[@"item"]);
     }
     self.editRevision = self.editSession.sourceRevision;
-    [self remapUntranscribedRangesToClips:clips];
     [self detectSilences];
     [self rebuildTextView];
     self.deleteSilencesButton.enabled = self.mutableSilences.count > 0;
@@ -4785,7 +4860,9 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
             [self.mutableWords insertObjects:moved atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(index, count)]];
         }
     }
-    if (![self refreshAfterEdits] || self.editSession.selectionWarning) {
+    NSArray *removed = @[@{@"start":@(start), @"end":@(end)}];
+    if (![self refreshAfterRemoving:removed insertion:destination ? @(inserted) : nil length:length] ||
+        self.editSession.selectionWarning) {
         self.editRevision = nil;
         return [self.editSession mutationFailure:@"Edit applied but refresh or selection restoration failed"];
     }
@@ -4854,7 +4931,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                 word.duration = SKEditRippleTime(originalEnd, removed) - word.startTime;
             }
         }
-        if (![self refreshAfterEdits]) {
+        if (![self refreshAfterRemoving:removed insertion:nil length:0]) {
             response[@"status"] = @"partial";
             response[@"lastError"] = response[@"lastError"] ?: @"Cuts applied. Refresh the transcript";
         }

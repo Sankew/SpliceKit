@@ -20,7 +20,8 @@ static NSURL *timelineMedia;
 - (BOOL)hasArtisticRetime { return self.retimed; }
 - (CMTimeRange)mediaRange { return CMTimeRangeMake(CMTimeMake(100, 1), CMTimeMake(60, 1)); }
 - (CMTimeRange)clippedRange {
-    return CMTimeRangeMake(CMTimeMakeWithSeconds(100 + self.trim, 24000), CMTimeMakeWithSeconds(self.length, 24000));
+    // Whole ticks, like the effective range, so fractional blades are not truncated.
+    return CMTimeRangeMake(CMTimeMake(llround((100 + self.trim) * 24000), 24000), CMTimeMake(llround(self.length * 24000), 24000));
 }
 @end
 

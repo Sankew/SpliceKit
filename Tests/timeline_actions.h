@@ -1,5 +1,7 @@
 // Drive the production action runner, including its final command dispatch.
 // A fake registry keeps this test independent of FCP and NSApplication.
+#import "../Sources/SpliceKitBridgeMetadata.m"
+
 @interface FFEffect : NSObject @end
 @implementation FFEffect
 + (NSArray *)userVisibleEffectIDs { return @[@".../Fixture", @".../FixtureTransition"]; }
@@ -213,6 +215,68 @@ static FixtureTimeline *twoTargets(void) {
     return host;
 }
 
+static void checkCommandAlias(void) {
+    for (NSNumber *typed in @[@NO, @YES]) {
+        FixtureTimeline *host = twoTargets();
+        host.clips = @[piece(0, 10, 0), piece(10, 3, 10)];
+        id selected = host.clips.firstObject;
+        host.selectedItems = @[selected];
+        NSMutableDictionary *params = [@{@"action":@"delete"} mutableCopy];
+        if (typed.boolValue) params[@"type"] = @"timeline";
+        NSDictionary *request = @{@"method":@"command.execute", @"params":params};
+        // Even the routine main-thread dialog dismissal must be unreachable.
+        timeoutMain = YES;
+        for (NSDictionary *extra in @[@{@"start":@2, @"end":@4}, @{@"start":@2, @"end":@4, @"dry_run":@YES},
+                                     @{@"start":@2, @"async":@YES}, @{@"range":@{@"end":@4}},
+                                     @{@"repeat":@2}, @{@"dry_run":@1}, @{@"freezeExtend":@NO}]) {
+            NSMutableDictionary *bad = [params mutableCopy];
+            [bad addEntriesFromDictionary:extra];
+            CHECK([SpliceKit_handleRequest(@{@"method":@"command.execute", @"params":bad})[@"error"][@"code"]
+                isEqual:@(-32602)]);
+        }
+        CHECK(SpliceKit_handleRequest(@{@"method":@"command.execute", @"params":params, @"end":@4})[@"error"]);
+        CHECK(!deferredMain && !host.deletions.count);
+        timeoutMain = NO;
+        params[@"dry_run"] = @YES;
+        params[@"repeat"] = @1;
+        NSDictionary *preview = SpliceKit_handleRequest(request)[@"result"];
+        CHECK([preview[@"dry_run"] isEqual:@YES] && [preview[@"would_fire"] isEqual:@YES]);
+        CHECK([preview[@"requires_selection"] isEqual:@YES] && host.selectedItems.firstObject == selected);
+        host.selectedItems = @[];
+        CHECK([SpliceKit_handleRequest(request)[@"result"][@"would_fire"] isEqual:@NO]);
+        host.selectedItems = @[selected];
+        CHECK(!host.deletions.count && host.clips.count == 2);
+        params[@"dry_run"] = @NO;
+        CHECK([SpliceKit_handleRequest(request)[@"result"][@"status"] isEqual:@"ok"]);
+        CHECK([host.deletions isEqual:@[@[@0, @10]]] && host.clips.count == 1);
+    }
+    FixtureTimeline *host = twoTargets();
+    id selection = host.selectedItems.firstObject;
+    timeoutMain = YES;
+    for (NSString *method in @[@"command.execute", @"timeline.action"]) {
+        for (NSString *members in @[@"\"action\":\"copy\",\"action\":\"delete\"",
+                                     @"\"action\":\"copy\",\"\\u0061ction\":\"delete\"",
+                                     @"\"action\":\"delete\",\"dry_run\":true,\"dry_\\u0072un\":false",
+                                     @"\"action\":\"delete\",\"range\":{\"end\":4,\"\\u0065nd\":9}",
+                                     @"\"action\":\"copy\"},\"p\\u0061rams\":{\"action\":\"delete\""]) {
+            FILE *stream = tmpfile();
+            CHECK(stream && fprintf(stream, "{\"method\":\"%s\",\"params\":{%s}}\n",
+                                    method.UTF8String, members.UTF8String) > 0);
+            rewind(stream);
+            NSDictionary *error = nil;
+            CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32600)]);
+            fclose(stream);
+        }
+        CHECK(SpliceKit_handleRequest(@{@"method":method, @"params":@{@"action":@"delete"}, @"start":@2})[@"error"]);
+        CHECK(!deferredMain && !host.deletions.count && !host.targets.count && host.selectedItems.firstObject == selection);
+    }
+    timeoutMain = NO;
+    NSDictionary *playback = SpliceKit_handleRequest(@{@"method":@"command.execute",
+        @"params":@{@"action":@"playPause", @"type":@"playback"}})[@"result"];
+    CHECK([playback[@"paletteType"] isEqual:@"playback"] && [playback[@"paletteAction"] isEqual:@"playPause"]);
+    puts("PASS command alias preserves previews and rejects delete bounds, duplicate fields and invalid options");
+}
+
 static void checkBatchFields(void) {
     NSDictionary *remove = @{@"action":@"delete"}, *select = @{@"action":@"selectClipAtPlayhead"};
     NSDictionary *ranged = @{@"type":@"timeline", @"action":@"delete", @"start":@2, @"end":@4};
@@ -296,6 +360,46 @@ static void checkBatchFields(void) {
         CHECK(!SpliceKit_endAgentActions(token) && [host.deletions isEqual:@[@[@0,@3]]]);
     }
     puts("PASS full action preflight, nested and duplicate fields, both agent transports and ordinary selection deletion");
+}
+
+static void checkGemmaEffectList(void) {
+    NSDictionary *methods = SpliceKit_gemmaToolBridgeMap();
+    CHECK([methods[@"apply_effect"] isEqual:@"effects.apply"]);
+    NSDictionary *marker = @{@"function":@{@"name":@"timeline_action", @"arguments":@{@"action":@"addMarker"}}};
+    NSArray *bad = @[@{@"name":@"Other", @"effectID":@".../Fixture"}, @{}, @{@"effectID":@42},
+                     @{@"name":@" "}, @{@"name":NSNull.null}, @{@"name":@"Fixture", @"repeat":@2},
+                     @{@"name":@"Fixture", @"target":@"other"}, @{@"effectID":@".../Fixture", @"type":@"effect"}];
+    for (NSNumber *external in @[@NO, @YES]) {
+        for (NSDictionary *params in bad) {
+            FixtureTimeline *host = twoTargets();
+            NSDictionary *tail = @{@"function":@{@"name":@"apply_effect", @"arguments":params}};
+            CHECK(!SKPreflightToolArguments(@[marker, tail], methods));
+            NSString *token = SpliceKit_beginAgentActions();
+            CHECK(agentCall(external.boolValue, token, @"effects.apply", params)[@"error"]);
+            CHECK(SpliceKit_endAgentActions(token) && !host.markers.count && !host.targets.count);
+        }
+        for (id valid in @[@{@"name":@"Fixture"}, @"{\"effectID\":\".../Fixture\"}"]) {
+            FixtureTimeline *host = twoTargets();
+            id selected = host.selectedItems.firstObject;
+            NSDictionary *tail = @{@"function":@{@"name":@"apply_effect", @"arguments":valid}};
+            NSArray *calls = @[marker, tail];
+            NSArray *arguments = SKPreflightToolArguments(calls, methods);
+            CHECK(arguments.count == 2);
+            NSString *token = SpliceKit_beginAgentActions();
+            for (NSUInteger i = 0; i < calls.count; ++i) {
+                NSString *method = methods[calls[i][@"function"][@"name"]];
+                CHECK([agentCall(external.boolValue, token, method, arguments[i])[@"result"][@"status"] isEqual:@"ok"]);
+            }
+            CHECK(!SpliceKit_endAgentActions(token) && host.markers.count == 1 && host.targets.count == 2);
+            CHECK(host.targets.lastObject == selected && host.selectedItems.firstObject == selected);
+        }
+    }
+    for (NSDictionary *tail in @[
+            @{@"function":@{@"name":@"apply_effect", @"arguments":@"{\"name\":\"A\",\"name\":\"Fixture\"}"}},
+            @{@"function":@{@"name":@"apply_effect", @"arguments":@{@"name":@"Fixture"}, @"effectID":@"other"}},
+            @{@"function":@{@"name":@"apply_effect", @"arguments":@{@"name":@"Fixture"}}, @"target":@"other"}])
+        CHECK(!SKPreflightToolArguments(@[marker, tail], methods));
+    puts("PASS Gemma effect tails validate before a marker and both agent routes preserve a verified selection");
 }
 
 static void checkBypassActions(void) {
@@ -569,9 +673,13 @@ static void checkIntervalConfirmation(void) {
 }
 
 #import "timeline_transitions.h"
+#import "timeline_async.h"
 
 static void checkAgentActions(void) {
+    checkCommandAlias();
     checkBatchFields();
+    checkGemmaEffectList();
+    checkAsyncActions();
     checkBypassActions();
     checkTransitionDecisions();
     checkNavigationBeforeWrite();

@@ -3261,7 +3261,6 @@ static BOOL SKBypassAction(NSString *action) {
 NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     NSString *issue = SKSingleTimelineIssue(params);
     if (issue) return @{@"error":issue};
-    SpliceKit_installEffectDragSwizzlesNow();
 
     NSString *action = params[@"action"];
     if (!action) return @{@"error": @"action parameter required"};
@@ -3285,6 +3284,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
             }
         });
         BOOL needsSelection = (SKBypassAction(action) || [action hasPrefix:@"addColor"]
+                               || [action isEqual:@"delete"] || [action isEqual:@"delete:"]
                                || [action hasPrefix:@"retime"]
                                || [action hasPrefix:@"detach"]
                                || [action hasPrefix:@"expand"]
@@ -3306,6 +3306,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         };
     }
 
+    SpliceKit_installEffectDragSwizzlesNow();
     if ([action isEqual:@"selectClipAtPlayhead"]) {
         __block NSDictionary *selection;
         SpliceKit_executeOnMainThread(^{
@@ -11831,11 +11832,23 @@ static NSDictionary *SpliceKit_handleCommandSearch(NSDictionary *params) {
     return @{@"commands": items, @"total": @(results.count)};
 }
 
+static BOOL SKTimelineCommand(NSDictionary *params) {
+    return !params[@"type"] || [params[@"type"] isEqual:@"timeline"];
+}
+
+static NSString *SKCommandIssue(NSDictionary *params) {
+    if (SKTimelineCommand(params)) return SKSingleTimelineIssue(params);
+    if (!SKOnlyKeys(params, @[@"action", @"type", @"async"]) || !SKActionName(params[@"action"]) ||
+        !SKActionName(params[@"type"]) || !SKFreezeOption(params[@"async"]))
+        return @"Unsupported palette command fields. No action submitted";
+    return nil;
+}
+
 static NSDictionary *SpliceKit_handleCommandExecute(NSDictionary *params) {
-    NSString *action = params[@"action"];
-    NSString *type = params[@"type"] ?: @"timeline";
-    if (!action) return @{@"error": @"action parameter required"};
-    return [[SpliceKitCommandPalette sharedPalette] executeCommand:action type:type];
+    // The palette's UI method has only action and type arguments. Send the
+    // full validated timeline request to the handler that owns dry_run.
+    if (SKTimelineCommand(params)) return SpliceKit_handleTimelineAction(params);
+    return [[SpliceKitCommandPalette sharedPalette] executeCommand:params[@"action"] type:params[@"type"]];
 }
 
 static NSDictionary *SpliceKit_handleDualTimelineStatus(NSDictionary *params) {
@@ -27590,6 +27603,68 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMixerSession *session);
 #import "SpliceKitAgentActions.h"
 
+// Take ownership of the request and its target before acknowledging it.
+// A public batch uses absolute seeks. Only a supplied one-use AI plan has
+// project-relative offsets, so never mint a replacement plan for this hop.
+static NSDictionary *SKDeferredTimeline(NSString *method, NSDictionary *params, BOOL batch) {
+    NSMutableDictionary *queued = [[NSMutableDictionary alloc] initWithDictionary:params copyItems:YES];
+    [queued removeObjectForKey:@"async"];
+    if (batch) {
+        NSMutableArray *steps = [NSMutableArray array];
+        for (NSDictionary *step in queued[@"actions"])
+            [steps addObject:[[NSDictionary alloc] initWithDictionary:step copyItems:YES]];
+        queued[@"actions"] = [steps copy];
+    } else if ([queued[@"dry_run"] boolValue]) {
+        NSDictionary *preview = SpliceKit_handleTimelineAction(queued);
+        return @{@"result":SpliceKit_asyncDispatch(method, queued, ^NSDictionary *(NSDictionary *ignored) {
+            return preview;
+        })};
+    }
+    SKTimelineRequest *request = [SKTimelineRequest new];
+    SpliceKit_executeOnMainThread(^{
+        if (!request.active) return;
+        NSString *token = queued[@"expectedPlanToken"];
+        SKTimelineTarget *target = token ? SKConsumePlan(token) : [SKTimelineTarget capture];
+        if (target && request.active) request.reply = @{@"target":target};
+    });
+    SKTimelineTarget *bound = request.reply[@"target"];
+    request.reply = nil;
+    if (!bound || !request.active) {
+        request.cancelled = YES;
+        return @{@"error":@{@"code":@(-32000), @"message":@"Cannot bind the original project, selection or plan. No action queued"}};
+    }
+    NSDictionary *ack = SpliceKit_asyncDispatch(method, [queued copy], ^NSDictionary *(NSDictionary *input) {
+        SpliceKit_executeOnMainThread(^{
+            @try {
+                if (!request.active || ![bound matches]) return;
+                SpliceKit_installEffectDragSwizzlesNow();
+                SpliceKit_autoDismissBlockingDialogs();
+                if (!request.active || ![bound matches]) return;
+                if (batch) {
+                    request.reply = SKRunActions(input, bound, request);
+                } else {
+                    request.progress = @{@"status":@"partial", @"uncertain":@YES, @"action":input[@"action"],
+                        @"lastError":@"Timeline action unconfirmed. Inspect the timeline before retrying"};
+                    request.reply = SpliceKit_handleTimelineAction(input);
+                }
+            } @catch (NSException *exception) {
+                request.reply = request.progress ?: @{@"status":@"error", @"error":exception.reason ?: @"Action refused"};
+            }
+        });
+        request.cancelled = YES;
+        NSDictionary *reply = request.reply ?: request.progress;
+        if (reply) return reply;
+        NSString *reason = @"Original project, layout, playhead or selection changed, or the request expired. No action submitted";
+        if (!batch || input[@"clipCount"]) return @{@"status":@"error", @"error":reason};
+        NSUInteger count = [input[@"actions"] count];
+        NSMutableDictionary *refusal = [SKBatchSummary(@[], count, @"ok") mutableCopy];
+        [refusal addEntriesFromDictionary:@{@"guarded":@YES, @"executed":@0, @"count":@(count),
+            @"receipts":@[], @"results":@[], @"lastError":reason}];
+        return refusal;
+    });
+    return @{@"result":ack};
+}
+
 static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMixerSession *session) {
     NSString *method = request[@"method"];
     id rawParams = request[@"params"];
@@ -27606,7 +27681,10 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     if ([method isEqualToString:@"system.version"])
         return @{@"result": SpliceKit_handleSystemVersion(params)};
 
-    if (([method isEqual:@"timeline.action"] || [method isEqual:@"timeline.batchActions"]) &&
+    BOOL command = [method isEqual:@"command.execute"];
+    BOOL timelineAction = [method isEqual:@"timeline.action"] || (command && SKTimelineCommand(params));
+    BOOL batch = [method isEqual:@"timeline.batchActions"];
+    if ((command || timelineAction || batch) &&
         !SKOnlyKeys(request, @[@"jsonrpc", @"id", @"method", @"params", @"agentToken"]))
         return @{@"error":@{@"code":@(-32600), @"message":@"Unsupported fields outside action parameters"}};
 
@@ -27614,9 +27692,11 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
         return SKAgentRequest(request[@"agentToken"], method, params, session);
 
     // Validate before even dismissing a dialog or queueing async work.
-    if ([method isEqual:@"timeline.batchActions"] || [method isEqual:@"timeline.action"]) {
-        NSString *issue = [method isEqual:@"timeline.batchActions"] ? SKBatchIssue(params) : SKSingleTimelineIssue(params);
+    if (command || timelineAction || batch) {
+        NSString *issue = command ? SKCommandIssue(params) : batch ? SKBatchIssue(params) : SKSingleTimelineIssue(params);
         if (issue) return @{@"error":@{@"code":@(-32602), @"message":issue}};
+        if ((timelineAction || batch) && [params[@"async"] boolValue])
+            return SKDeferredTimeline(method, params, batch);
     }
 
     // Capture is read-only and must not dismiss a prompt during analysis setup.
@@ -27631,7 +27711,7 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
 
     // Native conversion is a preflight. An adapter may still be needed and
     // the conversion request must never alter the editor or dismiss a sheet.
-    if (![method isEqualToString:@"otio.toFCPXML"]) {
+    if (![method isEqualToString:@"otio.toFCPXML"] && !(timelineAction && [params[@"dry_run"] boolValue])) {
         SpliceKit_installEffectDragSwizzlesNow();
         SpliceKit_autoDismissBlockingDialogs();
     }
@@ -28232,7 +28312,8 @@ static NSDictionary *SpliceKit_readRequest(FILE *stream, NSDictionary **error) {
         *error = @{@"code": @(-32600), @"message": @"Expected a JSON-RPC request object"};
         return nil;
     }
-    if ((request[@"agentToken"] || [request[@"method"] isEqual:@"timeline.batchActions"] ||
+    if ((request[@"agentToken"] || [request[@"method"] isEqual:@"command.execute"] ||
+         [request[@"method"] isEqual:@"timeline.batchActions"] ||
          [request[@"method"] isEqual:@"timeline.action"]) && !SKPlanMembersPreserved(data, request)) {
         *error = @{@"code":@(-32600), @"message":@"Duplicate or ambiguous action request members"};
         return nil;
