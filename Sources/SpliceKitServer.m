@@ -35,6 +35,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Accelerate/Accelerate.h>
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
@@ -715,6 +716,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"flexMusicVerifiedDuration": @YES,
             @"fcpxmlVerifiedPublication": @YES,
             @"fcpxmlStructureVerified": @YES,
+            @"fileRevisionVerified": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
             @"otioTimelineConversionV3": @YES,
@@ -20546,7 +20548,7 @@ static NSNumber *SpliceKit_fileNanoseconds(struct timespec t) {
 
 // Match client lstat values as integers, including the low bits of the
 // timestamps. A double can lose hundreds of nanoseconds at today's epoch.
-static NSDictionary *SpliceKit_fileIdentity(const struct stat *s) {
+static NSDictionary *SpliceKit_fileStamp(const struct stat *s) {
     NSNumber *mtime = SpliceKit_fileNanoseconds(s->st_mtimespec);
     NSNumber *ctime = SpliceKit_fileNanoseconds(s->st_ctimespec);
     if (!mtime || !ctime) return nil;
@@ -20555,14 +20557,61 @@ static NSDictionary *SpliceKit_fileIdentity(const struct stat *s) {
 }
 
 static BOOL SpliceKit_fileMatches(const struct stat *s, NSDictionary *expected) {
-    NSDictionary *actual = SpliceKit_fileIdentity(s);
+    NSDictionary *actual = SpliceKit_fileStamp(s);
     if (!actual || ![expected isKindOfClass:NSDictionary.class]) return NO;
     for (NSString *key in actual) {
         NSNumber *number = expected[key];
         if (![number isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)number) == CFBooleanGetTypeID() ||
+            (![number isKindOfClass:NSDecimalNumber.class] && CFNumberIsFloatType((__bridge CFNumberRef)number)) ||
             ![number.stringValue isEqual:[actual[key] stringValue]]) return NO;
     }
     return YES;
+}
+
+// Equal-size edits can share both timestamps. Hash exactly the observed byte
+// count from a regular descriptor, checking its identity and the directory
+// entry on both sides. Bound memory even for long audio renders.
+static NSDictionary *SpliceKit_fileRevision(NSString *path, const struct stat *file, NSTimeInterval deadline) {
+    NSDictionary *stamp = SpliceKit_fileStamp(file);
+    if (!stamp || !S_ISREG(file->st_mode) || file->st_size < 0) return nil;
+    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return nil;
+    @try {
+        struct stat check;
+        if (fstat(fd, &check) || !S_ISREG(check.st_mode) || !SpliceKit_fileMatches(&check, stamp)) return nil;
+        CC_SHA256_CTX context;
+        if (!CC_SHA256_Init(&context)) return nil;
+        unsigned char buffer[32768], digest[CC_SHA256_DIGEST_LENGTH];
+        off_t remaining = file->st_size;
+        while (remaining > 0) {
+            if (NSProcessInfo.processInfo.systemUptime >= deadline) return nil;
+            ssize_t count = read(fd, buffer, (size_t)MIN((off_t)sizeof(buffer), remaining));
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0 || !CC_SHA256_Update(&context, buffer, (CC_LONG)count)) return nil;
+            remaining -= count;
+        }
+        if (!CC_SHA256_Final(digest, &context) || fstat(fd, &check) || !SpliceKit_fileMatches(&check, stamp) ||
+            lstat(path.fileSystemRepresentation, &check) || !S_ISREG(check.st_mode) ||
+            check.st_nlink != file->st_nlink || !SpliceKit_fileMatches(&check, stamp)) return nil;
+        static const char hex[] = "0123456789abcdef";
+        char text[CC_SHA256_DIGEST_LENGTH * 2 + 1] = {0};
+        for (size_t i = 0; i < sizeof(digest); i++) {
+            text[i * 2] = hex[digest[i] >> 4];
+            text[i * 2 + 1] = hex[digest[i] & 15];
+        }
+        NSMutableDictionary *revision = [stamp mutableCopy];
+        revision[@"sha256"] = [NSString stringWithUTF8String:text];
+        return [revision copy];
+    } @finally {
+        close(fd);
+    }
+}
+
+static BOOL SpliceKit_revisionMatches(NSString *path, const struct stat *file, NSDictionary *expected,
+                                       NSTimeInterval deadline) {
+    if (!SpliceKit_fileMatches(file, expected) || ![expected[@"sha256"] isKindOfClass:NSString.class] ||
+        [expected[@"sha256"] length] != CC_SHA256_DIGEST_LENGTH * 2) return NO;
+    return [SpliceKit_fileRevision(path, file, deadline)[@"sha256"] isEqual:expected[@"sha256"]];
 }
 
 static BOOL SpliceKit_sameDirectory(NSString *path, const struct stat *original) {
@@ -20588,7 +20637,7 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
                                           NSDictionary *expectedDestination, NSTimeInterval deadline,
                                           NSString *(^prepare)(const struct stat *),
                                           NSString *(^writeFile)(NSString *),
-                                          NSString *(^validate)(NSString *)) {
+                                          NSString *(^validate)(NSString *, NSDictionary *)) {
     if (!SpliceKit_validOutputPath(path))
         return @{@"error": @"A valid output filename is required"};
     if (replaceExisting != (__bridge id)kCFBooleanTrue && replaceExisting != (__bridge id)kCFBooleanFalse)
@@ -20602,8 +20651,16 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         return @{@"error": @"Destination must be a regular file, not a folder, link or device"};
     if (exists && ![replaceExisting boolValue])
         return @{@"error": @"Destination exists. Choose a new filename or explicitly allow replacement."};
-    if (expectedDestination && (!exists || !SpliceKit_fileMatches(&before, expectedDestination)))
-        return @{@"error": @"Destination changed before export. Verify it before requesting replacement."};
+    if (exists && !expectedDestination)
+        return @{@"error": @"Replacement requires the approved file identity and SHA-256. Choose a new filename or refresh the destination."};
+    NSDictionary *approved = nil;
+    if (expectedDestination) {
+        if (exists && SpliceKit_fileMatches(&before, expectedDestination) &&
+            [expectedDestination[@"sha256"] isKindOfClass:NSString.class])
+            approved = SpliceKit_fileRevision(destination, &before, deadline);
+        if (!approved || ![approved[@"sha256"] isEqual:expectedDestination[@"sha256"]])
+            return @{@"error": @"Destination changed before export. Verify it before requesting replacement."};
+    }
     NSString *parent = destination.stringByDeletingLastPathComponent;
     struct stat directory;
     if (stat(parent.fileSystemRepresentation, &directory) || !S_ISDIR(directory.st_mode))
@@ -20637,25 +20694,31 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
         if (lstat(stage.fileSystemRepresentation, &generated) != 0 || !S_ISREG(generated.st_mode) ||
             generated.st_size <= 0 || generated.st_nlink != 1)
             return @{@"error": @"Exporter did not create a new nonempty regular file"};
-        failure = validate(stage);
+        NSDictionary *candidate = SpliceKit_fileRevision(stage, &generated, deadline);
+        if (!candidate) return @{@"error": @"Cannot verify the staged output before validation"};
+        failure = validate(stage, candidate);
         if (failure) return @{@"error": failure};
+        if (!SpliceKit_revisionMatches(stage, &generated, candidate, deadline))
+            return @{@"error": @"The staged output changed during validation or timed out"};
 
         // Serialize only the commit. Two requests can render concurrently, but
         // a request cannot overwrite a result that arrived while it rendered.
         @synchronized (NSFileManager.defaultManager) {
             if (NSProcessInfo.processInfo.systemUptime >= deadline)
                 return @{@"error": @"Export timed out before publication"};
-            struct stat staged;
-            if (!SpliceKit_sameDirectory(parent, &directory) || !SpliceKit_sameDirectory(folder, &stagingDirectory) ||
-                lstat(stage.fileSystemRepresentation, &staged) || !S_ISREG(staged.st_mode) || staged.st_nlink != 1 ||
-                !SpliceKit_fileMatches(&staged, SpliceKit_fileIdentity(&generated)))
-                return @{@"error": @"Export directory or staged output changed during validation"};
             if (exists) {
                 struct stat current;
                 if (lstat(destination.fileSystemRepresentation, &current) || !S_ISREG(current.st_mode) ||
-                    current.st_nlink != 1 || !SpliceKit_fileMatches(&current, SpliceKit_fileIdentity(&before)))
+                    current.st_nlink != 1 || !SpliceKit_revisionMatches(destination, &current, approved, deadline))
                     return @{@"error": @"Destination changed during export. Choose another filename."};
             }
+            struct stat staged;
+            if (!SpliceKit_sameDirectory(parent, &directory) || !SpliceKit_sameDirectory(folder, &stagingDirectory) ||
+                lstat(stage.fileSystemRepresentation, &staged) || !S_ISREG(staged.st_mode) || staged.st_nlink != 1 ||
+                !SpliceKit_fileMatches(&staged, candidate))
+                return @{@"error": @"Export directory or staged output changed during validation"};
+            if (NSProcessInfo.processInfo.systemUptime >= deadline)
+                return @{@"error": @"Export timed out before publication"};
             int rc = exists ? rename(stage.fileSystemRepresentation, destination.fileSystemRepresentation)
                             : renamex_np(stage.fileSystemRepresentation, destination.fileSystemRepresentation, RENAME_EXCL);
             if (!exists && rc && (errno == ENOTSUP || errno == EINVAL)) {
@@ -20663,13 +20726,16 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
                 if (!rc) unlink(stage.fileSystemRepresentation);
             }
             if (rc) return @{@"error": [NSString stringWithFormat:@"Cannot publish output: %s", strerror(errno)]};
-            struct stat committed;
-            if (!lstat(destination.fileSystemRepresentation, &committed) &&
-                committed.st_ino == generated.st_ino && committed.st_dev == generated.st_dev) {
-                NSDictionary *identity = SpliceKit_fileIdentity(&committed);
-                if (identity) return @{@"status": @"ok", @"path": path, @"bytes": @(generated.st_size),
-                                       @"fileIdentity": identity};
-            }
+        }
+        // Rename can update ctime. Return the committed stamp and require
+        // the same bytes that passed XML validation or audio decoding.
+        struct stat committed;
+        if (!lstat(destination.fileSystemRepresentation, &committed) &&
+            committed.st_ino == generated.st_ino && committed.st_dev == generated.st_dev &&
+            committed.st_size == generated.st_size && committed.st_nlink == 1) {
+            NSDictionary *identity = SpliceKit_fileRevision(destination, &committed, INFINITY);
+            if ([identity[@"sha256"] isEqual:candidate[@"sha256"]])
+                return @{@"status": @"ok", @"path": path, @"bytes": @(committed.st_size), @"fileIdentity": identity};
         }
         return @{@"error": @"The published file changed or could not be confirmed. Inspect the destination before retrying."};
     } @catch (NSException *exception) {
@@ -20951,14 +21017,15 @@ NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path) {
     struct stat file;
     NSString *info = SpliceKit_XMLFilePath(path);
     if (lstat(info.fileSystemRepresentation, &file) || !S_ISREG(file.st_mode)) return nil;
-    return SpliceKit_fileIdentity(&file);
+    return SpliceKit_fileRevision(info, &file, NSProcessInfo.processInfo.systemUptime + 20);
 }
 
 void SpliceKit_removeXMLCapture(NSDictionary *snapshot) {
     NSString *source = snapshot[@"path"];
     struct stat current;
     if (SpliceKit_validOutputPath(source) && !lstat(source.fileSystemRepresentation, &current) &&
-        S_ISREG(current.st_mode) && SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"]))
+        S_ISREG(current.st_mode) && SpliceKit_revisionMatches(source, &current, snapshot[@"fileIdentity"],
+                                                             NSProcessInfo.processInfo.systemUptime + 20))
         unlink(source.fileSystemRepresentation);
 }
 
@@ -21004,7 +21071,7 @@ static NSDictionary *SpliceKit_exportXMLFile(NSString *requestedPath, id replace
                 NSString *source = snapshot[@"path"];
                 struct stat current;
                 if (!SpliceKit_validOutputPath(source) || lstat(source.fileSystemRepresentation, &current) ||
-                    !S_ISREG(current.st_mode) || !SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"]))
+                    !S_ISREG(current.st_mode) || !SpliceKit_revisionMatches(source, &current, snapshot[@"fileIdentity"], deadline))
                     return @"The captured FCPXML changed before the save panel closed";
                 return SpliceKit_XMLMediaConflict(source, path, existing);
             }
@@ -21022,9 +21089,12 @@ static NSDictionary *SpliceKit_exportXMLFile(NSString *requestedPath, id replace
                 return error.localizedDescription ?: @"Cannot copy FCPXML export";
             struct stat current;
             if (lstat([snapshot[@"path"] fileSystemRepresentation], &current) ||
-                !SpliceKit_fileMatches(&current, snapshot[@"fileIdentity"])) return @"The captured FCPXML changed during the copy";
+                !SpliceKit_revisionMatches(snapshot[@"path"], &current, snapshot[@"fileIdentity"], deadline))
+                return @"The captured FCPXML changed during the copy";
             return nil;
-        }, ^NSString *(NSString *stage) {
+        }, ^NSString *(NSString *stage, NSDictionary *candidate) {
+            if (snapshot && ![candidate[@"sha256"] isEqual:snapshot[@"fileIdentity"][@"sha256"]])
+                return @"The staged copy differs from the approved XML capture";
             return SpliceKit_validateProjectXML(stage, path, capture, replacing ? &original : NULL, metadata);
         });
     if (published[@"error"]) {
@@ -24793,14 +24863,15 @@ static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportCla
             if (session.status != AVAssetExportSessionStatusCompleted || session.error)
                 return session.error.localizedDescription ?: @"FlexMusic export failed or was cancelled";
             return nil;
-        }, ^NSString *(NSString *stage) {
+        }, ^NSString *(NSString *stage, NSDictionary *candidate) {
             return SpliceKit_checkRenderedMusic(stage, durationSeconds, fitted, deadline, &measured);
         });
     if (published[@"error"]) return published;
     return @{@"status": @"ok", @"path": outputPath, @"format": format,
              @"durationSeconds": durationSecondsNum, @"requestedDurationSeconds": durationSecondsNum,
              @"fittedDurationSeconds": @(fitted), @"actualDurationSeconds": @(measured),
-             @"durationToleranceSeconds": @(SpliceKit_musicTolerance), @"fileSizeBytes": published[@"bytes"]};
+             @"durationToleranceSeconds": @(SpliceKit_musicTolerance), @"fileSizeBytes": published[@"bytes"],
+             @"fileIdentity": published[@"fileIdentity"]};
 }
 
 static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
