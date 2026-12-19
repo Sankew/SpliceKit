@@ -374,6 +374,33 @@ static void audioTests(void) {
         [gStore removeAllObjects]; [gStartRec removeAllObjects];
         return dialogue().gain == gain && !rbsm_busEnabled(rbm_root(), @"dialogue");
     });
+    test("reopening a same-path library reloads a newer hidden mix before editing or Show", ^BOOL{
+        FixtureProject *old = project(YES); doHideUser();
+        FixtureStack *prior = dialogue();
+        NSMutableDictionary *changed = [file() mutableCopy], *b = [changed[@"busses"] mutableCopy];
+        NSMutableDictionary *entry = [b[@"dialogue"] mutableCopy]; entry[@"enabled"] = @NO;
+        b[@"dialogue"] = entry; changed[@"busses"] = b;
+        if (![changed writeToFile:storeFile() atomically:YES]) return NO;
+        FixtureProject *reopened = project(NO); reopened.URL = old.URL;
+        if (dialogue() == prior || !rbx_setMuted(kMasterUID, YES) || [file()[@"busses"][@"dialogue"][@"enabled"] boolValue]) return NO;
+        doShowUser();
+        return countMixes() == 3 && !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && !clipOn(rbm_clipFor(rbm_root(), kMasterUID));
+    });
+    test("an external save during a grouped edit wins over the old stack and stale view writes", ^BOOL{
+        project(YES); doHideUser();
+        NSMutableDictionary *stale = rb_storeForUpdate(storeFile(), nil);
+        stale[@"ui"] = @{@"hideClips":@YES};
+        rbm_begin(@"Level");
+        NSString *edit = [RBBusModel setLevelDB:-12 forRole:kMasterUID];
+        NSMutableDictionary *newer = [file() mutableCopy], *b = [newer[@"busses"] mutableCopy];
+        NSMutableDictionary *entry = [b[@"dialogue"] mutableCopy]; entry[@"enabled"] = @NO;
+        b[@"dialogue"] = entry; newer[@"busses"] = b;
+        BOOL wrote = [newer writeToFile:storeFile() atomically:YES];
+        NSString *result = rbm_end();
+        return wrote && [edit isEqual:@"edit pending"] && [result hasPrefix:@"ERR"] && !rb_saveUpdate(storeFile(), stale) &&
+            [newer isEqual:file()] && !rbsm_busEnabled(rbm_root(), @"dialogue") &&
+            stackVolume(rbm_stack(rbm_root(), kMasterUID, NO, NULL)) == 0.8;
+    });
     test("a delayed fader mutation cannot enter a different project", ^BOOL{
         project(YES); rbm_begin(@"Level"); project(YES);
         __block BOOL wrote = NO;

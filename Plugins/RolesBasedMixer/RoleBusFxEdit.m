@@ -45,6 +45,9 @@ static uint64_t rbf_fnv(NSData *d) { uint64_t h = 1469598103934665603ULL; const 
 static NSMutableDictionary *gFxSnap;       // uuid -> archive before the current burst
 static NSMutableDictionary *gFxHash;       // uuid -> NSNumber hash of the last seen archive (only for roles with an open editor window)
 static NSMutableDictionary *gFxLast;       // uuid -> CFAbsoluteTime of the last change
+static BOOL rb_editingStore(NSString *key) {
+    return (gEditDepth && [gEditKey isEqual:key]) || (gFxLast.count && [seqKeyOf(rbm_root()) isEqual:key]);
+}
 static NSMutableSet *gFxWindowRoles;       // uuids with an effect window opened by us
 static NSMutableSet *gFxCustomRoles;       // uuids edited via custom mixer controls (need plugin undo even on shown clips)
 static long gFxCommits, gFxPolls; static NSString *gFxNote = @"-";

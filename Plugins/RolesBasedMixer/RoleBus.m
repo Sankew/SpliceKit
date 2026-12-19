@@ -389,8 +389,7 @@ static BOOL rb_sanitizeStack(id st, NSString *why) {
     } @catch (id e) { rb_log(@"sanitize exception %@", e); }
     return fixed;
 }
-static NSMutableDictionary *loadStoreFile(NSString *path) {
-    NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:path];
+static NSMutableDictionary *rb_decodeStore(NSString *path, NSDictionary *file) {
     if (![file[@"busses"] isKindOfClass:[NSDictionary class]]) return nil;
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
     [file[@"busses"] enumerateKeysAndObjectsUsingBlock:^(NSString *uuid, NSDictionary *e, BOOL *stop) {
@@ -406,6 +405,10 @@ static NSMutableDictionary *loadStoreFile(NSString *path) {
     rb_log(@"loaded %lu saved busses from %@", (unsigned long)m.count, path.lastPathComponent);
     return m;
 }
+static NSMutableDictionary *loadStoreFile(NSString *path) {
+    return rb_decodeStore(path, [NSDictionary dictionaryWithContentsOfFile:path]);
+}
+static NSArray *rb_fileStamp(NSString *key);
 // 2026-12-05: a project made by Convert to Native Mix carries its mix in compound clips. Its store file says native=YES:
 // no saved busses, no Show, no bus engine there (with the plugin installed it would otherwise play the mix twice).
 static NSMutableDictionary *gNativeCache;
@@ -414,10 +417,11 @@ static BOOL rbIsNative(NSString *key) {
     @synchronized ([NSValue class]) {
         if (!gNativeCache) gNativeCache = [NSMutableDictionary dictionary];
         NSArray *c = gNativeCache[key]; CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-        if (c && now - [c[1] doubleValue] < 2.0) return [c[0] boolValue];
+        NSArray *stamp = rb_fileStamp(key) ?: @[];
+        if (c && now - [c[1] doubleValue] < 2.0 && [stamp isEqual:c[2]]) return [c[0] boolValue];
         id d = [NSDictionary dictionaryWithContentsOfFile:key];
         BOOL n = [d isKindOfClass:[NSDictionary class]] && [d[@"native"] boolValue];
-        gNativeCache[key] = @[@(n), @(now)];
+        gNativeCache[key] = @[@(n), @(now), stamp];
         return n;
     }
 }
@@ -430,26 +434,118 @@ static BOOL rb_idleHere(void) {
     return rbIsNative(seqKeyOf(msg0(seq, "primaryObject")));
 }
 static void rbNativeForget(NSString *key) { @synchronized ([NSValue class]) { if (key) [gNativeCache removeObjectForKey:key]; } }
+// A file can be restored at the same path without changing its project ID
+// or start time. Keep the immutable bus preimage separately from editable
+// decoded stacks. Metadata-only writes need not close an active AU editor.
+static char rbStoreRevisions, rbStoreToken, rbStorePreimage;
+static NSMutableDictionary *rb_revisions(void) {
+    NSMutableDictionary *map = objc_getAssociatedObject(gStore, &rbStoreRevisions);
+    if (!map && gStore) {
+        map = [NSMutableDictionary dictionary];
+        objc_setAssociatedObject(gStore, &rbStoreRevisions, map, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return map;
+}
+static id rb_ownerToken(id object) {
+    if (!object) return nil;
+    id token = objc_getAssociatedObject(object, &rbStoreToken);
+    if (!token) {
+        token = [NSObject new];
+        objc_setAssociatedObject(object, &rbStoreToken, token, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return token;
+}
+static NSArray *rb_fileStamp(NSString *key) {
+    struct stat s;
+    if (!key || lstat(key.fileSystemRepresentation, &s) || !S_ISREG(s.st_mode)) return nil;
+    return @[@(s.st_dev), @(s.st_ino), @(s.st_size), @(s.st_mtimespec.tv_sec), @(s.st_mtimespec.tv_nsec),
+             @(s.st_ctimespec.tv_sec), @(s.st_ctimespec.tv_nsec)];
+}
+static NSArray *rb_mixImage(NSDictionary *file) {
+    return @[file[@"busses"] ?: @{}, file[@"startTC"] ?: NSNull.null,
+             file[@"startTime"] ?: NSNull.null, @([file[@"native"] boolValue])];
+}
+static NSArray *rb_storeOwner(NSString *key) {
+    id seq = activeSequence();
+    if (!seq || ![key isEqual:rbdup_storeFile(seq)]) return nil;
+    return @[rb_ownerToken(seq), rb_ownerToken(msg0(seq, "library")) ?: NSNull.null];
+}
+static void rb_rememberStore(NSString *key, NSDictionary *file, NSArray *owner, NSArray *stamp) {
+    rb_revisions()[key] = @{@"image":rb_mixImage(file), @"owner":owner ?: @[], @"stamp":stamp ?: @[]};
+}
+static BOOL rb_cacheMatches(NSString *key, NSDictionary *file) {
+    NSDictionary *record = key ? rb_revisions()[key] : nil;
+    NSArray *owner = key ? rb_storeOwner(key) : nil;
+    if (!record) return !file || ![file[@"busses"] count];
+    return (!owner || [record[@"owner"] isEqual:owner]) && [record[@"image"] isEqual:rb_mixImage(file)];
+}
+static BOOL rb_editingStore(NSString *key);
 static NSDictionary *savedBusses(NSString *seqID, NSString *seqName) {
-    if (!seqID) return nil;
-    if (rbIsNative(seqID)) return nil;
+    if (!seqID || rbIsNative(seqID)) return nil;
     if (![NSThread isMainThread]) return loadStoreFile(seqID);
     @synchronized (gStore) {
-        id e = gStore[seqID];
-        if (!e) {
-            e = loadStoreFile(storePath(seqID));
-            if (e) gStore[seqID] = e;      // v15: misses are not cached (the library path can change under us)
-            else if (![[NSFileManager defaultManager] fileExistsAtPath:seqID]) return nil;
+        NSDictionary *record = rb_revisions()[seqID];
+        NSArray *owner = rb_storeOwner(seqID) ?: record[@"owner"];
+        NSArray *stamp = rb_fileStamp(seqID);
+        id cached = gStore[seqID];
+        BOOL same = [record[@"owner"] isEqual:owner];
+        if (cached && same && (!stamp || [record[@"stamp"] isEqual:stamp])) return [cached copy];
+        NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:seqID];
+        if ((!file && [NSFileManager.defaultManager fileExistsAtPath:seqID]) ||
+            (stamp && ![stamp isEqual:rb_fileStamp(seqID)])) return nil;
+        if (cached && same && [record[@"image"] isEqual:rb_mixImage(file)]) {
+            rb_rememberStore(seqID, file, owner, stamp);
+            return [cached copy];
         }
-        return e == [NSNull null] ? nil : [e copy];
+        if (!cached && !file && same && ![record[@"stamp"] count]) return nil;
+        if (cached && rb_editingStore(seqID)) return nil;
+        [gStartRec removeObjectForKey:seqID];
+        [gStore removeObjectForKey:seqID];
+        rb_rememberStore(seqID, file, owner, stamp);
+        if (cached) gRBGen++;
+        if (!file || [file[@"native"] boolValue]) return nil;
+        NSMutableDictionary *entries = rb_decodeStore(seqID, file);
+        if (entries) gStore[seqID] = entries;
+        return [entries copy];
     }
+}
+// Check the whole preimage inside the coordinated write, including when
+// the only intended change is to a presentation or recovery field.
+static BOOL rb_publishStore(NSString *key, NSDictionary *file, NSDictionary *before) {
+    if (!key.length || !file) return NO;
+    NSFileCoordinator *coordinator = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    __block BOOL written = NO;
+    NSError *error = nil;
+    [coordinator coordinateWritingItemAtURL:[NSURL fileURLWithPath:key] options:NSFileCoordinatorWritingForReplacing
+        error:&error byAccessor:^(NSURL *url) {
+        if (![url.path isEqual:key]) return;
+        NSDictionary *current = [NSDictionary dictionaryWithContentsOfFile:key];
+        if (before) {
+            if (![before isEqual:current]) return;
+            written = [file writeToFile:key atomically:YES];
+        } else {
+            if (current || [NSFileManager.defaultManager fileExistsAtPath:key]) return;
+            NSData *data = [NSPropertyListSerialization dataWithPropertyList:file format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+            written = [data writeToFile:key options:NSDataWritingWithoutOverwriting error:nil];
+        }
+    }];
+    if (!written || error) return NO;
+    rbNativeForget(key);
+    return YES;
+}
+static BOOL rb_saveUpdate(NSString *key, NSDictionary *file) {
+    return rb_publishStore(key, file, objc_getAssociatedObject(file, &rbStorePreimage));
 }
 // Read-modify-write also preserves pending recovery, lane, focus and UI state.
 // An unreadable existing file is never equivalent to a new, empty one.
 static NSMutableDictionary *rb_storeForUpdate(NSString *key, NSString *name) {
     if (!key.length) return nil;
     NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
-    if (file) return [file mutableCopy];
+    if (file) {
+        NSMutableDictionary *edit = [file mutableCopy];
+        objc_setAssociatedObject(edit, &rbStorePreimage, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return edit;
+    }
     if ([[NSFileManager defaultManager] fileExistsAtPath:key]) return nil;
     return [@{ @"project": name ?: @"", @"id": key, @"busses": @{}, @"version": @2 } mutableCopy];
 }
@@ -463,7 +559,7 @@ static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *en
         rb_log(@"NOT saved: library folder missing for '%@' (%@)", seqName, libDir); return NO;
     }
     NSMutableDictionary *outFile = rb_storeForUpdate(seqID, seqName);
-    if (!outFile || [outFile[@"native"] boolValue] || ![outFile[@"busses"] isKindOfClass:[NSDictionary class]]) return NO;
+    if (!outFile || !rb_cacheMatches(seqID, objc_getAssociatedObject(outFile, &rbStorePreimage)) || [outFile[@"native"] boolValue] || ![outFile[@"busses"] isKindOfClass:[NSDictionary class]]) return NO;
     NSMutableDictionary *b = [NSMutableDictionary dictionary];
     [entries enumerateKeysAndObjectsUsingBlock:^(NSString *uuid, NSDictionary *e, BOOL *stop) {
         NSMutableDictionary *pe = [NSMutableDictionary dictionary];
@@ -492,7 +588,13 @@ static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *en
         outFile[@"startTC"] = @(CMTimeGetSeconds(start));
         outFile[@"startTime"] = CFBridgingRelease(CMTimeCopyAsDictionary(start, kCFAllocatorDefault));
     }
-    BOOL ok = [outFile writeToFile:storePath(seqID) atomically:YES];
+    NSArray *owner = rb_storeOwner(seqID) ?: rb_revisions()[seqID][@"owner"];
+    BOOL ok = rb_saveUpdate(seqID, outFile);
+    if (ok) {
+        NSArray *stamp = rb_fileStamp(seqID);
+        ok = stamp && [outFile isEqual:[NSDictionary dictionaryWithContentsOfFile:seqID]];
+        if (ok) rb_rememberStore(seqID, outFile, owner, stamp);
+    }
     rb_log(@"saved %lu busses for '%@' ok=%d", (unsigned long)b.count, seqName, ok);
     return ok;
 }
@@ -1713,7 +1815,7 @@ static BOOL rb_recordProgress(id root) {
     if (!progress) return YES;
     NSString *key = progress[@"key"];
     if (![key isEqual:seqKeyOf(root)] || root != msg0(activeSequence(), "primaryObject")) return NO;
-    NSMutableDictionary *file = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
+    NSMutableDictionary *file = rb_storeForUpdate(key, nil);
     if (![file[kVerifyAnchors] isKindOfClass:NSArray.class] || ![file[@"busses"] isEqual:progress[@"busses"]]) return NO;
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
     if (!live) return NO;
@@ -1721,7 +1823,7 @@ static BOOL rb_recordProgress(id root) {
     for (NSString *uid in progress[@"clips"])
         if (live[uid] == progress[@"clips"][uid]) [left removeObject:uid];
     file[kVerifyAnchors] = left;
-    if (![file writeToFile:key atomically:YES]) return NO;
+    if (!rb_saveUpdate(key, file)) return NO;
     objc_setAssociatedObject(root, &rbConfirmedAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return YES;
 }
@@ -1802,7 +1904,8 @@ static NSString *doShowCore(void) {
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
     if (!rbs_sync(seqID, seq)) return @"Could not verify project start time. Kept the saved mix.";
     NSDictionary *saved = savedBusses(seqID, seqName);
-    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
+    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) ||
+        !rb_cacheMatches(seqID, [NSDictionary dictionaryWithContentsOfFile:seqID])) return @"saved busses unavailable";
     // one bus per main audio role used in the project, plus any saved bus whose role is no longer used
     NSMutableDictionary *subRoleFor = [NSMutableDictionary dictionary];
     for (id r in [msg0(root, "roles") copy]) {

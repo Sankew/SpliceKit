@@ -98,6 +98,36 @@ static void nativeTests(void) {
         return saved.count == 3 && [saved isEqual:file()[@"busses"]] && [file()[@"focus"] isEqual:@"mine"] &&
             [view isEqual:[NSDictionary dictionaryWithContentsOfFile:existingKey]];
     });
+    test("late Duplicate completion transfers the original mute and automation timebase", ^BOOL{
+        FixtureProject *src = project(YES); doHideUser();
+        NSDictionary *original = file();
+        FixtureProject *dst = project(NO);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = dst.URL; lib.projects = @[];
+        NSMutableDictionary *ticket = [rbdup_capture(src, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        host = src;
+        if (!ticket || !rbx_setMuted(@"dialogue", YES)) return NO;
+        src.start = CMTimeMake(3600, 1);
+        if (!rbs_sync(storeFile(), src) || [original[@"busses"] isEqual:file()[@"busses"]]) return NO;
+        host = dst; task.isFinished = YES; lib.projects = @[dst];
+        [task.oldMediaPersistentIDToNewClipMap setObject:dst forKey:src.persistentID];
+        rbdup_finishTransfer(ticket, 7);
+        return [original[@"busses"] isEqual:file()[@"busses"]] && [original[@"startTime"] isEqual:file()[@"startTime"]] &&
+            [original[@"startTC"] isEqual:file()[@"startTC"]];
+    });
+    test("a mix created after Duplicate cannot populate a previously empty source snapshot", ^BOOL{
+        FixtureProject *src = project(YES), *dst = project(NO);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = dst.URL; lib.projects = @[];
+        NSMutableDictionary *ticket = [rbdup_capture(src, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        host = src; doHideUser(); if (!file() || !ticket) return NO;
+        host = dst; task.isFinished = YES; lib.projects = @[dst];
+        [task.oldMediaPersistentIDToNewClipMap setObject:dst forKey:src.persistentID];
+        rbdup_finishTransfer(ticket, 7);
+        return !file();
+    });
     test("a same-ID move requires a new project in the destination and keeps its source", ^BOOL{
         FixtureProject *src = project(YES); toggle();
         NSString *sourceKey = storeFile(); NSDictionary *saved = file();

@@ -38,7 +38,7 @@ static BOOL rbfm_write(id root, NSDictionary *d) {
     NSFileManager *fm = NSFileManager.defaultManager;
     if (![fm fileExistsAtPath:dir] && ![fm createDirectoryAtPath:dir withIntermediateDirectories:NO attributes:nil error:nil]) return NO;
     file[@"focus"] = d;
-    return [file writeToFile:key atomically:YES];
+    return rb_saveUpdate(key, file);
 }
 // 2026-11-29 (Brian: "true functionality of the focus buttons", FCP's own paradigm): Show no longer focuses Master Mix. The focus of the timeline is FCP's state and stays what it is:
 // none before Show = none after; a focus that was on before Show stays on, and the NEW lanes (Master Mix, "<Role> Mix" subroles) get the mode FCP gives every lane outside / inside that focus

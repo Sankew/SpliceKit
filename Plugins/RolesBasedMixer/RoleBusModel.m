@@ -359,7 +359,10 @@ static BOOL rbm_rebuild(void) {
 static NSString *rbm_saveRoot(id root) {
     NSString *key = seqKeyOf(root);
     if (!root || !key) return @"no project";
+    if (!rb_cacheMatches(key, [NSDictionary dictionaryWithContentsOfFile:key])) return @"NOT saved";
+    id original = gStore[key];
     NSMutableDictionary *ents = rbm_entries(root, NO);
+    if (original && original != ents) return @"NOT saved";
     if (!ents) return [[NSFileManager defaultManager] fileExistsAtPath:key] ? @"NOT saved" : @"nothing to save";
     NSMutableDictionary *prepared = [NSMutableDictionary dictionary];
     for (NSString *u in ents) {
@@ -435,6 +438,13 @@ static BOOL rbm_afterChange(NSArray *uuids, NSString *what) {
 }
 // Do not create an undo step or publish playback for a failed disk edit.
 static NSString *rbm_revert(id root, NSDictionary *before) {
+    NSString *key = seqKeyOf(root);
+    if (key && [NSFileManager.defaultManager fileExistsAtPath:key] &&
+        !rb_cacheMatches(key, [NSDictionary dictionaryWithContentsOfFile:key])) {
+        [gStore removeObjectForKey:key]; [gStartRec removeObjectForKey:key]; gRBGen++;
+        rbRefreshLiveMix();
+        return @"ERR The saved mix changed. Kept the newer library settings. Check the project before retrying.";
+    }
     BOOL restored = YES;
     for (NSString *u in before) if (!rbm_restore(root, u, before[u])) restored = NO;
     if (root == rbm_root()) {

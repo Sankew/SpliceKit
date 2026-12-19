@@ -76,8 +76,8 @@ static NSString *rb_switchKey(id root) {
 }
 static BOOL rb_clearRecovery(NSString *key, BOOL manualHide) {
     if (!key.length) return NO;
-    NSMutableDictionary *file = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
-    if (!file) return NO;
+    NSMutableDictionary *file = rb_storeForUpdate(key, nil);
+    if (!file || ![NSFileManager.defaultManager fileExistsAtPath:key]) return NO;
     if (file[kOffRecovery] || manualHide) {
         if (manualHide) {
             gRestoreKey = nil;
@@ -87,7 +87,7 @@ static BOOL rb_clearRecovery(NSString *key, BOOL manualHide) {
         }
         [file removeObjectForKey:kOffRecovery];
         [file removeObjectForKey:kVerifyAnchors];
-        if (![file writeToFile:key atomically:YES]) return NO;
+        if (!rb_saveUpdate(key, file)) return NO;
     }
     if (rb_flagged(key)) rb_flagShown(key, NO);
     return YES;
@@ -176,12 +176,13 @@ static void rb_restoreIfFlagged(id root) {
             if (![expected isSubsetOfSet:[NSSet setWithArray:live.allKeys]]) {
                 // Persist the difference between an independent survivor and a
                 // newly restored anchor before the host can partially commit.
-                NSMutableDictionary *journal = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
+                NSMutableDictionary *journal = rb_storeForUpdate(key, nil);
+                if (!journal || !rb_cacheMatches(key, journal)) return;
                 NSMutableSet *verify = [NSMutableSet setWithArray:journal[kVerifyAnchors] ?: @[]];
                 for (NSString *uid in expected) if (!live[uid] && saved[uid]) [verify addObject:uid];
                 journal[kVerifyAnchors] = verify.allObjects;
                 if (!journal[kOffRecovery]) journal[kOffRecovery] = verify.allObjects;
-                if (![journal writeToFile:key atomically:YES]) return;
+                if (!rb_saveUpdate(key, journal)) return;
                 NSString *result = live.count ? doShow() : doShowUser();
                 rb_log(@"on: %@", result);
                 gRBGen++;

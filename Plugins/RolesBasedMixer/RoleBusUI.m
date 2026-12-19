@@ -20,7 +20,7 @@ static void rbui_save(NSString *key) {
     NSMutableDictionary *s = rbui_state(key); NSMutableDictionary *o = [NSMutableDictionary dictionary];
     if ([s[@"hideClips"] boolValue]) o[@"hideClips"] = @YES; NSArray *hs = s[@"hiddenSubs"]; if (hs.count) o[@"hiddenSubs"] = hs; if (s[@"subsView"]) o[@"subsView"] = s[@"subsView"]; if ([s[@"bypass"] count]) o[@"bypass"] = s[@"bypass"]; if ([s[@"swShown"] count]) o[@"swShown"] = s[@"swShown"]; if ([s[@"swHidden"] count]) o[@"swHidden"] = s[@"swHidden"];      // sw*: Single Window style
     if (o.count) f[@"ui"] = o; else [f removeObjectForKey:@"ui"];
-    [f writeToFile:storePath(key) atomically:YES];
+    rb_saveUpdate(key, f);
 }
 // v487: reload accounting (probes rb_u_reloadStat / rb_u_reloadReset): our own reloads, every TLKTimelineView reloadData (FCP's too) and the time they take
 static int gRlOurs, gRlAll; static double gRlMs, gRlOursMs; static void (*gRlOrig)(id, SEL);

@@ -43,7 +43,7 @@ static void rbsm_setFlag(id root, NSString *uid, BOOL on) {
     NSMutableDictionary *f = rb_storeForUpdate(k, seqNameOf(root));
     if (!f) return;
     [[NSFileManager defaultManager] createDirectoryAtPath:[k stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    if (s.count) f[@"submix"] = s.allObjects; else [f removeObjectForKey:@"submix"]; [f writeToFile:storePath(k) atomically:YES]; rb_log(@"submix flag %@ = %d", uid, on);
+    if (s.count) f[@"submix"] = s.allObjects; else [f removeObjectForKey:@"submix"]; rb_saveUpdate(k, f); rb_log(@"submix flag %@ = %d", uid, on);
 }
 // ---- which subroles get a mix (v280: Dialogue only; v303: those whose Roles-index "Sub mix" button is on): the mixer's subrole groups (>=2 used subroles, a subrole bus, or a non-default subrole), only for expanded roles ----
 // FCP marks its built-in main roles: isBuiltInMainRole + the kind in the description "(dialogue)" (same uid on every library: AzxbPvadwQbKPP4kwdFxLVg)
@@ -84,7 +84,8 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
     if (!live || !silencePath()) return @"Cannot verify the existing mixes or generated media.";
     for (NSString *uid in want) if (live[uid]) return @"A mix already occupies this role.";
     NSDictionary *saved = savedBusses(seqID, seqName);
-    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
+    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) ||
+        !rb_cacheMatches(seqID, [NSDictionary dictionaryWithContentsOfFile:seqID])) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];
     for (id p in parents) for (id a in [msg0(p, "anchoredItems") copy]) { SEL ls = SEL_("anchoredLane"); if ([a respondsToSelector:ls]) { long l = ((long(*)(id,SEL))objc_msgSend)(a, ls); if (l < lane) lane = l; } }
     int made = 0, restored = 0, failed = 0; NSString *actName = gSMActName ?: @"Show Subrole Mixes"; BOOL grouped = NO;

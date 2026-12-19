@@ -54,18 +54,18 @@ static BOOL rbdup_isNativeFile(NSString *path) {
     NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:path];
     return [o isKindOfClass:[NSDictionary class]] && [o[@"native"] boolValue];
 }
-static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOOL move, BOOL *copied) {
+static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSString *dst, id newSeq, BOOL move, BOOL *copied) {
     if (copied) *copied = NO;
     if (!src || !dst) return [NSString stringWithFormat:@"no path (src=%@ dst=%@)", src, dst];
     if ([src isEqual:dst]) return @"same project id";
     NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:src]) return [NSString stringWithFormat:@"source has no saved busses (%@)", src.lastPathComponent];
+    if (!snapshot) return [NSString stringWithFormat:@"source had no verified mix at copy time (%@)", src.lastPathComponent];
     if (rbdup_isNativeFile(dst)) return @"target is a Native Mix copy, kept without busses";
     if ([fm fileExistsAtPath:dst] && ![NSDictionary dictionaryWithContentsOfFile:dst]) return @"target unreadable, kept";
     if (rbdup_hasPopulatedBusses(dst)) {       // only a file that already holds populated busses is kept (view-state-only or empty files are filled)
         return [NSString stringWithFormat:@"target already has busses, kept (%@)", dst.lastPathComponent];
     }
-    NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:src] mutableCopy];
+    NSMutableDictionary *d = [snapshot mutableCopy];
     if (![d isKindOfClass:[NSDictionary class]]) return @"source unreadable";
     d[@"id"] = dst;
     if (![d[@"busses"] isKindOfClass:NSDictionary.class]) return @"source has no mixer settings";
@@ -88,7 +88,7 @@ static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOO
         (![fm fileExistsAtPath:dst.stringByDeletingLastPathComponent] &&
          ![fm createDirectoryAtPath:dst.stringByDeletingLastPathComponent withIntermediateDirectories:NO attributes:nil error:nil]))
         return @"destination unavailable";
-    BOOL ok = [d writeToFile:dst atomically:YES];
+    BOOL ok = rb_publishStore(dst, d, existing);
     if (ok) {
         if (copied) *copied = YES;
         @synchronized (gStore) { [gStore removeObjectForKey:dst]; }
@@ -100,7 +100,7 @@ static NSString *rbdup_transferFile(NSString *src, NSString *dst, id newSeq, BOO
     return [NSString stringWithFormat:@"copied %lu bus(ses) %@ -> %@ ok=%d", (unsigned long)[d[@"busses"] count], src.lastPathComponent, dst.lastPathComponent, ok];
 }
 static NSString *rbdup_copyFile(NSString *src, NSString *dst, id newSeq) {
-    return rbdup_transferFile(src, dst, newSeq, NO, NULL);
+    return rbdup_transferFile(src, src ? [NSDictionary dictionaryWithContentsOfFile:src] : nil, dst, newSeq, NO, NULL);
 }
 // Capture the destination BEFORE invoking the host. Neither an ID reset,
 // an elapsed delay nor a matching display name proves a completed transfer.
@@ -150,12 +150,30 @@ static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
     for (id pr in before.allValues) [seqs addObject:msg0(pr, "sequence")];
     rbdup_collect(move, old, 0);
     NSMutableDictionary *sources = [NSMutableDictionary dictionary], *pids = [NSMutableDictionary dictionary];
+    NSMutableDictionary *snapshots = [NSMutableDictionary dictionary];
     for (id item in old) {
         id seq = rbdup_seqOf(item);
         if (!bool0(seq, "isProject")) continue;
         NSString *src = rbdup_storeFile(seq);
         if (!src || [libPathOfSeq(seq).lastPathComponent hasPrefix:@"com.apple.flexo-tmp"] ||
             (sources[src] && sources[src] != seq)) return nil;
+        if (!sources[src]) {
+            // Capture the immutable plist before invoking the host command,
+            // including the keyframe timebase. A late task map must never
+            // cause a second read of a source that the editor has changed.
+            NSDictionary *snapshot = [NSDictionary dictionaryWithContentsOfFile:src];
+            if (snapshot) {
+                if (![snapshot[@"startTime"] isKindOfClass:NSDictionary.class] && !snapshot[@"startTC"]) {
+                    NSDictionary *time = msg0(seq, "startTimeDict");
+                    CMTime base = rbs_time(time);
+                    if (!CMTIME_IS_NUMERIC(base)) return nil;
+                    NSMutableDictionary *withTime = [snapshot mutableCopy];
+                    withTime[@"startTime"] = [time copy]; withTime[@"startTC"] = @(CMTimeGetSeconds(base));
+                    snapshot = [withTime copy];
+                }
+                snapshots[src] = snapshot;
+            } else if ([NSFileManager.defaultManager fileExistsAtPath:src]) return nil;
+        }
         sources[src] = seq;
         for (id obj in @[item,seq]) {
             id pid = msg0(obj, "persistentID");
@@ -165,7 +183,7 @@ static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
         }
     }
     if (!pids.count || !sources.count) return nil;
-    return @{@"lib":lib, @"path":path, @"before":before, @"seqs":seqs, @"sources":sources, @"pids":pids, @"copy":@(copy)};
+    return @{@"lib":lib, @"path":path, @"before":before, @"seqs":seqs, @"sources":sources, @"pids":pids, @"copy":@(copy), @"snapshots":[snapshots copy]};
 }
 // Map a request to actual newly resident project objects. The task map may
 // contain unrelated media. Every project being transferred must match exactly.
@@ -215,7 +233,7 @@ static void rbdup_finishTransfer(NSDictionary *ticket, NSUInteger attempt) {
         for (NSString *src in pairs) {
             id seq = msg0(pairs[src], "sequence");
             if (rbdup_completed(ticket)[src] != pairs[src]) break;
-            rb_log(@"dup: %@", rbdup_transferFile(src, rbdup_storeFile(seq), seq, ![ticket[@"copy"] boolValue], NULL));
+            rb_log(@"dup: %@", rbdup_transferFile(src, ticket[@"snapshots"][src], rbdup_storeFile(seq), seq, ![ticket[@"copy"] boolValue], NULL));
         }
         // Keep the source file, including on moves. An incomplete event list
         // cannot authorize retiring a project's only durable mix.
