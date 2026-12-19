@@ -707,6 +707,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"volumeKeyframeVerified": @YES,
             @"volumeCurveVerified": @YES,
             @"duckingSnapshotVerified": @YES,
+            @"duckingSeekVerified": @YES,
             // The protected flexmusic.renderToFile publisher is part of this server.
             @"flexMusicSafePublication": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
@@ -4517,9 +4518,16 @@ static BOOL SpliceKit_validSeconds(id value) {
     return isfinite(seconds) && seconds >= 0 && seconds * INT32_MAX < 0x1p63;
 }
 
-NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
+static BOOL SpliceKit_hasDuckingGuard(NSDictionary *params);
+static NSDictionary *SpliceKit_duckingSeekIdentity(SKMixerSession *session, NSDictionary *params,
+                                                   id timeline, id sequence, CMTime time);
+
+static NSDictionary *SpliceKit_playbackSeek(SKMixerSession *session, NSDictionary *params) {
     NSNumber *seconds = params[@"seconds"];
     if (!SpliceKit_validSeconds(seconds)) return @{@"error": @"seconds must be a nonnegative number"};
+    BOOL guarded = SpliceKit_hasDuckingGuard(params) || params[@"sequenceHandle"];
+    if (guarded && (!params[@"expectedSequenceHandle"] || !params[@"expectedDuckingRevision"]))
+        return @{@"error": @"Ducking seeks require both expectedSequenceHandle and expectedDuckingRevision"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -4532,20 +4540,39 @@ NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
 
             id sequence = SKEditObject(timeline, @"sequence");
             CMTime frame = SKEditTime(sequence, @"frameDuration");
+            CMTime target = frame.value > 0
+                ? CMTimeMake(llround(seconds.doubleValue * frame.timescale), frame.timescale) : kCMTimeInvalid;
+            NSDictionary *identity = nil;
+            if (guarded) {
+                identity = SpliceKit_duckingSeekIdentity(session, params, timeline, sequence, target);
+                if (!identity) {
+                    result = @{@"error": @"Ducking source, selection or target changed. Playhead not moved."};
+                    return;
+                }
+            }
             CMTime live;
-            if (frame.value <= 0 || !SKEditSeek(timeline, sequence,
-                    CMTimeMake(llround(seconds.doubleValue * frame.timescale), frame.timescale), &live)) {
+            if (frame.value <= 0 || !SKEditSeek(timeline, sequence, target, &live)) {
                 result = @{@"error": @"Cannot confirm requested playhead time on the original sequence"};
                 return;
             }
+            if (guarded && ![identity isEqual:SpliceKit_duckingSeekIdentity(session, params, timeline, sequence, live)]) {
+                result = @{@"error": @"Ducking target changed during seek. Check the playhead before continuing."};
+                return;
+            }
             SpliceKit_CMTime readback = {live.value, live.timescale, live.flags, live.epoch};
-            result = @{@"status": @"ok", @"verified": @YES, @"actualTime": @(CMTimeGetSeconds(live)),
-                       @"seconds": seconds, @"time": SpliceKit_serializeCMTime(readback)};
+            NSMutableDictionary *receipt = [@{@"status": @"ok", @"verified": @YES, @"actualTime": @(CMTimeGetSeconds(live)),
+                                              @"seconds": seconds, @"time": SpliceKit_serializeCMTime(readback)} mutableCopy];
+            if (identity) [receipt addEntriesFromDictionary:identity];
+            result = receipt;
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
         }
     });
     return result ?: @{@"error": @"Failed to seek"};
+}
+
+NSDictionary *SpliceKit_handlePlaybackSeek(NSDictionary *params) {
+    return SpliceKit_playbackSeek(SpliceKit_localMixerSession(), params);
 }
 
 NSDictionary *SpliceKit_handlePlaybackGetPosition(NSDictionary *params) {
@@ -15824,6 +15851,19 @@ static BOOL SpliceKit_duckingMatches(SKMixerSession *session, NSDictionary *para
     }
     return (!checkGain || SpliceKit_gainMatchesSnapshot(now.channel, saved.expectedGain)) &&
            SKEditActive(timeline, sequence) && session.ducking == saved && !session.closed;
+}
+
+// Both a point seek and a final restoration must still address the selected
+// music clip. Check the destination before the setter and the host's actual
+// time afterwards, using the same content and gain revision as inspector.set.
+static NSDictionary *SpliceKit_duckingSeekIdentity(SKMixerSession *session, NSDictionary *params,
+                                                   id timeline, id sequence, CMTime time) {
+    SKDuckingSnapshot *saved = session.ducking;
+    id clip = saved.clip;
+    SpliceKit_CMTime at = {time.value, time.timescale, time.flags, time.epoch};
+    if (sMixerGesture || !saved.selected || !clip || !SKEditSameItems(SKEditSelection(timeline), @[clip]) ||
+        !SpliceKit_duckingMatches(session, params, timeline, sequence, at, YES)) return nil;
+    return @{@"sequenceHandle": saved.sequenceHandle, @"duckingRevision": saved.revision};
 }
 
 static NSDictionary *SpliceKit_selectDuckingClip(SKMixerSession *session, NSDictionary *params, id timeline,
@@ -28125,7 +28165,7 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     else if ([method isEqualToString:@"playback.action"]) {
         result = SpliceKit_handlePlayback(params);
     } else if ([method isEqualToString:@"playback.seekToTime"]) {
-        result = SpliceKit_handlePlaybackSeek(params);
+        result = SpliceKit_playbackSeek(session, params);
     } else if ([method isEqualToString:@"playback.getPosition"]) {
         result = SpliceKit_handlePlaybackGetPosition(params);
     } else if ([method isEqualToString:@"playback.setRate"]) {

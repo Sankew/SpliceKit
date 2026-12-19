@@ -330,9 +330,131 @@ static NSMutableDictionary *duckingSelect(NSDictionary *state) {
     return guard;
 }
 
+@interface GainSeekTimeline : GainTimeline
+@property (copy) dispatch_block_t duringSeek;
+@end
+@implementation GainSeekTimeline
+- (void)setPlayheadTime:(SpliceKit_CMTime)time {
+    // Return an equivalent timebase for whole seconds. The fixture's
+    // gain channel stores its keys as integral clip-local seconds.
+    if (time.timescale > 0 && time.value % time.timescale == 0) {
+        time.value /= time.timescale;
+        time.timescale = 1;
+    }
+    [super setPlayheadTime:time];
+    if (self.duringSeek) self.duringSeek();
+}
+@end
+
+static NSDictionary *duckingSeekRequest(NSDictionary *state, NSNumber *seconds) {
+    return @{@"method":@"playback.seekToTime", @"params":@{
+        @"seconds":seconds, @"expectedSequenceHandle":state[@"sequenceHandle"],
+        @"expectedDuckingRevision":state[@"duckingRevision"]}};
+}
+
+static void checkDuckingSeekReceipt(NSDictionary *request, NSDictionary *state, NSNumber *actual) {
+    NSDictionary *result = SpliceKit_handleRequest(request)[@"result"];
+    CHECK([result[@"status"] isEqual:@"ok"] && result[@"verified"] == (__bridge id)kCFBooleanTrue);
+    CHECK([result[@"sequenceHandle"] isEqual:state[@"sequenceHandle"]] &&
+          [result[@"duckingRevision"] isEqual:state[@"duckingRevision"]]);
+    CHECK([result[@"seconds"] isEqual:request[@"params"][@"seconds"]] &&
+          [result[@"actualTime"] isEqual:actual] && [result[@"time"][@"seconds"] isEqual:actual]);
+}
+
+static void checkDuckingSeeks(void) {
+    GainLaneClip *music = gainLaneClip(-1, 0), *anchor = gainLaneClip(0, 0), *dialogue = gainLaneClip(0, 3);
+    anchor.anchoredItems = @[music];
+    GainSeekTimeline *project = [GainSeekTimeline new];
+    project.clips = @[anchor, dialogue];
+    project.playhead = (SpliceKit_CMTime){1,1,1,0};
+    timeline = project;
+    NSDictionary *state = duckingRead();
+    NSDictionary *first = duckingSeekRequest(state, @0);
+    NSDictionary *next = duckingSeekRequest(state, @1.99999999);
+    NSDictionary *restore = duckingSeekRequest(state, state[@"playheadTime"][@"seconds"]);
+    CHECK(SpliceKit_handleRequest(first)[@"error"]); // no guarded selection yet
+    NSMutableDictionary *point = duckingSelect(state);
+    CHECK(SpliceKit_handleSessionRequest(first, [SKMixerSession new])[@"error"]);
+    for (NSString *field in @[@"expectedSequenceHandle", @"expectedDuckingRevision"]) {
+        NSMutableDictionary *bad = [first[@"params"] mutableCopy];
+        [bad removeObjectForKey:field];
+        CHECK(SpliceKit_handlePlaybackSeek(bad)[@"error"]);
+        for (id value in @[@"", @"wrong", NSNull.null, @YES]) {
+            bad[field] = value;
+            CHECK(SpliceKit_handlePlaybackSeek(bad)[@"error"]);
+        }
+    }
+    CHECK(SpliceKit_handlePlaybackSeek(@{@"seconds":@0, @"sequenceHandle":state[@"sequenceHandle"],
+                                        @"duckingRevision":state[@"duckingRevision"]})[@"error"]);
+    project.selectedItems = @[anchor];
+    CHECK(SpliceKit_handleRequest(first)[@"error"]);
+    project.selectedItems = @[music];
+    CHECK(SpliceKit_handleRequest(duckingSeekRequest(state, @3))[@"error"]); // exclusive end
+    CHECK(!project.seeks && project.playhead.value == 1 && !music.timedWrites);
+    puts("PASS ducking seeks require selection, the owning session, both guarded fields and an in-range target");
+
+    checkDuckingSeekReceipt(first, state, @0);
+    point[@"expectedPlayheadSeconds"] = @0;
+    NSDictionary *write = @{@"method":@"inspector.set", @"params":point};
+    CHECK([SpliceKit_handleRequest(write)[@"result"][@"volumeCurveVerified"] isEqual:@YES]);
+    NSDictionary *confirmed = music.channelState;
+    timeoutMain = YES;
+    CHECK(SpliceKit_handlePlaybackSeek(next[@"params"])[@"error"]);
+    timeoutMain = NO;
+    CHECK(deferredMain);
+    GainTimeline *other = gainProject(project.clips);
+    other.selectedItems = @[music]; // even identical clip objects cannot authorize a different sequence
+    other.playhead = (SpliceKit_CMTime){9,1,1,0};
+    deferredMain();
+    deferredMain = nil;
+    CHECK(SpliceKit_handleRequest(next)[@"error"] && SpliceKit_handleRequest(restore)[@"error"]);
+    CHECK(!other.seeks && other.playhead.value == 9 && project.seeks == 1 && project.playhead.value == 0);
+    CHECK(music.timedWrites == 1 && [confirmed isEqual:music.channelState]);
+    puts("PASS a project switch before a queued seek, next point or restore leaves the new playhead untouched");
+
+    timeline = project;
+    project.clips = @[dialogue, anchor];
+    CHECK(SpliceKit_handleRequest(next)[@"error"] && SpliceKit_handleRequest(restore)[@"error"]);
+    project.clips = @[anchor, dialogue];
+    dialogue.trim++;
+    CHECK(SpliceKit_handleRequest(next)[@"error"]);
+    dialogue.trim--;
+    anchor.anchoredItems = @[music, gainLaneClip(-1, 0)];
+    CHECK(SpliceKit_handleRequest(next)[@"error"]);
+    anchor.anchoredItems = @[music];
+    music.points[@5] = @0.75;
+    CHECK(SpliceKit_handleRequest(restore)[@"error"] && [music.points[@5] isEqual:@0.75]);
+    music.points[@5] = point[@"value"];
+    CHECK(project.seeks == 1 && project.playhead.value == 0 && music.timedWrites == 1 && [confirmed isEqual:music.channelState]);
+    puts("PASS stale dialogue, ambiguous lane and intervening curve edits refuse movement after a confirmed point");
+
+    checkDuckingSeekReceipt(next, state, @2);
+    point[@"expectedPlayheadSeconds"] = @2;
+    point[@"value"] = @0.25;
+    CHECK([SpliceKit_handleRequest(write)[@"result"][@"volumeCurveVerified"] isEqual:@YES]);
+    checkDuckingSeekReceipt(restore, state, @1);
+    CHECK(project.seeks == 3 && project.playhead.value == 1 && music.timedWrites == 2);
+    CHECK([music.points isEqual:@{@4:@1, @5:@0.5, @7:@0.25}] && !music.staticWrites);
+    puts("PASS guarded point seeks and final restoration acknowledge one revision with actual host times");
+
+    NSDictionary *fresh = duckingRead();
+    duckingSelect(fresh);
+    CHECK(SpliceKit_handleRequest(next)[@"error"] && project.seeks == 3); // old revision, same project
+    project.duringSeek = ^{ dialogue.trim++; };
+    NSDictionary *changed = SpliceKit_handleRequest(duckingSeekRequest(fresh, @2));
+    CHECK(changed[@"error"] && !changed[@"result"] && project.seeks == 4 && music.timedWrites == 2);
+    project.duringSeek = nil;
+    NSDictionary *ordinary = SpliceKit_handleRequest(@{@"method":@"playback.seekToTime", @"params":@{@"seconds":@9}})[@"result"];
+    CHECK([ordinary[@"verified"] isEqual:@YES] && [ordinary[@"actualTime"] isEqual:@9] && project.seeks == 5);
+    CHECK(!ordinary[@"sequenceHandle"] && !ordinary[@"duckingRevision"]);
+    puts("PASS changed content during seek prevents acknowledgement without retry and ordinary seeks remain available");
+}
+
 static void checkDuckingGuards(void) {
     NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"})[@"result"];
     CHECK(version[@"capabilities"][@"duckingSnapshotVerified"] == (__bridge id)kCFBooleanTrue);
+    CHECK(version[@"capabilities"][@"duckingSeekVerified"] == (__bridge id)kCFBooleanTrue);
+    checkDuckingSeeks();
     GainLaneClip *music = gainLaneClip(-1, 0), *anchor = gainLaneClip(0, 0), *dialogue = gainLaneClip(0, 3);
     anchor.anchoredItems = @[music];
     GainTimeline *project = gainProject(@[anchor, dialogue]);
