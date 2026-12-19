@@ -43,11 +43,19 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
     completion(rejectFile ? nil : (id)self, rejectFile ? [NSError errorWithDomain:@"fixture" code:1 userInfo:nil] : nil);
 }
 @end
+// Exercise the production transcript panel and handlers with only rendering
+// and persistence replaced. No AppKit windows or speech services are started.
+#import "../Sources/SpliceKitTranscriptPanel.h"
+@interface FixtureTranscriptPanel : SpliceKitTranscriptPanel
+@property (copy) NSString *notice;
+@end
+#define SpliceKitTranscriptPanel FixtureTranscriptPanel
 #define NSWorkspace TestImportWorkspace
 #define NSPasteboard TestPasteboard
 #import "../Sources/SpliceKitServer.m"
 #undef NSPasteboard
 #undef NSWorkspace
+#undef SpliceKitTranscriptPanel
 
 // The dispatch table references UI types even for system.version. Satisfy
 // their class symbols without linking or initializing any editor panels.
@@ -58,7 +66,6 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 @implementation SpliceKitCaptionStyle @end
 @implementation SpliceKitCommandPalette @end
 @implementation SpliceKitLogPanel @end
-@implementation SpliceKitTranscriptPanel @end
 #pragma clang diagnostic pop
 
 #define CHECK(...) do { if (!(__VA_ARGS__)) { fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #__VA_ARGS__); exit(1); } } while (0)
@@ -408,6 +415,7 @@ static void checkFraming(void) {
 #import "../Sources/SpliceKitTimelineEdits.m"
 #import "timeline_edits.h"
 #import "timeline_share.h"
+#import "timeline_transcript.h"
 
 #include "native_gain.h"
 
@@ -590,6 +598,7 @@ int main(void) {
         checkExportCleanup();
         checkFraming();
         checkTimedEdits();
+        checkTranscriptPauses();
         checkGain();
         checkRegistries();
     }

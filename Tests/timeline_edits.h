@@ -41,6 +41,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 @interface FixtureTimeline : TestTimeline
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
 @property NSUInteger reads, ignoreDeleteNumber, audioTracks;
+@property int32_t fps;
 @property NSInteger changeCount;
 @property BOOL ignoreCopy, ignorePaste, ignoreRestore;
 @property (strong) FixtureAnchoredClip *copied;
@@ -90,7 +91,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     self.clips = clips;
     self.selectedItems = @[];
 }
-- (SpliceKit_CMTime)frameDuration { return (SpliceKit_CMTime){1, 24, 1, 0}; }
+- (SpliceKit_CMTime)frameDuration { return (SpliceKit_CMTime){1, self.fps ?: 24, 1, 0}; }
 - (void)setPlayheadTime:(SpliceKit_CMTime)time {
     if (self.ignoreSeek) return;
     if (self.clamp) time.value--;
@@ -99,7 +100,8 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 }
 - (SpliceKit_CMTimeRange)effectiveRangeOfObject:(TestClip *)item {
     FixtureAnchoredClip *c = (id)item;
-    return (SpliceKit_CMTimeRange){{llround(c.left * 24), 24, 1, 0}, {llround(c.length * 24000), 24000, 1, 0}};
+    int32_t rate = self.fps ?: 24;
+    return (SpliceKit_CMTimeRange){{llround(c.left * rate), rate, 1, 0}, {llround(c.length * 24000), 24000, 1, 0}};
 }
 - (void)blade:(id)sender {
     self.blades++;

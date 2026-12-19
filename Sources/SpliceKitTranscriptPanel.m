@@ -190,16 +190,6 @@ static NSDictionary *SpliceKitTranscript_silenceToDictionary(SpliceKitTranscript
     };
 }
 
-static SpliceKitTranscriptSilence *SpliceKitTranscript_silenceFromDictionary(NSDictionary *dict) {
-    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
-    SpliceKitTranscriptSilence *silence = [[SpliceKitTranscriptSilence alloc] init];
-    silence.startTime = [dict[@"startTime"] doubleValue];
-    silence.endTime = [dict[@"endTime"] doubleValue];
-    silence.duration = [dict[@"duration"] doubleValue];
-    silence.afterWordIndex = [dict[@"afterWordIndex"] unsignedIntegerValue];
-    return silence;
-}
-
 #pragma mark - Forward Declarations
 
 @interface SpliceKitTranscriptPanel (TextViewCallbacks)
@@ -1149,15 +1139,6 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     }
     self.untranscribedClips = restoredClips;
 
-    [self.mutableSilences removeAllObjects];
-    NSArray *silenceDicts = [transcript[@"silences"] isKindOfClass:[NSArray class]] ? transcript[@"silences"] : nil;
-    for (NSDictionary *silenceDict in silenceDicts) {
-        SpliceKitTranscriptSilence *silence = SpliceKitTranscript_silenceFromDictionary(silenceDict);
-        if (silence) [self.mutableSilences addObject:silence];
-    }
-    if (self.mutableSilences.count == 0) {
-        [self detectSilences];
-    }
 
     if ([engineName isEqualToString:@"fcpNative"]) {
         self.engine = SpliceKitTranscriptEngineFCPNative;
@@ -1170,7 +1151,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         self.parakeetModelVersion = transcript[@"parakeetModel"];
     }
     if (transcript[@"frameRate"]) self.frameRate = [transcript[@"frameRate"] doubleValue];
-    if (transcript[@"silenceThreshold"]) self.silenceThreshold = [transcript[@"silenceThreshold"] doubleValue];
+    double threshold = [transcript[@"silenceThreshold"] doubleValue];
+    if (isfinite(threshold) && threshold > 0) self.silenceThreshold = threshold;
+    // Older caches can contain speculative word tails. Rebuild from speech.
+    [self detectSilences];
     self.speakerDetectionEnabled = [transcript[@"speakerDetectionEnabled"] boolValue];
     self.fullText = [transcript[@"text"] isKindOfClass:[NSString class]] ? transcript[@"text"] : nil;
     self.status = SpliceKitTranscriptStatusReady;
@@ -3431,119 +3415,30 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
 - (void)detectSilences {
     [self.mutableSilences removeAllObjects];
-
+    // A long or sustained word is still speech. Only propose gaps between
+    // words, carrying the furthest end across overlapping speakers.
     @synchronized (self.mutableWords) {
-        if (self.mutableWords.count < 2) return;
-
-        // Compute median word duration to detect silence absorption.
-        // Some engines (especially Parakeet) extend a word's endTime through trailing
-        // silence instead of leaving a gap, making pauses invisible to gap-only detection.
-        NSMutableArray<NSNumber *> *durations = [NSMutableArray arrayWithCapacity:self.mutableWords.count];
-        for (SpliceKitTranscriptWord *word in self.mutableWords) {
-            [durations addObject:@(word.duration)];
-        }
-        [durations sortUsingSelector:@selector(compare:)];
-        double medianDuration = [durations[durations.count / 2] doubleValue];
-        // Use 75th percentile as a more robust estimate of "normal" word length
-        double p75Duration = [durations[(NSUInteger)(durations.count * 0.75)] doubleValue];
-
-        // Words longer than 2x the 75th percentile are suspicious — likely contain
-        // absorbed silence. Previous threshold of MAX(3x median, 1.0) was too aggressive
-        // and missed pauses absorbed into 0.5-0.9s words.
-        double suspectThreshold = MAX(p75Duration * 2.0, self.silenceThreshold * 2.0);
-
-        // Phase 1: Also compute start-to-start intervals to detect silence in engines
-        // that produce contiguous timestamps (endTime[i] == startTime[i+1]) with no gaps.
-        // A large start-to-start interval relative to typical speech rate implies a pause.
-        NSMutableArray<NSNumber *> *intervals = [NSMutableArray arrayWithCapacity:self.mutableWords.count - 1];
-        for (NSUInteger i = 0; i < self.mutableWords.count - 1; i++) {
-            double interval = self.mutableWords[i + 1].startTime - self.mutableWords[i].startTime;
-            if (interval > 0) [intervals addObject:@(interval)];
-        }
-        [intervals sortUsingSelector:@selector(compare:)];
-        double medianInterval = intervals.count > 0 ? [intervals[intervals.count / 2] doubleValue] : 0;
-
-        for (NSUInteger i = 0; i < self.mutableWords.count - 1; i++) {
-            SpliceKitTranscriptWord *current = self.mutableWords[i];
-            SpliceKitTranscriptWord *next = self.mutableWords[i + 1];
-            BOOL silenceAdded = NO;
-
-            // Standard inter-word gap detection
-            double gap = next.startTime - current.endTime;
-            if (gap >= self.silenceThreshold) {
-                SpliceKitTranscriptSilence *silence = [[SpliceKitTranscriptSilence alloc] init];
-                silence.startTime = current.endTime;
-                silence.endTime = next.startTime;
-                silence.duration = gap;
-                silence.afterWordIndex = i;
-                [self.mutableSilences addObject:silence];
-                silenceAdded = YES;
+        double occupiedUntil = -INFINITY, previousStart = -INFINITY;
+        for (NSUInteger i = 0; i < self.mutableWords.count; i++) {
+            SpliceKitTranscriptWord *word = self.mutableWords[i];
+            if (!isfinite(word.startTime) || !isfinite(word.endTime) || word.duration <= 0 ||
+                word.startTime < previousStart || !isfinite(self.silenceThreshold) || self.silenceThreshold <= 0) {
+                [self.mutableSilences removeAllObjects];
+                return;
             }
-
-            // Intra-word silence detection: if a word is suspiciously long, the tail
-            // portion beyond a typical word duration is likely absorbed silence.
-            if (!silenceAdded && current.duration >= suspectThreshold) {
-                double estimatedSpeechEnd = current.startTime + medianDuration;
-                double intraGap = current.endTime - estimatedSpeechEnd;
-                if (intraGap >= self.silenceThreshold) {
-                    SpliceKitTranscriptSilence *silence = [[SpliceKitTranscriptSilence alloc] init];
-                    silence.startTime = estimatedSpeechEnd;
-                    silence.endTime = current.endTime;
-                    silence.duration = intraGap;
-                    silence.afterWordIndex = i;
-                    [self.mutableSilences addObject:silence];
-                    silenceAdded = YES;
-                }
+            if (i && word.startTime - occupiedUntil >= self.silenceThreshold) {
+                SpliceKitTranscriptSilence *gap = [SpliceKitTranscriptSilence new];
+                gap.startTime = occupiedUntil;
+                gap.endTime = word.startTime;
+                gap.duration = word.startTime - occupiedUntil;
+                gap.afterWordIndex = i - 1;
+                [self.mutableSilences addObject:gap];
             }
-
-            // Phase 2: Start-to-start interval detection for contiguous-timestamp engines.
-            // If gap was 0 (no inter-word gap) and no intra-word silence was found,
-            // check if the interval between word starts is abnormally long.
-            if (!silenceAdded && medianInterval > 0) {
-                double interval = next.startTime - current.startTime;
-                // An interval > 2.5x median with duration >= threshold indicates a pause
-                // absorbed into contiguous timing
-                if (interval > medianInterval * 2.5 && interval - medianDuration >= self.silenceThreshold) {
-                    double silenceStart = current.startTime + medianDuration;
-                    double silenceDuration = next.startTime - silenceStart;
-                    if (silenceDuration >= self.silenceThreshold) {
-                        SpliceKitTranscriptSilence *silence = [[SpliceKitTranscriptSilence alloc] init];
-                        silence.startTime = silenceStart;
-                        silence.endTime = next.startTime;
-                        silence.duration = silenceDuration;
-                        silence.afterWordIndex = i;
-                        [self.mutableSilences addObject:silence];
-                    }
-                }
-            }
+            occupiedUntil = MAX(occupiedUntil, word.endTime);
+            previousStart = word.startTime;
         }
-
-        // Check last word too
-        SpliceKitTranscriptWord *lastWord = self.mutableWords.lastObject;
-        if (lastWord.duration >= suspectThreshold) {
-            double estimatedSpeechEnd = lastWord.startTime + medianDuration;
-            double intraGap = lastWord.endTime - estimatedSpeechEnd;
-            if (intraGap >= self.silenceThreshold) {
-                SpliceKitTranscriptSilence *silence = [[SpliceKitTranscriptSilence alloc] init];
-                silence.startTime = estimatedSpeechEnd;
-                silence.endTime = lastWord.endTime;
-                silence.duration = intraGap;
-                silence.afterWordIndex = self.mutableWords.count - 1;
-                [self.mutableSilences addObject:silence];
-            }
-        }
-
-        // Sort by start time since intra-word silences may interleave with gap silences
-        [self.mutableSilences sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptSilence *a, SpliceKitTranscriptSilence *b) {
-            return [@(a.startTime) compare:@(b.startTime)];
-        }];
     }
-
     [self excludeUntranscribedRangesFromSilences];
-
-    SpliceKit_log(@"[Transcript] Detected %lu silences (threshold: %.2fs, suspectThreshold: %.2fs)",
-                  (unsigned long)self.mutableSilences.count, self.silenceThreshold,
-                  self.silenceThreshold * 2.0);
 }
 
 - (void)resetUntranscribedClips {
@@ -4810,10 +4705,14 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     for (SpliceKitTranscriptSilence *silence in pauses) {
         if ([self.mutableSilences indexOfObjectIdenticalTo:silence] == NSNotFound)
             return @{@"error":@"Pause list changed. Refresh the transcript"};
+        if (!isfinite(silence.startTime) || !isfinite(silence.endTime) ||
+            silence.endTime <= silence.startTime || silence.afterWordIndex >= self.mutableWords.count - 1 ||
+            silence.startTime < self.mutableWords[silence.afterWordIndex].endTime ||
+            silence.endTime > self.mutableWords[silence.afterWordIndex + 1].startTime)
+            return @{@"error":@"Pause is outside a known gap. Refresh the transcript"};
         for (SpliceKitTranscriptWord *word in self.mutableWords) {
-            if (word.startTime < silence.endTime && word.endTime > silence.startTime &&
-                (word.startTime >= silence.startTime || word.wordIndex != silence.afterWordIndex))
-                return @{@"error":@"Pause overlaps another spoken word"};
+            if (word.startTime < silence.endTime && word.endTime > silence.startTime)
+                return @{@"error":@"Pause overlaps a spoken word. Refresh the transcript"};
         }
         [ranges addObject:@{@"start":@(silence.startTime), @"end":@(silence.endTime)}];
     }
