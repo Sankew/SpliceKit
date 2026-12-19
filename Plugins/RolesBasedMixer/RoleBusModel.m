@@ -147,10 +147,15 @@ static id rbm_clipFor(id root, NSString *uuid) {
 // writable as a hidden bus only after an unambiguous current scan.
 static BOOL rbm_controlTarget(id root, NSString *uid, id *out) {
     if (!root || root != rbm_root() || !uid.length || !seqKeyOf(root) || rb_idleHere() ||
-        rb_showBlocked(root) || objc_getAssociatedObject(root, &rbNewAnchors)) return NO;
+        objc_getAssociatedObject(root, &rbNewAnchors)) return NO;
+    BOOL blocked = rb_showBlocked(root);
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
     if (!live) return NO;
     id clip = live[uid];
+    if ((blocked && !clip) || (clip && objc_getAssociatedObject(clip, &rbPendingBusUID))) return NO;
+    NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:seqKeyOf(root)];
+    if ((blocked && !rb_validStore(file)) || (file[kVerifyAnchors] &&
+        (![file[kVerifyAnchors] isKindOfClass:NSArray.class] || [file[kVerifyAnchors] containsObject:uid]))) return NO;
     if (clip && (msg0(clip, "sequence") != activeSequence() || !rbMediaIsSilence(clip))) return NO;
     if (clip != rbm_clipFor(root, uid)) gRBGen++;
     if (clip != rbm_clipFor(root, uid) || root != rbm_root()) return NO;

@@ -76,7 +76,118 @@ static BOOL publishGain(NSString *uid, double gain) {
     buses[uid] = entry; out[@"busses"] = buses;
     return [out writeToFile:storeFile() atomically:YES];
 }
+// Exercise the real stream hook. A dry fallback, a nil stream and a silent
+// whole mix would all be wrong when Music accompanies muted Dialogue.
+static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
+    return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+        for (FixtureProject *p in (copy ? @[source, copy] : @[source])) {
+            src.anchoredObject = p.primaryObject;
+            FixtureRoot *root = p.primaryObject;
+            NSSet *roles = root.roles;
+            NSArray *items = root.containedItems;
+            FixtureRole *bob = role(@"bob", @"Bob", p.roleMap[@"dialogue"]);
+            FixtureRole *music = role(@"music", @"Music", nil);
+            FFAnchoredClip *voice = makeClip(@"Bob", nil, 1), *score = makeClip(@"Score", nil, 1);
+            voice.roles = [NSSet setWithObject:bob]; score.roles = [NSSet setWithObject:music];
+            voice.sequence = score.sequence = p;
+            voice.fileURL = [NSURL fileURLWithPath:@"/Rushes/Bob.wav"];
+            score.fileURL = [NSURL fileURLWithPath:@"/Rushes/Score.wav"];
+            voice.mediaIdentifier = @"voice"; score.mediaIdentifier = @"score";
+            root.roles = [roles setByAddingObjectsFromSet:[NSSet setWithObjects:bob, music, nil]];
+            root.containedItems = [items arrayByAddingObjectsFromArray:@[voice, score]];
+            @try {
+            for (int playback = 0; playback < 2; playback++) {
+                opts.isForPlayback = playback;
+                opts.playRoles = nil;
+                [fixtureChildren removeAllObjects];
+                if (!fixtureRequest(src, opts) || fixtureChildren.count != 1) return NO;
+                FixtureGraph *child = fixtureChildren.firstObject;
+                if (![child.playRoles isEqual:[NSSet setWithObject:music]]) return NO;
+            }
+            } @finally { root.roles = roles; root.containedItems = items; }
+        }
+        return YES;
+    });
+}
 static void audioTests(void) {
+    test("a rejected mute and rollback use the saved mute on playback and export through reopen and retry", ^BOOL{
+        FixtureProject *copy = project(YES), *source = project(YES);
+        copy.URL = source.URL;
+        toggle();
+        rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        source.rejectToggle = YES; source.removalLimit = 0;
+        toggle();
+        if (![file()[kVerifyAnchors] containsObject:@"dialogue"] || !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
+            !fixtureOnlyMusic(source, copy)) return NO;
+        // Fresh objects at the same project path have no in-memory Show marks.
+        FixtureProject *reopened = project(YES); reopened.URL = source.URL;
+        rb_restoreOnOpen();
+        if (![file()[kVerifyAnchors] containsObject:@"dialogue"] || !fixtureOnlyMusic(reopened, copy)) return NO;
+        [reopened.primaryObject.anchoredItems removeAllObjects]; ++gRBGen;
+        rb_restoreOnOpen();
+        if (file()[kOffRecovery] || file()[kVerifyAnchors] || !intact(0.5) ||
+            clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(reopened, copy)) return NO;
+        return rbx_setMuted(@"dialogue", NO) &&
+            stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.5 &&
+            stackVolume(playDialogue(rbPlanForRequest(copy.primaryObject, YES))) == 0.5;
+    });
+    test("manual Show cannot publish an enabled anchor over a hidden mute even inside actionEnd", ^BOOL{
+        FixtureProject *copy = project(YES), *source = project(YES);
+        copy.URL = source.URL;
+        if (![doHideUser() hasPrefix:@"hidden"] || !rbx_setMuted(@"dialogue", YES)) return NO;
+        source.rejectToggle = YES; source.removalLimit = 0;
+        __block BOOL during = NO;
+        source.afterSave = ^{ during = fixtureOnlyMusic(host, copy); };
+        NSString *result = doShowUser();
+        source.afterSave = nil;
+        if (!during || [result hasPrefix:@"shown:"] || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
+            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !fixtureOnlyMusic(source, copy)) return NO;
+        FixtureProject *reopened = project(YES); reopened.URL = source.URL;
+        return fixtureOnlyMusic(reopened, copy) && !rbm_controlTarget(rbm_root(), @"dialogue", NULL);
+    });
+    test("a changed restore stack cannot outrank its archive or freeze confirmed siblings", ^BOOL{
+        project(YES); toggle();
+        host.afterSave = ^{
+            for (FFAnchoredClip *clip in host.primaryObject.anchoredItems)
+                if ([busKeyOfClip(clip) isEqual:@"dialogue"]) clip.localAudioEffects.gain = 0.91;
+        };
+        toggle(); host.afterSave = nil;
+        if (dialogue().gain != 0.91 || ![file()[kVerifyAnchors] containsObject:@"dialogue"] ||
+            [file()[kVerifyAnchors] containsObject:kMasterUID]) return NO;
+        FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
+        master.localAudioEffects.gain = 0.61;
+        for (int exporting = 0; exporting < 2; exporting++) {
+            NSDictionary *plan = rbPlanForRequest(rbm_root(), exporting);
+            if (stackVolume(playDialogue(plan)) != 0.5 || stackVolume(plan[@"master"]) != 0.61) return NO;
+        }
+        return YES;
+    });
+    test("a survivor edited while off stays authoritative while a different anchor awaits retry", ^BOOL{
+        project(YES);
+        host.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
+        host.removalLimit = 1; toggle();
+        FFAnchoredClip *live = rbm_clipFor(rbm_root(), @"dialogue");
+        live.isPlaybackEnabled = YES; live.localAudioEffects.gain = 0.7;
+        host.rejectAnchor = kMasterMixClipName; toggle();
+        return rbx_levelOwner(rbm_root(), storeFile(), @"dialogue") == live &&
+            [file()[kVerifyAnchors] containsObject:kMasterUID] &&
+            ![file()[kVerifyAnchors] containsObject:@"dialogue"] &&
+            stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.7 &&
+            stackVolume(playDialogue(rbPlanForRequest(rbm_root(), YES))) == 0.7;
+    });
+    test("a malformed recovery list cannot authorize a graph", ^BOOL{
+        project(YES); toggle();
+        NSDictionary *original = file();
+        gEnabled = YES;
+        for (id invalid in @[@"dialogue", @[@1], @[@"missing"]]) {
+            NSMutableDictionary *bad = [original mutableCopy]; bad[kVerifyAnchors] = invalid;
+            if (![bad writeToFile:storeFile() atomically:YES] || rbPlaybackPlan(rbm_root()) ||
+                rbPlanForRequest(rbm_root(), YES)) return NO;
+        }
+        return [original writeToFile:storeFile() atomically:YES] &&
+            stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.5;
+    });
     test("a racing store replacement preserves the new file and rolls back the live bypass", ^BOOL{
         project(YES);
         NSString *key = storeFile();

@@ -544,8 +544,9 @@ static __weak id gRBXMixView;      // v611: the mixer view (plate clicks pin the
 static double gRBXHoldT;      // > 0: a click just showed the mixes; keep the strip layout (line at the top, strips) until that gesture / popover / menu is over
 static BOOL rbx_hiddenNow(void) { id root = rbm_root(); return root && !findBusClips(root).count; }
 static BOOL rbx_reveal(id root, NSString *key, NSString *uid, NSString *what) {
-    if (!gEnabled || !root || root != rbm_root() || ![key isEqual:seqKeyOf(root)] || rb_showBlocked(root)) return NO;
+    if (!gEnabled || !root || root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return NO;
     BOOL hidden = rbx_hiddenNow();
+    if ((hidden || !uid) && rb_showBlocked(root)) return NO;
     if (hidden) {
         gRBXHoldT = CFAbsoluteTimeGetCurrent();
         NSString *result = doShowUser();

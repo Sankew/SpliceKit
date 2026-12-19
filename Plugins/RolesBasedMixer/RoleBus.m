@@ -500,9 +500,14 @@ static BOOL rb_verifiedAbsent(NSString *key) {
 static BOOL rb_optionalFlag(id value) {
     return !value || ([value isKindOfClass:NSNumber.class] && ([value isEqual:@YES] || [value isEqual:@NO]));
 }
+static NSString *const kVerifyAnchors = @"verifyAnchors";
 static BOOL rb_validStore(NSDictionary *file) {
     if (![file isKindOfClass:NSDictionary.class] || ![file[@"busses"] isKindOfClass:NSDictionary.class] ||
         !rb_optionalFlag(file[@"native"]) || ([file[@"native"] boolValue] && [file[@"busses"] count])) return NO;
+    id verify = file[kVerifyAnchors];
+    if (verify && ![verify isKindOfClass:NSArray.class]) return NO;
+    for (NSString *uid in verify)
+        if (![uid isKindOfClass:NSString.class] || !file[@"busses"][uid]) return NO;
     for (NSString *uid in file[@"busses"]) {
         NSDictionary *e = file[@"busses"][uid];
         if (![uid isKindOfClass:NSString.class] || !uid.length || ![e isKindOfClass:NSDictionary.class] ||
@@ -773,6 +778,9 @@ static NSDictionary *gLiveMix;
 static NSString *gLiveMixKey;
 static __weak id gLiveRoot;
 static long gLiveGen;
+// Set before anchoring, including during reentrant actionEnd calls. Graph
+// readers never touch the main thread's mutable Show or recovery objects.
+static char rbPendingBusUID;
 // Routing needs a confirmed playback bit even when a stack is unavailable.
 // Destructive edits still require rb_liveByKey and a complete readable stack.
 static NSDictionary *rb_routingClips(id root) {
@@ -783,6 +791,8 @@ static NSDictionary *rb_routingClips(id root) {
         id clip = record[@"clip"];
         NSString *uid = busKeyOfClip(clip);
         if (record[@"conflict"] || !uid.length || live[uid] || !rb_busRoleMatchesTitle(clip) || !rb_playback(clip)) return nil;
+        NSString *pending = objc_getAssociatedObject(clip, &rbPendingBusUID);
+        if (pending && ![pending isEqual:uid]) return nil;
         live[uid] = clip;
     }
     return live;
@@ -806,6 +816,10 @@ static void rbRefreshLiveMix(void) {
             id clip = live[uid];
             NSNumber *on = rb_playback(clip); NSString *main = mainUUIDOfClip(clip);
             if (!on || !main.length) return;
+            if (objc_getAssociatedObject(clip, &rbPendingBusUID)) {
+                next[[uid copy]] = @{@"pendingRestore":@YES, @"enabled":on};
+                continue;
+            }
             if (!on.boolValue) {
                 next[[uid copy]] = @{@"enabled":@NO, @"main":[main copy], @"subMix":@(isSubMixClip(clip))};
                 continue;
@@ -905,11 +919,24 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
     NSMutableArray *busses = [NSMutableArray array];
     NSDictionary *parents = uids.count ? rb_audioParents(root) : @{};
     NSMutableDictionary *plan = [@{@"shown":@(published.count || local.count)} mutableCopy];
+    NSSet *verify = disk[kVerifyAnchors] ? [NSSet setWithArray:disk[kVerifyAnchors]] : nil;
     for (NSString *uid in uids) {
         id clip = local[uid];
-        NSDictionary *entry = published[uid] ?: saved[uid];
-        NSNumber *on = clip ? rb_playback(clip) : @(entryOn(entry));
+        NSDictionary *visible = published[uid];
+        BOOL pending = [verify containsObject:uid] || [visible[@"pendingRestore"] boolValue] ||
+            (clip && objc_getAssociatedObject(clip, &rbPendingBusUID));
+        NSNumber *on = clip ? rb_playback(clip) : @(entryOn(visible ?: saved[uid]));
         if (!on) return nil;
+        // Only these UIDs await confirmation. A genuine survivor or a
+        // confirmed sibling can carry independent edits during recovery.
+        // Prefer the durable stack and honor a mute from either source.
+        if (pending) {
+            if (!saved[uid]) return nil;
+            if (!entryOn(saved[uid])) on = @NO;
+            clip = nil;
+            visible = nil;
+        }
+        NSDictionary *entry = visible ?: saved[uid];
         BOOL silent = !on.boolValue;
         id stack = nil;
         if (!silent) {
@@ -921,7 +948,7 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
                 stack = nil;
             }
             if (!stack && [entry[@"stackData"] isKindOfClass:NSData.class]) {
-                if (!published[uid] && !rb_matchingStart(disk, msg0(root, "sequence"))) return nil;
+                if (!visible && !rb_matchingStart(disk, msg0(root, "sequence"))) return nil;
                 stack = unarchive(entry[@"stackData"]);
             }
             if (!rbm_stackState(stack)) return nil;
@@ -942,7 +969,7 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
         NSString *current = parents[uid];
         BOOL sub = clip ? isSubMixClip(clip) : ([entry[@"subMix"] boolValue] || (current && ![current isEqual:uid]));
         NSString *main = sub ? (clip ? mainUUIDOfClip(clip) : (current ?: entry[@"main"])) : uid;
-        if (sub && !current && !main && !clip && !published[uid]) continue; // dormant legacy role
+        if (sub && !current && !main && !clip && !visible && !pending) continue; // dormant legacy role
         if (!main.length || (sub && [main isEqual:uid]) ||
             (current && ![current isEqual:main]) || (entry[@"main"] && ![entry[@"main"] isEqual:main])) return nil;
         NSMutableDictionary *bus = [@{@"main":main} mutableCopy];
@@ -2070,8 +2097,21 @@ static BOOL rb_trackAnchor(id root, id clip, id role, NSString *uid, NSDictionar
         (entry && ![state isEqual:rbm_stackState(entry[@"stack"])])) return NO;
     CMTime duration = rb_projectEnd(root);
     if (!rb_clipFits(clip, nil, duration)) return NO;
+    // Automatic On has already journalled its missing owners. Manual
+    // Show and Show Subroles must leave the same evidence across reopen.
+    if (entry) {
+        NSString *key = seqKeyOf(root);
+        NSMutableDictionary *file = rb_storeForUpdate(key, nil);
+        if (!file[@"busses"][uid] || !rb_cacheMatches(key, file)) return NO;
+        NSArray *pending = file[kVerifyAnchors] ?: @[];
+        if (![pending containsObject:uid]) {
+            file[kVerifyAnchors] = [pending arrayByAddingObject:uid];
+            if (!rb_saveUpdate(key, file)) return NO;
+        }
+    }
     attempt[uid] = @{@"clip": clip, @"role": uidOfRole(role), @"on": @(entryOn(entry)), @"state": state,
                      @"duration":CFBridgingRelease(CMTimeCopyAsDictionary(duration, kCFAllocatorDefault))};
+    objc_setAssociatedObject(clip, &rbPendingBusUID, uid, OBJC_ASSOCIATION_COPY);
     return YES;
 }
 static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NSDictionary *entry) {
@@ -2100,7 +2140,6 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRole
 // Failed actionEnd can leave the edit visible until Final Cut rolls it
 // back. Keep recovery until a successful edit or a fresh project load.
 static NSHashTable *gUnconfirmedShows;
-static NSString *const kVerifyAnchors = @"verifyAnchors";
 static char rbConfirmedAnchors, rbShowBaseline;
 // A second anchor can fail before it reaches rb_trackAnchor. Retire each
 // successful sibling independently. If the file cannot be updated, retain
@@ -2120,7 +2159,8 @@ static BOOL rb_recordProgress(id root) {
             if (!rb_clipFits(live[uid], root, rb_projectEnd(root))) return NO;
             [left removeObject:uid];
         }
-    file[kVerifyAnchors] = left;
+    if (left.count) file[kVerifyAnchors] = left;
+    else [file removeObjectForKey:kVerifyAnchors];
     if (!rb_saveUpdate(key, file)) return NO;
     objc_setAssociatedObject(root, &rbConfirmedAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return YES;
@@ -2176,6 +2216,8 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
         else [confirmed addObject:uid];
     }
     if (confirmed.count) {
+        for (NSString *uid in confirmed)
+            objc_setAssociatedObject(after[uid], &rbPendingBusUID, nil, OBJC_ASSOCIATION_COPY);
         // The volume may go offline inside actionEnd. Keep proof against
         // the revision used to create these clips, even during that outage.
         NSDictionary *baseline = objc_getAssociatedObject(root, &rbShowBaseline);
