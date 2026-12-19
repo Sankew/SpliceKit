@@ -30,6 +30,11 @@ struct PatcherSetupProbe {
                 print(try PatchTransaction.pending(in: parent) != nil)
             case "record":
                 print(PatchRecovery.record(for: parent.appendingPathComponent(args[3])).lastPathComponent)
+            case "lua-review":
+                guard let copy = ManagedCopy(destination) else { throw PatchError.msg("Missing test copy") }
+                let review = LuaLaunchReview.required(in: root, for: copy)
+                precondition(review == nil || review?.copy == copy)
+                print(review?.reason.rawValue ?? "clear")
             case "status", "recovery":
                 let result = PatchStatus.inspect(source: sourceApp, app: destination,
                                                  edition: FinalCutBundle.identifier(of: sourceApp),

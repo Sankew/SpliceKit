@@ -1,10 +1,12 @@
 import SwiftUI
+import AppKit
 
 struct StatusPanel: View {
     @ObservedObject var model: PatcherModel
     @State private var confirmUninstall = false
     @State private var copyForRemoval: ManagedCopy?
     @State private var confirmShare = false
+    @State private var luaReview: LuaLaunchReview?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -100,6 +102,17 @@ struct StatusPanel: View {
 
             Spacer()
 
+            if model.canLaunchFCP {
+                HStack {
+                    Label("Running the 4.0.1 audio ducking script can mute a whole clip.",
+                          systemImage: "exclamationmark.triangle")
+                        .font(.subheadline)
+                    Button("Migration Guide…") {
+                        luaReview = LuaLaunchReview(reason: .guide, copy: nil)
+                    }
+                }
+            }
+
             // Action buttons
             HStack(spacing: 12) {
                 Button(role: .destructive) {
@@ -148,12 +161,7 @@ struct StatusPanel: View {
                 }
 
                 if model.status == .updateAvailable {
-                    Button {
-                        model.launch()
-                    } label: {
-                        Label("Launch FCP", systemImage: "play.fill")
-                    }
-                    .disabled(!model.canLaunchFCP)
+                    launchButton
 
                     Button {
                         model.start(.update)
@@ -163,12 +171,7 @@ struct StatusPanel: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                 } else if model.status == .fcpUpdateAvailable {
-                    Button {
-                        model.launch()
-                    } label: {
-                        Label("Launch FCP", systemImage: "play.fill")
-                    }
-                    .disabled(!model.canLaunchFCP)
+                    launchButton
 
                     Button {
                         model.start(.rebuild)
@@ -178,18 +181,19 @@ struct StatusPanel: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                 } else {
-                    Button {
-                        model.launch()
-                    } label: {
-                        Label("Launch FCP", systemImage: "play.fill")
-                    }
-                    .disabled(!model.canLaunchFCP)
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
+                    launchButton
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
                 }
             }
         }
         .padding(24)
+        .sheet(item: $luaReview) { review in
+            DuckingMigrationSheet(review: review, model: model) {
+                luaReview = nil
+                model.launch(reviewed: review) { luaReview = $0 }
+            }
+        }
         .task {
             // Keep the connection indicator in sync with FCP's live state.
             // Runs only while the panel is mounted; cancelled automatically
@@ -199,6 +203,15 @@ struct StatusPanel: View {
                 try? await Task.sleep(for: .seconds(1.5))
             }
         }
+    }
+
+    private var launchButton: some View {
+        Button {
+            model.launch { luaReview = $0 }
+        } label: {
+            Label("Launch FCP", systemImage: "play.fill")
+        }
+        .disabled(!model.canLaunchFCP)
     }
 
     private var headerIcon: String {
@@ -237,5 +250,56 @@ struct StatusPanel: View {
         default:
             return "Final Cut Pro is ready to launch with enhanced features."
         }
+    }
+}
+
+private struct DuckingMigrationSheet: View {
+    let review: LuaLaunchReview
+    @ObservedObject var model: PatcherModel
+    let launch: @MainActor () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Check audio ducking before launch", systemImage: "exclamationmark.triangle.fill")
+                .font(.title2.bold())
+            switch review.reason {
+            case .automatic:
+                Text("Your auto folder contains Lua scripts that can run when Final Cut Pro opens.")
+            case .unavailable:
+                Text("SpliceKit couldn’t check your auto folder. Review any startup scripts before launching.")
+            case .guide:
+                Text("Lua scripts in auto can run at startup or when saved while the editor is open.")
+            }
+            Text("The 4.0.1 audio_ducking.lua example can mute a whole clip at 0 dB. Updates keep existing scripts, including custom and older versions.")
+            Text("1. Quit all copies of Final Cut Pro. Back up the entire Lua folder outside all watched folders.")
+            Text(verbatim: "~/Library/Application Support/SpliceKit/lua/")
+                .font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+            Text("2. Move old ducking scripts out of auto. Check renamed copies, menus, plug-ins, loaders and MCP commands that might run them.")
+            Text("3. Compare your files with the two in Show Bundled Scripts. Use the matching pair below. Keep custom files intact, merge lane, dB and fade settings into a new copy and update callers.")
+            Text(verbatim: "examples/audio_ducking_4_1.lua\nlib/skducking_4_1.lua")
+                .font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+            Text("Test in a disposable project. Verify the gain at each keyframe and check existing points before retrying.")
+            HStack {
+                Button("Show My Lua Folder") {
+                    let home = FileManager.default.homeDirectoryForCurrentUser
+                    NSWorkspace.shared.activateFileViewerSelecting([LuaLaunchReview.folder(in: home)])
+                }
+                Button("Show Bundled Scripts") {
+                    let folder = URL(fileURLWithPath: model.repoDir).appendingPathComponent("Scripts/lua")
+                    NSWorkspace.shared.activateFileViewerSelecting([folder])
+                }
+                Spacer()
+                Button(review.copy == nil ? "Done" : "Cancel", role: .cancel) { dismiss() }
+                if let copy = review.copy {
+                    Button("Launch FCP", action: launch)
+                        .disabled(!model.canLaunchFCP || model.installedCopy != copy)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 580)
     }
 }

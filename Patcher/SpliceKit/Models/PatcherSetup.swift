@@ -230,6 +230,38 @@ enum PatchConsumers {
     }
 }
 
+/// The editor loads auto/*.lua at startup. Even a renamed file or a loader
+/// can invoke the legacy example. Inspect directory entries only, never Lua.
+struct LuaLaunchReview: Identifiable {
+    enum Reason: String { case guide, automatic, unavailable }
+
+    let id = UUID()
+    let reason: Reason
+    let copy: ManagedCopy?
+
+    static func folder(in home: URL) -> URL {
+        home.appendingPathComponent("Library/Application Support/SpliceKit/lua")
+    }
+
+    static func required(in home: URL, for copy: ManagedCopy) -> Self? {
+        let lua = folder(in: home)
+        let auto = lua.appendingPathComponent("auto")
+        do {
+            for directory in [lua, auto] {
+                guard try hasInstallationEntry(directory) else { return nil }
+                guard fileType(directory) == .typeDirectory else {
+                    return Self(reason: .unavailable, copy: copy)
+                }
+            }
+            let files = try FileManager.default.contentsOfDirectory(atPath: auto.path)
+            guard files.contains(where: { $0.lowercased().hasSuffix(".lua") }) else { return nil }
+            return Self(reason: .automatic, copy: copy)
+        } catch {
+            return Self(reason: .unavailable, copy: copy)
+        }
+    }
+}
+
 enum InstallState: Equatable {
     case unknown, notInstalled, current, updateAvailable, fcpUpdateAvailable
 }

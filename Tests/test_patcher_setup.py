@@ -37,6 +37,18 @@ class PatcherSourceBoundaries(unittest.TestCase):
                 if key in line:
                     self.assertIn(f'boolForKey:@"{key}"', line)
 
+    def test_ducking_guide_names_both_matching_bundled_files_before_launch(self):
+        panel = (ROOT / "Patcher/SpliceKit/Views/StatusPanel.swift").read_text()
+        for relative in ("examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua"):
+            self.assertIn(relative, panel)
+            self.assertTrue((ROOT / "Lua Scripts" / relative).is_file())
+        self.assertIn("Back up", panel)
+        self.assertIn("out of auto", panel)
+        model = (MODELS / "PatcherModel.swift").read_text()
+        gate = model.index("LuaLaunchReview.required")
+        self.assertLess(model.index("try lock.checkAccess(to: appURL"), gate)
+        self.assertLess(gate, model.index("NSWorkspace.shared.openApplication(at:"))
+
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS app setup")
 class PatcherSetupTests(unittest.TestCase):
@@ -306,6 +318,55 @@ int main(int argc, char **argv) {
                     self.assertEqual(self.snapshot(), before)
             plist.write_bytes(data)
             self.assertEqual(self.invoke("access"), "com.apple.FinalCut")
+
+    def test_new_install_and_manual_examples_do_not_prompt_for_automatic_scripts(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        lua = self.root / "Library/Application Support/SpliceKit/lua"
+        self.assertEqual(self.invoke("lua-review"), "clear")
+        (lua / "examples").mkdir()
+        (lua / "examples/audio_ducking.lua").write_text("custom manual script")
+        (lua / "auto/readme.txt").write_text("nothing to execute")
+        before = self.snapshot()
+        self.assertEqual(self.invoke("lua-review"), "clear")
+        self.assertEqual(self.snapshot(), before)
+
+    def test_renamed_startup_script_requires_review_after_offline_update_and_keeps_custom_pair(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.original.rename(self.root / "Disconnected.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        lua = self.root / "Library/Application Support/SpliceKit/lua"
+        custom = {"auto/my mix.lua": b'require("old_ducking")', "examples/audio_ducking_4_1.lua": b"custom entry",
+                  "lib/skducking_4_1.lua": b"custom helper"}
+        for name, data in custom.items():
+            path = lua / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(data)
+            if not name.startswith("auto/"):
+                bundled = self.payload / "Scripts/lua" / name
+                bundled.parent.mkdir(exist_ok=True)
+                shutil.copy2(ROOT / "Lua Scripts" / name, bundled)
+        self.invoke("update", "missing")
+        before = self.snapshot()
+        self.assertEqual(self.invoke("lua-review"), "automatic")
+        self.assertEqual(self.snapshot(), before)
+        for name, data in custom.items():
+            self.assertEqual((lua / name).read_bytes(), data)
+        (lua / "auto/my mix.lua").rename(self.root / "backup.lua")
+        self.assertEqual(self.invoke("lua-review"), "clear")
+
+    def test_unexpected_auto_folder_requires_review_without_touching_its_target(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        auto = self.root / "Library/Application Support/SpliceKit/lua/auto"
+        auto.rmdir()
+        auto.symlink_to(self.root / "unmounted", target_is_directory=True)
+        before = self.snapshot()
+        self.assertEqual(self.invoke("lua-review"), "unavailable")
+        self.assertEqual(self.snapshot(), before)
+        auto.unlink()
+        self.assertEqual(self.invoke("lua-review"), "clear")
 
     def test_newer_original_leaves_existing_editor_update_available_without_tools(self):
         self.fixture()

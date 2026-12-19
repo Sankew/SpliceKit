@@ -534,8 +534,12 @@ class PatcherModel: ObservableObject {
         currentPanel = status == .notInstalled ? .welcome : .complete
     }
 
-    func launch() {
+    func launch(reviewed: LuaLaunchReview? = nil, requestReview: (LuaLaunchReview) -> Void) {
         guard canLaunchFCP, let selected = installedCopy else { return }
+        if let reviewed, reviewed.copy != selected {
+            errorMessage = "The selected copy changed. Check your installation before launching."
+            return
+        }
         let appURL = URL(fileURLWithPath: moddedApp)
         let lock: InstallationLock
         do {
@@ -583,6 +587,13 @@ class PatcherModel: ObservableObject {
             try lock.checkAccess(to: appURL, source: URL(fileURLWithPath: sourceApp), confirmed: selected)
         } catch {
             errorMessage = error.localizedDescription
+            return
+        }
+        // Release the lock while the user reads the guide or checks files.
+        // An explicit launch from the sheet repeats all selection and access checks.
+        if reviewed == nil,
+           let review = LuaLaunchReview.required(in: FileManager.default.homeDirectoryForCurrentUser, for: selected) {
+            requestReview(review)
             return
         }
         launchMonitorTask?.cancel()
