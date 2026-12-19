@@ -506,8 +506,9 @@ entire FCPXML package. The positional adapter prints this receipt on standard
 output and reports conflicts on standard error. Paste the absolute
 `recoveryPath` into Finder’s Go to Folder to locate the retained version.
 
-If `uncertain=true`, inspect both `path` and `recoveryPath`. Another editor may
-still save to either file. Keep both and copy the version you want to a fresh
+If `uncertain=true`, inspect both `path` and `recoveryPath`. A new export that
+cannot be confirmed reports `path` and, if output was retained, `stagingPath`.
+Keep both. Another editor may still save to either file. Keep both and copy the version you want to a fresh
 name after writers finish. Never replay the export or swap the files back
 automatically. A missing reply can leave a hidden `.splicekit-*` folder
 beside the output. Use a fresh name if exchange is unavailable. New files
