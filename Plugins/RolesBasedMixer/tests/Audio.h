@@ -236,13 +236,27 @@ static void audioTests(void) {
                 if (fixtureRequest(src, opts) || fixtureChildren.count) return NO;
                 opts.playRoles = [NSSet setWithObject:music];
                 if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return NO;
+                [fixtureChildren removeAllObjects];
                 opts.playRoles = nil; root.roles = [NSSet setWithObjects:host.roleMap[@"alice"], music, nil]; ++gRBGen;
                 fixtureSync = YES;
-                if (!fixtureRequest(src, opts) || fixtureInnerSuccess != 1) return NO;
+                // A unity main routes its submix directly. Only Music
+                // has a source child and no host handoff should occur.
+                id direct = fixtureRequest(src, opts);
+                FixtureGraph *musicOnly = fixtureChildren.firstObject;
+                if (!direct || [direct isKindOfClass:FixtureGraph.class] || fixtureInnerCalls || fixtureInnerSuccess ||
+                    fixtureChildren.count != 1 || ![musicOnly.playRoles isEqual:[NSSet setWithObject:music]]) return NO;
+                [fixtureChildren removeAllObjects];
                 root.containedItems = @[score]; root.roles = [NSSet setWithObject:music]; ++gRBGen;
-                BOOL dry = [fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class];
-                root.containedItems = @[group, score]; ++gRBGen;
-                return dry;
+                if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] || fixtureChildren.count != 1 ||
+                    fixtureInnerCalls || fixtureInnerSuccess) return NO;
+                root.containedItems = @[group, score]; root.roles = [NSSet setWithObjects:host.roleMap[@"alice"], music, nil]; ++gRBGen;
+                [fixtureChildren removeAllObjects];
+                if (!publishGain(@"dialogue", 0.5) || !fixtureRequest(src, opts) ||
+                    fixtureInnerCalls != 1 || fixtureInnerSuccess != 1 || fixtureChildren.count != 2) return NO;
+                FixtureGraph *main = fixtureChildren.firstObject, *remaining = fixtureChildren.lastObject;
+                return [main.playRoles isEqual:[NSSet setWithObject:host.roleMap[@"alice"]]] &&
+                    stackVolume(main.audioEffects) == 0.5 && [remaining.playRoles isEqual:[NSSet setWithObject:music]] &&
+                    publishGain(@"dialogue", 1);
             })) return NO;
         }
         return YES;

@@ -156,6 +156,17 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 - (void)markAsDirty:(id)sender { self.dirty = YES; }
 @end
 
+// A lane-zero annotation carries source time, without media or audio roles.
+@interface FixtureAnnotation : NSObject
+@property CMTimeRange clippedRange;
+@end
+@implementation FixtureAnnotation
+- (NSString *)displayName { return @"Marker"; }
+- (long)actualAnchoredLane { return 0; }
+- (NSArray *)assetRefs { return @[]; }
+- (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
+@end
+
 @interface FFAnchoredClip : NSObject <NSCoding, NSCopying>
 @property (weak) id sequence;
 @property NSString *displayName;
