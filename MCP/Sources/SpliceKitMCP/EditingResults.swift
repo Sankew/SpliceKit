@@ -47,6 +47,7 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
     case "get_transcript":
         var lines = ["Status: \(result["status"])", "Words: \(result["wordCount"])", "Silences: \(result["silenceCount"])",
                      "Silence threshold: \(result["silenceThreshold"])s"]
+        if let revision = result["revision"].stringValue { lines.append("Revision: \(revision)") }
         for key in ["gapBuckets", "progress", "text"] where result[key].truthy {
             let value = try result[key].stringValue ?? result[key].json()
             lines.append("\(key): \(value)")
@@ -55,7 +56,8 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
         lines.append(summary("Word list:", entries: result["words"].list, fields: ["index", "startTime", "endTime", "confidence", "speaker", "text"]))
         return lines.joined(separator: "\n")
     case "search_transcript":
-        return summary("Query: \(result["query"])\nResults: \(result["resultCount"])", entries: result["results"].list,
+        let revision = result["revision"].stringValue.map { "Revision: \($0)\n" } ?? ""
+        return revision + summary("Query: \(result["query"])\nResults: \(result["resultCount"])", entries: result["results"].list,
                        fields: ["type", "index", "startTime", "endTime", "confidence", "text", "duration"])
     default: return try result.json()
     }

@@ -229,6 +229,47 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("object", self.server.raw_call("test", "[]"))
         self.sock.sendall.assert_not_called()
 
+    def test_transcript_read_revision_and_guarded_edit_receipts(self):
+        ready = {"capabilities": {"transcriptRevision": True}}
+        operations = [
+            ("deleteWords", self.server.delete_transcript_words, (1, 2), {"deletedWords": 2}),
+            ("moveWords", self.server.move_transcript_words, (1, 2, 4), {"movedWords": 2}),
+            ("setSpeaker", self.server.set_transcript_speaker, (1, 2, "A"), {"startIndex": 1, "count": 2, "speaker": "A"}),
+            ("deleteSilences", self.server.delete_transcript_silences, (), {"deletedCount": 0, "totalSilences": 0}),
+        ]
+        frames = [{"result": {"revision": "r1"}}, {"result": {"revision": "r2"}}]
+        for _, _, _, receipt in operations:
+            frames.extend([{"result": ready}, {"result": dict(receipt, status="ok")},
+                           {"result": ready}, {"error": {"message": "stale transcript"}}])
+        self._script_replies(frames)
+        self.assertIn("Revision: r1", self.server.get_transcript())
+        self.assertIn("Revision: r2", self.server.search_transcript("word"))
+        for method, tool, args, receipt in operations:
+            self.assertEqual(json.loads(tool(*args, expected_revision="r2")), dict(receipt, status="ok"))
+            stale = tool(*args, expected_revision="r1")
+            self.assertIsInstance(stale, self.server.FailedResult)
+            self.assertIn("stale transcript", stale)
+            requests = [json.loads(c.args[0]) for c in self.sock.sendall.call_args_list[-4:]]
+            self.assertEqual([r["method"] for r in requests], ["system.version", "transcript." + method] * 2)
+            self.assertEqual([r["params"]["expectedRevision"] for r in requests[1::2]], ["r2", "r1"])
+        self.assertEqual(self.sock.sendall.call_count, len(frames))
+
+    def test_transcript_incomplete_receipts_do_not_hide_prior_splits(self):
+        tool = self.server.delete_transcript_silences
+        with patch.object(self.bridge, "call", return_value={"capabilities": {"transcriptRevision": 1}}) as call:
+            self.assertIn("expected_revision", tool(expected_revision=" "))
+            self.assertIsInstance(tool(expected_revision="r1"), self.server.FailedResult)
+            call.assert_called_once_with("system.version")
+        for reply in ({"status": "partial", "lastError": "selection failed", "splits": 2, "deletedCount": 0},
+                      {"status": "ok", "totalSilences": 2, "deletedCount": 0},
+                      {"status": "ok", "totalSilences": 1, "deletedCount": True},
+                      {"status": "ok", "uncertain": True, "totalSilences": 0, "deletedCount": 0}):
+            with patch.object(self.bridge, "guarded_call", return_value=reply) as call:
+                result = tool(expected_revision="r1")
+                self.assertIsInstance(result, self.server.FailedResult)
+                self.assertEqual({k: json.loads(result)[k] for k in reply}, reply)
+                call.assert_called_once()
+
     def test_batch_and_ai_repeats_seek_once_using_project_rate(self):
         actions = [{"type": "playback", "action": "nextFrame", "repeat": 30},
                    {"type": "playback", "action": "prevFrame10", "repeat": 100}]

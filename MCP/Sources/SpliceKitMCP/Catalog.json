@@ -2071,9 +2071,13 @@
     },
     {
       "name": "delete_transcript_words",
-      "description": "Delete words from the transcript, which removes the corresponding video segments.\n\nThis performs a ripple delete on the timeline:\n1. Blades at the start time of the first word\n2. Blades at the end time of the last word\n3. Selects and deletes the segment between the blades\n\nArgs:\n    start_index: Index of the first word to delete (from get_transcript word list)\n    count: Number of consecutive words to delete\n\nThe timeline gap closes automatically (ripple delete).\nUse timeline_action(\"undo\") to reverse.\n",
+      "description": "Delete words from the transcript, which removes the corresponding video segments.\n\nThis performs a ripple delete on the timeline:\n1. Blades at the start time of the first word\n2. Blades at the end time of the last word\n3. Selects and deletes the segment between the blades\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    start_index: Index of the first word to delete (from get_transcript word list)\n    count: Number of consecutive words to delete\n\nThe timeline gap closes automatically (ripple delete).\nUse timeline_action(\"undo\") to reverse.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "start_index": {
             "title": "Start Index",
             "type": "integer"
@@ -2084,6 +2088,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "start_index",
           "count"
         ],
@@ -2113,9 +2118,13 @@
     },
     {
       "name": "move_transcript_words",
-      "description": "Move words in the transcript to a new position, which reorders clips on the timeline.\n\nThis performs a cut-and-paste on the timeline:\n1. Blades at source start/end to isolate the segment\n2. Cuts the segment\n3. Moves playhead to the destination position\n4. Pastes the segment\n\nArgs:\n    start_index: Index of the first word to move\n    count: Number of consecutive words to move\n    dest_index: Target position in the word list (the words will be inserted before this index)\n\nUse timeline_action(\"undo\") to reverse.\n",
+      "description": "Move words in the transcript to a new position, which reorders clips on the timeline.\n\nThis performs a cut-and-paste on the timeline:\n1. Blades at source start/end to isolate the segment\n2. Cuts the segment\n3. Moves playhead to the destination position\n4. Pastes the segment\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    start_index: Index of the first word to move\n    count: Number of consecutive words to move\n    dest_index: Target position in the word list (the words will be inserted before this index)\n\nUse timeline_action(\"undo\") to reverse.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "start_index": {
             "title": "Start Index",
             "type": "integer"
@@ -2130,6 +2139,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "start_index",
           "count",
           "dest_index"
@@ -2226,15 +2236,22 @@
     },
     {
       "name": "delete_transcript_silences",
-      "description": "Delete all detected silences/pauses from the timeline.\n\nThis performs batch ripple-deletes on all silence gaps, removing dead air\nfrom the video. Silences are deleted from end to start to maintain accuracy.\n\nArgs:\n    min_duration: Minimum silence duration in seconds to delete. Default 0 = all silences.\n                  Use 0.5 to only delete pauses longer than half a second, etc.\n\nUse timeline_action(\"undo\") repeatedly to reverse.\n",
+      "description": "Delete all detected silences/pauses from the timeline.\n\nThis performs batch ripple-deletes on all silence gaps, removing dead air\nfrom the video. Silences are deleted from end to start to maintain accuracy.\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    min_duration: Minimum silence duration in seconds to delete. Default 0 = all silences.\n                  Use 0.5 to only delete pauses longer than half a second, etc.\n\nUse timeline_action(\"undo\") repeatedly to reverse.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "min_duration": {
             "default": 0.0,
             "title": "Min Duration",
             "type": "number"
           }
         },
+        "required": [
+          "expected_revision"
+        ],
         "title": "delete_transcript_silencesArguments",
         "type": "object"
       },
@@ -2261,9 +2278,13 @@
     },
     {
       "name": "set_transcript_speaker",
-      "description": "Assign a speaker name to a range of words in the transcript.\n\nArgs:\n    start_index: Index of the first word to label\n    count: Number of consecutive words to label\n    speaker: Speaker name (e.g., \"Host\", \"Guest\", \"Speaker 1\")\n\nThis updates the speaker labels in the transcript display.\n",
+      "description": "Assign a speaker name to a range of words in the transcript.\n\nArgs:\n    expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.\n    start_index: Index of the first word to label\n    count: Number of consecutive words to label\n    speaker: Speaker name (e.g., \"Host\", \"Guest\", \"Speaker 1\")\n\nThis updates the speaker labels in the transcript display.\n",
       "inputSchema": {
         "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
           "start_index": {
             "title": "Start Index",
             "type": "integer"
@@ -2278,6 +2299,7 @@
           }
         },
         "required": [
+          "expected_revision",
           "start_index",
           "count",
           "speaker"

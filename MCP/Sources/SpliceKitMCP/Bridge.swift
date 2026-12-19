@@ -60,7 +60,7 @@ actor Bridge {
         guard keys.allSatisfy({ version["capabilities"][$0] == true }) else {
             throw ToolFailure("Update the SpliceKit bridge before \(request.method). Requires \(keys.joined(separator: ", ")).")
         }
-        return try call(request)
+        return try exchange(request)
     }
 
     func exportIfSupported(_ request: BridgeRequest, requiring capability: String) throws -> Value? {
@@ -70,6 +70,17 @@ actor Bridge {
     }
 
     func call(_ request: BridgeRequest) throws -> Value {
+        if request.isTranscriptEdit {
+            guard let revision = request.parameters["expectedRevision"]?.stringValue,
+                  !revision.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ToolFailure("Pass expected_revision from the transcript or search result you reviewed.")
+            }
+            return try guardedCall(request, requiring: ["transcriptRevision"])
+        }
+        return try exchange(request)
+    }
+
+    private func exchange(_ request: BridgeRequest) throws -> Value {
         // A cancelled workflow may have been queued behind another request.
         try Task.checkCancellation()
         do {
@@ -111,6 +122,9 @@ actor Bridge {
                        }) {
                         throw RPCFailure(message: "\(submitted) submitted and unconfirmed. Check Final Cut Pro before retrying. \(try result.json())")
                     }
+                    if request.isTranscriptEdit, result["status"] != "ok" || result.rejectsEdit || !request.confirms(result) {
+                        throw RPCFailure(message: try result.json())
+                    }
                     if let error = result.objectValue?["error"], !error.isNull {
                         let detail = result.fields.count == 1 ? error.stringValue : nil
                         throw RPCFailure(message: try detail ?? result.json())
@@ -145,15 +159,35 @@ actor Bridge {
 }
 
 extension Value {
+    var rejectsEdit: Bool {
+        !self["error"].isNull || ["failed", "error", "partial", "cancelled", "canceled"].contains(self["status"].text) ||
+            ["warning", "lastError", "partial", "uncertain", "cancelled", "canceled", "failed"].contains { self[$0].truthy } ||
+            ["ok", "success", "confirmed"].contains { fields[$0] != nil && self[$0] != true } ||
+            !self["failedIndex"].isNull || !self["failedRepetition"].isNull
+    }
+
     var isFiniteNumber: Bool {
         (intValue != nil || doubleValue != nil) && number.isFinite
     }
 }
 
 private extension BridgeRequest {
+    var isTranscriptEdit: Bool {
+        ["transcript.deleteWords", "transcript.moveWords", "transcript.setSpeaker", "transcript.deleteSilences"].contains(method)
+    }
+
     /// Validate a native result before any workflow can treat it as a prerequisite.
     func confirms(_ result: Value) -> Bool {
         switch method {
+        case "transcript.deleteSilences":
+            guard let count = result["totalSilences"].intValue, count >= 0 else { return false }
+            return result["deletedCount"].intValue == count
+        case "transcript.deleteWords", "transcript.moveWords", "transcript.setSpeaker":
+            guard let count = parameters["count"]?.intValue, count > 0 else { return false }
+            if method == "transcript.setSpeaker" {
+                return ["speaker", "startIndex", "count"].allSatisfy { result.fields[$0] == parameters[$0] }
+            }
+            return result[method == "transcript.deleteWords" ? "deletedWords" : "movedWords"].intValue == count
         case "playback.seekToTime":
             let live = result["time"]["seconds"]
             let actual = result["actualTime"]

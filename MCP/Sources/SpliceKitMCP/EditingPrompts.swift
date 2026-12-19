@@ -155,7 +155,7 @@ func editingPrompt(_ name: String, arguments: [String: String]) throws -> String
         ## Workflow
         1. **Transcribe**: open_transcript() to start the Parakeet speech-to-text engine
         2. **Review transcript**: get_transcript() to read the text, search_transcript() to find specific words
-        3. **Clean up**: delete_transcript_words() to remove filler, move_transcript_words() to fix ordering
+        3. **Clean up**: Use expected_revision from the reviewed transcript or search for every word or silence edit. Read again after each edit.
         4. **Remove silence**: delete_transcript_silences() to clean dead air (tune with set_silence_threshold())
         5. **Generate captions**: generate_captions() to create subtitle track from transcript
         6. **Style**: set_caption_style() for font, size, position; set_caption_grouping() for line breaks

@@ -187,17 +187,21 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
     case "get_transcript":
         return BridgeRequest("transcript.getState")
     case "delete_transcript_words":
-        return BridgeRequest("transcript.deleteWords", ["startIndex": arguments["start_index"], "count": arguments["count"]])
+        return BridgeRequest("transcript.deleteWords", ["expectedRevision": arguments["expected_revision"],
+                                                   "startIndex": arguments["start_index"], "count": arguments["count"]])
     case "move_transcript_words":
-        return BridgeRequest("transcript.moveWords", ["startIndex": arguments["start_index"], "count": arguments["count"], "destIndex": arguments["dest_index"]])
+        return BridgeRequest("transcript.moveWords", ["expectedRevision": arguments["expected_revision"],
+                                                   "startIndex": arguments["start_index"], "count": arguments["count"], "destIndex": arguments["dest_index"]])
     case "close_transcript":
         return BridgeRequest("transcript.close")
     case "search_transcript":
         return BridgeRequest("transcript.search", ["query": arguments["query"]])
     case "delete_transcript_silences":
-        return BridgeRequest("transcript.deleteSilences", ["minDuration": arguments["min_duration"]])
+        return BridgeRequest("transcript.deleteSilences", ["expectedRevision": arguments["expected_revision"],
+                                                   "minDuration": arguments["min_duration"]])
     case "set_transcript_speaker":
-        return BridgeRequest("transcript.setSpeaker", ["speaker": arguments["speaker"], "startIndex": arguments["start_index"], "count": arguments["count"]])
+        return BridgeRequest("transcript.setSpeaker", ["expectedRevision": arguments["expected_revision"],
+                                                   "speaker": arguments["speaker"], "startIndex": arguments["start_index"], "count": arguments["count"]])
     case "set_silence_threshold":
         return BridgeRequest("transcript.setSilenceThreshold", ["threshold": arguments["threshold"]])
     case "list_effects":

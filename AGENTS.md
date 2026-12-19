@@ -285,16 +285,20 @@ open_transcript()                              # transcribe all clips on timelin
 open_transcript(file_url="/path/to/video.mp4") # transcribe a specific file
 open_transcript(force_retranscribe=True)       # discard cache and re-transcribe
 get_transcript()                               # get words with timestamps + speakers + silences + gap histogram
-delete_transcript_words(start_index=5, count=3) # delete words 5-7 (removes video segment)
-move_transcript_words(start_index=10, count=2, dest_index=3) # reorder clips
+delete_transcript_words(start_index=5, count=3, expected_revision=revision)
+move_transcript_words(start_index=10, count=2, dest_index=3, expected_revision=revision)
 search_transcript("hello")                     # search for text in transcript
 search_transcript("pauses")                    # find all silences/pauses
-delete_transcript_silences()                   # batch-remove all silences from timeline
-delete_transcript_silences(min_duration=1.0)   # remove only silences > 1 second
-set_transcript_speaker(start_index=0, count=50, speaker="Host")  # label speakers
+delete_transcript_silences(expected_revision=revision)
+delete_transcript_silences(min_duration=1.0, expected_revision=revision)
+set_transcript_speaker(start_index=0, count=50, speaker="Host", expected_revision=revision)
 set_silence_threshold(threshold=0.5)           # recompute silences immediately (no re-transcription)
 close_transcript()                             # close the panel
 ```
+
+For each edit above, pass the exact revision from the transcript or search result you reviewed.
+Read again after every edit and reselect the words. An old bridge without transcriptRevision
+can still read text. A failed edit may have already split the clip. Inspect it before continuing.
 
 The transcript panel opens inside FCP as a floating window with an **engine selector dropdown**:
 - **Parakeet v3** (default) — NVIDIA Parakeet TDT 0.6B multilingual (25 languages), on-device via FluidAudio

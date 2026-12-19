@@ -2757,6 +2757,8 @@ def raw_call(method: str, params: str = "{}") -> str:
         return f"Invalid JSON params: {e}"
     if not isinstance(p, dict):
         return "Error: params must be a JSON object"
+    if method in _TRANSCRIPT_EDITS:
+        return _transcript_edit(method, **p)
     r = bridge.call(method, p)
     if method == "inspector.set" and isinstance(r, dict) and _err(r):
         return FailedResult(_fmt(r))
@@ -2821,6 +2823,8 @@ def get_transcript() -> str:
 
     # Format nicely
     lines = [f"Status: {r.get('status', 'unknown')}"]
+    if r.get("revision"):
+        lines.append(f"Revision: {r['revision']}")
     lines.append(f"Words: {r.get('wordCount', 0)}")
     lines.append(f"Silences: {r.get('silenceCount', 0)}")
     lines.append(f"Silence threshold: {r.get('silenceThreshold', 0.3):.1f}s")
@@ -2860,8 +2864,50 @@ def get_transcript() -> str:
     return "\n".join(lines)
 
 
+def _unconfirmed(reply):
+    return (not isinstance(reply, dict) or "error" in reply
+            or reply.get("status") in ("partial", "error", "failed", "cancelled", "canceled")
+            or any(reply.get(k) for k in ("warning", "lastError", "partial", "uncertain", "cancelled", "canceled", "failed"))
+            or any(k in reply and reply[k] is not True for k in ("ok", "success", "confirmed"))
+            or reply.get("failedIndex") is not None or reply.get("failedRepetition") is not None)
+
+
+def _edit_failure(reply):
+    details = dict(reply) if isinstance(reply, dict) else {"reply": reply}
+    details["recovery"] = "Edit unconfirmed. Inspect the timeline and read fresh state before any further edit. Do not replay."
+    return FailedResult(_fmt(details))
+
+
+_TRANSCRIPT_EDITS = {"transcript.deleteWords", "transcript.moveWords", "transcript.setSpeaker",
+                     "transcript.deleteSilences"}
+
+
+def _transcript_edit(method, expectedRevision="", **params):
+    # Never fetch a newer generation to satisfy indices chosen from an earlier read.
+    if not isinstance(expectedRevision, str) or not expectedRevision.strip():
+        return "Error: Pass expected_revision from the transcript or search result you reviewed."
+    if method != "transcript.deleteSilences" and (
+            type(params.get("count")) is not int or params["count"] <= 0
+            or type(params.get("startIndex")) is not int or params["startIndex"] < 0):
+        return "Error: Expected a nonnegative word index and positive count."
+    r = bridge.guarded_call(method, ["transcriptRevision"], expectedRevision=expectedRevision, **params)
+    if _unconfirmed(r) or r.get("status") != "ok":
+        return _edit_failure(r)
+    if method == "transcript.deleteSilences":
+        total = r.get("totalSilences")
+        valid = (type(total) is int and total >= 0 and type(r.get("deletedCount")) is int
+                 and r["deletedCount"] == total)
+    elif method == "transcript.setSpeaker":
+        valid = all(type(r.get(key)) is type(params.get(key)) and r.get(key) == params.get(key)
+                    for key in ("speaker", "startIndex", "count"))
+    else:
+        key = "deletedWords" if method == "transcript.deleteWords" else "movedWords"
+        valid = type(r.get(key)) is int and r[key] == params["count"]
+    return _fmt(r) if valid else _edit_failure(r)
+
+
 @mcp.tool(annotations=_tool_annotations("delete_transcript_words"))
-def delete_transcript_words(start_index: int, count: int) -> str:
+def delete_transcript_words(start_index: int, count: int, expected_revision: str) -> str:
     """Delete words from the transcript, which removes the corresponding video segments.
 
     This performs a ripple delete on the timeline:
@@ -2870,20 +2916,19 @@ def delete_transcript_words(start_index: int, count: int) -> str:
     3. Selects and deletes the segment between the blades
 
     Args:
+        expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.
         start_index: Index of the first word to delete (from get_transcript word list)
         count: Number of consecutive words to delete
 
     The timeline gap closes automatically (ripple delete).
     Use timeline_action("undo") to reverse.
     """
-    r = bridge.call("transcript.deleteWords", startIndex=start_index, count=count)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    return _transcript_edit("transcript.deleteWords", expected_revision,
+                            startIndex=start_index, count=count)
 
 
 @mcp.tool(annotations=_tool_annotations("move_transcript_words"))
-def move_transcript_words(start_index: int, count: int, dest_index: int) -> str:
+def move_transcript_words(start_index: int, count: int, dest_index: int, expected_revision: str) -> str:
     """Move words in the transcript to a new position, which reorders clips on the timeline.
 
     This performs a cut-and-paste on the timeline:
@@ -2893,16 +2938,15 @@ def move_transcript_words(start_index: int, count: int, dest_index: int) -> str:
     4. Pastes the segment
 
     Args:
+        expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.
         start_index: Index of the first word to move
         count: Number of consecutive words to move
         dest_index: Target position in the word list (the words will be inserted before this index)
 
     Use timeline_action("undo") to reverse.
     """
-    r = bridge.call("transcript.moveWords", startIndex=start_index, count=count, destIndex=dest_index)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    return _transcript_edit("transcript.moveWords", expected_revision,
+                            startIndex=start_index, count=count, destIndex=dest_index)
 
 
 @mcp.tool(annotations=_tool_annotations("close_transcript"))
@@ -2930,6 +2974,8 @@ def search_transcript(query: str) -> str:
         return f"Error: {r.get('error', r)}"
 
     lines = [f"Query: {r.get('query', query)}"]
+    if r.get("revision"):
+        lines.append(f"Revision: {r['revision']}")
     lines.append(f"Results: {r.get('resultCount', 0)}")
 
     results = r.get("results", [])
@@ -2944,45 +2990,37 @@ def search_transcript(query: str) -> str:
 
 
 @mcp.tool(annotations=_tool_annotations("delete_transcript_silences"))
-def delete_transcript_silences(min_duration: float = 0.0) -> str:
+def delete_transcript_silences(min_duration: float = 0.0, *, expected_revision: str) -> str:
     """Delete all detected silences/pauses from the timeline.
 
     This performs batch ripple-deletes on all silence gaps, removing dead air
     from the video. Silences are deleted from end to start to maintain accuracy.
 
     Args:
+        expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.
         min_duration: Minimum silence duration in seconds to delete. Default 0 = all silences.
                       Use 0.5 to only delete pauses longer than half a second, etc.
 
     Use timeline_action("undo") repeatedly to reverse.
     """
-    r = bridge.call("transcript.deleteSilences", minDuration=min_duration)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    lines = [f"Status: {r.get('status', 'unknown')}"]
-    lines.append(f"Deleted: {r.get('deletedCount', 0)}/{r.get('totalSilences', 0)} silences")
-    if r.get("lastError"):
-        lines.append(f"Last error: {r['lastError']}")
-
-    return "\n".join(lines)
+    return _transcript_edit("transcript.deleteSilences", expected_revision,
+                            minDuration=min_duration)
 
 
 @mcp.tool(annotations=_tool_annotations("set_transcript_speaker"))
-def set_transcript_speaker(start_index: int, count: int, speaker: str) -> str:
+def set_transcript_speaker(start_index: int, count: int, speaker: str, expected_revision: str) -> str:
     """Assign a speaker name to a range of words in the transcript.
 
     Args:
+        expected_revision: Revision from get_transcript or search_transcript. Read again after each edit.
         start_index: Index of the first word to label
         count: Number of consecutive words to label
         speaker: Speaker name (e.g., "Host", "Guest", "Speaker 1")
 
     This updates the speaker labels in the transcript display.
     """
-    r = bridge.call("transcript.setSpeaker", speaker=speaker, startIndex=start_index, count=count)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    return _transcript_edit("transcript.setSpeaker", expected_revision,
+                            speaker=speaker, startIndex=start_index, count=count)
 
 
 @mcp.tool(annotations=_tool_annotations("set_silence_threshold"))
@@ -7472,7 +7510,7 @@ Task: Create captions for the current timeline in {language}, export as {export_
 ## Workflow
 1. **Transcribe**: open_transcript() to start the Parakeet speech-to-text engine
 2. **Review transcript**: get_transcript() to read the text, search_transcript() to find specific words
-3. **Clean up**: delete_transcript_words() to remove filler, move_transcript_words() to fix ordering
+3. **Clean up**: Use expected_revision from the reviewed transcript or search for every word or silence edit. Read again after each edit.
 4. **Remove silence**: delete_transcript_silences() to clean dead air (tune with set_silence_threshold())
 5. **Generate captions**: generate_captions() to create subtitle track from transcript
 6. **Style**: set_caption_style() for font, size, position; set_caption_grouping() for line breaks

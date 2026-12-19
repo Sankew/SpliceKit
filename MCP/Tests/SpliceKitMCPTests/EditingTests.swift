@@ -130,6 +130,66 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     }
 }
 
+@Test func transcriptReadsExposeTheRevisionAndEditsNeverRefreshItForTheCaller() async throws {
+    let ready: Value = ["capabilities": ["transcriptRevision": true]]
+    let cases: [(String, String, [String: Value], Value)] = [
+        ("delete_transcript_words", "deleteWords", ["start_index": 1, "count": 2], ["status": "ok", "deletedWords": 2]),
+        ("move_transcript_words", "moveWords", ["start_index": 1, "count": 2, "dest_index": 4], ["status": "ok", "movedWords": 2]),
+        ("set_transcript_speaker", "setSpeaker", ["start_index": 1, "count": 2, "speaker": "A"],
+         ["status": "ok", "startIndex": 1, "count": 2, "speaker": "A"]),
+        ("delete_transcript_silences", "deleteSilences", [:], ["status": "ok", "deletedCount": 0, "totalSilences": 0])
+    ]
+    _ = try await recordedRequests(replies: [reply(1, ["revision": "r1"]), reply(2, ["revision": "r2"])]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let read = try await flow.call("get_transcript", arguments("get_transcript"))
+        let search = try await flow.call("search_transcript", arguments("search_transcript", ["query": "word"]))
+        #expect(read.contains("Revision: r1"))
+        #expect(search.contains("Revision: r2"))
+    }
+    for (name, method, params, success) in cases {
+        #expect(throws: ToolFailure.self) { try arguments(name, params) }
+        var input = params
+        input["expected_revision"] = "r2"
+        let args = try arguments(name, input)
+        let replies: [Value] = [reply(1, ready), reply(2, success), reply(3, ready),
+                                ["id": 4, "error": ["message": "stale transcript"]]]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            let result = try await flow.call(name, args)
+            #expect(try Value.string(result).decodedJSON() == success)
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, args) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "transcript." + method, "system.version", "transcript." + method])
+        #expect(requests[1]["params"]["expectedRevision"] == "r2")
+        #expect(requests[3]["params"]["expectedRevision"] == "r2")
+    }
+}
+
+@Test func silenceEditFailuresPreserveIntermediateCutsAndNeverRetry() async throws {
+    let name = "delete_transcript_silences"
+    let args = try arguments(name, ["expected_revision": "r1"])
+    let cases: [Value] = [["status": "partial", "lastError": "selection failed", "splits": 2, "deletedCount": 0],
+                          ["status": "ok", "totalSilences": 2, "deletedCount": 0],
+                          ["status": "ok", "totalSilences": 1, "deletedCount": true],
+                          ["status": "ok", "uncertain": true, "totalSilences": 0, "deletedCount": 0]]
+    for result in cases {
+        let replies = [reply(1, ["capabilities": ["transcriptRevision": true]]), reply(2, result)]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call(name, args)
+                Issue.record("Expected an unconfirmed edit")
+            } catch let failure as ToolFailure {
+                #expect(try Value.string(failure.message).decodedJSON() == result)
+            }
+        }
+        #expect(requests.count == 2)
+    }
+    let legacy = try await recordedRequests(replies: [reply(1, [:])]) { bridge in
+        await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+    }
+    #expect(legacy.count == 1)
+}
+
 @Test func failedBatchReportsCompletedEditsAndDoesNotReplayTheFailedAction() async throws {
     let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2},{"action":"delete"}]"#])
     let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"]), reply(2, ["error": "Rejected"])]) { bridge in
