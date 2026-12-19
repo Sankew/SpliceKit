@@ -244,6 +244,13 @@ static void checkBatchFields(void) {
     }
     CHECK(host.selectedItems.firstObject == selected && host.clips.count == 2 && !host.deletions.count && !host.seeks);
     for (NSNumber *external in @[@NO, @YES]) {
+        for (id malformed in @[NSNull.null, @{@"start":@2, @"end":@4}]) {
+            NSString *token = SpliceKit_beginAgentActions();
+            NSDictionary *params = @{@"actions":@[remove], @"async":malformed};
+            CHECK(agentCall(external.boolValue, token, @"timeline.batchActions", params)[@"error"]);
+            CHECK(agentCall(external.boolValue, token, @"timeline.action", remove)[@"error"]);
+            CHECK(SpliceKit_endAgentActions(token) && !host.deletions.count && !host.seeks);
+        }
         for (NSDictionary *step in @[ranged, @{@"type":@"seek", @"action":@"delete"}]) {
             NSString *token = SpliceKit_beginAgentActions();
             CHECK(agentCall(external.boolValue, token, @"timeline.action", step)[@"error"] && !host.deletions.count);

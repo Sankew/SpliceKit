@@ -162,7 +162,9 @@ static NSDictionary *SKAgentRequest(id token, NSString *method, NSDictionary *pa
     __block NSDictionary *rejection;
     SpliceKit_executeOnMainThread(^{
         state = SKAgents()[token];
-        if (!state || state.busy || !operation.active || [params[@"async"] boolValue] ||
+        if (!SKFreezeOption(params[@"async"])) {
+            rejection = SKAgentFailure(state, @"The async option must be a Boolean", nil);
+        } else if (!state || state.busy || !operation.active || [params[@"async"] boolValue] ||
             NSProcessInfo.processInfo.systemUptime >= state.deadline) {
             rejection = SKAgentFailure(state, @"Agent operation expired, concurrent or asynchronous", nil);
         } else if (!read && state.failure) {
