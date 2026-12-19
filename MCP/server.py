@@ -4671,8 +4671,13 @@ def _validate_output(reply, actual, params, *, legacy=False, project=None):
     size = reply.get("fileSizeBytes" if audio else "bytes")
     if type(size) is not int or size <= 0 or not stamp or stamp["size"] != size:
         raise BridgeError(f"Missing or incomplete export to {actual}")
-    if not legacy and not _same_revision(reply.get("fileIdentity"), stamp):
-        raise BridgeError("Unconfirmed export. The published file identity is missing or changed.")
+    if not legacy or "fileIdentity" in reply:
+        receipt = reply.get("fileIdentity")
+        recorded = stamp
+        if legacy and isinstance(receipt, dict) and "sha256" not in receipt:
+            recorded = {k: v for k, v in stamp.items() if k != "sha256"}
+        if not _same_revision(receipt, recorded):
+            raise BridgeError("Unconfirmed export. The published file identity is missing or changed.")
     result = dict(reply)
     if audio:
         requested = params["durationSeconds"]
@@ -4752,7 +4757,12 @@ def _native_output(destination, replace, *, expected=None, **params):
         if not state.get("sequenceName") or not _finite(seconds) or seconds < 0:
             raise BridgeError("Cannot verify the source project name and duration")
         project = {"projectName": state["sequenceName"], "durationSeconds": seconds}
-    with tempfile.TemporaryDirectory(prefix=".splicekit-", dir=destination.parent) as folder:
+    # Older protected writers reject every nested path inside an FCPXML package.
+    # The private directory must be a sibling of the package in that case.
+    directory = destination.parent.resolve(strict=True)
+    if directory.suffix.lower() == ".fcpxmld":
+        directory = directory.parent
+    with tempfile.TemporaryDirectory(prefix=".splicekit-", dir=directory) as folder:
         staged = Path(folder) / destination.name
         reply = bridge.call(method, **{key: str(staged)}, replaceExisting=False, **params)
         result = _validate_output(reply, staged, params, legacy=True, project=project)
@@ -4760,6 +4770,7 @@ def _native_output(destination, replace, *, expected=None, **params):
             raise BridgeError("Destination directory changed during export")
         # Exclusive creation also protects an absent Info.fcpxml inside an existing package.
         os.link(staged, destination, follow_symlinks=False)
+        result.pop("fileIdentity", None)  # A private stamp predates the link and its ctime change.
         return {**result, "path": str(destination)}
 
 

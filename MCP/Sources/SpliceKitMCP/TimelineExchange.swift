@@ -291,7 +291,11 @@ struct TimelineExchange {
         guard try parentIdentity(destination, xml: audio == nil) == parent, try destinationStamp(destination) == nil else {
             throw ToolFailure("Destination changed before export.")
         }
-        let folder = destination.deletingLastPathComponent().appendingPathComponent(".splicekit-" + UUID().uuidString)
+        // Legacy protected writers only allow the exact Info.fcpxml entry
+        // inside a package. Keep their private output beside the package.
+        let directory = destination.deletingLastPathComponent().resolvingSymlinksInPath()
+        let root = directory.pathExtension.lowercased() == "fcpxmld" ? directory.deletingLastPathComponent() : directory
+        let folder = root.appendingPathComponent(".splicekit-" + UUID().uuidString)
         try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         let staged = folder.appendingPathComponent(destination.lastPathComponent)
         defer {
@@ -313,6 +317,7 @@ struct TimelineExchange {
             throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))")
         }
         result["path"] = .string(destination.path)
+        result.removeValue(forKey: "fileIdentity") // The private stamp predates the link and its ctime change.
         return .object(result)
     }
 
@@ -346,9 +351,14 @@ struct TimelineExchange {
               let stamp = try destinationStamp(url), stamp["size"].intValue == size else {
             throw ToolFailure("Unconfirmed export to \(url.path): \(try receipt.json())")
         }
-        guard legacy || (receipt["fileIdentity"] == stamp &&
-              ["device", "inode", "size", "mtimeNS", "ctimeNS"].allSatisfy({ receipt["fileIdentity"][$0].intValue != nil })) else {
-            throw ToolFailure("Unconfirmed export. The published file identity is missing or changed.")
+        if !legacy || receipt.fields["fileIdentity"] != nil {
+            let identity = receipt["fileIdentity"]
+            var recorded = stamp.fields
+            if legacy && identity.fields["sha256"] == nil { recorded.removeValue(forKey: "sha256") }
+            guard identity == .object(recorded),
+                  ["device", "inode", "size", "mtimeNS", "ctimeNS"].allSatisfy({ identity[$0].intValue != nil }) else {
+                throw ToolFailure("Unconfirmed export. The published file identity is missing or changed.")
+            }
         }
         var result = receipt.fields
         if let audio {

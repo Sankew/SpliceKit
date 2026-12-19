@@ -1100,6 +1100,42 @@ private let exportedXML = """
     _ = try exchange.publish(receipt(empty.count), staged: stage, to: newFile, project: ["projectName": "Cut", "durationSeconds": 0])
 }
 
+@Test func legacyPackageCaptureStaysOutsideThePackageAndChecksAvailableIdentity() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let package = folder.appendingPathComponent("Edit.fcpxmld")
+    try files.createDirectory(at: package, withIntermediateDirectories: true)
+    defer { try? files.removeItem(at: folder) }
+    let target = package.appendingPathComponent("Info.fcpxml")
+    let ready: Value = ["capabilities": ["fcpxmlVerifiedPublication": true]]
+    let state: Value = ["sequenceName": "Cut", "duration": ["seconds": 1]]
+    let requests = try await recordedRequests(replies: [reply(1, ready), reply(2, state), reply(3, ["error": "lost"])]) { bridge in
+        let args = try arguments("export_xml", ["path": .string(package.path)])
+        await #expect(throws: ToolFailure.self) { try await TimelineExchange(bridge: bridge).run("export_xml", args) }
+    }
+    #expect(requests.map { $0["method"].text } == ["system.version", "timeline.getDetailedState", "fcpxml.export"])
+    let privateName = try #require(requests.last?["params"]["path"].stringValue)
+    #expect(!privateName.contains(".fcpxmld/") && privateName.hasSuffix("/Info.fcpxml"))
+    #expect(!files.fileExists(atPath: target.path))
+    let exchange = TimelineExchange(bridge: Bridge())
+    let stage = folder.appendingPathComponent("private.fcpxml")
+    let data = Data(exportedXML.utf8)
+    try data.write(to: stage)
+    let stamp = try #require(try exchange.destinationStamp(stage))
+    let recorded = stamp.fields.filter { $0.key != "sha256" }
+    var replyFields: [String: Value] = ["status": "ok", "path": .string(stage.path), "bytes": .int(data.count)]
+    let project: Value = ["projectName": "Cut", "durationSeconds": 1]
+    replyFields["fileIdentity"] = .object(recorded.merging(["inode": -1]) { _, new in new })
+    #expect(throws: ToolFailure.self) {
+        try exchange.publish(.object(replyFields), staged: stage, to: target, project: project)
+    }
+    #expect(!files.fileExists(atPath: target.path))
+    replyFields["fileIdentity"] = .object(recorded)
+    let report = try exchange.publish(.object(replyFields), staged: stage, to: target, project: project)
+    #expect(report["fileIdentity"].isNull && report["path"].text == target.path)
+    #expect(try Data(contentsOf: target) == data)
+}
+
 @Test func legacyXMLChecksChildTimesAndFiniteCompoundExpansion() throws {
     let files = FileManager.default
     let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

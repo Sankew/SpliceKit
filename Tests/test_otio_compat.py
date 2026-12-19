@@ -503,7 +503,7 @@ class OTIOCompatTests(unittest.TestCase):
                     path.mkdir()
                     (path / "sidecar").write_text("keep")
                 target = path / "Info.fcpxml" if package else path
-                for outcome in ("lost", "truncated", "wrong path", "zero bytes", "wrong project", "dangling", "raced", "ok"):
+                for outcome in ("lost", "truncated", "wrong path", "zero bytes", "wrong project", "dangling", "raced", "swap", "ok"):
                     def export(method, **params):
                         if method == "system.version":
                             return {"capabilities": {"otioTimelineConversionV2": True}}
@@ -511,6 +511,7 @@ class OTIOCompatTests(unittest.TestCase):
                             return {"sequenceName": "Other" if outcome == "wrong project" else "京都", "itemCount": 0}
                         staged = Path(params["path"])
                         self.assertNotEqual(staged, target)
+                        self.assertNotIn(".fcpxmld", {p.suffix for p in staged.parents})
                         self.assertIs(params["replaceExisting"], False)
                         self.assertFalse(staged.exists())
                         xml = PROJECT
@@ -523,13 +524,18 @@ class OTIOCompatTests(unittest.TestCase):
                             return {"error": "lost reply"}
                         if outcome == "raced":
                             target.write_text("newer export")
+                        identity = self.module._destination_stamp(staged)
+                        identity.pop("sha256")  # Previous protected bridge.
+                        if outcome == "swap":
+                            identity["inode"] += 1
                         return {"status": "ok", "path": str(target if outcome == "wrong path" else staged),
-                                "bytes": 0 if outcome == "zero bytes" else staged.stat().st_size}
+                                "bytes": 0 if outcome == "zero bytes" else staged.stat().st_size, "fileIdentity": identity}
                     with self.subTest(package=package, outcome=outcome), patch.object(self.module.bridge, "call", side_effect=export) as call:
                         result = self.module.export_xml(str(path), replace_existing=True)
                         self.assertEqual(call.call_count, 3)
                         if outcome == "ok":
                             self.assertEqual(json.loads(result)["path"], str(target))
+                            self.assertNotIn("fileIdentity", json.loads(result))
                             self.assertEqual(target.read_text(), PROJECT)
                         else:
                             self.assertIn("Error:", result)

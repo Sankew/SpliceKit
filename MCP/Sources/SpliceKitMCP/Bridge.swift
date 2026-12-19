@@ -161,7 +161,7 @@ actor Bridge {
                     if ["command.ai", "command.aiGemma"].contains(request.method), result.rejectsEdit {
                         throw RPCFailure(message: try result.json())
                     }
-                    if ["timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport"].contains(request.method),
+                    if ["timeline.bladeAtTimes", "timeline.addMarkers", "timeline.batchExport", "fcpxml.import"].contains(request.method),
                        result.rejectsEdit {
                         throw RPCFailure(message: try result.json())
                     }
