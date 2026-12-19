@@ -513,6 +513,63 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     return (t.timescale > 0) ? (double)t.value / t.timescale : 0;
 }
 
+// FFTranscript is private. A missing or throwing getter cannot prove an
+// interval is silent. Keep decoding its siblings for display.
+static id SKNativeTranscriptField(id object, SEL getter) {
+    @try {
+        NSMethodSignature *sig = [object methodSignatureForSelector:getter];
+        if (!sig || sig.numberOfArguments != 2 || sig.methodReturnType[0] != '@') return nil;
+        return ((id (*)(id, SEL))objc_msgSend)(object, getter);
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSDictionary *SKNativeTranscriptWord(id word) {
+    @try {
+        NSString *text = SKNativeTranscriptField(word, NSSelectorFromString(@"text"));
+        if (![text isKindOfClass:NSString.class] || !text.length) return nil;
+        SEL getter = NSSelectorFromString(@"timeRange");
+        NSMethodSignature *sig = [word methodSignatureForSelector:getter];
+        if (!sig || sig.numberOfArguments != 2 || sig.methodReturnLength != sizeof(CMTimeRange) ||
+            (strcmp(sig.methodReturnType, @encode(CMTimeRange)) &&
+             strcmp(sig.methodReturnType, @encode(SpliceKitTranscript_CMTimeRange)))) return nil;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.selector = getter;
+        [inv invokeWithTarget:word];
+        CMTimeRange range;
+        [inv getReturnValue:&range];
+        if (!CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(range.duration) ||
+            range.start.epoch || range.duration.epoch || range.start.timescale <= 0 ||
+            range.duration.timescale <= 0 || range.duration.value <= 0) return nil;
+        double start = CMTimeGetSeconds(range.start), duration = CMTimeGetSeconds(range.duration);
+        if (!isfinite(start) || !isfinite(duration) || !(start + duration > start)) return nil;
+        return @{@"text":text, @"startTime":@(start), @"duration":@(duration)};
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
+    NSArray *phrases = SKNativeTranscriptField(transcript, NSSelectorFromString(@"phrases"));
+    *complete = [phrases isKindOfClass:NSArray.class];
+    if (!*complete) return @[];
+    NSMutableArray *words = [NSMutableArray array];
+    for (id phrase in phrases) {
+        NSArray *entries = SKNativeTranscriptField(phrase, NSSelectorFromString(@"words"));
+        if (![entries isKindOfClass:NSArray.class] || !entries.count) {
+            *complete = NO;
+            continue;
+        }
+        for (id entry in entries) {
+            NSDictionary *word = SKNativeTranscriptWord(entry);
+            if (word) [words addObject:word];
+            else *complete = NO;
+        }
+    }
+    return words;
+}
+
 @interface SpliceKitTranscriptPanel () <NSTextViewDelegate, NSWindowDelegate, NSSearchFieldDelegate>
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) SpliceKitTranscriptTextView *textView;
@@ -1083,7 +1140,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     NSMutableDictionary *section = [@{
         @"status": @"ready",
-        @"formatVersion": @4,
+        @"formatVersion": @5,
         @"sourceRevision": self.editRevision ?: @[],
         @"sourceLibrary": self.editSession.libraryIdentity ?: @[],
         @"sourceSequenceID": SpliceKit_sequenceIdentity(self.editSession.sequence)[@"mediaIdentifier"] ?: @"",
@@ -1209,8 +1266,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // Persistence keys can be shared by same-named projects. A name alone
     // cannot rebind a cached transcript for destructive edits.
     NSString *liveID = SpliceKit_sequenceIdentity(sequence)[@"mediaIdentifier"];
-    // Earlier caches may have dropped repeated occurrences or partial words.
-    self.editRevision = formatVersion == 4 && liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
+    // Earlier caches can omit native words without recording unknown spans.
+    // The saved engine is a switchable UI preference, not proof of provenance.
+    self.editRevision = formatVersion == 5 && liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
         [self.editSession.libraryIdentity isEqual:transcript[@"sourceLibrary"]] &&
         [transcript[@"sourceRevision"] isKindOfClass:NSArray.class] ? transcript[@"sourceRevision"] : nil;
     @synchronized (self.mutableWords) {
@@ -2351,11 +2409,24 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             self.progressBar.doubleValue = 0.5;
         });
 
-        // Extract words from the FFTranscript objects in the result map
-        // resultMap is an NSMapTable: FFAsset -> FFTranscript
+        [self processNativeResults:resultMap occurrences:occurrences byAsset:clipInfosByAsset
+                            byPath:clipInfosByPath submittedRanges:submittedSourceRanges
+                     wholeSequence:submittedWholeSequence started:diagStartTime];
+    } @catch (NSException *e) {
+        [self setErrorState:[NSString stringWithFormat:@"FCP Native error: %@. Try Apple Speech engine.", e.reason]];
+    }
+}
+
+- (void)processNativeResults:(NSMapTable *)resultMap occurrences:(NSArray *)occurrences
+                     byAsset:(NSMapTable *)clipInfosByAsset byPath:(NSDictionary *)clipInfosByPath
+             submittedRanges:(NSDictionary *)submittedSourceRanges wholeSequence:(BOOL)submittedWholeSequence
+                     started:(NSDate *)diagStartTime {
+    @try {
+        // Projection deduplication and safe coverage are separate. A decoded
+        // neighbor cannot locate a missing phrase in a trimmed or reused file.
         NSUInteger totalWords = 0;
-        // Clip infos whose asset came back with a transcript (identity-based).
         NSHashTable *coveredClipInfos = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        NSHashTable *incomplete = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
         NSMutableArray<NSDictionary *> *partiallyUntranscribed = [NSMutableArray array];
 
         @try {
@@ -2396,20 +2467,20 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                                   NSStringFromClass([asset class]));
                     continue;
                 }
-                // Produce words for every clip that uses this media, each within its own
-                // in/out range (as the Parakeet path does). The shared-asset dedup above
-                // leaves later clips of the same file out of clipInfosByAsset, so add them
-                // back by path. Skip clips that already got words from an earlier
-                // transcript so each clip is filled exactly once, and only mark the clips
-                // that actually get words as covered.
+                BOOL complete;
+                NSArray *assetWords = SKDecodeNativeWords(transcript, &complete);
+                // Include every occurrence of a shared asset, even those
+                // skipped during request deduplication.
                 NSMutableArray<NSDictionary *> *targetClipInfos = [NSMutableArray array];
                 for (NSDictionary *matched in matchingClipInfos) {
                     NSString *matchedPath = ((NSURL *)matched[@"mediaURL"]).path;
                     NSArray *siblings = matchedPath.length > 0 ? clipInfosByPath[matchedPath] : nil;
                     for (NSDictionary *candidate in [@[matched] arrayByAddingObjectsFromArray:siblings ?: @[]]) {
-                        if ([coveredClipInfos containsObject:candidate]) continue;
+                        if (!complete) [incomplete addObject:candidate];
+                        if ([coveredClipInfos containsObject:candidate] || (!complete && !assetWords.count)) continue;
                         [coveredClipInfos addObject:candidate];
                         [targetClipInfos addObject:candidate];
+                        if (!complete) continue; // The entire occurrence is already unknown.
 
                         // Any part of this clip's source range outside what was submitted
                         // was never transcribed: keep it out of silence detection.
@@ -2434,51 +2505,6 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                             [partiallyUntranscribed addObject:SpliceKitTranscript_untranscribedEntryForSourceRange(
                                 candidate, piece[0].doubleValue, piece[1].doubleValue)];
                         }
-                    }
-                }
-
-                // Get phrases from transcript
-                id phrases = ((id (*)(id, SEL))objc_msgSend)(transcript,
-                    NSSelectorFromString(@"phrases"));
-                if (![phrases isKindOfClass:NSArray.class]) {
-                    for (NSDictionary *clip in targetClipInfos) [coveredClipInfos removeObject:clip];
-                    continue;
-                }
-
-                NSMutableArray<NSDictionary *> *assetWords = [NSMutableArray array];
-
-                for (id phrase in (NSArray *)phrases) {
-                    // Get words from phrase
-                    id phraseWords = ((id (*)(id, SEL))objc_msgSend)(phrase,
-                        NSSelectorFromString(@"words"));
-                    if (!phraseWords || ![phraseWords isKindOfClass:[NSArray class]]) continue;
-
-                    for (id fcpWord in (NSArray *)phraseWords) {
-                        NSString *text = ((id (*)(id, SEL))objc_msgSend)(fcpWord,
-                            NSSelectorFromString(@"text"));
-                        if (!text || text.length == 0) continue;
-
-                        // Get timeRange (CMTimeRange struct)
-                        SEL trSel = NSSelectorFromString(@"timeRange");
-                        NSMethodSignature *sig = [fcpWord methodSignatureForSelector:trSel];
-                        if (!sig || [sig methodReturnLength] != sizeof(SpliceKitTranscript_CMTimeRange)) continue;
-
-                        SpliceKitTranscript_CMTimeRange timeRange;
-                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                        [inv setTarget:fcpWord];
-                        [inv setSelector:trSel];
-                        [inv invoke];
-                        [inv getReturnValue:&timeRange];
-
-                        double startTime = CMTimeToSeconds(timeRange.start);
-                        double duration = CMTimeToSeconds(timeRange.duration);
-
-                        if (duration <= 0) continue;
-                        [assetWords addObject:@{
-                            @"text": text,
-                            @"startTime": @(startTime),
-                            @"duration": @(duration),
-                        }];
                     }
                 }
 
@@ -2529,12 +2555,11 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                           [partial[@"sourceStart"] doubleValue], [partial[@"sourceEnd"] doubleValue]);
         }
         for (NSDictionary *clipInfo in occurrences) {
-            if (![coveredClipInfos containsObject:clipInfo])
+            if (![coveredClipInfos containsObject:clipInfo] || [incomplete containsObject:clipInfo])
                 [failedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
         }
 
-        // Finalize on main thread
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_block_t finalize = ^{
             @synchronized (self.mutableWords) {
                 [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
                     if (a.startTime < b.startTime) return NSOrderedAscending;
@@ -2573,8 +2598,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 self.mutableWords.count, silenceCount, 0,
                 self.errorMessage);
             [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
-        });
-
+        };
+        if (NSThread.isMainThread) finalize();
+        else dispatch_async(dispatch_get_main_queue(), finalize);
     } @catch (NSException *e) {
         [self setErrorState:[NSString stringWithFormat:@"FCP Native error: %@. Try Apple Speech engine.", e.reason]];
     }

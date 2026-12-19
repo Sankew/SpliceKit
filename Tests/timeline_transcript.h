@@ -15,6 +15,7 @@ static FixtureTranscriptPanel *fixturePanel;
 @implementation FixtureTranscriptPanel
 + (instancetype)sharedPanel { return fixturePanel; }
 - (void)rebuildTextView {}
+- (void)startPlayheadTimer {}
 - (void)updateStatusUI:(NSString *)message { self.notice = message; }
 @end
 
@@ -49,10 +50,131 @@ static NSDictionary *runPauseEdit(BOOL selected) {
     return SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":@0.3, @"expectedRevision":revision});
 }
 
+// Model the private result objects, including actual struct-return getters.
+// Exercise the production decoder and completion without starting a recognizer.
+@interface FixtureNativeEntry : NSObject
+@property (copy) NSArray *phrases;
+@property (strong) id words;
+@property (copy) NSString *text;
+@property CMTimeRange timeRange;
+@end
+@implementation FixtureNativeEntry @end
+
+@interface FixtureWrongTime : NSObject @end
+@implementation FixtureWrongTime
+- (NSString *)text { return @"hidden"; }
+- (double)timeRange { return 1; }
+@end
+
+@interface FixtureThrowingTime : FixtureNativeEntry @end
+@implementation FixtureThrowingTime
+- (CMTimeRange)timeRange { [NSException raise:@"Unreadable" format:@"missing timestamp"]; return kCMTimeRangeInvalid; }
+@end
+
+static FixtureNativeEntry *nativePhrase(id words) {
+    FixtureNativeEntry *phrase = [FixtureNativeEntry new];
+    phrase.words = words;
+    return phrase;
+}
+
+static FixtureNativeEntry *nativeWord(NSString *text, double start, double duration) {
+    FixtureNativeEntry *word = [FixtureNativeEntry new];
+    word.text = text;
+    word.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(start, 25), CMTimeMakeWithSeconds(duration, 25));
+    return word;
+}
+
+static FixtureTimeline *decodeNativeFixture(id middle, NSUInteger missing, BOOL repeat) {
+    FixtureTimeline *host = transcriptHost();
+    host.clips = repeat ? @[piece(0, 12, 0), piece(12, 0.4, 0)] : @[piece(0, 12, 0)];
+    for (FixtureAnchoredClip *clip in host.clips) clip.originalMediaURL = clip.fileURL;
+    host.selectedItems = @[];
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    fixturePanel.engine = SpliceKitTranscriptEngineFCPNative;
+    fixturePanel.silenceThreshold = 0.3;
+    NSArray *infos = [fixturePanel collectClipInfosForSequence:host primaryObject:host errorMessage:NULL];
+    CHECK(infos.count == host.clips.count);
+    FixtureNativeEntry *transcript = [FixtureNativeEntry new];
+    id left = nativePhrase(@[nativeWord(@"left", 100, 2)]), right = nativePhrase(@[nativeWord(@"right", 103, 9)]);
+    transcript.phrases = middle ? @[left, middle, right] : @[left, right];
+    id asset = [NSObject new];
+    NSMapTable *results = [NSMapTable strongToStrongObjectsMapTable], *byAsset = [NSMapTable strongToStrongObjectsMapTable];
+    [results setObject:transcript forKey:asset];
+    [byAsset setObject:@[infos.firstObject] forKey:asset];
+    NSArray *submitted = @[@[@(missing ? 101 : 100), @(missing == 2 ? 111 : 112)]];
+    __block NSUInteger completions = 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id observation = [center addObserverForName:@"SpliceKitTranscriptDidComplete" object:fixturePanel
+        queue:nil usingBlock:^(NSNotification *note) { ++completions; }];
+    [fixturePanel processNativeResults:results occurrences:infos byAsset:byAsset byPath:@{timelineMedia.path:infos}
+        submittedRanges:@{timelineMedia.path:submitted} wholeSequence:NO started:[NSDate date]];
+    [center removeObserver:observation];
+    CHECK(completions == 1 && fixturePanel.status == SpliceKitTranscriptStatusReady);
+    CHECK([fixturePanel.words.firstObject.text isEqual:@"left"] && [fixturePanel.words[1].text isEqual:@"right"]);
+    CHECK(fixturePanel.words[1].wordIndex == 1 && fixturePanel.words[1].startTime == 3);
+    return host;
+}
+
 @interface FixtureLibraryIdentity : NSObject
 @property (copy) NSURL *URL;
 @end
 @implementation FixtureLibraryIdentity @end
+
+static void checkNativeCoverage(void) {
+    for (NSUInteger missing = 0; missing <= 2; ++missing) {
+        decodeNativeFixture(nil, missing, NO);
+        CHECK(fixturePanel.untranscribedRanges.count == missing && fixturePanel.silences.count == 1);
+    }
+    FixtureNativeEntry *invalid = nativeWord(@"hidden", 102, 1);
+    invalid.timeRange = CMTimeRangeMake(kCMTimeInvalid, CMTimeMake(1, 1));
+    FixtureThrowingTime *throwing = [FixtureThrowingTime new];
+    throwing.text = @"hidden";
+    for (NSNumber *selected in @[@NO, @YES]) {
+        for (id bad in @[NSNull.null, nativePhrase(nil), nativePhrase(@"unexpected"), nativePhrase(@[]),
+                         nativePhrase(@[[FixtureWrongTime new]]), nativePhrase(@[throwing]),
+                         nativePhrase(@[invalid]), nativePhrase(@[nativeWord(@"hidden", 102, 0)]),
+                         nativePhrase(@[nativeWord(nil, 102, 1)])]) {
+            FixtureTimeline *host = decodeNativeFixture(bad, 0, NO);
+            CHECK(fixturePanel.words.count == 2 && !fixturePanel.silences.count);
+            CHECK([fixturePanel.untranscribedRanges isEqual:@[@[@0, @12]]]);
+            CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@0]);
+            // The command must independently reject a stale proposal in the unknown interval.
+            SpliceKitTranscriptSilence *gap = [SpliceKitTranscriptSilence new];
+            gap.startTime = 2;
+            gap.endTime = 3;
+            gap.duration = 1;
+            gap.afterWordIndex = 0;
+            [fixturePanel.mutableSilences addObject:gap];
+            CHECK(runPauseEdit(selected.boolValue)[@"error"] && !host.blades && !host.deletions.count);
+        }
+        FixtureTimeline *host = decodeNativeFixture(nativePhrase(nil), 0, YES);
+        CHECK(fixturePanel.words.count == 3 && fixturePanel.untranscribedRanges.count == 2);
+        CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@0] && !host.blades);
+        host = decodeNativeFixture(nil, 0, NO);
+        CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@1]);
+        CHECK([host.deletions isEqual:@[@[@2, @3]]] && fixturePanel.words[1].startTime == 2);
+    }
+    FixtureTimeline *host = decodeNativeFixture(nativePhrase(nil), 0, NO);
+    FixtureLibraryIdentity *library = [FixtureLibraryIdentity new];
+    library.URL = timelineMedia.URLByDeletingLastPathComponent;
+    host.library = library;
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    NSMutableDictionary *section = [[fixturePanel transcriptPersistenceSection] mutableCopy];
+    transcriptCache = @{@"sequenceIdentity":SpliceKit_sequenceIdentity(host), @"transcript":section};
+    fixturePanel = [FixtureTranscriptPanel new];
+    [fixturePanel restorePersistedStateForCurrentSequenceIfNeeded];
+    CHECK([fixturePanel revisionForRead] && fixturePanel.words.count == 2 && !fixturePanel.silences.count);
+    section[@"formatVersion"] = @4;
+    [section removeObjectForKey:@"untranscribedRanges"];
+    [section removeObjectForKey:@"untranscribedClips"];
+    fixturePanel = [FixtureTranscriptPanel new];
+    [fixturePanel restorePersistedStateForCurrentSequenceIfNeeded];
+    CHECK(fixturePanel.words.count == 2 && ![fixturePanel revisionForRead]);
+    CHECK([fixturePanel deleteAllSilences][@"error"] && !host.blades);
+    puts("PASS native completion, malformed phrases and word timing, repeated short media and both pause commands");
+}
 
 // Simulate a volume returning identical whole-second fields for two writes.
 // Keep all normal clip, selection and revision checks in the production path.
@@ -303,6 +425,7 @@ static void checkOccurrenceProjection(void) {
 }
 
 static void checkTranscriptPauses(void) {
+    checkNativeCoverage();
     checkOccurrenceProjection();
     checkTranscriptRevisions();
     checkScanScopeAndProgress();
