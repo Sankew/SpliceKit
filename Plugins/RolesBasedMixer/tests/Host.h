@@ -26,6 +26,7 @@ static NSMutableDictionary *prefs;
 static NSString *fixtureHome;
 #define NSHomeDirectory() (fixtureHome ?: [NSProcessInfo processInfo].environment[@"RB_TEST_HOME"])
 #define RB_SILENCE_CHUNKS 1
+#define RB_GRAPH_FIXTURE 1
 #include "RoleBus.m"
 
 @interface FixtureRole : NSObject
@@ -212,6 +213,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSSet *roles;
 @end
 @implementation FixtureRoot
+- (BOOL)isPrimaryObjectForSequence { return YES; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1)); }
 @end
 

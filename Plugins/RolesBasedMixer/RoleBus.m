@@ -891,7 +891,23 @@ static _Thread_local void *tCfgSrc;              // the source that config is me
 // on a different thread. Bind an answer to a distinct immutable playRoles
 // instance. Equal membership, the source address and arrival order are
 // insufficient. If the host rebuilds the set, never guess another answer.
-static char rbSourceTag, rbRequestTag;
+static char rbSourceTag, rbRequestTag, rbRequestFailed, rbHandoff;
+// A synchronous inner failure must also invalidate the outer stream,
+// even if the host returns a non-nil stream after seeing a nil child.
+static _Thread_local void *tExpectedRoles, *tExpectedSource;
+static void *rbCreateOuter(id src, SEL cmd, void *ctx, id opts, NSSet *handoff) {
+    void *oldRoles = tExpectedRoles, *oldSource = tExpectedSource;
+    tExpectedRoles = (__bridge void *)handoff;
+    tExpectedSource = (__bridge void *)src;
+    @try {
+        void *r = gOrigNew(src, cmd, ctx, opts);
+        if (handoff && objc_getAssociatedObject(handoff, &rbRequestFailed) && r) {
+            (void)CFBridgingRelease(r);
+            return NULL;
+        }
+        return r;
+    } @finally { tExpectedRoles = oldRoles; tExpectedSource = oldSource; }
+}
 static _Atomic(unsigned long) gStreamEpoch = 1;
 static void rbSetEngineEnabled(BOOL enabled) {
     gEnabled = NO;
@@ -914,6 +930,9 @@ static NSSet *rbRequestRoles(id src, NSSet *roles, NSDictionary *answer, unsigne
     NSSet *request = [[NSSet alloc] initWithArray:roles.allObjects];
     if (request == roles || objc_getAssociatedObject(request, &rbRequestTag)) return nil;
     NSDictionary *ticket = @{@"source":rbSourceToken(src), @"epoch":@(epoch), @"answer":answer};
+    // Keep the provenance bit after consumption or cancellation. A second
+    // callback for that request must never be treated as an ordinary root.
+    objc_setAssociatedObject(request, &rbHandoff, @YES, OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(request, &rbRequestTag, ticket, OBJC_ASSOCIATION_RETAIN);
     return request;
 }
@@ -953,7 +972,8 @@ static void *rb_adjust(id self, SEL _cmd, id opts) {
         NSSet *roles = cfg[@"roles"];
         if (roles) {
             ((void(*)(id,SEL,id))objc_msgSend)(res, SEL_("setPlayRoles:"), roles);
-            if (cfg[@"handoff"] && msg0(res, "playRoles") != roles) {
+            id actual = msg0(res, "playRoles");
+            if (![actual isEqual:roles] || (cfg[@"handoff"] && actual != roles)) {
                 rb_log(@"adjust: Final Cut did not preserve the mix request");
                 return raw;
             }
@@ -961,8 +981,12 @@ static void *rb_adjust(id self, SEL _cmd, id opts) {
         if (cfg[@"stack"]) {
             ((void(*)(id,SEL,int))objc_msgSend)(res, SEL_("addStreamAudioFlags:"), 0x7c);
             ((void(*)(id,SEL,id))objc_msgSend)(res, SEL_("setAudioEffects:"), cfg[@"stack"]);
+            if ([res respondsToSelector:SEL_("audioEffects")]) {
+                id stack = msg0(res, "audioEffects");
+                if (stack != cfg[@"stack"] && !rbm_channelsMatch(stack, cfg[@"stack"])) return raw;
+            }
         }
-        if (cfg[@"handoff"]) [(NSMutableDictionary *)cfg setObject:@YES forKey:@"applied"];
+        if ([cfg isKindOfClass:NSMutableDictionary.class]) [(NSMutableDictionary *)cfg setObject:@YES forKey:@"applied"];
     } @catch (id e) { rb_log(@"exception in adjust %@", e); }
     return raw;
 }
@@ -1000,9 +1024,9 @@ static void *rbConnectChildren(id src, SEL _cmd, void *ctx, id opts, NSArray *cf
                     request[@"handoff"] = @YES;
                 }
                 tCfg = (__bridge void *)request; tCfgSrc = (__bridge void *)src; tChild++;
-                @try { child = (__bridge_transfer id)gOrigNew(src, _cmd, ctx, opts); }
+                @try { child = (__bridge_transfer id)rbCreateOuter(src, _cmd, ctx, opts, cfg[@"subs"] ? request[@"roles"] : nil); }
                 @finally { tChild--; tCfg = NULL; tCfgSrc = NULL; }
-                if (cfg[@"subs"] && !request[@"applied"]) return NULL;
+                if (!request[@"applied"]) return NULL;
             }
             if (!child) { rb_log(@"child %u is nil", idx); return NULL; }
             int err = G_ConnectExt(graph, mixNode, ptr0(child, "graph"), ptr0(child, "pullNode"), idx,
@@ -1023,6 +1047,10 @@ static void *rbConnectChildren(id src, SEL _cmd, void *ctx, id opts, NSArray *cf
 
 // cfgs: @[ @{roles, stack?, meter?, uuid?, subs?, subRest?} ]. top = the project-level mix (feeds the master meter)
 static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray *cfgs, NSString *tag, BOOL top, unsigned long epoch) {
+    if (!plain) return NULL;
+#ifdef RB_GRAPH_FIXTURE
+    return rbConnectChildren(src, _cmd, ctx, opts, cfgs, tag, epoch, [NSObject new], NULL, NULL, 2, 48000);
+#else
     id mix = ((id(*)(id,SEL,id,void *,id))objc_msgSend)([gMixClass alloc], SEL_("initWithSourceAudio:context:options:"), src, ctx, plain);
     if (!mix) { rb_log(@"mix init failed"); return NULL; }
     void *graph = ptr0(mix, "graph"), *outNode = ptr0(mix, "pullNode");
@@ -1044,11 +1072,15 @@ static void *assembleMix(id src, SEL _cmd, void *ctx, id opts, id plain, NSArray
 #endif
         if (!tMasterOuter && !tNoMasterMeter) rbm_attachMeterAU(au, rb_meterForPlayback(msg0(src, "anchoredObject"), opts, kMasterUID), mix, epoch);        // no master bus: master meter = the mix itself
     }
+    if (!ch || !isfinite(sr) || sr <= 0) return NULL;
     G_BeginFmt(graph);
-    for (unsigned i = 0; i < count; i++) G_ChangeInFmt(graph, mixNode, sr, ch, i);
-    G_EndFmt(graph);
+    @try {
+        for (unsigned i = 0; i < count; i++)
+            if (G_ChangeInFmt(graph, mixNode, sr, ch, i)) return NULL;
+    } @finally { G_EndFmt(graph); }
 
     return rbConnectChildren(src, _cmd, ctx, opts, cfgs, tag, epoch, mix, graph, mixNode, ch, sr);
+#endif
 }
 // the subrole mix of one main role: one child per subrole bus (own stack) + the unbussed subroles
 static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *roleCfg, unsigned long epoch) {
@@ -1075,8 +1107,10 @@ static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *rol
     return assembleMix(src, _cmd, ctx, opts, plain, cfgs, @"subMixer", NO, epoch);
 }
 static NSUInteger distinctSubs(NSSet *roles) { NSMutableSet *u = [NSMutableSet set]; for (id r in roles) if (isSubRoleObj(r)) { NSString *x = uidOfRole(r); if (x) [u addObject:x]; } return u.count; }
-static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray *busses, BOOL masterSilent, unsigned long epoch) {
+static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray *busses, BOOL masterSilent, unsigned long epoch, BOOL *required) {
+    *required = busses.count || masterSilent;
     id plain = (__bridge id)gOrigAdjust(src, SEL_("_adjustAudioStreamOptions:"), opts);
+    if (!plain) return NULL;
     // If the request is already limited to some roles (role stems on export), stay inside that set.
     NSSet *incoming = msg0(plain, "playRoles");
     NSSet *all0 = incoming.count ? incoming : (msg0(rootObj, "roles") ?: [NSSet set]);
@@ -1119,6 +1153,9 @@ static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray 
         [cfgs addObject:cfg];
         [desc appendFormat:@"[%@ fx=%lu vol=%.1f subs=%lu] ", mainNameOfRole([r anyObject]), (unsigned long)[msg0(mainStack[m], "effects") count], mainStack[m] ? stackVolume(mainStack[m]) : 0.0, (unsigned long)subCfgs.count];
     }
+    // A role stem outside the mix and a meter-only request may still
+    // use the original source. A failed mute or effect may never do so.
+    *required = cfgs.count > 0;
     if (gWantMeters || gMeterForce) {     // plain (effect-less) child per remaining audio main role, only so each role can be metered
         NSMutableDictionary *byMain = [NSMutableDictionary dictionary];
         for (id role in all) if (![used containsObject:role] && isAudioRole(role)) {
@@ -1138,83 +1175,118 @@ static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray 
     return assembleMix(src, _cmd, ctx, opts, plain, cfgs, @"mixer", YES, epoch);
 }
 
+static void *rbInnerStream(id src, SEL cmd, void *ctx, id opts, NSSet *incoming, NSSet *expected, unsigned long epoch) {
+    void *r = NULL;
+    NSSet *request = expected ?: incoming;
+    void *old = tExpectedRoles;
+    tExpectedRoles = NULL;
+    tNoMasterMeter++;
+    @try {
+        if (incoming != request || tBuildDepth >= 6) return NULL;
+        NSDictionary *answer = rbTakeAnswer(src, incoming, epoch);
+        if (!answer) return NULL;
+        id plain = (__bridge id)gOrigAdjust(src, SEL_("_adjustAudioStreamOptions:"), opts);
+        if (![msg0(plain, "playRoles") isEqual:incoming]) return NULL;
+        NSDictionary *plan = answer[@"master"];
+        tBuildDepth++;
+        @try {
+            if (plan) {
+                BOOL required = YES;
+                r = buildMix(src, cmd, ctx, opts, msg0(src, "anchoredObject"), plan[@"busses"], [plan[@"silent"] boolValue], epoch, &required);
+                // A Master with no affected roles needs its original input.
+                if (!r && !required) {
+                    tInner++;
+                    @try { r = gOrigNew(src, cmd, ctx, opts); }
+                    @finally { tInner--; }
+                }
+            } else if (answer[@"sub"]) r = buildSubMix(src, cmd, ctx, opts, answer[@"sub"], epoch);
+        } @finally { tBuildDepth--; }
+        return r;
+    } @catch (id e) { rb_log(@"exception in inner stream %@", e); return NULL; }
+    @finally {
+        tNoMasterMeter--;
+        tExpectedRoles = old;
+        if (!r && request) objc_setAssociatedObject(request, &rbRequestFailed, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+}
+
 static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
     unsigned long epoch = gStreamEpoch;
     Dl_info di = {0}; int inner = 0;
     if (dladdr(__builtin_return_address(0), &di) && di.dli_sname && strstr(di.dli_sname, "ConnectBuss")) inner = 1;
     if (tMasterOuter > 0 && gLogAll) rb_log(@"  [master outer active] request inner=%d tChild=%d src=%p masterSrc=%p caller=%s", inner, tChild, self, tMasterSrc, di.dli_sname ?: "?");
-    if (gEnabled && !tChild) {
+    NSSet *expected = tExpectedSource == (__bridge void *)self ? (__bridge id)tExpectedRoles : nil;
+    @try {
+        NSSet *incoming = msg0(opts, "playRoles");
+        if (expected || (incoming && objc_getAssociatedObject(incoming, &rbHandoff)))
+            return rbInnerStream(self, _cmd, ctx, opts, incoming, expected, epoch);
+    } @catch (id e) {
+        if (expected) objc_setAssociatedObject(expected, &rbRequestFailed, @YES, OBJC_ASSOCIATION_RETAIN);
+        return NULL;
+    }
+    if (gEnabled && !tChild && !inner) {
+        BOOL required = YES;
         @try {
             id obj = msg0(self, "anchoredObject");
             if (bool0(obj, "isPrimaryObjectForSequence")) {
-                if (inner) {
+                NSDictionary *plan = gIgnoreStacks ? @{} : rbPlanForRequest(obj, !bool0(opts, "isForPlayback"));
+                if (!plan) return NULL;
+                BOOL fromClips = [plan[@"shown"] boolValue];
+                NSArray *busses = plan[@"busses"] ?: @[];
+                id master = nil; NSSet *masterRoles = nil;
+                if (!gIgnoreStacks && rbMasterOn()) {
                     id plain = (__bridge id)gOrigAdjust(self, SEL_("_adjustAudioStreamOptions:"), opts);
-                    NSSet *roles = msg0(plain, "playRoles");
-                    NSSet *incoming = msg0(opts, "playRoles");
-                    NSDictionary *answer = [roles isEqual:incoming] ? rbTakeAnswer(self, incoming, epoch) : nil;
-                    if (answer) {
-                        NSDictionary *plan = answer[@"master"];
-                        tNoMasterMeter++;
-                        void *r = NULL;
-                        @try {
-                            if (plan) r = buildMix(self, _cmd, ctx, opts, obj, plan[@"busses"], [plan[@"silent"] boolValue], epoch);
-                            else r = buildSubMix(self, _cmd, ctx, opts, answer[@"sub"], epoch);
-                        } @finally { tNoMasterMeter--; }
-                        if (r) return r;
-                    }
-                } else {
-                    NSDictionary *plan = gIgnoreStacks ? @{} : rbPlanForRequest(obj, !bool0(opts, "isForPlayback"));
-                    if (!plan) return NULL;
-                    BOOL fromClips = [plan[@"shown"] boolValue];
-                    NSArray *busses = plan[@"busses"] ?: @[];
-                    id master = nil; NSSet *masterRoles = nil;
-                    if (!gIgnoreStacks && rbMasterOn()) {
-                        id plain = (__bridge id)gOrigAdjust(self, SEL_("_adjustAudioStreamOptions:"), opts);
-                        NSSet *incoming = msg0(plain, "playRoles");
-                        if (!incoming.count || bool0(plain, "isForPlayback")) {
-                            master = plan[@"master"];
-                            // A full mix contains the root's roles. A solo/mute
-                            // playback filter must keep exactly its own subset.
-                            if (incoming.count) masterRoles = incoming;
-                            else {
-                                NSMutableSet *allRoles = [NSMutableSet set];
-                                for (id role in [msg0(obj, "roles") copy]) [allRoles addObject:role];
-                                masterRoles = allRoles;
-                            }
-                        }
-                    }
-                    if (gLogAll) rb_log(@"root request seq='%@' id=%@ obj=%p playback=%d busses=%lu master=%d fromClips=%d caller=%s", seqNameOf(obj), seqIDOf(obj), obj,
-                                        bool0(opts, "isForPlayback"), (unsigned long)busses.count, master != nil, fromClips, di.dli_sname ? di.dli_sname : "?");
-                    if (busses.count || gWantMeters || gMeterForce || master || [plan[@"silent"] boolValue]) {
-                        // v535: the old "more than 20 builds in 2 s -> switch the whole plugin off" tripped on normal skimming with the mixer pane open (every skim request builds a metered mix; Brian 2026-11-21, Untitled Project).
-                        // The danger it guarded against is a mix that requests ITSELF (nested builds on one thread). Guard exactly that: too deep nesting -> this one request passes through plain; nothing is switched off.
-                        if (tBuildDepth >= 6) rb_log(@"SAFETY: nested build depth %d, request passed through plain", tBuildDepth);
-                        else if (master) {
-                            NSSet *roles = rbRequestRoles(self, masterRoles, @{@"master":plan}, epoch);
-                            if (!roles) { rb_log(@"Cannot identify Master request roles"); return NULL; }
-                            __attribute__((objc_precise_lifetime)) NSMutableDictionary *request = [@{@"stack":master, @"roles":roles, @"handoff":@YES} mutableCopy];
-                            tMasterRequest = (__bridge void *)request; tMasterSrc = (__bridge void *)self; tMasterOuter++;
-                            void *r = NULL;
-                            tBuildDepth++;
-                            @try { r = gOrigNew(self, _cmd, ctx, opts); }
-                            @finally {
-                                tBuildDepth--; tMasterOuter--; tMasterRequest = NULL; tMasterSrc = NULL;
-                                if (!r || !request[@"applied"] || !gEnabled || gStreamEpoch != epoch) {
-                                    rbCancelRequests(@[roles]);
-                                    if (r) { (void)CFBridgingRelease(r); r = NULL; }
-                                }
-                            }
-                            rb_log(@"master bus built: outer stream %p", r);
-                            if (r) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rb_meterForPlayback(obj, opts, kMasterUID), os, epoch); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
-                            return r;
-                        } else {
-                            tBuildDepth++; void *r = NULL; @try { r = buildMix(self, _cmd, ctx, opts, obj, busses, [plan[@"silent"] boolValue], epoch); } @finally { tBuildDepth--; }
-                            if (r) return r;
+                    NSSet *incoming = msg0(plain, "playRoles");
+                    if (!incoming.count || bool0(plain, "isForPlayback")) {
+                        master = plan[@"master"];
+                        // A full mix contains the root's roles. A solo/mute
+                        // playback filter must keep exactly its own subset.
+                        if (incoming.count) masterRoles = incoming;
+                        else {
+                            NSMutableSet *allRoles = [NSMutableSet set];
+                            for (id role in [msg0(obj, "roles") copy]) [allRoles addObject:role];
+                            masterRoles = allRoles;
                         }
                     }
                 }
+                if (gLogAll) rb_log(@"root request seq='%@' id=%@ obj=%p playback=%d busses=%lu master=%d fromClips=%d caller=%s", seqNameOf(obj), seqIDOf(obj), obj,
+                                    bool0(opts, "isForPlayback"), (unsigned long)busses.count, master != nil, fromClips, di.dli_sname ? di.dli_sname : "?");
+                if (busses.count || gWantMeters || gMeterForce || master || [plan[@"silent"] boolValue]) {
+                    required = master || busses.count || [plan[@"silent"] boolValue];
+                    if (tBuildDepth >= 6) {
+                        rb_log(@"SAFETY: nested build depth %d", tBuildDepth);
+                        if (required) return NULL;
+                    } else if (master) {
+                        NSSet *roles = rbRequestRoles(self, masterRoles, @{@"master":plan}, epoch);
+                        if (!roles) { rb_log(@"Cannot identify Master request roles"); return NULL; }
+                        __attribute__((objc_precise_lifetime)) NSMutableDictionary *request = [@{@"stack":master, @"roles":roles, @"handoff":@YES} mutableCopy];
+                        tMasterRequest = (__bridge void *)request; tMasterSrc = (__bridge void *)self; tMasterOuter++;
+                        void *r = NULL;
+                        tBuildDepth++;
+                        @try { r = rbCreateOuter(self, _cmd, ctx, opts, roles); }
+                        @finally {
+                            tBuildDepth--; tMasterOuter--; tMasterRequest = NULL; tMasterSrc = NULL;
+                            if (!r || !request[@"applied"] || !gEnabled || gStreamEpoch != epoch) {
+                                rbCancelRequests(@[roles]);
+                                if (r) { (void)CFBridgingRelease(r); r = NULL; }
+                            }
+                        }
+                        rb_log(@"master bus built: outer stream %p", r);
+                        if (r && bool0(opts, "isForPlayback")) { id os = (__bridge id)r; @try { AudioUnit au = G_GetAU(ptr0(os, "graph"), ptr0(os, "pullNode")); if (au) rbm_attachMeterAU(au, rb_meterForPlayback(obj, opts, kMasterUID), os, epoch); else rb_log(@"master meter: no AU"); } @catch (id e) {} }
+                        return r;
+                    } else {
+                        tBuildDepth++;
+                        void *r = NULL;
+                        @try { r = buildMix(self, _cmd, ctx, opts, obj, busses, [plan[@"silent"] boolValue], epoch, &required); }
+                        @finally { tBuildDepth--; }
+                        if (r || required) return r;
+                    }
+                }
             }
-        } @catch (id e) { rb_log(@"exception in newStream %@", e); }
+        } @catch (id e) {
+            rb_log(@"exception in newStream %@", e);
+            if (required) return NULL;
+        }
     }
     tInner += inner;
     @try { return gOrigNew(self, _cmd, ctx, opts); }

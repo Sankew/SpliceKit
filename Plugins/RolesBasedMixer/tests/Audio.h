@@ -8,12 +8,17 @@ static void render(RBMeterSlot *slot, float *samples, UInt32 count, UInt32 chann
     rbm_renderSamples(&ref, &flags, NULL, 0, frames, &list);
 }
 static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", NO, NULL); }
+static BOOL fixtureRefuseRoles, fixtureRefuseEffects, fixtureSync, fixtureCopyRoles;
+static unsigned fixtureInnerCalls, fixtureInnerSuccess;
 @interface FixtureGraph : NSObject
-@property (copy) NSSet *playRoles;
-@property id audioEffects;
+@property id anchoredObject;
+@property (nonatomic, copy) NSSet *playRoles;
+@property (nonatomic, strong) id audioEffects;
 @property BOOL isForPlayback;
 @end
 @implementation FixtureGraph
+- (void)setPlayRoles:(NSSet *)value { if (!fixtureRefuseRoles) _playRoles = [value copy]; }
+- (void)setAudioEffects:(id)value { if (!fixtureRefuseEffects) _audioEffects = value; }
 - (void)addStreamAudioFlags:(int)flags {}
 - (void *)graph { return NULL; }
 - (void *)pullNode { return NULL; }
@@ -26,10 +31,36 @@ static void *fixtureStream(id src, SEL sel, void *ctx, id opts) {
     FixtureGraph *graph = [FixtureGraph new];
     rb_adjust(src, sel, graph);
     [fixtureChildren addObject:graph];
+    if (fixtureSync && graph.playRoles && objc_getAssociatedObject(graph.playRoles, &rbRequestTag)) {
+        FixtureGraph *request = [FixtureGraph new];
+        request.playRoles = fixtureCopyRoles ? [[NSSet alloc] initWithArray:graph.playRoles.allObjects] : graph.playRoles;
+        fixtureInnerCalls++;
+        id nested = (__bridge_transfer id)rb_newStream(src, sel, ctx, request);
+        if (nested) fixtureInnerSuccess++;
+        // Deliberately ignore a refused inner build, as a host can.
+    }
     return (__bridge_retained void *)graph;
 }
 static int fixtureConnect(void *g, void *node, void *other, void *otherNode, unsigned index, unsigned element) {
     return (int)index == fixtureFailAt ? -1 : 0;
+}
+static BOOL fixtureCaller(BOOL (^body)(FixtureGraph *, FixtureGraph *)) {
+    __typeof__(gOrigNew) oldNew = gOrigNew;
+    __typeof__(gOrigAdjust) oldAdjust = gOrigAdjust;
+    __typeof__(G_ConnectExt) oldConnect = G_ConnectExt;
+    gOrigNew = fixtureStream; gOrigAdjust = fixtureAdjust; G_ConnectExt = fixtureConnect;
+    fixtureFailAt = -1; fixtureInnerCalls = fixtureInnerSuccess = 0;
+    fixtureChildren = [NSMutableArray array];
+    prefs[@"RBMasterBus"] = @NO;
+    FixtureGraph *src = [FixtureGraph new]; src.anchoredObject = host.primaryObject;
+    @try { return body(src, [FixtureGraph new]); }
+    @finally {
+        fixtureRefuseRoles = fixtureRefuseEffects = fixtureSync = fixtureCopyRoles = NO;
+        fixtureChildren = nil; gOrigNew = oldNew; gOrigAdjust = oldAdjust; G_ConnectExt = oldConnect;
+    }
+}
+static id fixtureRequest(FixtureGraph *src, FixtureGraph *opts) {
+    return (__bridge_transfer id)rb_newStream(src, NULL, NULL, opts);
 }
 static FixtureStack *playDialogue(NSDictionary *plan) {
     for (NSDictionary *bus in plan[@"busses"])
@@ -295,6 +326,66 @@ static void audioTests(void) {
                 [last[@"mute"] boolValue] != reverse || rbTakeAnswer(src, a, gStreamEpoch)) return NO;
         }
         return YES;
+    });
+    test("a required graph failure never retries the original source with a muted role", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObjects:host.roleMap[@"alice"], host.roleMap[@"dialogue"],
+                                    role(@"music", @"Music", nil), nil];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureFailAt = 1;
+            if (fixtureRequest(src, opts) || fixtureChildren.count != 2) return NO;
+            FixtureGraph *stale = fixtureChildren.firstObject;
+            if (fixtureRequest(src, stale) || fixtureChildren.count != 2) return NO;
+            fixtureFailAt = -1;
+            return fixtureRequest(src, opts) && fixtureChildren.count == 4;
+        });
+    });
+    test("ordinary children must confirm their role filter and effect stack", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureRefuseRoles = YES;
+            if (fixtureRequest(src, opts)) return NO;
+            fixtureRefuseRoles = NO; fixtureRefuseEffects = YES;
+            if (fixtureRequest(src, opts)) return NO;
+            fixtureRefuseEffects = NO;
+            return fixtureRequest(src, opts) && fixtureChildren.count == 3;
+        });
+    });
+    test("a synchronous inner request must use its own ticket and propagate a failed submix", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObjects:host.roleMap[@"alice"], host.roleMap[@"dialogue"], nil];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureSync = fixtureCopyRoles = YES;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return NO;
+            fixtureCopyRoles = NO; fixtureFailAt = 0;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 2 || fixtureInnerSuccess) return NO;
+            fixtureFailAt = -1;
+            if (!fixtureRequest(src, opts) || fixtureInnerCalls != 3 || fixtureInnerSuccess != 1) return NO;
+            FixtureGraph *rest = fixtureChildren.lastObject;
+            return [rest.playRoles isEqual:[NSSet setWithObject:host.roleMap[@"dialogue"]]];
+        });
+    });
+    test("a synchronous master propagates failure and allows an unprocessed input when alone", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureSync = YES; prefs[@"RBMasterBus"] = @YES; fixtureFailAt = 0;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return NO;
+            [host.primaryObject.anchoredItems removeObjectsInRange:NSMakeRange(1, 2)]; ++gRBGen;
+            FixtureGraph *result = fixtureRequest(src, opts);
+            return result.audioEffects && fixtureInnerCalls == 2 && fixtureInnerSuccess == 1;
+        });
+    });
+    test("an empty project and an unrelated export stem keep their normal streams", ^BOOL{
+        project(NO);
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureFailAt = 0;
+            if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return NO;
+            showFixture(0.5); ++gRBGen;
+            opts.playRoles = [NSSet setWithObject:role(@"music", @"Music", nil)];
+            return [fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] && fixtureChildren.count == 2;
+        });
     });
     test("connection failure on this or any later child cancels every unused answer", ^BOOL{
         __typeof__(gOrigNew) oldNew = gOrigNew;
