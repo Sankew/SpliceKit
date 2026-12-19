@@ -277,9 +277,33 @@ static void nativeTests(void) {
                 if (!rbn2_reserveCopy(copy, editor) || rbPlaybackPlan(copy.primaryObject)) return NO;
                 if (stage == 5) {
                     // A verified completion can replace only this reservation.
-                    if (!rbn2_markCopy(copy, @"Native") || !rbIsNative(path) ||
-                        ![rbPlaybackPlan(copy.primaryObject) isEqual:@{}]) return NO;
-                    gRBNCopy = nil; rbn_finish(@"complete", NO); continue;
+                    NSDictionary *committed = rbn2_markCopy(copy, @"Native");
+                    if (!committed || !rbIsNative(path) || ![rbPlaybackPlan(copy.primaryObject) isEqual:@{}] ||
+                        !rbn2_markerHolds(copy, copy, lib, path, committed)) return NO;
+                    // The delayed result must see the committed marker, not
+                    // just its ID and flag, on the same mapped project.
+                    NSMutableDictionary *reserved = [committed mutableCopy], *populated = [committed mutableCopy];
+                    reserved[kPendingNative] = @"restored"; populated[@"busses"] = original[@"busses"];
+                    for (NSDictionary *later in @[reserved, populated]) {
+                        if (![later writeToFile:path atomically:YES] || rbn2_markerHolds(copy, copy, lib, path, committed) ||
+                            ![later isEqual:[NSDictionary dictionaryWithContentsOfFile:path]]) return NO;
+                    }
+                    if (![committed writeToFile:path atomically:YES] || !rbn2_markerHolds(copy, copy, lib, path, committed)) return NO;
+                    lib.projects = @[source];
+                    if (rbn2_markerHolds(copy, copy, lib, path, committed)) return NO;
+                    lib.projects = @[source, copy];
+                    gRBNCopy = nil; rbn_finish(@"complete", NO);
+                    // After cleanup a reopened copy plays and shares the
+                    // marker. The populated variant is refused on both paths.
+                    FixtureProject *reopened = project(NO); reopened.URL = source.URL; reopened.mediaIdentifier = @"mapped";
+                    [gStore removeAllObjects]; rbNativeForget(path);
+                    if (![rbPlaybackPlan(reopened.primaryObject) isEqual:@{}] ||
+                        ![rbPlanForRequest(reopened.primaryObject, YES) isEqual:@{}] ||
+                        ![populated writeToFile:path atomically:YES]) return NO;
+                    [gStore removeAllObjects]; rbNativeForget(path);
+                    if (rbPlaybackPlan(reopened.primaryObject) || rbPlanForRequest(reopened.primaryObject, YES) ||
+                        ![original isEqual:[NSDictionary dictionaryWithContentsOfFile:rbdup_storeFile(source)]]) return NO;
+                    host = source; continue;
                 }
                 rbn2_convertCopy(copy, lib, @"Original", @"Native", plan[@"roles"], plan[@"subs"], nil, NO, NO,
                     ^BOOL(NSString *step) { return YES; });

@@ -1252,12 +1252,22 @@ static NSString *rbn2_closeCopy(NSString *text) {
     return [NSString stringWithFormat:@"%@\nUNVERIFIED copy “%@” (%@). %@ Do not use it for delivery.%@", text, name,
         [pending[@"id"] lastPathComponent], detail, returned ? @"" : @" Reopen the original before continuing."];
 }
-static BOOL rbn2_markCopy(id seq, NSString *name) {
+// Returns the committed marker. The delayed result must find exactly it.
+static NSDictionary *rbn2_markCopy(id seq, NSString *name) {
     NSString *key = rbdup_storeFile(seq), *src = rbdup_storeFile(gRBN2Orig);
-    if (!src || !rbn2_reserved(seq) || rbdup_completed(gRBNTransfer)[src] != gRBNCopy[@"project"]) return NO;
+    if (!src || !rbn2_reserved(seq) || rbdup_completed(gRBNTransfer)[src] != gRBNCopy[@"project"]) return nil;
     NSDictionary *marker = @{@"id":key, @"project":name, @"native":@YES, @"busses":@{}};
     return rb_publishStore(key, marker, gRBNCopy[@"pending"]) &&
-        [marker isEqual:[NSDictionary dictionaryWithContentsOfFile:key]];
+        [marker isEqual:[NSDictionary dictionaryWithContentsOfFile:key]] ? marker : nil;
+}
+// Success needs the same complete marker on the same mapped project after
+// the delay. A restored reservation or later buses would refuse the next
+// mix request, so either leaves the copy UNVERIFIED and the file untouched.
+static BOOL rbn2_markerHolds(id pr, id seq, id lib, NSString *key, NSDictionary *committed) {
+    NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:key];
+    return committed && marker && msg0(pr, "sequence") == seq && [key isEqual:rbdup_storeFile(seq)] &&
+        rbdup_projects(lib)[key] == pr && [marker isEqual:committed] &&
+        rb_validStore(marker, key) && [marker[@"native"] isEqual:@YES] && ![marker[@"busses"] count];
 }
 static BOOL rbn2_copyActive(id seq, id root) {
     NSString *src = rbdup_storeFile(gRBN2Orig);
@@ -1470,7 +1480,8 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
     if (why) {
         rbn_finish([NSString stringWithFormat:@"Stopped: %@.\nThe copy \"%@\" was left as it is (you can delete it); the original was not changed.", why, newName], alert); return;
     }
-    if (!rbn2_markCopy(seq, newName)) {
+    NSDictionary *committed = rbn2_markCopy(seq, newName);
+    if (!committed) {
         rbn_finish(@"Could not confirm the Native Mix marker after the compound edit.", alert); return;
     }
     @synchronized (gStore) { [gStore removeObjectForKey:sf]; }
@@ -1488,9 +1499,7 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
             // Keep native=YES even on an inconclusive export. It protects
             // the copy from having the compound effects applied twice.
             check = rbn2_check(seq, innerName, &verified);
-            NSDictionary *marker = [NSDictionary dictionaryWithContentsOfFile:sf];
-            if (msg0(pr, "sequence") != seq || ![sf isEqual:rbdup_storeFile(seq)] ||
-                ![marker[@"id"] isEqual:sf] || ![marker[@"native"] isEqual:@YES] ||
+            if (!rbn2_markerHolds(pr, seq, lib, sf, committed) ||
                 !rbn2_verifyMix(msg0(seq, "primaryObject"), roleB, subB, masterStack, masterSilent)) {
                 verified = NO;
                 check = @"The copy, its Native Mix marker or its committed mix could not be confirmed.";
