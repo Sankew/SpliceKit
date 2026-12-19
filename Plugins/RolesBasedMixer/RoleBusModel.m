@@ -463,13 +463,48 @@ static NSString *rbm_revert(id root, NSDictionary *before) {
 }
 
 // ---------- undo ----------
-static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *name) {
+// Snapshot only the buses this gesture owns. An unrelated disk edit can
+// coexist with Undo, but Undo cannot adopt a newer curve as its own Redo.
+static NSArray *rbm_undoImage(id root, NSArray *uids) {
+    NSString *key = seqKeyOf(root);
+    NSArray *owner = rb_storeOwner(key);
+    CMTime time = rbs_time(msg0(activeSequence(), "startTimeDict"));
+    if (!owner || !CMTIME_IS_NUMERIC(time) || root != rbm_root()) return nil;
+    NSMutableDictionary *buses = [NSMutableDictionary dictionary];
+    for (NSString *uid in uids) {
+        id clip = nil;
+        if (!rbm_controlTarget(root, uid, &clip)) return nil;
+        NSDictionary *entry = clip ? nil : gStore[key][uid];
+        id stack = clip ? msg0(clip, "localAudioEffects") : entry[@"stack"];
+        if (!clip && !entry) { buses[uid] = NSNull.null; continue; }
+        NSDictionary *state = rbm_stackState(unarchive(archive(stack)));
+        NSNumber *enabled = clip ? rb_playback(clip) : @(entryOn(entry));
+        if (!enabled || ![state isEqual:rbm_stackState(stack)]) return nil;
+        buses[uid] = @[state, enabled];
+    }
+    if (root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return nil;
+    return @[owner, rb_ownerToken(root), CFBridgingRelease(CMTimeCopyAsDictionary(time, kCFAllocatorDefault)), buses];
+}
+static NSString *gUndoEditingKey;
+static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *name, NSArray *expected) {
     NSString *key = seqKeyOf(rbm_root());
+    if (!expected || !key) return;
     __weak NSUndoManager *owner = um;
     [um registerUndoWithTarget:[NSBlockOperation class] handler:^(id t) {
         id root = rbm_root(); NSMutableDictionary *cur = [NSMutableDictionary dictionary];
         NSUndoManager *manager = owner;
-        if (!manager || manager != seqUndoManager() || ![key isEqual:seqKeyOf(root)]) return;
+        if (!manager || manager != seqUndoManager() || ![key isEqual:seqKeyOf(root)] ||
+            gUndoEditingKey || rb_editingStore(key)) return;
+        NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:key];
+        if (disk ? (!rb_validStore(disk) || !rb_matchingStart(disk, activeSequence()) || !savedBusses(key, nil))
+                 : !rb_verifiedAbsent(key)) return;
+        if (![expected isEqual:rbm_undoImage(root, states.allKeys)]) {
+            rb_log(@"Undo refused: the edited mix or project time changed");
+            if (NSApp) NSBeep();
+            return;
+        }
+        gUndoEditingKey = key;
+        @try {
         for (NSString *u in states) {
             if (!rbm_controlTarget(root, u, NULL)) return;
             id st = rbm_stack(root, u, NO, NULL);
@@ -477,19 +512,25 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
             if (st && !d) return;
             cur[u] = d ?: [NSNull null];
         }
+        if (![expected isEqual:rbm_undoImage(root, states.allKeys)] ||
+            !rb_cacheMatches(key, [NSDictionary dictionaryWithContentsOfFile:key])) return;
         BOOL ok = YES;
         for (NSString *u in states) if (!rbm_restore(root, u, states[u])) ok = NO;
-        if (!ok || !rbm_afterChange(states.allKeys, @"undo")) { rbm_revert(root, cur); return; }
-        rbm_registerUndo(manager, cur, name);
+        NSArray *applied = ok ? rbm_undoImage(root, states.allKeys) : nil;
+        if (!applied || !rbm_afterChange(states.allKeys, @"undo")) { rbm_revert(root, cur); return; }
+        if (root == rbm_root() && manager == seqUndoManager()) rbm_registerUndo(manager, cur, name, applied);
+        } @finally { gUndoEditingKey = nil; rbRefreshLiveMix(); }
     }];
     [um setActionName:name];
 }
 static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
     id root = rbm_root();
     NSUndoManager *um = seqUndoManager();
+    NSArray *applied = um ? rbm_undoImage(root, before.allKeys) : nil;
+    if (um && !applied) return rbm_revert(root, before);
     if (!rbm_afterChange(before.allKeys, what)) return rbm_revert(root, before);
     if (root != rbm_root() || um != seqUndoManager()) return @"ERR Project changed after saving. Undo unavailable.";
-    if (um) { [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name); } @finally { [um endUndoGrouping]; } }
+    if (um) { [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name, applied); } @finally { [um endUndoGrouping]; } }
     return nil;
 }
 

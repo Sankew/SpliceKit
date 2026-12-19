@@ -67,7 +67,48 @@ static FixtureStack *playDialogue(NSDictionary *plan) {
         if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"]) return bus[@"stack"];
     return nil;
 }
+static BOOL publishGain(NSString *uid, double gain) {
+    NSMutableDictionary *out = [file() mutableCopy], *buses = [out[@"busses"] mutableCopy];
+    NSMutableDictionary *entry = [buses[uid] mutableCopy];
+    FixtureStack *stack = unarchive(entry[@"stackData"]);
+    if (!stack) return NO;
+    stack.gain = gain; entry[@"stackData"] = archive(stack);
+    buses[uid] = entry; out[@"busses"] = buses;
+    return [out writeToFile:storeFile() atomically:YES];
+}
 static void audioTests(void) {
+    test("a newer hidden curve survives Undo and Redo on the same manager", ^BOOL{
+        for (int redo = 0; redo < 2; ++redo) {
+            project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
+            if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"]) return NO;
+            if (redo) [host.undoManager undo];
+            if (!publishGain(@"dialogue", 0.8)) return NO;
+            NSDictionary *newer = file();
+            if (redo) [host.undoManager redo]; else [host.undoManager undo];
+            if (![newer isEqual:file()] || dialogue().gain != 0.8) return NO;
+        }
+        return YES;
+    });
+    test("unrelated hidden changes survive a successful Undo and Redo", ^BOOL{
+        project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
+        if (![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] containsString:@" ok"] ||
+            !publishGain(kMasterUID, 0.43)) return NO;
+        [host.undoManager undo];
+        if (dialogue().gain != 0.5) return NO;
+        [host.undoManager redo];
+        return fabs(dialogue().gain - rbm_lin(-12)) < 1e-6 && stackVolume(rbPlaybackPlan(rbm_root())[@"master"]) == 0.43;
+    });
+    test("a start change or a live edit invalidates an old Undo receipt", ^BOOL{
+        for (int live = 0; live < 2; ++live) {
+            project(YES); host.undoManager.groupsByEvent = NO;
+            NSData *d = archive(dialogue()); dialogue().gain = 0.6;
+            if (rbm_commit(@{@"dialogue":d}, @"Level", @"level")) return NO;
+            if (live) dialogue().gain = 0.9; else host.start = CMTimeMake(3600, 1);
+            [host.undoManager undo];
+            if (dialogue().gain != (live ? 0.9 : 0.6)) return NO;
+        }
+        return YES;
+    });
     test("a real Dialogue Mix survives the graph split beside processed Music", ^BOOL{
         project(NO);
         FixtureRoot *root = host.primaryObject;
