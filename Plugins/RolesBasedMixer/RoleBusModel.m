@@ -357,7 +357,7 @@ static BOOL rbm_rebuild(void) {
     ((void(*)(id,SEL,CMTime))objc_msgSend)(tl, SEL_("setPlayheadTime:"), to);
     return YES;
 }
-static NSString *rbm_saveRoot(id root) {
+static NSString *rbm_saveEdited(id root, RBStoreEdit edit) {
     NSString *key = seqKeyOf(root);
     if (!root || !key) return @"no project";
     if (!rb_cacheMatches(key, [NSDictionary dictionaryWithContentsOfFile:key])) return @"NOT saved";
@@ -373,10 +373,11 @@ static NSString *rbm_saveRoot(id root) {
         entry[@"stackData"] = data;
         prepared[u] = entry;
     }
-    if (![seqKeyOf(root) isEqual:key] || !writeStore(key, seqNameOf(root), prepared)) return @"NOT saved";
+    if (![seqKeyOf(root) isEqual:key] || !rb_writeCurrent(key, seqNameOf(root), prepared, nil, edit)) return @"NOT saved";
     for (NSString *u in ents) ents[u][@"stackData"] = prepared[u][@"stackData"];
     return @"saved";
 }
+static NSString *rbm_saveRoot(id root) { return rbm_saveEdited(root, nil); }
 static NSString *rbm_saveNow(void) { return rbm_saveRoot(rbm_root()); }
 static void rbm_notify(NSString *what, NSArray *uuids) {
     id root = rbm_root(); gBYTags = nil;
@@ -417,11 +418,16 @@ static void rbm_flushDeferredDirty(void) {
     for (id st in stacks) rbm_markDirty(st);
     rb_log(@"rbm: playback stopped, deferred save mark applied to %lu bus(ses)", (unsigned long)stacks.count);
 }
-static BOOL rbm_afterChange(NSArray *uuids, NSString *what) {
+static BOOL rbm_publishChange(NSArray *uuids, NSString *what, RBStoreEdit edit) {
     id owner = rbm_root();
     BOOL hidden = NO;
     for (NSString *uid in uuids) if (!rbm_clipFor(owner, uid)) hidden = YES;
-    if (hidden && ![rbm_saveRoot(owner) isEqual:@"saved"]) return NO;
+    if (hidden && ![rbm_saveEdited(owner, edit) isEqual:@"saved"]) return NO;
+    if (!hidden && edit) {
+        NSString *key = seqKeyOf(owner);
+        NSMutableDictionary *f = rb_storeForUpdate(key, seqNameOf(owner));
+        if (!f || !edit(f) || !rb_saveUpdate(key, f)) return NO;
+    }
     BOOL defer = gRBSkipRebuild && !gRBDeferOff && rbm_isPlayingNow();
     { id root = rbm_root(); for (NSString *u in uuids) { BOOL isClip = NO; id st = rbm_stack(root, u, NO, &isClip); if (!isClip) continue;
         if (defer) {
@@ -438,6 +444,7 @@ static BOOL rbm_afterChange(NSArray *uuids, NSString *what) {
     rb_log(@"rbm: %@ %@ committed, rebuild=%d", what, uuids, rb);
     return YES;
 }
+static BOOL rbm_afterChange(NSArray *uuids, NSString *what) { return rbm_publishChange(uuids, what, nil); }
 // Do not create an undo step or publish playback for a failed disk edit.
 static NSString *rbm_revert(id root, NSDictionary *before) {
     NSString *key = seqKeyOf(root);
@@ -523,17 +530,20 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
     }];
     [um setActionName:name];
 }
-static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
+static NSString *rbm_commitEdited(NSDictionary *before, NSString *name, NSString *what, RBStoreEdit edit) {
     id root = rbm_root();
     NSUndoManager *um = seqUndoManager();
     NSArray *applied = um ? rbm_undoImage(root, before.allKeys) : nil;
     if (um && !applied) return rbm_revert(root, before);
-    if (!rbm_afterChange(before.allKeys, what)) return rbm_revert(root, before);
+    if (!rbm_publishChange(before.allKeys, what, edit)) return rbm_revert(root, before);
     if (root != rbm_root() || um != seqUndoManager()) return @"ERR Project changed after saving. Undo unavailable.";
     if (um) { [um beginUndoGrouping]; @try { rbm_registerUndo(um, before, name, applied); } @finally { [um endUndoGrouping]; } }
     return nil;
 }
 
+static NSString *rbm_commit(NSDictionary *before, NSString *name, NSString *what) {
+    return rbm_commitEdited(before, name, what, nil);
+}
 // ---------- edit grouping ----------
 static int gEditDepth; static NSMutableDictionary *gEditBefore; static NSString *gEditName, *gEditWhat;
 static id gEditRoot;
@@ -542,12 +552,13 @@ static NSString *rbm_begin(NSString *name) {
     if (gEditDepth++ == 0) { gEditRoot = rbm_root(); gEditKey = seqKeyOf(gEditRoot); gEditBefore = [NSMutableDictionary dictionary]; gEditName = name.length ? name : @"Edit Bus"; gEditWhat = nil; }
     return [NSString stringWithFormat:@"edit depth %d '%@'", gEditDepth, gEditName];
 }
-static NSString *rbm_end(void) {
+static NSString *rbm_finish(RBStoreEdit edit, BOOL cancel) {
     if (gEditDepth <= 0) return @"not in an edit";
     if (--gEditDepth > 0) return [NSString stringWithFormat:@"edit depth %d", gEditDepth];
     NSDictionary *b = gEditBefore; NSString *n = gEditName, *w = gEditWhat ?: @"edit"; gEditBefore = nil;
     id root = gEditRoot; gEditRoot = nil;
     NSString *key = gEditKey; gEditKey = nil;
+    if (cancel || (edit && root != rbm_root())) return rbm_revert(root, b);
     if (b.count && ![seqKeyOf(root) isEqual:key]) {
         @synchronized (gStore) { if (key) [gStore removeObjectForKey:key]; }
         return @"ERR Project location changed. Edit cancelled.";
@@ -566,10 +577,11 @@ static NSString *rbm_end(void) {
         }
         return @"edit finished after switching projects";
     }
-    NSString *error = b.count ? rbm_commit(b, n, w) : nil;
+    NSString *error = b.count ? rbm_commitEdited(b, n, w, edit) : nil;
     if (error) return error;
     return [NSString stringWithFormat:@"edit ended: %lu busses, one undo step '%@'", (unsigned long)b.count, n];
 }
+static NSString *rbm_end(void) { return rbm_finish(nil, NO); }
 // run a mutation on a role's bus. blk returns nil on success or an error string.
 static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what, NSString *(^blk)(id stack)) {
     id root = rbm_root(); if (!root) return @"ERR no open project";

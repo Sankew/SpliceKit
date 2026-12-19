@@ -77,7 +77,14 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
         // Keep the copy's own view preferences. The stack timebase must
         // travel with the stacks, even when the destination has been opened.
         for (NSString *field in existing) {
-            if (![@[@"busses", @"startTime", @"startTC", @"id", @"project", @"version", @"native"] containsObject:field])
+            if ([field isEqual:@"ui"]) {
+                if (![existing[field] isKindOfClass:NSDictionary.class] ||
+                    (d[field] && ![d[field] isKindOfClass:NSDictionary.class])) return @"unreadable view preferences";
+                NSMutableDictionary *ui = [existing[field] mutableCopy];
+                if (d[field][@"bypass"]) ui[@"bypass"] = d[field][@"bypass"];
+                else [ui removeObjectForKey:@"bypass"];
+                d[field] = ui;
+            } else if (![@[@"busses", @"startTime", @"startTC", @"id", @"project", @"version", @"native"] containsObject:field])
                 d[field] = existing[field];
         }
     }
@@ -93,6 +100,7 @@ static NSString *rbdup_transferFile(NSString *src, NSDictionary *snapshot, NSStr
         if (copied) *copied = YES;
         @synchronized (gStore) { [gStore removeObjectForKey:dst]; }
         @synchronized (gStartRec) { [gStartRec removeObjectForKey:dst]; }
+        [gUIState removeObjectForKey:dst];
         rbNativeForget(dst);
         gRBGen++;
         if ([rbdup_storeFile(activeSequence()) isEqual:dst]) rbm_rebuild();      // the duplicate is already open

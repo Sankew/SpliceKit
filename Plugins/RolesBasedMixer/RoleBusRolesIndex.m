@@ -273,7 +273,7 @@ static void rbr_drawMixClip(NSRect t, NSColor *rc, BOOL lit) {
             [RBLane setShown:!_laneOn forRole:_roleName]; [self refreshSlow]; return;
         }
         if (_showSm && NSPointInRect(p, [self smHit])) { NSEventModifierFlags mf = e.modifierFlags; if (rbsw_on()) rbsw_tile(_uid, (mf & NSEventModifierFlagCommand) ? 2 : (mf & NSEventModifierFlagOption) ? 1 : 0); else if (mf & NSEventModifierFlagCommand) rbui_toggleAllSubs(); else if (mf & NSEventModifierFlagOption) rbui_isolateSub(_uid); else rbui_toggleSub(_uid); [self refreshSlow]; return; }      // v634: Option = only this, Command = all off / on (like FCP's role checkbox)      // v475: show / hide this subrole's mix clip (view filter)
-        if (_showTag && NSPointInRect(p, [self rectFor:@"tag"])) { BOOL opt = (e.modifierFlags & NSEventModifierFlagOption) != 0; rbby_click(_uid, opt); rbr_walk(NO); return; }      // 2026-11-30: bypass (RoleBusBypass.m)
+        if (_showTag && NSPointInRect(p, [self rectFor:@"tag"])) { BOOL opt = (e.modifierFlags & NSEventModifierFlagOption) != 0; NSString *result = rbby_click(_uid, opt); if ([result hasPrefix:@"ERR"]) { rb_log(@"%@", result); NSBeep(); } rbr_walk(NO); return; }      // 2026-11-30: bypass (RoleBusBypass.m)
         if (!rbRowFaderOn()) return;
         if (!rbui_hasMixClip(_uid)) { NSBeep(); return; }      // v633: row fader / fx only edit this row's shown mix
         if (NSPointInRect(p, [self rectFor:@"fx"])) { [self showFx]; return; }

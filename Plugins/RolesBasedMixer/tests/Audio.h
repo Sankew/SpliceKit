@@ -77,6 +77,57 @@ static BOOL publishGain(NSString *uid, double gain) {
     return [out writeToFile:storeFile() atomically:YES];
 }
 static void audioTests(void) {
+    test("a newer UI revision wins and restores only effects that were on", ^BOOL{
+        project(YES); NSString *k = storeFile();
+        FixtureEffect *eq = [FixtureEffect new], *limit = [FixtureEffect new];
+        eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
+        limit.effectID = @"Limit"; limit.parameter = @2; limit.enabled = NO;
+        dialogue().effects = @[eq, limit];
+        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"] || eq.enabled || limit.enabled) return NO;
+        NSDictionary *saved = file();
+        NSMutableDictionary *other = [saved mutableCopy];
+        other[@"ui"] = @{@"hiddenSubs":@[@"alice"]};
+        if (![other writeToFile:k atomically:YES]) return NO;
+        NSMutableDictionary *stale = rbui_state(k);
+        stale[@"hideClips"] = @YES;
+        if (![saved writeToFile:k atomically:YES] || rbui_save(k) || ![saved isEqual:file()]) return NO;
+        rbui_state(k)[@"hideClips"] = @YES;
+        if (!rbui_save(k) || ![saved[@"ui"][@"bypass"] isEqual:file()[@"ui"][@"bypass"]]) return NO;
+        return [rbby_click(@"dialogue", NO) hasPrefix:@"Turn On"] && eq.enabled && !limit.enabled;
+    });
+    test("group bypass preflights protected siblings and rolls back a later refused effect", ^BOOL{
+        project(YES);
+        FFAnchoredClip *child = rbm_clipFor(rbm_root(), @"alice");
+        FixtureEffect *eq = [FixtureEffect new], *limit = [FixtureEffect new];
+        eq.effectID = @"EQ"; eq.parameter = @1; eq.enabled = YES;
+        limit.effectID = @"Limit"; limit.parameter = @2; limit.enabled = YES;
+        dialogue().effects = @[eq]; child.localAudioEffects.effects = @[limit];
+        child.markers = @[@"protected"];
+        if (![rbby_click(@"dialogue", YES) hasPrefix:@"ERR"] || !eq.enabled || file()[@"ui"][@"bypass"]) return NO;
+        child.markers = @[]; limit.reject = YES;
+        if (![rbby_click(@"dialogue", YES) hasPrefix:@"ERR"] || !eq.enabled || !limit.enabled ||
+            file()[@"ui"][@"bypass"] || host.undoManager.canUndo) return NO;
+        limit.reject = NO;
+        return [rbby_click(@"dialogue", YES) hasPrefix:@"Bypass"] && !eq.enabled && !limit.enabled &&
+            [file()[@"ui"][@"bypass"] count] == 2;
+    });
+    test("hidden bypass and stack transfer together even to a warm destination with visibility settings", ^BOOL{
+        project(YES);
+        FixtureEffect *fx = [FixtureEffect new]; fx.effectID = @"EQ"; fx.parameter = @1; fx.enabled = YES;
+        dialogue().effects = @[fx]; doHideUser();
+        if (![rbby_click(@"dialogue", NO) hasPrefix:@"Bypass"]) return NO;
+        NSString *src = storeFile();
+        NSDictionary *mask = file()[@"ui"][@"bypass"];
+        project(NO); NSString *dst = storeFile();
+        rbui_state(dst)[@"hiddenSubs"] = @[@"alice"];
+        if (!rbui_save(dst) || rbui_state(dst)[@"bypass"]) return NO;
+        rbdup_copyFile(src, dst, host);
+        FixtureEffect *copy = dialogue().effects.firstObject;
+        return copy && !copy.enabled && [mask isEqual:rbui_state(dst)[@"bypass"]] &&
+            [rbui_state(dst)[@"hiddenSubs"] isEqual:@[@"alice"]] &&
+            [rbby_click(@"dialogue", NO) hasPrefix:@"Turn On"] &&
+            [(FixtureEffect *)dialogue().effects.firstObject enabled];
+    });
     test("a marker vetoes a wheel edit and live trim while an owned gesture reaches both", ^BOOL{
         project(YES); id root = rbm_root(); NSString *key = seqKeyOf(root);
         FFAnchoredClip *clip = rbx_levelOwner(root, key, @"dialogue");

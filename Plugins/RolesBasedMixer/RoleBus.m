@@ -602,7 +602,8 @@ static NSMutableDictionary *rb_storeForUpdate(NSString *key, NSString *name) {
     return [@{ @"project": name ?: @"", @"id": key, @"busses": @{}, @"version": @2 } mutableCopy];
 }
 static NSString *const kOffRecovery = @"offRecovery";
-static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys, CMTime start) {
+typedef BOOL (^RBStoreEdit)(NSMutableDictionary *file);
+static BOOL rb_writeStoreEdited(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys, CMTime start, RBStoreEdit edit) {
     if (rbIsNative(seqID)) { rb_log(@"NOT saved: '%@' is a Native Mix project (its mix is in compound clips)", seqName); return NO; }
     // v14: never save outside an existing library (e.g. right after the library was renamed, or no library known)
     NSString *libDir = [[seqID stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
@@ -641,6 +642,7 @@ static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *en
         outFile[@"startTime"] = CFBridgingRelease(CMTimeCopyAsDictionary(start, kCFAllocatorDefault));
     }
     NSArray *owner = rb_storeOwner(seqID) ?: rb_revisions()[seqID][@"owner"];
+    if (edit && !edit(outFile)) return NO;
     BOOL ok = rb_saveUpdate(seqID, outFile);
     if (ok) {
         NSArray *stamp = rb_fileStamp(seqID);
@@ -650,7 +652,10 @@ static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *en
     rb_log(@"saved %lu busses for '%@' ok=%d", (unsigned long)b.count, seqName, ok);
     return ok;
 }
-static BOOL rb_writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys) {
+static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys, CMTime start) {
+    return rb_writeStoreEdited(seqID, seqName, entries, offKeys, start, nil);
+}
+static BOOL rb_writeCurrent(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys, RBStoreEdit edit) {
     id seq = activeSequence();
     CMTime start = kCMTimeInvalid;
     if ([NSThread isMainThread] && [seqID isEqual:rbdup_storeFile(seq)] && bool0(seq, "isProject")) {
@@ -660,7 +665,10 @@ static BOOL rb_writeStore(NSString *seqID, NSString *seqName, NSDictionary *entr
         if (!CMTIME_IS_NUMERIC(start) || ![record isKindOfClass:[NSNumber class]] ||
             fabs(CMTimeGetSeconds(start) - record.doubleValue) > 1e-9) return NO;
     }
-    return rb_writeStoreAt(seqID, seqName, entries, offKeys, start);
+    return rb_writeStoreEdited(seqID, seqName, entries, offKeys, start, edit);
+}
+static BOOL rb_writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries, NSArray *offKeys) {
+    return rb_writeCurrent(seqID, seqName, entries, offKeys, nil);
 }
 static BOOL writeStore(NSString *seqID, NSString *seqName, NSDictionary *entries) {
     return rb_writeStore(seqID, seqName, entries, nil);
