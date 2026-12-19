@@ -85,6 +85,13 @@ select_clip_in_lane(lane=0)               # same as selectClipAtPlayhead
 - Use `seek_to_time(seconds)` for an exact timeline position.
 - Use `blade_at_times` and `add_markers_at_times` for multiple timed edits.
 
+Blade and marker times are seconds from project start, including SRT and beat cuts.
+The returned `timelineTime`, playhead, seek and range values use absolute project seconds.
+For a sequence such as selection followed by delete, use one `batch_timeline_actions`
+request. This requires `guardedTimelineActions`. Separate tool calls cannot keep the
+same project and selection. Check `completedIndices`, `failedRepetition` and per-entry
+`receipts` after a failure. A lost reply can mean the edit already happened.
+
 ### Undo After Mistakes
 ```
 timeline_action("undo")   # undoes last edit, returns action name
@@ -216,15 +223,12 @@ blade_at_times('[3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0]')
 
 ### Add color correction
 ```
-playback_action("goToStart")
-timeline_action("selectClipAtPlayhead")
-timeline_action("addColorBoard")
+batch_timeline_actions('[{"type":"playback","action":"goToStart"},{"action":"selectClipAtPlayhead"},{"action":"addColorBoard"}]')
 ```
 
 ### Change speed
 ```
-timeline_action("selectClipAtPlayhead")
-timeline_action("retimeSlow50")    # 50% speed
+batch_timeline_actions('[{"action":"selectClipAtPlayhead"},{"action":"retimeSlow50"}]')
 # Undo: timeline_action("undo")
 ```
 
@@ -370,6 +374,11 @@ execute_command("blade", type="timeline")      # run a command directly
 ai_command("slow this clip to half speed")     # natural language via Apple Intelligence
 hide_command_palette()                         # close it
 ```
+
+The MCP tool `ai_command` explicitly uses the standard engine and a one-use plan
+bound to the original selection, playhead and project. The separate `ai_command_gemma`
+tool runs the autonomous loop. It has no standard plan token. Inspect the timeline
+after a failure or timeout and never resubmit an uncertain edit automatically.
 
 The command palette opens as a floating window inside FCP:
 - Fuzzy search across all available actions (editing, playback, color, speed, markers, etc.)

@@ -34,7 +34,12 @@ func formatEditingResult(_ name: String, _ result: Value, _ args: Arguments) thr
     case "close_transcript": return "Transcript panel closed."
     case "show_command_palette": return "Command palette opened."
     case "hide_command_palette": return "Command palette closed."
-    case "ai_command_gemma": return result["summary"].stringValue ?? "Done."
+    case "ai_command_gemma":
+        guard !result.rejectsEdit, let summary = result["summary"].stringValue,
+              !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolFailure(try result.json())
+        }
+        return summary
     case "mixer_volume_begin": return "Undo transaction opened for volume adjustment"
     case "mixer_volume_end": return "Undo transaction closed"
     case "hide_sections": return "Sections bar hidden"

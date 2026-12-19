@@ -190,56 +190,148 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
     #expect(legacy.count == 1)
 }
 
-@Test func failedBatchReportsCompletedEditsAndDoesNotReplayTheFailedAction() async throws {
-    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade"},{"action":"addMarker","repeat":2},{"action":"delete"}]"#])
-    let requests = try await recordedRequests(replies: [reply(1, ["status": "ok"]), reply(2, ["error": "Rejected"])]) { bridge in
+private let timelineReady: Value = ["capabilities": ["guardedTimelineActions": true]]
+
+private func guardedResult(_ repeats: [Int]) -> Value {
+    let receipts: [Value] = repeats.enumerated().map { i, count in
+        ["index": .int(i), "attempted": .int(count), "completed": .int(count), "confirmed": true, "uncertain": false]
+    }
+    return ["status": "ok", "guarded": true, "count": .int(repeats.count), "executed": .int(repeats.count),
+            "results": .array(Array(repeating: "OK", count: repeats.count)), "receipts": .array(receipts),
+            "completedIndices": .array(repeats.indices.map(Value.int)), "skippedIndices": []]
+}
+
+@Test func failedBatchReportsCompletedRepetitionsAndDoesNotReplay() async throws {
+    let args = try arguments("batch_timeline_actions", ["actions": #"[{"action":"blade","repeat":2},{"action":"delete"}]"#])
+    let partial: Value = ["status": "partial", "guarded": true, "executed": 0, "failedIndex": 0, "failedRepetition": 1,
+                          "completedIndices": [], "skippedIndices": [1], "lastError": "lost reply",
+                          "receipts": [["index": 0, "attempted": 2, "completed": 1, "confirmed": false, "uncertain": true]]]
+    let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, partial)]) { bridge in
         do {
             _ = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
             Issue.record("Expected a partial failure")
         } catch let failure as ToolFailure {
-            #expect(failure.message.contains("blade -> OK"))
-            #expect(failure.message.contains("FAILED: Rejected"))
-            let report = try Value.string(failure.message).decodedJSON()
-            #expect(report["skippedIndices"] == [2])
+            #expect(try Value.string(failure.message).decodedJSON() == partial)
         }
     }
-    #expect(requests.count == 2)
+    #expect(requests.map { $0["method"].text } == ["system.version", "timeline.batchActions"])
 }
 
-@Test func frameRoundedSeekAndNativeActionSelectorsAreValid() async throws {
+@Test func frameRoundedSeekAndVerifiedNativeActionSelectorsAreValid() async throws {
     let seek: Value = ["status": "ok", "verified": true, "seconds": 2.003, "actualTime": 2, "time": ["seconds": 2]]
-    let actions: Value = [["type": "playback", "action": "goToStart"], ["action": "selectClipAtPlayhead"]]
-    let replies = [reply(1, seek), reply(2, ["status": "ok", "action": "gotoStart:"]),
-                   reply(3, ["status": "ok", "action": "selectClipAtPlayhead:"])]
+    let replies = [reply(1, seek), reply(2, timelineReady), reply(3, ["status": "ok", "action": "selectClipAtPlayhead:"]),
+                   reply(4, timelineReady), reply(5, ["status": "ok", "action": "selectClipAtPlayhead:", "verified": true])]
     let requests = try await recordedRequests(replies: replies) { bridge in
         let flow = EditingWorkflows(bridge: bridge)
         _ = try await flow.call("seek_to_time", arguments("seek_to_time", ["seconds": 2.003]))
-        let args = try arguments("batch_timeline_actions", ["actions": .string(try actions.json())])
-        let summary = try await flow.call("batch_timeline_actions", args)
-        #expect(summary.contains("Executed 2 actions"))
+        let args = try arguments("timeline_navigation_action", ["action": "selectClipAtPlayhead"])
+        await #expect(throws: ToolFailure.self) { try await flow.call("timeline_navigation_action", args) }
+        _ = try await flow.call("timeline_navigation_action", args)
     }
-    #expect(requests.map { $0["params"]["action"].text } == ["", "goToStart", "selectClipAtPlayhead"])
+    #expect(requests.count == 5)
 }
 
-@Test func batchPreflightsTailAndStopsBeforeDependentEdits() async throws {
+@Test func batchPreflightsTailAndRequiresVerifiedSelectionWithoutFallback() async throws {
+    let name = "batch_timeline_actions"
+    let plan = #"[{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#
     let cases: [(String, [Value])] = [
         (#"[{"action":"blade"},{"action":"delete","repeat":false}]"#, []),
         (#"[{"action":"blade"},{"type":"wait","repeat":"oops"}]"#, []),
-        (#"[{"type":"playback","action":"nextFrame","repeat":10},{"action":"delete"}]"#,
-         [reply(1, ["frameRate": 25, "seconds": 0]),
-          reply(2, ["status": "ok", "seconds": 2, "verified": true, "actualTime": 2, "time": ["seconds": 2]])]),
-        (#"[{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#, [reply(1, [:])]),
-        (#"[{"type":"playback","action":"nextFrame","repeat":10},{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#,
-         [reply(1, ["frameRate": 25, "seconds": 0]), reply(2, ["status": "ok", "seconds": 0.4, "time": ["seconds": 0.4]])])
+        (#"[{"action":"blade"},{"type":"wait","seconds":11}]"#, []),
+        (plan, [reply(1, ["capabilities": ["guardedTimelineActions": 1]])]),
+        (plan, [reply(1, timelineReady), reply(2, ["status": "ok"])]),
+        (plan, [reply(1, timelineReady), reply(2, ["status": "cancelled"])]),
+        (plan, [reply(1, timelineReady), reply(2, ["status": "error", "lastError": "selection ignored"])])
     ]
     for (actions, replies) in cases {
         let requests = try await recordedRequests(replies: replies) { bridge in
-            let args = try arguments("batch_timeline_actions", ["actions": .string(actions)])
-            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args) }
+            let args = try arguments(name, ["actions": .string(actions)])
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
         }
         #expect(requests.count == replies.count)
         #expect(!requests.contains { $0["params"]["action"] == "delete" })
     }
+    for (key, value) in [("confirmed", Value.bool(false)), ("uncertain", true), ("completed", 0), ("index", 1)] {
+        var result = guardedResult([1, 1]).fields
+        var receipts = result["receipts"]!.list
+        var first = receipts[0].fields
+        first[key] = value
+        receipts[0] = .object(first)
+        result["receipts"] = .array(receipts)
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, .object(result))]) { bridge in
+            let args = try arguments(name, ["actions": .string(plan)])
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call(name, args) }
+        }
+        #expect(requests.count == 2)
+    }
+}
+
+@Test func aiEffectPlanIsSingleUseAndGemmaIsExplicit() async throws {
+    let effect: Value = ["type": "effect", "name": "Blur"]
+    let plan: Value = ["planToken": "once", "actions": [["type": "repeat_pattern", "count": 2, "actions": [effect]]]]
+    let args = try arguments("ai_command", ["query": "blur"])
+    for reason in ["selection ignored", "project changed", "token consumed"] {
+        let replies: [Value] = [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady),
+                                ["id": 4, "error": ["message": .string(reason)]]]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("ai_command", args) }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "command.ai", "system.version", "timeline.batchActions"])
+        #expect(requests[1]["params"]["engine"] == "standard")
+        #expect(requests[3]["params"]["expectedPlanToken"] == "once")
+        #expect(requests[3]["params"]["actions"] == [effect, effect])
+    }
+    let missing = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, ["actions": [effect]])]) { bridge in
+        await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("ai_command", args) }
+    }
+    #expect(missing.count == 2)
+    let gemma = try await recordedRequests(replies: [reply(1, ["summary": "done"]), reply(2, ["status": "partial", "steps": [1]])]) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let explicit = try arguments("ai_command_gemma", ["query": "blur", "model": "model"])
+        let success = try await flow.call("ai_command_gemma", explicit)
+        #expect(success == "done")
+        await #expect(throws: ToolFailure.self) { try await flow.call("ai_command_gemma", explicit) }
+    }
+    #expect(gemma.map { $0["method"].text } == ["command.aiGemma", "command.aiGemma"])
+}
+
+@Test func clipTraversalRequiresOneConfirmedReceiptPerClip() async throws {
+    let cases: [(String, [String: Value], Value)] = [
+        ("batch_apply_effect", ["effectID": "blur"], ["type": "effect", "effectID": "blur"]),
+        ("batch_color_correct", [:], ["type": "timeline", "action": "addColorBoard"])
+    ]
+    for (name, input, entry) in cases {
+        let failure: Value = ["status": "partial", "failedIndex": 1, "lastError": "selection ignored", "completedIndices": [0]]
+        let replies = [reply(1, timelineReady), reply(2, failure), reply(3, timelineReady), reply(4, guardedResult([1, 1]))]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            let args = try arguments(name, input)
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, args) }
+            let report = try await flow.call(name, args)
+            #expect(try Value.string(report).decodedJSON()["applied"] == 2)
+        }
+        #expect(requests.count == 4)
+        #expect(requests[3]["params"] == ["actions": [entry], "clipCount": 0])
+    }
+}
+
+@Test func zeroSceneThresholdAndStandaloneScenePlansRequireAnExactEcho() async throws {
+    let empty: Value = ["status": "ok", "count": 0, "detectedCount": 1, "excludedCount": 1, "applied": 0,
+                        "sceneChanges": [], "threshold": 0]
+    var other = empty.fields
+    other["threshold"] = 0.35
+    let plan: Value = ["actions": [["type": "scene_markers"]], "planToken": "scene"]
+    let replies = [reply(1, timelineReady), reply(2, empty), reply(3, timelineReady), reply(4, .object(other)),
+                   reply(5, timelineReady), reply(6, plan), reply(7, timelineReady), reply(8, .object(other))]
+    let requests = try await recordedRequests(replies: replies) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let args = try arguments("mark_scene_changes", ["threshold": 0])
+        _ = try await flow.call("mark_scene_changes", args)
+        await #expect(throws: ToolFailure.self) { try await flow.call("mark_scene_changes", args) }
+        _ = try await flow.call("ai_command", arguments("ai_command", ["query": "scene markers"]))
+    }
+    #expect(requests[1]["params"]["threshold"] == 0)
+    #expect(requests.last?["params"]["expectedPlanToken"] == "scene")
 }
 
 @Test func partialEditsKeepWarningsAndDoNotConfirmCompletion() async throws {
@@ -255,7 +347,9 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
          ["ok": true, "results": [["error": "bad handle"]]], "bad handle")
     ]
     for (name, input, result, detail) in cases {
-        let requests = try await recordedRequests(replies: [reply(1, result)]) { bridge in
+        let guarded = name == "import_srt_as_markers" || name == "blade_at_times"
+        let replies = guarded ? [reply(1, timelineReady), reply(2, result)] : [reply(1, result)]
+        let requests = try await recordedRequests(replies: replies) { bridge in
             let args = try arguments(name, input)
             do {
                 _ = try await EditingWorkflows(bridge: bridge).call(name, args)
@@ -264,7 +358,7 @@ private func recordedRequests(replies: [Value], operation: (Bridge) async throws
                 #expect(error.message.contains(detail))
             }
         }
-        #expect(requests.count == 1)
+        #expect(requests.count == replies.count)
     }
     let queued: Value = ["status": "queued", "total": 1, "exported": 1, "queueConfirmed": true,
                          "clips": [["status": "queued", "success": true, "queueConfirmed": true]],
@@ -694,29 +788,28 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     #expect(!FileManager.default.fileExists(atPath: URL(fileURLWithPath: staged).deletingLastPathComponent().path))
 }
 
-@Test func repeatedFrameActionsSeekOnceAtProjectFrameRate() async throws {
+@Test func repeatedFrameActionsStayInOneGuardedNativeBatch() async throws {
     let actions: Value = [["type": "playback", "action": "nextFrame", "repeat": 30],
                           ["type": "playback", "action": "prevFrame10", "repeat": 100]]
-    let state: Value = ["seconds": 4, "frameRate": .double(30000.0 / 1001), "duration": ["seconds": 20]]
-    func seek(_ seconds: Value) -> Value {
-        ["status": "ok", "verified": true, "actualTime": seconds, "seconds": seconds, "time": ["seconds": seconds]]
-    }
-    let requests = try await recordedRequests(replies: [reply(1, state), reply(2, seek(5.001)), reply(3, state), reply(4, seek(0))]) { bridge in
+    let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, guardedResult([30, 100]))]) { bridge in
         let args = try arguments("batch_timeline_actions", ["actions": .string(try actions.json())])
         let summary = try await EditingWorkflows(bridge: bridge).call("batch_timeline_actions", args)
-        #expect(!summary.contains("FAILED"))
+        #expect(summary.contains("Executed 2 actions"))
     }
-    #expect(requests.map { $0["method"].text } == ["playback.getPosition", "playback.seekToTime", "playback.getPosition", "playback.seekToTime"])
-    #expect(abs(requests[1]["params"]["seconds"].number - 5.001) < 0.000001)
-    #expect(requests[3]["params"]["seconds"].number == 0)
+    #expect(requests.map { $0["method"].text } == ["system.version", "timeline.batchActions"])
+    #expect(requests[1]["params"]["actions"] == actions)
 }
 
 @Test func shiftedBeatsRespectProjectRateAndRequestedRange() async throws {
-    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50]), reply(2, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [], "cuts": [["success": true]]])]) { bridge in
+    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50, "sequenceHandle": "P"]), reply(2, timelineReady),
+        reply(3, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [],
+                  "cuts": [["success": true, "timelineTime": 3601.1]]])]) { bridge in
         let args = try arguments("beat_sync_blade", ["file_path": "音楽.wav", "offset_frames": 5, "range_end": 2])
         _ = try await AudioWorkflows(bridge: bridge).blade(args, ["bars": [1, 2]], "音楽")
     }
-    #expect(requests.map { $0["method"].text } == ["playback.getPosition", "timeline.bladeAtTimes"])
+    #expect(requests.map { $0["method"].text } == ["playback.getPosition", "system.version", "timeline.bladeAtTimes"])
+    #expect(requests.last?["params"]["expectedSequenceHandle"] == "P")
+    #expect(requests.last?["params"]["expectedFrameRate"] == 50)
     #expect(requests.last?["params"]["times"] == [1.1])
 }
 

@@ -1387,7 +1387,7 @@
     },
     {
       "name": "batch_timeline_actions",
-      "description": "Execute multiple timeline/playback actions in sequence.\nMuch more efficient than calling individual tools.\n\nactions: JSON array of action objects. Each action:\n  {\"type\": \"timeline\", \"action\": \"blade\"}\n  {\"type\": \"playback\", \"action\": \"nextFrame\"}\n  {\"type\": \"wait\", \"seconds\": 0.5}\n\nUse blade_at_times() for cuts at specific times and\nadd_markers_at_times() for timed markers.\n",
+      "description": "Submit one guarded native batch of at most 1000 entries, 10000 total repetitions and ten seconds of waits. Check completed and uncertain repetitions after failure. Never replay automatically.\n\nExecute multiple timeline/playback actions in sequence.\nMuch more efficient than calling individual tools.\n\nactions: JSON array of action objects. Each action:\n  {\"type\": \"timeline\", \"action\": \"blade\"}\n  {\"type\": \"playback\", \"action\": \"nextFrame\"}\n  {\"type\": \"wait\", \"seconds\": 0.5}\n\nUse blade_at_times() for cuts at specific times and\nadd_markers_at_times() for timed markers.\n",
       "inputSchema": {
         "properties": {
           "actions": {
@@ -1453,7 +1453,7 @@
     },
     {
       "name": "add_markers_at_times",
-      "description": "Add multiple markers at specific times in a single batch call.\nMuch faster than seeking + adding markers one at a time.\n\nmarkers: JSON array of marker objects. Each marker:\n  {\"time\": 5.0, \"name\": \"Scene 1\", \"kind\": \"standard\"}\n  {\"time\": 15.5, \"name\": \"Chapter 1\", \"kind\": \"chapter\"}\n  {\"time\": 30.0, \"name\": \"Review\", \"kind\": \"todo\"}\n\nkind: \"standard\" (default), \"chapter\", or \"todo\"\n\nReturns count of markers successfully added.\n",
+      "description": "Times are relative to project start. Each timelineTime is absolute.\n\nAdd multiple markers at specific times in a single batch call.\nMuch faster than seeking + adding markers one at a time.\n\nmarkers: JSON array of marker objects. Each marker:\n  {\"time\": 5.0, \"name\": \"Scene 1\", \"kind\": \"standard\"}\n  {\"time\": 15.5, \"name\": \"Chapter 1\", \"kind\": \"chapter\"}\n  {\"time\": 30.0, \"name\": \"Review\", \"kind\": \"todo\"}\n\nkind: \"standard\" (default), \"chapter\", or \"todo\"\n\nReturns count of markers successfully added.\n",
       "inputSchema": {
         "properties": {
           "markers": {
@@ -1490,7 +1490,7 @@
     },
     {
       "name": "blade_at_times",
-      "description": "Blade (cut) the timeline at multiple specific times in a single batch call.\nMuch faster than seeking + blading one at a time.\n\ntimes: JSON array of times in seconds. Example:\n  [3.0, 6.0, 9.0, 12.0, 15.0]\n\nFor regular intervals, compute all times first:\n  To cut every 3 seconds across a 30-second timeline:\n  [3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0]\n\nReturns count of cuts successfully applied.\n",
+      "description": "Times are relative to project start. Each timelineTime is absolute.\n\nBlade (cut) the timeline at multiple specific times in a single batch call.\nMuch faster than seeking + blading one at a time.\n\ntimes: JSON array of times in seconds. Example:\n  [3.0, 6.0, 9.0, 12.0, 15.0]\n\nFor regular intervals, compute all times first:\n  To cut every 3 seconds across a 30-second timeline:\n  [3.0, 6.0, 9.0, 12.0, 15.0, 18.0, 21.0, 24.0, 27.0]\n\nReturns count of cuts successfully applied.\n",
       "inputSchema": {
         "properties": {
           "times": {
@@ -2042,7 +2042,7 @@
     },
     {
       "name": "get_transcript",
-      "description": "Get the current transcript state, including all words with timestamps, speakers, and silences.\n\nReturns:\n- status: idle/transcribing/ready/error\n- wordCount: number of transcribed words\n- silenceCount: number of detected pauses/silences\n- text: full transcript text (with segment headers and silence markers)\n- words: array of {index, text, startTime, endTime, duration, confidence, speaker}\n- silences: array of {startTime, endTime, duration, startTimecode, endTimecode}\n- progress: {completed, total} when transcribing\n\nUse this after open_transcript() to check when transcription is complete\nand to get the word list for editing operations.\n",
+      "description": "Pass the returned revision as expected_revision for edits. Read again after each edit.\n\nGet the current transcript state, including all words with timestamps, speakers, and silences.\n\nReturns:\n- status: idle/transcribing/ready/error\n- wordCount: number of transcribed words\n- silenceCount: number of detected pauses/silences\n- text: full transcript text (with segment headers and silence markers)\n- words: array of {index, text, startTime, endTime, duration, confidence, speaker}\n- silences: array of {startTime, endTime, duration, startTimecode, endTimecode}\n- progress: {completed, total} when transcribing\n\nUse this after open_transcript() to check when transcription is complete\nand to get the word list for editing operations.\n",
       "inputSchema": {
         "properties": {},
         "title": "get_transcriptArguments",
@@ -2199,7 +2199,7 @@
     },
     {
       "name": "search_transcript",
-      "description": "Search the transcript for text or special keywords.\n\nArgs:\n    query: Search text to find in the transcript.\n           Special keywords: \"pauses\" or \"silences\" to find all detected pauses.\n\nReturns matching words or silences with timestamps.\nAlso updates the UI to highlight matches.\n",
+      "description": "Pass the returned revision as expected_revision for edits. Read again after each edit.\n\nSearch the transcript for text or special keywords.\n\nArgs:\n    query: Search text to find in the transcript.\n           Special keywords: \"pauses\" or \"silences\" to find all detected pauses.\n\nReturns matching words or silences with timestamps.\nAlso updates the UI to highlight matches.\n",
       "inputSchema": {
         "properties": {
           "query": {
@@ -2785,7 +2785,7 @@
     },
     {
       "name": "ai_command",
-      "description": "Use Apple Intelligence (on-device LLM) to interpret a natural language\nediting instruction and execute the appropriate FCP actions.\n\nExamples:\n  \"cut at 3 seconds\"\n  \"slow this clip to half speed\"\n  \"add color correction\"\n  \"go to the beginning and play\"\n  \"add a chapter marker\"\n\nThe LLM translates your description into a sequence of FCP actions and\nexecutes them automatically. Falls back to keyword matching if Apple\nIntelligence is not available on this Mac.\n",
+      "description": "Use the standard engine to execute a single-use plan bound to the original project, selection and playhead. Recheck the current state if the plan expires.",
       "inputSchema": {
         "properties": {
           "query": {
@@ -2822,7 +2822,7 @@
     },
     {
       "name": "ai_command_gemma",
-      "description": "Use Gemma 4 (via MLX on Apple Silicon) for agentic natural language editing.\nUnlike ai_command which uses a fixed action schema, this runs a multi-turn\ntool-calling loop and can access all bridge methods.\nRequires a running local Gemma model server with a compatible chat API at http://localhost:8080.\n\nArgs:\n    query: Natural language editing instruction\n    model: HuggingFace model ID (default: unsloth/gemma-4-E4B-it-UD-MLX-4bit)\n",
+      "description": "This explicitly selects the autonomous Gemma tool loop. It does not use a guarded standard plan. Inspect progress on failure before any further edit.\n\nUse Gemma 4 (via MLX on Apple Silicon) for agentic natural language editing.\nUnlike ai_command which uses a fixed action schema, this runs a multi-turn\ntool-calling loop and can access all bridge methods.\nRequires a running local Gemma model server with a compatible chat API at http://localhost:8080.\n\nArgs:\n    query: Natural language editing instruction\n    model: HuggingFace model ID (default: unsloth/gemma-4-E4B-it-UD-MLX-4bit)\n",
       "inputSchema": {
         "properties": {
           "query": {
@@ -6883,7 +6883,7 @@
     },
     {
       "name": "batch_apply_effect",
-      "description": "Apply the same effect to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the effect, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    name: Display name of the effect (e.g. \"Gaussian Blur\").\n    effectID: The effect ID string (alternative to name).\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n\nSelect the starting clip first, or position the playhead at the first clip.\n",
+      "description": "Uses one guarded traversal of up to 1000 clips with verified selection.\n\nApply the same effect to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the effect, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    name: Display name of the effect (e.g. \"Gaussian Blur\").\n    effectID: The effect ID string (alternative to name).\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n\nSelect the starting clip first, or position the playhead at the first clip.\n",
       "inputSchema": {
         "properties": {
           "name": {
@@ -6928,7 +6928,7 @@
     },
     {
       "name": "batch_color_correct",
-      "description": "Apply the same color correction to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the correction, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    correction: The color correction action. One of:\n        \"addColorBoard\", \"addColorWheels\", \"addColorCurves\",\n        \"addColorAdjustment\", \"addHueSaturation\",\n        \"addEnhanceLightAndColor\", \"balanceColor\", \"matchColor\"\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n",
+      "description": "Uses one guarded traversal of up to 1000 clips with verified selection.\n\nApply the same color correction to multiple clips sequentially.\n\nSelects each clip at the playhead, applies the correction, then moves\nto the next edit point. Starts from the current playhead position.\n\nArgs:\n    correction: The color correction action. One of:\n        \"addColorBoard\", \"addColorWheels\", \"addColorCurves\",\n        \"addColorAdjustment\", \"addHueSaturation\",\n        \"addEnhanceLightAndColor\", \"balanceColor\", \"matchColor\"\n    clip_count: Number of clips to process (0 = all clips from playhead to end).\n",
       "inputSchema": {
         "properties": {
           "correction": {

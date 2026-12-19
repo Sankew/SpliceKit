@@ -2,6 +2,7 @@ import Foundation
 import MCP
 
 let editingInstructions = """
+Use one batch_timeline_actions call for a selection and its dependent edit. Blade and marker times are relative to project start. Seek and range use absolute project seconds. Check confirmed repetitions and inspect the project on any failure. Never replay an uncertain edit.
 Use bridge_status to check the Final Cut Pro connection, open_project to load a project, and get_timeline_clips to inspect it. Seek to an exact time with seek_to_time. Select a clip before applying effects or retiming. Use blade_at_times and add_markers_at_times for batches. Verify the result with verify_action, capture_timeline, or capture_viewer. The bridge uses Final Cut Pro's own editing methods.
 """
 
@@ -36,40 +37,18 @@ extension EditingWorkflows {
     }
 
     func aiCommand(_ query: String) async throws -> String {
-        let plan = try await rpc("command.ai", ["query": .string(query)])
-        if let summary = plan["summary"].stringValue, !summary.isEmpty { return summary }
-        let actions = plan["actions"].list
+        let plan = try await rpc("command.ai", ["query": .string(query), "engine": "standard"])
+        guard !plan.rejectsEdit, let actions = plan["actions"].arrayValue else { throw ToolFailure(try plan.json()) }
         guard !actions.isEmpty else { return "No actions determined from query." }
-        func perform(_ action: Value) async throws -> [String] {
-            try Task.checkCancellation()
-            let type = action["type"].stringValue ?? "timeline"
-            let name = action["action"].text
-            switch type {
-            case "seek":
-                _ = try await rpc("playback.seekToTime", ["seconds": action["seconds"]])
-            case "effect":
-                _ = try await rpc("timeline.action", ["action": "selectClipAtPlayhead"])
-                _ = try await rpc("effects.apply", ["name": action["name"]])
-            case "transition":
-                _ = try await rpc("transitions.apply", ["name": action["name"], "freezeExtend": true])
-            case "scene_detect", "scene_markers":
-                _ = try await rpc("scene.detect", ["threshold": 0.35, "sampleInterval": 0.1,
-                                                   "action": type == "scene_detect" ? "detect" : "markers"])
-            case "repeat_pattern":
-                var messages: [String] = []
-                for _ in 0..<max(0, action["count"].intValue ?? 1) {
-                    for sub in action["actions"].list { messages += try await perform(sub) }
-                }
-                return messages
-            case "timeline", "playback":
-                try await performAction(type: type, name: name, count: action["repeat"].intValue ?? 1)
-            default: throw ToolFailure("Unknown editing action type '\(type)'.")
-            }
-            return ["\(type)\(name.isEmpty ? "" : ".\(name)") -> ok"]
+        guard let token = plan["planToken"].stringValue, !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolFailure("Missing guarded AI plan token. No actions submitted.")
         }
-        var messages: [String] = []
-        for action in actions { messages += try await perform(action) }
-        return (["AI executed \(actions.count) action(s):"] + messages).joined(separator: "\n")
+        if actions.count == 1, let entry = actions.first, ["scene_detect", "scene_markers"].contains(entry["type"].text) {
+            guard (entry.fields["repeat"] ?? 1).intValue == 1 else { throw ToolFailure("Scene plans require one action.") }
+            return try await rpc("scene.detect", ["threshold": 0.35, "sampleInterval": 0.1, "expectedPlanToken": .string(token),
+                                                  "action": entry["type"] == "scene_detect" ? "detect" : "markers"]).json()
+        }
+        return try await guardedActions(actions, token: .string(token))
     }
 }
 

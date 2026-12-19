@@ -86,6 +86,9 @@ Connects to a JSON-RPC server running INSIDE the FCP process with access to 78,0
 All operations are fully programmatic - no AppleScript, no UI automation.
 
 ## Standard Workflow
+Use a single batch_timeline_actions request for a selection and its dependent edit.
+Blade and marker times are relative to project start. Seek and range use absolute project seconds.
+Inspect a failed or uncertain edit before continuing. Never replay it automatically.
 1. bridge_status() -- verify FCP is running and connected
 2. open_project("My Project") -- load a project by name
 3. get_timeline_clips() -- see what's in the timeline (items, handles, durations)
@@ -834,6 +837,8 @@ def _call_or_error(method: str, /, **params) -> str:
     check for errors, format the result. Having it in one place means
     we don't repeat the same 4 lines in every tool function.
     """
+    if method == "timeline.action" and params.get("action") == "selectClipAtPlayhead" and not params.get("dry_run"):
+        return _selection(**params)
     r = bridge.call(method, **params)
     if _err(r):
         return f"Error: {r.get('error', r)}"
@@ -1209,9 +1214,10 @@ def detect_scene_changes(threshold: float = 0.35, action: str = "detect", sample
     if action != "detect":
         return "Error: detect_scene_changes() is read-only. Use mark_scene_changes() or blade_scene_changes()."
 
-    r = bridge.call("scene.detect", threshold=threshold, action=action, sampleInterval=sample_interval)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
+    try:
+        r = _scene_request(action, threshold, sample_interval)
+    except BridgeError as exc:
+        return f"Error: {exc}"
 
     changes = r.get("sceneChanges", [])
     lines = [f"Scene changes: {r.get('count', 0)} (threshold={r.get('threshold', 0)}, file={r.get('mediaFile', '?')})"]
@@ -1222,11 +1228,21 @@ def detect_scene_changes(threshold: float = 0.35, action: str = "detect", sample
     return "\n".join(lines)
 
 
-def _edit_scenes(action, threshold, sample_interval):
-    r = bridge.call("scene.detect", threshold=threshold, action=action, sampleInterval=sample_interval)
-    if not isinstance(r, dict):
-        raise BridgeError("Missing scene edit response")
+def _scene_request(action, threshold, sample_interval, **guards):
+    if not _finite(threshold) or not 0 <= threshold <= 1 or not _finite(sample_interval) or sample_interval <= 0:
+        raise BridgeError("Expected threshold between 0 and 1 and a positive sample interval")
+    guarded = threshold == 0 or bool(guards)
+    send = _guarded_timeline if guarded else bridge.call
+    r = send("scene.detect", threshold=threshold, action=action, sampleInterval=sample_interval, **guards)
+    if (_unconfirmed(r) or (guarded and (r.get("status") != "ok" or not _finite(r.get("threshold"))
+                                       or abs(r["threshold"] - threshold) > 1e-6))):
+        raise BridgeError(f"Unconfirmed scene request: {_fmt(r)}")
     changes = r.get("sceneChanges")
+    if action == "detect":
+        if (not isinstance(changes, list) or type(r.get("count")) is not int or r["count"] != len(changes)
+                or any(not isinstance(c, dict) or not _finite(c.get("time")) for c in changes)):
+            raise BridgeError(f"Incomplete scene detection: {_fmt(r)}")
+        return r
     if (_err(r) or r.get("status") != "ok" or r.get("warning") or r.get("failedIndex") is not None
             or not isinstance(changes, list)
             or any(type(r.get(key)) is not int or r[key] < 0 for key in ("detectedCount", "excludedCount", "count", "applied"))
@@ -1242,14 +1258,14 @@ def _edit_scenes(action, threshold, sample_interval):
 @bridge_tool
 def mark_scene_changes(threshold: float = 0.35, sample_interval: float = 0.1) -> str:
     """Add markers at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions."""
-    return _fmt(_edit_scenes("markers", threshold, sample_interval))
+    return _fmt(_scene_request("markers", threshold, sample_interval))
 
 
 @mcp.tool(annotations=_tool_annotations("blade_scene_changes"))
 @bridge_tool
 def blade_scene_changes(threshold: float = 0.35, sample_interval: float = 0.1) -> str:
     """Blade at scene changes. Each time is file-relative and timelineTime is absolute project time. count covers unique in-range frames. detectedCount and excludedCount include source detections and exclusions."""
-    return _fmt(_edit_scenes("blade", threshold, sample_interval))
+    return _fmt(_scene_request("blade", threshold, sample_interval))
 
 
 @mcp.tool(annotations=_tool_annotations("seek_to_time"))
@@ -1856,13 +1872,15 @@ def _seek(seconds):
     return r
 
 
-def _dispatch(action_type, action):
-    r = _confirmed_object(f"{action_type}.action", action=action)
-    # The bridge can report the dispatched selector (e.g. gotoStart:) for an alias.
-    if (r.get("status") != "ok" or r.get("warning") or r.get("success") is False
-            or r.get("ok") is False):
-        raise BridgeError(f"Unconfirmed {action}: {_fmt(r)}")
-    return r
+def _guarded_timeline(method, **params):
+    return bridge.guarded_call(method, ["guardedTimelineActions"], **params)
+
+
+def _selection(**params):
+    r = _guarded_timeline("timeline.action", **params)
+    if _unconfirmed(r) or r.get("status") != "ok" or r.get("verified") is not True:
+        return _edit_failure(r)
+    return _fmt(r)
 
 
 def _batch_result(r, key, expected=None):
@@ -1887,37 +1905,102 @@ def _batch_result(r, key, expected=None):
             or not all(type(i) is int for i in completed) or sorted(completed) != list(range(total))
             or any(not isinstance(item, dict) or item.get("warning") or item.get("error")
                    or item.get("success") is not True or (share and item.get("status") != "queued")
+                   or (not share and not _finite(item.get("timelineTime")))
                    for item in items)):
         return FailedResult(_fmt(r))
     return _fmt(r)
 
 
-def _perform_action(action_type, action, repeat):
-    if type(repeat) is not int or repeat <= 0 or action_type not in ("playback", "timeline"):
-        raise BridgeError("Expected a timeline or playback action and a positive integer repeat count")
-    steps = {"nextFrame": 1, "prevFrame": -1, "nextFrame10": 10, "prevFrame10": -10}
-    if action_type == "playback" and repeat > 1 and action in steps:
-        position = _confirmed_object("playback.getPosition")
-        rate = position.get("frameRate", 0)
-        if not _finite(rate) or rate <= 0 or not _finite(position.get("seconds")):
-            raise BridgeError("Cannot seek without the timeline position and frame rate")
-        target = max(0, position["seconds"] + repeat * steps[action] / rate)
-        duration = position.get("duration")
-        if isinstance(duration, dict):
-            duration = duration.get("seconds")
-        if _finite(duration) and duration > 0:
-            target = min(duration, target)
-        _seek(target)
-        return
+def _planned_actions(entries):
+    """Preflight the entire plan before submitting one native request."""
+    actions = []
+    repetitions = 0
+    wait = 0.0
 
-    for _ in range(repeat):
-        _dispatch(action_type, action)
+    def append(items, depth=0):
+        nonlocal repetitions, wait
+        if not isinstance(items, list) or not items or len(items) > 1000 or depth > 12:
+            raise ValueError("Expected a nonempty bounded array of actions")
+        for entry in items:
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid action")
+            kind = entry.get("type", "timeline")
+            repeat = entry.get("repeat", 1)
+            if type(repeat) is not int or repeat < 1 or repeat > 10000:
+                raise ValueError("Invalid action repeat")
+            if kind == "repeat_pattern":
+                count = entry.get("count", 1)
+                if type(count) is not int or not 1 <= count <= 1000 or repeat != 1:
+                    raise ValueError("Invalid pattern count")
+                for _ in range(count):
+                    append(entry.get("actions"), depth + 1)
+                continue
+            repetitions += repeat
+            if repetitions > 10000 or len(actions) >= 1000:
+                raise ValueError("Too many actions or repetitions")
+            if kind in ("timeline", "playback"):
+                name = entry.get("action")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("Missing action name")
+                actions.append({"type": kind, "action": name, "repeat": repeat})
+            elif kind in ("wait", "seek"):
+                seconds = entry.get("seconds", 0.5 if kind == "wait" else None)
+                if not _finite(seconds) or (kind == "wait" and seconds < 0) or (kind == "seek" and repeat != 1):
+                    raise ValueError("Invalid action time")
+                if kind == "wait":
+                    wait += seconds * repeat
+                    if wait > 10:
+                        raise ValueError("Waits cannot exceed ten seconds")
+                actions.append({"type": kind, "seconds": seconds, **({"repeat": repeat} if repeat > 1 else {})})
+            elif kind in ("effect", "transition") and repeat == 1:
+                name = entry.get("name")
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("Missing effect or transition name")
+                actions.append({"type": kind, "name": name})
+            else:
+                raise ValueError("Unsupported action or repeat")
+    append(entries)
+    return actions
+
+
+def _guarded_actions(actions, *, token=None, clip_count=None):
+    params = {"actions": actions}
+    if token is not None:
+        params["expectedPlanToken"] = token
+    if clip_count is not None:
+        params["clipCount"] = clip_count
+    r = _guarded_timeline("timeline.batchActions", **params)
+    if _unconfirmed(r) or r.get("guarded") is not True or r.get("status") != "ok":
+        return _edit_failure(r)
+    n = len(actions) if clip_count is None else r.get("count")
+    completed = r.get("completedIndices")
+    if (type(n) is not int or not 1 <= n <= 1000 or (clip_count and clip_count != n)
+            or type(r.get("executed")) is not int or r["executed"] != n or r.get("skippedIndices") != []
+            or not isinstance(completed, list) or any(type(i) is not int for i in completed)
+            or completed != list(range(n)) or not isinstance(r.get("receipts"), list) or len(r["receipts"]) != n
+            or not isinstance(r.get("results"), list) or len(r["results"]) != n
+            or not all(isinstance(item, str) for item in r["results"])):
+        return _edit_failure(r)
+    for i, receipt in enumerate(r["receipts"]):
+        expected = actions[i].get("repeat", 1) if clip_count is None else 1
+        if (_unconfirmed(receipt) or receipt.get("confirmed") is not True or receipt.get("uncertain") is not False
+                or any(type(receipt.get(k)) is not int or receipt[k] != v
+                       for k, v in (("index", i), ("attempted", expected), ("completed", expected)))):
+            return _edit_failure(r)
+    if clip_count is not None:
+        entry = actions[0]
+        report = dict(r, applied=n, total=n, errors=0)
+        if "action" in entry:
+            report["correction"] = entry["action"]
+        return _fmt(report)
+    return ("AI executed" if token else "Executed") + f" {n} actions:\n" + "\n".join(r["results"])
 
 
 @mcp.tool(annotations=_tool_annotations("batch_timeline_actions"))
 def batch_timeline_actions(actions: str) -> str:
     """Execute multiple timeline/playback actions in sequence.
-    Much more efficient than calling individual tools.
+    Submit one guarded batch. Use up to 1000 entries, 10000 repetitions and ten seconds of waits.
+    Check completed and uncertain repetitions before continuing after a partial result.
 
     actions: JSON array of action objects. Each action:
       {"type": "timeline", "action": "blade"}
@@ -1932,41 +2015,11 @@ def batch_timeline_actions(actions: str) -> str:
     except json.JSONDecodeError as e:
         return f"Invalid JSON: {e}"
 
-    if not isinstance(action_list, list) or not action_list:
-        return "Error: expected a nonempty array of actions"
-    for i, act in enumerate(action_list):
-        if (not isinstance(act, dict) or type(act.get("repeat", 1)) is not int
-                or act.get("repeat", 1) <= 0):
-            return f"Error: invalid action at index {i}"
-        kind = act.get("type", "timeline")
-        if kind == "wait":
-            secs = act.get("seconds", 0.5)
-            if not _finite(secs) or not 0 <= secs <= threading.TIMEOUT_MAX:
-                return f"Error: invalid wait at index {i}"
-        elif (kind not in ("playback", "timeline") or not isinstance(act.get("action"), str)
-              or not act["action"].strip()):
-            return f"Error: invalid action at index {i}"
-
-    results = []
-    for i, act in enumerate(action_list):
-        kind = act.get("type", "timeline")
-        name = act.get("action", "")
-        repeat = act.get("repeat", 1)
-        label = f"[{i}] {kind}.{name}" + (f" x{repeat}" if repeat > 1 else "")
-        try:
-            if kind == "wait":
-                time.sleep(act.get("seconds", 0.5))
-            else:
-                _perform_action(kind, name, repeat)
-            results.append(label + " -> OK")
-        except (BridgeError, OverflowError, OSError) as exc:
-            results.append(f"{label} -> FAILED: {exc}")
-            return FailedResult(_fmt({
-                "status": "partial" if i else "error", "results": results,
-                "completedIndices": list(range(i)), "failedIndex": i,
-                "skippedIndices": list(range(i + 1, len(action_list))),
-            }))
-    return f"Executed {len(results)} actions:\n" + "\n".join(results)
+    try:
+        plan = _planned_actions(action_list)
+    except (ValueError, OverflowError) as exc:
+        return f"Error: {exc}"
+    return _guarded_actions(plan)
 
 
 # ============================================================
@@ -2057,7 +2110,7 @@ def analyze_timeline() -> str:
 @mcp.tool(annotations=_tool_annotations("add_markers_at_times"))
 def add_markers_at_times(markers: str) -> str:
     """Add multiple markers at specific times in a single batch call.
-    Much faster than seeking + adding markers one at a time.
+    Times are seconds relative to project start. Results include absolute timelineTime.
 
     markers: JSON array of marker objects. Each marker:
       {"time": 5.0, "name": "Scene 1", "kind": "standard"}
@@ -2075,13 +2128,13 @@ def add_markers_at_times(markers: str) -> str:
 
     if not isinstance(marker_list, list) or not marker_list:
         return "Error: expected a nonempty array of markers"
-    return _batch_result(bridge.call("timeline.addMarkers", markers=marker_list), "markers", len(marker_list))
+    return _batch_result(_guarded_timeline("timeline.addMarkers", markers=marker_list), "markers", len(marker_list))
 
 
 @mcp.tool(annotations=_tool_annotations("blade_at_times"))
 def blade_at_times(times: str) -> str:
     """Blade (cut) the timeline at multiple specific times in a single batch call.
-    Much faster than seeking + blading one at a time.
+    Times are seconds relative to project start. Results include absolute timelineTime.
 
     times: JSON array of times in seconds. Example:
       [3.0, 6.0, 9.0, 12.0, 15.0]
@@ -2099,7 +2152,7 @@ def blade_at_times(times: str) -> str:
 
     if not isinstance(time_list, list) or not time_list or not all(_finite(t) for t in time_list):
         return "Error: expected a nonempty array of finite cut times"
-    return _batch_result(bridge.call("timeline.bladeAtTimes", times=time_list), "cuts", len(time_list))
+    return _batch_result(_guarded_timeline("timeline.bladeAtTimes", times=time_list), "cuts", len(time_list))
 
 
 @mcp.tool(annotations=_tool_annotations("trim_clips_to_beats"))
@@ -2567,7 +2620,7 @@ def import_srt_as_markers(srt_content: str) -> str:
     if not marker_list:
         return "Error: No valid SRT entries found"
 
-    result = _batch_result(bridge.call("timeline.addMarkers", markers=marker_list), "markers", len(marker_list))
+    result = _batch_result(_guarded_timeline("timeline.addMarkers", markers=marker_list), "markers", len(marker_list))
     if isinstance(result, FailedResult):
         return result
     return f"Imported {len(marker_list)}/{len(marker_list)} markers from SRT"
@@ -2759,6 +2812,11 @@ def raw_call(method: str, params: str = "{}") -> str:
         return "Error: params must be a JSON object"
     if method in _TRANSCRIPT_EDITS:
         return _transcript_edit(method, **p)
+    if method == "timeline.action" and p.get("action") == "selectClipAtPlayhead" and not p.get("dry_run"):
+        return _selection(**p)
+    if method in ("timeline.batchActions", "timeline.bladeAtTimes", "timeline.addMarkers"):
+        r = _guarded_timeline(method, **p)
+        return _edit_failure(r) if _unconfirmed(r) or r.get("status") != "ok" else _fmt(r)
     r = bridge.call(method, p)
     if method == "inspector.set" and isinstance(r, dict) and _err(r):
         return FailedResult(_fmt(r))
@@ -3319,89 +3377,39 @@ def ai_command(query: str) -> str:
       "go to the beginning and play"
       "add a chapter marker"
 
-    The LLM translates your description into a sequence of FCP actions and
-    executes them automatically. Falls back to keyword matching if Apple
-    Intelligence is not available on this Mac.
+    Uses the standard engine and a single-use plan bound to the current project,
+    selection and playhead. A rejected or uncertain plan is never replayed.
     """
-    r = bridge.call("command.ai", query=query)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    # Apple Intelligence+ (agentic) returns a summary string, not actions
-    if r.get("summary"):
-        return r["summary"]
-
-    actions = r.get("actions", [])
+    r = _guarded_timeline("command.ai", engine="standard", query=query)
+    if _unconfirmed(r) or not isinstance(r.get("actions"), list):
+        return _edit_failure(r)
+    actions = r["actions"]
     if not actions:
         return "No actions determined from query."
-
-    # Execute a single AI action, dispatching by type
-    def _exec_one(act):
-        act_type = act.get("type", "timeline")
-        action_name = act.get("action", "")
-        repeat = act.get("repeat", 1)
-
-        if act_type == "seek":
-            secs = act.get("seconds", 0)
-            actual = _seek(secs)["actualTime"]
-            return f"seek -> {actual}s"
-
-        if act_type == "effect":
-            eff_name = act.get("name", "")
-            # Auto-select clip at playhead first
-            _dispatch("timeline", "selectClipAtPlayhead")
-            er = bridge.call("effects.apply", name=eff_name)
-            if _err(er) or er.get("status") != "ok":
-                raise BridgeError(f"Error on effect '{eff_name}': {er.get('error', er)}")
-            return f"effect '{eff_name}' -> ok"
-
-        if act_type == "transition":
-            tr_name = act.get("name", "")
-            er = bridge.call("transitions.apply", name=tr_name, freezeExtend=True)
-            if _err(er):
-                raise BridgeError(f"Error on transition '{tr_name}': {er.get('error', er)}")
-            return f"transition '{tr_name}' -> ok"
-
-        if act_type == "repeat_pattern":
-            count = act.get("count", 1)
-            inner = act.get("actions", [])
-            msgs = []
-            for i in range(count):
-                for sub in inner:
-                    msgs.append(_exec_one(sub))
-            return f"repeat_pattern x{count}: " + "; ".join(msgs)
-
-        if act_type == "scene_detect":
-            er = bridge.call("scene.detect", threshold=0.35, action="detect", sampleInterval=0.1)
-            if _err(er):
-                raise BridgeError(f"Error on scene_detect: {er.get('error', er)}")
-            return f"scene_detect -> {er.get('count', 0)} changes"
-
-        if act_type == "scene_markers":
-            er = _edit_scenes("markers", 0.35, 0.1)
-            return f"scene_markers -> {er.get('count', 0)} markers"
-
-        # timeline, playback, or any other type with an action field
-        _perform_action(act_type, action_name, repeat)
-        return f"{act_type}.{action_name}" + (f" x{repeat}" if repeat > 1 else "") + " -> ok"
-
-    # Apple Intelligence returns a list of FCP actions — execute them in order
-    results = []
-    for i, act in enumerate(actions):
+    token = r.get("planToken")
+    if not isinstance(token, str) or not token.strip():
+        return "Error: Missing guarded AI plan token. No actions submitted."
+    if len(actions) == 1 and isinstance(actions[0], dict) and actions[0].get("type") in ("scene_detect", "scene_markers"):
+        if type(actions[0].get("repeat", 1)) is not int or actions[0].get("repeat", 1) != 1:
+            return "Error: Scene plans require one action."
+        action = "detect" if actions[0]["type"] == "scene_detect" else "markers"
         try:
-            results.append(_exec_one(act))
+            return _fmt(_scene_request(action, 0.35, 0.1, expectedPlanToken=token))
         except BridgeError as exc:
-            return FailedResult(_fmt({"error": str(exc), "results": results, "completedIndices": list(range(i)),
-                                      "failedIndex": i, "skippedIndices": list(range(i + 1, len(actions)))}))
-
-    return f"AI executed {len(actions)} action(s):\n" + "\n".join(results)
+            return FailedResult(str(exc))
+    try:
+        plan = _planned_actions(actions)
+    except (ValueError, OverflowError) as exc:
+        return f"Error: {exc}"
+    return _guarded_actions(plan, token=token)
 
 
 @mcp.tool(annotations=_tool_annotations("ai_command_gemma"))
 def ai_command_gemma(query: str, model: str = "unsloth/gemma-4-E4B-it-UD-MLX-4bit") -> str:
     """Use Gemma 4 (via MLX on Apple Silicon) for agentic natural language editing.
     Unlike ai_command which uses a fixed action schema, this runs a multi-turn
-    tool-calling loop and can access all bridge methods.
+    tool-calling loop and can access all bridge methods. It does not use a guarded
+    standard plan. Inspect progress in Final Cut Pro before any further edits on failure.
     Requires a running local Gemma model server with a compatible chat API at http://localhost:8080.
 
     Args:
@@ -3409,9 +3417,9 @@ def ai_command_gemma(query: str, model: str = "unsloth/gemma-4-E4B-it-UD-MLX-4bi
         model: HuggingFace model ID (default: unsloth/gemma-4-E4B-it-UD-MLX-4bit)
     """
     r = bridge.call("command.aiGemma", query=query, model=model)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return r.get("summary", "Done.")
+    if _unconfirmed(r) or not isinstance(r.get("summary"), str) or not r["summary"].strip():
+        return _edit_failure(r)
+    return r["summary"]
 
 
 # ============================================================
@@ -5184,13 +5192,18 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
         return f"Error: no {level_desc} timestamps found in audio analysis"
 
     # Apply the range to the actual edit positions after shifting by frames.
+    guards = {}
     if offset_frames:
         position = bridge.call("playback.getPosition")
         if _err(position):
             return f"Error: {position['error']}"
         rate = position.get("frameRate", 0)
-        if not rate or rate <= 0:
+        if not _finite(rate) or rate <= 0:
             return "Error: cannot shift cuts without the timeline's frame rate"
+        handle = position.get("sequenceHandle")
+        if not dry_run and (not isinstance(handle, str) or not handle.strip()):
+            return "Error: cannot shift cuts without a verified project handle"
+        guards.update(expectedFrameRate=rate, expectedSequenceHandle=handle)
         times = [t + offset_frames / rate for t in times]
     times = [t for t in times if t > 0.05 and (range_start < 0 or t >= range_start)
              and (range_end < 0 or t <= range_end)]
@@ -5233,7 +5246,7 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
         lines.append(f"\nShortest clip: {min(times[i] - (times[i-1] if i > 0 else 0) for i in range(len(times))):.2f}s")
         return "\n".join(lines)
 
-    result = _batch_result(bridge.call("timeline.bladeAtTimes", times=times), "cuts", len(times))
+    result = _batch_result(_guarded_timeline("timeline.bladeAtTimes", times=times, **guards), "cuts", len(times))
     if isinstance(result, FailedResult):
         return result
     return header + f"Applied {len(times)}/{len(times)} cuts"
@@ -7605,44 +7618,10 @@ def batch_color_correct(correction: str = "addColorBoard", clip_count: int = 0) 
 
 
 def _batch_effects(clip_count, params):
-    if clip_count < 0:
-        return "Error: clip_count must be zero or positive"
-    correction = params.get("action")
-    results = []
-    report = {"applied": 0, "errors": 0, "results": results}
-    if correction:
-        report["correction"] = correction
-    previous = None
-    while not clip_count or len(results) < clip_count:
-        i = len(results)
-        try:
-            if i:
-                _dispatch("timeline", "nextEdit")
-            position = _confirmed_object("playback.getPosition").get("seconds")
-            if not _finite(position):
-                raise BridgeError("Cannot verify the playhead")
-            if previous is not None and position <= previous:
-                if position == previous and not clip_count:
-                    break
-                raise BridgeError("The playhead did not advance")
-            previous = position
-            _dispatch("timeline", "selectClipAtPlayhead")
-            if correction:
-                _dispatch("timeline", correction)
-                results.append({"clip": i, "success": True, "correction": correction})
-            else:
-                r = _confirmed_object("effects.apply", **params)
-                if r.get("status") != "ok":
-                    raise BridgeError(f"Effect unconfirmed: {_fmt(r)}")
-                results.append({"clip": i, "success": True, "effect": r.get("effect")})
-            report["applied"] += 1
-        except BridgeError as exc:
-            results.append({"clip": i, "success": False, "error": str(exc)})
-            report.update(status="partial" if i else "error", total=len(results), errors=1,
-                          completedIndices=list(range(i)), failedIndex=i,
-                          skippedIndices=list(range(i + 1, clip_count)))
-            return FailedResult(_fmt(report))
-    return _fmt(dict(report, total=len(results)))
+    if type(clip_count) is not int or not 0 <= clip_count <= 1000:
+        return "Error: clip_count must be between 0 and 1000"
+    entry = {"type": "timeline" if "action" in params else "effect", **params}
+    return _guarded_actions([entry], clip_count=clip_count)
 
 
 # ============================================================
