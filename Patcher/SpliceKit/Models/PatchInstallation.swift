@@ -164,8 +164,12 @@ struct PatchTransaction {
     private var folders = [String: PatchContents.Identity]()
     private var privateItems = [URL: PatchContents]()
     private var payloadCopies = [URL: URL]()
+    private var scriptArchives = [URL: URL]()
+    private var retainedScripts = [URL: PatchContents.Identity]()
     private var preparingApp: (url: URL, identity: PatchContents.Identity)?
-    var recoveryPaths: String { staging.values.map(\.path).sorted().joined(separator: "\n") }
+    var recoveryPaths: String {
+        (staging.values.map(\.path) + retainedScripts.keys.map(\.path)).sorted().joined(separator: "\n")
+    }
 
     static func move(_ source: URL, _ target: URL, _ flags: UInt32) -> Int32 {
         renamex_np(source.path, target.path, flags)
@@ -276,7 +280,8 @@ struct PatchTransaction {
         return app
     }
 
-    mutating func add(_ source: URL, to target: URL, previous: PatchContents?, keepPayload: Bool = false) throws {
+    mutating func add(_ source: URL, to target: URL, previous: PatchContents?, keepPayload: Bool = false,
+                      scriptSupport: URL? = nil) throws {
         // A new script may be edited in place immediately after the move.
         // An independent copy survives even when the original inode changes.
         if keepPayload {
@@ -289,6 +294,13 @@ struct PatchTransaction {
             payloadCopies[source] = backup
         }
         let change = try PatchChange(source, to: target, previous: previous)
+        if let scriptSupport {
+            // The archive must stay on the script's volume and outside the
+            // watched lua tree. Applications can be on a separate volume.
+            let local = try volume(scriptSupport) == volume(target.deletingLastPathComponent())
+            let parent = local ? scriptSupport : lock.parent
+            scriptArchives[source] = parent.appendingPathComponent("Recovered Scripts \(identifier.uuidString)")
+        }
         if let preparingApp, preparingApp.url.path == source.path {
             guard change.incoming.identity == preparingApp.identity else { throw PatchContents.changed(source) }
             self.preparingApp = nil
@@ -435,6 +447,10 @@ struct PatchTransaction {
                 var reason = error.localizedDescription
                 for previous in changes.prefix(index).reversed() {
                     do {
+                        if let archive = scriptArchives[previous.source],
+                           try volume(archive.deletingLastPathComponent()) != volume(previous.target.deletingLastPathComponent()) {
+                            throw PatchError.msg("No safe archive on the script volume. Keep the script at \(previous.target.path).")
+                        }
                         try transfer(previous, reversing: true, using: move, beforeMove: verifyMarker)
                     } catch {
                         needsRecovery = true
@@ -449,7 +465,7 @@ struct PatchTransaction {
                             created = nil
                             try superseded.relocate(in: parent, backup: priorBackup, restoring: true)
                         }
-                        try finish(published: false, keepDisplaced: false, record: created,
+                        try finish(published: false, keepDisplaced: false, record: created, rolledBack: index,
                                    using: move, verifyMarker: verifyMarker)
                         if !repairing { try clearMarker() }
                     } catch {
@@ -459,6 +475,9 @@ struct PatchTransaction {
                 }
                 if needsRecovery {
                     throw PatchError.msg("Couldn’t safely restore every file. Check \(change.target.path). Keep each recovery folder below and contact support.\n\(recoveryPaths)\n\(reason)")
+                }
+                if !retainedScripts.isEmpty {
+                    reason += "\nCheck the scripts saved in the following folders before retrying.\n\(recoveryPaths)"
                 }
                 throw PatchError.msg("Couldn’t save \(change.target.path). The previous files were preserved.\n\(reason)")
             }
@@ -477,7 +496,7 @@ struct PatchTransaction {
 
     /// Check the live names again after the last move. Only retire known
     /// objects. A changed backup or an unexpected entry belongs to the user.
-    private mutating func finish(published: Bool, keepDisplaced: Bool, record: PatchRecovery?,
+    private mutating func finish(published: Bool, keepDisplaced: Bool, record: PatchRecovery?, rolledBack: Int = 0,
                                  using move: Move, verifyMarker: () throws -> Void) throws {
         var disposable = privateItems
         for change in changes.reversed() {
@@ -495,8 +514,14 @@ struct PatchTransaction {
             try record?.clear(in: lock.parent, using: move)
             return
         }
-        for change in changes {
+        for (index, change) in changes.enumerated() {
             try change.verify(published: published, fullTree: false)
+            if index < rolledBack, let archive = scriptArchives[change.source] {
+                // A writer may still hold the descriptor even though the bytes
+                // match. Keep this very inode, never just the original payload.
+                try retainScript(change, index: index, in: archive)
+                disposable.removeValue(forKey: change.source)
+            }
             if let copy = payloadCopies[change.source], let contents = disposable.removeValue(forKey: copy) {
                 try discard(copy, matching: contents)
             }
@@ -509,6 +534,20 @@ struct PatchTransaction {
         try record?.clear(in: lock.parent, using: move)
         try removeEmptyFolders()
         staging.removeAll()
+    }
+
+    private mutating func retainScript(_ change: PatchChange, index: Int, in archive: URL) throws {
+        if retainedScripts[archive] == nil {
+            try Self.createStaging(archive)
+            retainedScripts[archive] = try PatchContents.Identity.directory(archive)
+        }
+        let saved = archive.appendingPathComponent("\(index)-\(change.target.lastPathComponent).saved")
+        guard try PatchContents.Identity.directory(archive) == retainedScripts[archive],
+              try volume(archive) == volume(change.source.deletingLastPathComponent()),
+              Self.move(change.source, saved, UInt32(RENAME_EXCL)) == 0 else {
+            throw PatchError.msg("Couldn’t retain the withdrawn script. Keep \(change.source.path) and \(archive.path).")
+        }
+        try PatchContents.require(change.incoming, at: saved)
     }
 
     /// Move an exact backup out of its known name before retiring it. If a
@@ -888,9 +927,15 @@ struct PatchInstallation: Sendable {
                 let exists = try hasInstallationEntry(target)
                 guard !exists || (replace && fileType(target) == .typeRegular) else { continue }
                 let previous = exists ? (try PatchContents(target)) : nil
-                let staged = try transaction.stagingDirectory(for: folder).appendingPathComponent(UUID().uuidString)
+                let support = home.appendingPathComponent("Library/Application Support/SpliceKit")
+                // Keep even an interrupted withdrawal outside automatic Lua
+                // loading when the support directory is on the same volume.
+                let useSupport = try !replace && volume(folder) == volume(support)
+                let local = try transaction.stagingDirectory(for: useSupport ? support : folder)
+                let staged = local.appendingPathComponent(UUID().uuidString)
                 try files.copyItem(at: item, to: staged)
-                try transaction.add(staged, to: target, previous: previous, keepPayload: true)
+                try transaction.add(staged, to: target, previous: previous, keepPayload: true,
+                                    scriptSupport: replace ? nil : support)
             }
         }
     }

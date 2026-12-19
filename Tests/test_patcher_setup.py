@@ -1023,6 +1023,43 @@ int main(int argc, char **argv) {
         self.assertEqual(self.script.read_bytes(), bundled)
         self.assertEqual(self.tool.read_bytes(), self.stock.read_bytes())
 
+    def check_late_script_writer(self):
+        bundled = self.new_script_update()
+        support = self.root / "Library/Application Support/SpliceKit"
+        with ExitStack() as files:
+            with self.paused([self.probe, "update", self.root, "hold-script-failure"],
+                             "previous files were preserved") as messages:
+                writer = files.enter_context(self.script.open("r+b"))
+                opened = os.fstat(writer.fileno())
+                self.assertEqual(self.script.read_bytes(), bundled)
+            # First write only after the publisher has finished all cleanup.
+            self.assertFalse(self.script.exists())
+            self.assertEqual(self.invoke("pending"), "false")
+            writer.write(b"late save")
+            writer.truncate()
+            writer.flush()
+            os.fsync(writer.fileno())
+        archive, = support.glob("Recovered Scripts */*-skducking_4_1.lua.saved")
+        self.assertIn(str(archive.parent), messages[0])
+        self.assertTrue(os.path.samestat(opened, archive.stat()))
+        self.assertEqual(archive.read_bytes(), b"late save")
+        self.assertNotIn((support / "lua").resolve(), archive.resolve().parents)
+        self.assertEqual(self.tool.read_text(), "old tool")
+        self.invoke("update", "missing")
+        self.assertEqual(self.script.read_bytes(), bundled)
+        self.assertEqual(archive.read_bytes(), b"late save")
+        self.assertFalse(archive.samefile(self.script))
+
+    def test_open_lua_writer_remains_reachable_after_rollback_cleanup(self):
+        self.check_late_script_writer()
+
+    @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
+    def test_open_lua_writer_retained_on_script_volume_when_app_is_elsewhere(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
+            self.assertNotEqual(self.root.stat().st_dev, Path(other).stat().st_dev)
+            (self.root / "Applications").symlink_to(other, target_is_directory=True)
+            self.check_late_script_writer()
+
     def check_changed_tool(self, phase, *, atomic):
         self.fixture()
         self.invoke("install", "ok")

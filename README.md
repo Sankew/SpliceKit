@@ -195,6 +195,8 @@ Quit both enhanced Final Cut Pro editions and any running SpliceKit tools. [Chec
 
 For a reported error, fix the issue and click **Retry**. After an unexpected quit, reopen SpliceKit before opening the enhanced editor, including from Finder. Keep any recovery folders shown in a message.
 
+If setup rolls back a new Lua script, the message lists a **Recovered Scripts** folder, usually in `~/Library/Application Support/SpliceKit/`. Finish saving and close any open script editors. The `.saved` files there can contain changes made even after rollback. Back them up and compare them with your installed scripts before merging edits. SpliceKit leaves those files outside the folders that load scripts automatically.
+
 | What you see | What to do |
 | --- | --- |
 | **Repair SpliceKit** | The enhanced copy is still in place. Repair the framework and shared tools before launching it. |
