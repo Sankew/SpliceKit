@@ -139,6 +139,11 @@ struct PatcherSetupProbe {
                             errno = EIO
                             return -1
                         }
+                        if (scenario.hasSuffix("-reversing-consumer") || scenario == "hold-fallback-reverse-gap-consumer")
+                            && target.path == destination.path {
+                            errno = EIO
+                            return -1
+                        }
                         if scenario == "late-lua-edit" && target.lastPathComponent == "added.lua" {
                             precondition(flags == UInt32(RENAME_EXCL))
                             try! Data("my script".utf8).write(to: target, options: .withoutOverwriting)
@@ -187,15 +192,26 @@ struct PatcherSetupProbe {
                             return -1
                         }
                         let status = PatchTransaction.move(source, target, flags)
-                        if status == 0 && scenario == "hold-retire" && target.path == destination.path {
+                        if status == 0 && (scenario == "hold-retire" || scenario.hasSuffix("-retire-consumer"))
+                            && target.path == destination.path {
                             awaitResume() // Last move succeeded. Cleanup still owns the old items.
                         }
                         if status == 0 && scenario == "hold-consumer" && target.lastPathComponent == "last.lua" {
                             awaitResume()
                         }
-                        if status == 0 && scenario == "hold-fallback-consumer" && source.path == destination.path {
+                        if status == 0 && (scenario == "hold-fallback-consumer" || scenario == "hold-fallback-embedded-consumer")
+                            && source.path == destination.path {
                             awaitResume() // The former app is in staging. The final exclusive move is next.
                         }
+                        if status == 0 && scenario.hasSuffix("-first-consumer") && !inStaging
+                            && target.lastPathComponent == "silence-detector" { awaitResume() }
+                        if status == 0 && scenario == "hold-fallback-tool-gap-consumer" && inStaging
+                            && source.path == parent.appendingPathComponent("tools/silence-detector").path { awaitResume() }
+                        if status == 0 && scenario.hasSuffix("-reversing-consumer") && inStaging
+                            && source.lastPathComponent == "last.lua" { awaitResume() }
+                        if status == 0 && scenario == "hold-fallback-reverse-gap-consumer" && inStaging
+                            && source.path == parent.appendingPathComponent("tools/whisper-transcriber").path
+                            && target.lastPathComponent != source.lastPathComponent { awaitResume() }
                         if status == 0 && scenario == "interrupt-fallback-incoming" &&
                             inStaging && target.lastPathComponent.hasPrefix("Replacement-") {
                             _exit(86) // The original enhanced copy is still live.

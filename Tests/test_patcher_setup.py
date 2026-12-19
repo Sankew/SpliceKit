@@ -69,11 +69,18 @@ class PatcherSetupTests(unittest.TestCase):
 #include <stdio.h>
 #include <string.h>
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--consumer-fixture") == 0) {
+    if ((argc == 2 || argc == 4) && strcmp(argv[1], "--consumer-fixture") == 0) {
         puts("ready");
         fflush(stdout);
         char line[32];
-        return !fgets(line, sizeof line, stdin) || strcmp(line, "resume\n") != 0;
+        if (!fgets(line, sizeof line, stdin) || strcmp(line, "resume\n") != 0) return 1;
+        if (argc == 4) {
+            // Only open the resource after the publisher has already returned.
+            FILE *resource = fopen(argv[2], "r");
+            if (!resource || !fgets(line, sizeof line, resource)) return 2;
+            fclose(resource);
+            if (strcmp(line, argv[3])) return 3;
+        }
     }
     return 0;
 }
@@ -696,38 +703,106 @@ int main(int argc, char **argv) {
             self.assertEqual(self.snapshot(), before)
         self.invoke("rebuild", "consumer")
 
-    def test_real_helper_starting_after_last_companion_prevents_app_promotion(self):
+    def check_late_consumer(self, phase):
         self.fixture()
+        version = self.payload / "tools/Tokenizer.bundle/version"
+        version.parent.mkdir()
+        version.write_text("old")
         self.invoke("install", "ok")
+        self.original.rename(self.root / "Disconnected.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        version.write_text("new")
         app = self.destination.stat()
         tools = self.destination.parent / "tools"
         previous = tools / "silence-detector"
         previous.write_text("previous revision")
+        second = tools / "structure-analyzer"
+        second.write_text("second tool")
         (self.payload / "Scripts/lua/last.lua").write_text("added")
+        script = self.root / "Library/Application Support/SpliceKit/lua/last.lua"
+        early = phase.endswith("-first-consumer") or phase == "hold-fallback-tool-gap-consumer"
+        reverse_gap = phase == "hold-fallback-reverse-gap-consumer"
+        embedded = phase == "hold-fallback-embedded-consumer"
+        app_gap = phase == "hold-fallback-consumer" or embedded
+        embedded_tool = "Contents/Frameworks/SpliceKit.framework/Versions/A/Resources/reader"
+        if embedded:
+            shutil.copy2(self.stock, self.destination / embedded_tool)
+        expected = "old" if early or reverse_gap else "new"
+        error = "embedded SpliceKit tool" if embedded else "shared SpliceKit tool"
         with ExitStack() as consumers:
-            with self.paused([self.probe, "update", self.root, "hold-consumer"], "shared SpliceKit tool"):
-                self.assertTrue((self.root / "Library/Application Support/SpliceKit/lua/last.lua").is_file())
+            with self.paused([self.probe, "update", self.root, phase], error) as messages:
+                self.assertEqual(self.destination.exists(), not app_gap)
+                helper = tools / ("beat-detector" if reverse_gap else "whisper-transcriber")
+                if embedded:
+                    helper, = self.destination.parent.glob(".SpliceKit-*/FCP.app/" + embedded_tool)
+                consumers.enter_context(self.paused([helper, "--consumer-fixture",
+                                                     tools / "Tokenizer.bundle/version", expected]))
+            self.assertIn("Click Back", messages[0])
+            self.assertEqual(self.invoke("pending"), "true")
+            self.deployment("check", refused=True)
+            self.assertIn(error, self.invoke("restore" if embedded else "update", "consumer", success=False))
+            if embedded:
+                self.assertFalse(self.destination.exists())
+                self.assertEqual(self.invoke("recovery"), "true FCP.app")
+            elif phase.endswith("-retire-consumer"):
+                self.assertFalse(os.path.samestat(app, self.destination.stat()))
+            else:
+                self.assertTrue(os.path.samestat(app, self.destination.stat()))
+                if app_gap:
+                    self.assertEqual(self.invoke("recovery"), "false FCP.app")
+            if early:
+                self.assertEqual(second.read_text(), "second tool")
+            if phase == "hold-fallback-tool-gap-consumer":
+                self.assertFalse(previous.exists())
+            else:
                 self.assertEqual(previous.read_bytes(), self.stock.read_bytes())
-                consumers.enter_context(self.paused([tools / "whisper-transcriber", "--consumer-fixture"]))
-            self.assertTrue(os.path.samestat(app, self.destination.stat()))
-            self.assertEqual(previous.read_text(), "previous revision")
-            self.assertFalse((self.root / "Library/Application Support/SpliceKit/lua/last.lua").exists())
-        self.invoke("update", "consumer")
+            if reverse_gap:
+                self.assertFalse((tools / "whisper-transcriber").exists())
+            self.assertEqual(script.exists(), not (early or reverse_gap or phase.endswith("-reversing-consumer")))
+            self.assertEqual((tools / "Tokenizer.bundle/version").read_text(), expected)
+        # One offline repair or restore after the reader has exited.
+        self.invoke("restore" if embedded else "update", "consumer")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(self.invoke("recovery"), "false none")
+        self.deployment()
+        self.invoke("access", "consumer")
         self.assertEqual(previous.read_bytes(), self.stock.read_bytes())
+        self.assertEqual(second.read_bytes(), self.stock.read_bytes())
+        self.assertEqual((tools / "Tokenizer.bundle/version").read_text(), "new")
+        self.assertEqual(script.read_text(), "added")
+
+    def test_real_helper_starting_after_last_companion_prevents_app_promotion(self):
+        self.check_late_consumer("hold-consumer")
 
     def test_consumer_starting_in_exclusive_app_gap_restores_previous_editor(self):
-        self.fixture()
-        self.invoke("install", "ok")
-        app = self.destination.stat()
-        helper = self.destination.parent / "tools/whisper-transcriber"
-        with ExitStack() as consumers:
-            with self.paused([self.probe, "update", self.root, "hold-fallback-consumer"], "shared SpliceKit tool"):
-                self.assertFalse(self.destination.exists())
-                consumers.enter_context(self.paused([helper, "--consumer-fixture"]))
-            self.assertTrue(os.path.samestat(app, self.destination.stat()))
-            self.assertEqual(self.invoke("pending"), "false")
-            self.assertEqual(self.invoke("recovery"), "false none")
-        self.invoke("update", "consumer")
+        self.check_late_consumer("hold-fallback-consumer")
+
+    def test_displaced_editor_reader_prevents_refilling_vacancy_until_restore(self):
+        self.check_late_consumer("hold-fallback-embedded-consumer")
+
+    def test_reader_before_second_tool_blocks_next_promotion_and_rollback(self):
+        self.check_late_consumer("hold-first-consumer")
+
+    def test_reader_before_second_tool_blocks_next_exclusive_promotion(self):
+        self.check_late_consumer("hold-fallback-first-consumer")
+
+    def test_reader_in_exclusive_tool_gap_defers_final_move(self):
+        self.check_late_consumer("hold-fallback-tool-gap-consumer")
+
+    def test_reader_during_rollback_keeps_its_resource(self):
+        self.check_late_consumer("hold-reversing-consumer")
+
+    def test_reader_during_exclusive_rollback_keeps_its_resource(self):
+        self.check_late_consumer("hold-fallback-reversing-consumer")
+
+    def test_reader_in_reverse_exclusive_gap_defers_remaining_moves(self):
+        self.check_late_consumer("hold-fallback-reverse-gap-consumer")
+
+    def test_reader_after_editor_move_defers_retirement(self):
+        self.check_late_consumer("hold-retire-consumer")
+
+    def test_reader_after_exclusive_editor_move_defers_retirement(self):
+        self.check_late_consumer("hold-fallback-retire-consumer")
 
     def test_deployment_lock_excludes_swift_across_editions_until_release(self):
         self.fixture()

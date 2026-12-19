@@ -216,7 +216,7 @@ enum PatchConsumers {
         throw unavailable
     }
 
-    static func requireIdle(in home: URL, paths: [String]) throws {
+    static func requireIdle(in home: URL, paths: [String], restoringVacantEditor: Bool = false) throws {
         let parent = PatchInstallation.folder(in: home)
         func roots(_ folder: URL) -> [String] {
             [folder, folder.resolvingSymlinksInPath()].map { $0.standardizedFileURL.path + "/" }
@@ -228,6 +228,7 @@ enum PatchConsumers {
         let suffix = "/" + FinalCutBundle.executable
         for path in paths {
             if tools.contains(where: { path.hasPrefix($0) }) {
+                if restoringVacantEditor { continue }
                 throw PatchError.msg("A shared SpliceKit tool is running at \(path). Let it finish, then retry.")
             }
             let directory = directories.first(where: { path.hasPrefix($0) })
