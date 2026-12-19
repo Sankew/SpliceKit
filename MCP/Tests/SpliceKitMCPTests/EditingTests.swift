@@ -1991,6 +1991,47 @@ private let exportedXML = """
     }
 }
 
+@Test func retainedNativeStageSurvivesTheClientErrorPathWithoutReplay() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let flags: Value = ["fileRevisionVerified": true, "fcpxmlVerifiedPublication": true,
+                        "fcpxmlStructureVerified": true, "flexMusicSafePublication": true,
+                        "flexMusicVerifiedDuration": true, "fileExchangeVerified": true]
+    for name in ["export_xml", "flexmusic_render_to_file", "export_otio"] {
+        let audio = name == "flexmusic_render_to_file"
+        let target = folder.appendingPathComponent(audio ? "Cut.wav" : name == "export_otio" ? "Cut.otio" : "Cut.fcpxml")
+        let stage = folder.appendingPathComponent(".retained-" + target.lastPathComponent)
+        let bytes = audio ? Data("unverified render".utf8) : Data()
+        try bytes.write(to: stage)
+        try Data(exportedXML.utf8).write(to: target)
+        let before = try TimelineExchange.readFileInfo(target)
+        let message = "Could not verify output. Inspect \(stage.path)"
+        let details: Value = ["error": .string(message), "stagingPath": .string(stage.path)]
+        let error: Value = ["jsonrpc": "2.0", "id": 2, "error": ["code": -32000, "message": .string(message), "data": details]]
+        let input: [String: Value] = audio
+            ? ["song_uid": "song", "duration_seconds": 1, "format": "wav", "output_path": .string(target.path), "replace_existing": true]
+            : ["path": .string(target.path), "replace_existing": true]
+        let args = try arguments(name, input)
+        let requests = try await recordedRequests(replies: [reply(1, ["capabilities": flags]), error]) { bridge in
+            do {
+                _ = try await TimelineExchange(bridge: bridge).run(name, args)
+                Issue.record("A retained staging file was reported as a successful export")
+            } catch let failure as ToolFailure {
+                let lines = failure.message.split(separator: "\n", maxSplits: 1)
+                #expect(lines.first == message[...])
+                let data = try #require(lines.last)
+                #expect(try Value.string(String(data)).decodedJSON() == details)
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", audio ? "flexmusic.renderToFile" : "fcpxml.export"])
+        #expect(try Data(contentsOf: stage) == bytes)
+        #expect(try TimelineExchange.readFileInfo(target)?.st_ino == before?.st_ino)
+        #expect(try Data(contentsOf: target) == Data(exportedXML.utf8))
+    }
+}
+
 @Test func nativeReplacementRequiresExchangeSupportAndPreservesRPCConflicts() async throws {
     let files = FileManager.default
     let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

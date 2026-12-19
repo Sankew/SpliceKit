@@ -1620,14 +1620,18 @@ _BOUND_IMPORT_FLAGS = ("fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerif
                        "fcpxmlImportDestinationVerified", "fcpxmlImportDestinationCapture")
 
 
-def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallback=None,
+def _insert_xml(xml, internal=True, *, require_project=None, allow_file_fallback=None,
                 collection=False, expected_token=None):
     if type(internal) is not bool or (allow_file_fallback is not None and type(allow_file_fallback) is not bool):
         raise ValueError("Import mode and fallback must be Boolean")
     kind = _xml_kind(xml)
+    if require_project is None:
+        # A direct document import deliberately accepts browser clips. A raw
+        # bound request has already resolved its stricter default at ingress.
+        require_project = kind == "project"
     if require_project and kind != "project":
         raise ValueError("Timeline conversion did not produce a project")
-    params = {"xml": xml, "internal": internal, "requireProject": kind == "project"}
+    params = {"xml": xml, "internal": internal, "requireProject": require_project}
     if allow_file_fallback is not None:
         params["allowFileFallback"] = allow_file_fallback
     project_count = len(list(ET.fromstring(xml).iter("project")))
@@ -2033,7 +2037,7 @@ def _batch_result(r, key, expected=None):
 def _unique_members(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
-        raise ValueError("Duplicate batch field")
+        raise ValueError("Duplicate JSON field")
     return result
 
 
@@ -2976,7 +2980,8 @@ def call_method(class_name: str, selector: str, class_method: bool = True) -> st
 def raw_call(method: str, params: str = "{}") -> str:
     """Send a raw JSON-RPC call to SpliceKit. Last resort when no other tool fits."""
     try:
-        p = json.loads(params, object_pairs_hook=_unique_members if method == "timeline.batchActions" else None)
+        strict = method in ("timeline.batchActions", "fcpxml.import")
+        p = json.loads(params, object_pairs_hook=_unique_members if strict else None)
     except (ValueError, RecursionError) as e:
         return f"Invalid JSON params: {e}"
     if not isinstance(p, dict):
@@ -3004,8 +3009,14 @@ def raw_call(method: str, params: str = "{}") -> str:
         return flexmusic_render_to_file(p.get("songUID"), p.get("durationSeconds"), p.get("outputPath"),
                                         p.get("format", "m4a"), p.get("replaceExisting", False))
     if method == "fcpxml.import":
+        bound = "expectedDestinationToken" in p
+        if bound and not isinstance(p["expectedDestinationToken"], str):
+            return "Error: Expected a nonempty destination token"
+        if "requireProject" in p and type(p["requireProject"]) is not bool:
+            return "Error: requireProject must be a Boolean"
         try:
-            return _fmt(_insert_xml(p.get("xml"), p.get("internal", False), require_project=p.get("requireProject", False),
+            return _fmt(_insert_xml(p.get("xml"), p.get("internal", False),
+                                    require_project=p.get("requireProject", True if bound else None),
                                     allow_file_fallback=p.get("allowFileFallback"),
                                     expected_token=p.get("expectedDestinationToken")))
         except (BridgeError, ValueError) as exc:
@@ -5067,7 +5078,7 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
 
     if xml is not None:
         try:
-            reply = _insert_xml(xml, require_project=summary.get("converter") == "native",
+            reply = _insert_xml(xml, require_project=True if summary.get("converter") == "native" else None,
                                 expected_token=destination_token)
         except (BridgeError, ValueError, OSError) as exc:
             return FailedResult(_fmt({**summary, "status": "error", "error": str(exc)}))

@@ -191,6 +191,35 @@ class OTIOCompatTests(unittest.TestCase):
                 self.assertEqual(calls.call_args.kwargs, {"xml": browser, "internal": True, "requireProject": False,
                                                           "expectedDestinationToken": "Event-A", "allowFileFallback": False})
 
+    def test_raw_bound_import_requires_a_project_unless_explicitly_disabled(self):
+        browser = "<fcpxml><event><asset-clip/></event></fcpxml>"
+        for xml in (PROJECT, browser):
+            for options in ({}, {"requireProject": True}, {"requireProject": False},
+                            {"requireProject": 0}, {"requireProject": 1}, {"requireProject": None},
+                            {"requireProject": "false"}, {"requireProject": []}):
+                params = {"xml": xml, "internal": True, "expectedDestinationToken": "Event-A", **options}
+                required = options.get("requireProject", True)
+                accepted = IMPORTED if xml == PROJECT else dict(ACCEPTED, importKind="clips")
+                with self.subTest(params=params), patch.object(self.module.bridge, "call",
+                                                              side_effect=[READY, accepted]) as call:
+                    result = self.module.raw_call("fcpxml.import", json.dumps(params))
+                    if type(required) is not bool or (xml == browser and required):
+                        self.assertTrue(result.startswith("Error:"), result)
+                        call.assert_not_called()
+                    else:
+                        self.assertEqual(json.loads(result), accepted)
+                        self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "fcpxml.import"])
+                        self.assertEqual(call.call_args.kwargs, dict(params, requireProject=required, allowFileFallback=False))
+                        self.assertIs(call.call_args.kwargs["requireProject"], required)
+        with patch.object(self.module.bridge, "call") as call:
+            for token in (None, "", 1):
+                result = self.module.raw_call("fcpxml.import", json.dumps(
+                    {"xml": browser, "internal": True, "expectedDestinationToken": token, "requireProject": False}))
+                self.assertTrue(result.startswith("Error:"))
+            duplicate = json.dumps(params)[:-1] + r', "require\u0050roject": false}'
+            self.assertIn("Duplicate", self.module.raw_call("fcpxml.import", duplicate))
+            call.assert_not_called()
+
     def test_native_import_is_never_retried_as_an_adapter_import(self):
         responses = [READY, CAPTURE, READY, {"status": "ok", "fcpxml": PROJECT}, READY, {"error": "connection lost"}]
         with patch.object(self.module.bridge, "call", side_effect=responses) as bridge, \
@@ -1295,6 +1324,55 @@ class OTIOCompatTests(unittest.TestCase):
                     self.assertEqual(details[key], data[key])
                 self.assertEqual(recovery.read_bytes(), b"winner")
                 self.assertEqual(target.read_text(), "old" if audio else PROJECT)
+
+    def test_retained_native_stage_reaches_the_caller_without_cleanup_or_retry(self):
+        for kind in ("xml", "music", "converted"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as folder:
+                module = load_server_module()
+                audio = kind == "music"
+                target = Path(folder) / ("Cut." + {"xml": "fcpxml", "music": "wav", "converted": "otio"}[kind])
+                original = b"existing" if audio else PROJECT.encode()
+                target.write_bytes(original)
+                before = target.lstat()
+                data = b"unverified render" if audio else b""
+                sock = Mock()
+                errors = []
+
+                def receive(_):
+                    request = json.loads(sock.sendall.call_args.args[0])
+                    reply = {"jsonrpc": "2.0", "id": request["id"]}
+                    if request["method"] == "system.version":
+                        reply["result"] = MUSIC_READY if audio else READY
+                    else:
+                        destination = Path(request["params"]["outputPath" if audio else "path"])
+                        stage = destination.parent / ".retained" / destination.name
+                        stage.parent.mkdir()
+                        stage.write_bytes(data)
+                        message = f"Could not verify output. Inspect {stage}"
+                        error = {"code": -32000, "message": message,
+                                 "data": {"error": message, "stagingPath": str(stage)}}
+                        reply["error"] = error
+                        errors.append(error)
+                    return json.dumps(reply).encode() + b"\n"
+
+                sock.recv.side_effect = receive
+                with patch("socket.create_connection", return_value=sock), \
+                        patch.object(module.otio_adapter, "convert") as convert:
+                    if audio:
+                        result = module.flexmusic_render_to_file("song", 1, str(target), "wav", True)
+                    elif kind == "converted":
+                        result = module.export_otio(str(target), replace_existing=True)
+                    else:
+                        result = module.export_xml(str(target), True)
+                convert.assert_not_called()
+                self.assertTrue(result.startswith("Error:"), result)
+                (error,) = errors
+                self.assertEqual(json.loads(result[result.index("{"):])["error"], error)
+                self.assertEqual(Path(error["data"]["stagingPath"]).read_bytes(), data)
+                self.assertTrue(os.path.samestat(before, target.lstat()))
+                self.assertEqual(target.read_bytes(), original)
+                self.assertEqual([json.loads(c.args[0])["method"] for c in sock.sendall.call_args_list],
+                                 ["system.version", "flexmusic.renderToFile" if audio else "fcpxml.export"])
 
     def test_verified_package_publication_sends_recorded_file_identity(self):
         module = load_server_module()
