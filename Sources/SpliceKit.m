@@ -40,8 +40,14 @@
 extern NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params);
 extern NSDictionary *SpliceKit_handleFCPXMLExport(NSDictionary *params);
 extern NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path);
+extern NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
+                                          NSDictionary *expectedDestination, NSTimeInterval deadline,
+                                          NSString *(^prepare)(const struct stat *),
+                                          NSString *(^writeFile)(NSString *),
+                                          NSString *(^validate)(NSString *, NSDictionary *));
 extern NSDictionary *SpliceKit_publishFCPXMLCopy(NSDictionary *snapshot, NSString *path, NSDictionary *approval);
 extern void SpliceKit_removeXMLCapture(NSDictionary *snapshot);
+extern NSDictionary *SpliceKit_captureImportDestination(void);
 extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 extern BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document);
 extern CMTime SpliceKit_FCPXMLTime(NSString *value);
@@ -885,7 +891,12 @@ static BOOL otio_isTitleGenerator(NSDictionary *ref) {
     }
 
     NSDictionary *params = otio_generatorParams(ref);
-    return params[@"text_xml"] != nil || params[@"text_style_def_xml"] != nil;
+    for (NSString *key in @[@"text_xml", @"text_style_def_xml"]) {
+        id value = params[key];
+        if (([value isKindOfClass:NSArray.class] && [value count]) ||
+            ([value isKindOfClass:NSString.class] && [value length])) return YES;
+    }
+    return NO;
 }
 
 // ---- Main converter ----
@@ -1160,6 +1171,21 @@ static BOOL otio_hasContainerMarkers(NSDictionary *container) {
     return markers && markers != NSNull.null && (!otio_array(markers) || [markers count]);
 }
 
+// Check the whole input before an earlier unsupported track can send a later
+// marked generator to an older adapter that substitutes an unmarked gap.
+static BOOL otio_wouldLoseGeneratorMarker(NSDictionary *node) {
+    if ([node[@"OTIO_SCHEMA"] hasPrefix:@"Clip."] && otio_hasContainerMarkers(node)) {
+        NSDictionary *reference = otio_mediaRef(node);
+        if ([reference[@"OTIO_SCHEMA"] hasPrefix:@"GeneratorReference."] && !otio_isTitleGenerator(reference))
+            return YES;
+    }
+    NSDictionary *stack = otio_dict(node[@"tracks"]);
+    if (stack && otio_wouldLoseGeneratorMarker(stack)) return YES;
+    for (id child in otio_array(node[@"children"]))
+        if (otio_dict(child) && otio_wouldLoseGeneratorMarker(child)) return YES;
+    return NO;
+}
+
 // Normalize each track before producing any XML. Transitions straddle a cut
 // and consume no additional storyline time. Every other item, gaps included,
 // advances this track's own cursor exactly once.
@@ -1252,13 +1278,16 @@ static NSArray *otio_timedChildren(NSDictionary *track, BOOL primary, CMTime *to
 
 /// Parse a .otio JSON file and convert to FCPXML 1.14 string.
 /// Handles multi-track, transitions, titles, markers, source trimming, connected clips.
-static NSString *otio_convert(NSString *otioPath, NSString **error) {
+static NSString *otio_convert(NSString *otioPath, NSString **error, BOOL *allowAdapter) {
     NSData *data = [NSData dataWithContentsOfFile:otioPath];
     if (!data) return otio_reject(error, @"Could not read OTIO input");
 
     NSError *jsonErr = nil;
     NSDictionary *root = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonErr];
     if (!otio_dict(root) || jsonErr) return otio_reject(error, @"Invalid OTIO JSON");
+    if (otio_wouldLoseGeneratorMarker(root))
+        return otio_reject(error, @"Cannot preserve a marker on a non-title generator. Move the marker before importing.");
+    if (allowAdapter) *allowAdapter = YES;
     if (![root[@"OTIO_SCHEMA"] hasPrefix:@"Timeline."]) return otio_reject(error, @"Expected a single OTIO Timeline");
 
     NSString *projectName = root[@"name"] ?: @"";
@@ -1684,26 +1713,48 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
     return xml;
 }
 
-NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
+static NSString *otio_convertSafely(NSString *path, NSString **error, BOOL *allowAdapter) {
+    if (allowAdapter) *allowAdapter = NO;
     @try {
-        return otio_convert(path, error);
+        return otio_convert(path, error, allowAdapter);
     } @catch (NSException *exception) {
         SpliceKit_log(@"[OTIO] Cannot convert input: %@", exception.reason);
         return otio_reject(error, @"Malformed or unsupported OTIO timeline");
     }
 }
 
+NSString *SpliceKit_otioToFCPXMLWithError(NSString *path, NSString **error) {
+    return otio_convertSafely(path, error, NULL);
+}
+
 NSString *SpliceKit_otioToFCPXML(NSString *path) {
     return SpliceKit_otioToFCPXMLWithError(path, NULL);
 }
 
+static BOOL SpliceKit_directTimelineXML(NSString *ext) {
+    return [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
+}
+
+// Capture on acceptance of the open panel, before even scheduling conversion.
+// Other formats use the existing file handoff with its own destination choice.
+static NSDictionary *SpliceKit_captureTimelineImport(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    return (SpliceKit_directTimelineXML(ext) || [ext isEqual:@"otio"]) ? SpliceKit_captureImportDestination() : nil;
+}
+
 // Resolve all conversion choices before the single import call. In particular
 // a missing acknowledgment is never a reason to launch another converter.
-static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
+static NSDictionary *SpliceKit_importTimelineFile(NSString *path, NSDictionary *capture,
     NSString *(^adapter)(NSString *source, NSString *destination, NSString **convertedXML)) {
     NSString *ext = path.pathExtension.lowercaseString;
-    BOOL direct = [ext isEqual:@"fcpxml"] || [ext isEqual:@"fcpxmld"];
+    BOOL direct = SpliceKit_directTimelineXML(ext);
     BOOL otio = [ext isEqual:@"otio"];
+    NSString *token = capture[@"destinationToken"];
+    if (capture[@"error"]) return capture;
+    if ((direct || otio) && (![capture[@"status"] isEqual:@"ok"] ||
+        ![token isKindOfClass:NSString.class] || !token.length))
+        return @{@"error": @"Missing import destination. No import was sent."};
+    if (NSThread.currentThread.isCancelled) return @{@"error": @"Import cancelled before conversion"};
     NSString *xml = nil;
     if (direct) {
         NSString *input = [ext isEqual:@"fcpxmld"] ? [path stringByAppendingPathComponent:@"Info.fcpxml"] : path;
@@ -1712,8 +1763,11 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
         if (!xml) return @{@"error": readError.localizedDescription ?: @"Cannot read FCPXML"};
     } else {
         NSString *reason = nil;
-        if (otio) xml = SpliceKit_otioToFCPXMLWithError(path, &reason);
-        else if (![@[@"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext])
+        if (otio) {
+            BOOL allowAdapter = NO;
+            xml = otio_convertSafely(path, &reason, &allowAdapter);
+            if (!xml && !allowAdapter) return @{@"error": reason ?: @"Cannot verify OTIO input before conversion"};
+        } else if (![@[@"otioz", @"otiod", @"edl", @"aaf"] containsObject:ext])
             return @{@"error": @"Unsupported timeline format"};
         if (!xml) {
             NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -1736,61 +1790,81 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
             }
         }
     }
-    return SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @(direct || otio),
-                                         @"requireProject": @(!direct)});
+    if (NSThread.currentThread.isCancelled) return @{@"error": @"Import cancelled before submission"};
+    if (!direct && !otio)
+        return SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @NO, @"requireProject": @YES});
+    NSDictionary *receipt = SpliceKit_handleFCPXMLImport(@{@"xml": xml, @"internal": @YES,
+        @"expectedDestinationToken": token, @"allowFileFallback": @NO, @"requireProject": direct ? @NO : @YES});
+    if (receipt[@"error"]) return receipt;
+    if (![receipt[@"importOK"] isEqual:@YES] || ![receipt[@"destinationToken"] isEqual:token] ||
+        !([receipt[@"status"] isEqual:@"accepted"] || [receipt[@"status"] isEqual:@"imported"]))
+        return @{@"error": @"Unconfirmed import destination. Inspect the library before retrying.", @"importOK": @NO};
+    return receipt;
 }
 
 // Preserve the save panel's decision across conversion, including when the
 // configured executable implements the old three-argument overwrite protocol.
-static NSString *SpliceKit_publishAdapterExport(NSDictionary *capture, NSString *path, NSDictionary *approval,
+static NSDictionary *SpliceKit_publishAdapterExport(NSDictionary *capture, NSString *path, NSDictionary *approval,
     NSString *(^adapter)(NSString *source, NSString *destination)) {
     NSString *source = capture[@"path"], *ext = path.pathExtension.lowercaseString;
-    if (![@[@"otio", @"edl", @"aaf", @"otioz", @"otiod"] containsObject:ext]) return @"Unsupported timeline format";
+    if (![@[@"otio", @"edl", @"aaf", @"otioz", @"otiod"] containsObject:ext])
+        return @{@"error": @"Unsupported timeline format"};
     if (![SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ||
-        [approval isEqual:capture[@"fileIdentity"]]) return @"Invalid or changed conversion source";
+        [approval isEqual:capture[@"fileIdentity"]]) return @{@"error": @"Invalid or changed conversion source"};
+    if (approval && ([ext isEqual:@"otiod"] || [ext isEqual:@"otioz"]))
+        return @{@"error": @"Timeline bundles require a fresh filename."};
+    if (![ext isEqual:@"otiod"]) {
+        // All regular files use the same exclusive create and recoverable
+        // exchange as XML and music. The adapter sees only a private filename.
+        return SpliceKit_exportFile(path, ext, approval ? @YES : @NO, approval, INFINITY, nil,
+            ^NSString *(NSString *stage) {
+                return adapter(source, stage);
+            }, ^NSString *(NSString *stage, NSDictionary *candidate) {
+                return [SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ?
+                    nil : @"The captured FCPXML changed during conversion";
+            });
+    }
+
+    // Directory bundles have no single-file identity or hard-link fallback.
     NSString *parent = path.stringByDeletingLastPathComponent;
     for (NSString *directory in @[parent, parent.stringByResolvingSymlinksInPath])
         for (NSString *part in directory.pathComponents)
-            if ([part.pathExtension.lowercaseString isEqual:@"fcpxmld"]) return @"Choose a path outside the FCPXML package";
+            if ([part.pathExtension.lowercaseString isEqual:@"fcpxmld"])
+                return @{@"error": @"Choose a path outside the FCPXML package"};
     struct stat directory, original;
-    if (stat(parent.fileSystemRepresentation, &directory) || !S_ISDIR(directory.st_mode)) return @"Invalid output directory";
-    BOOL exists = !lstat(path.fileSystemRepresentation, &original);
-    if ((!exists && (errno != ENOENT || approval)) ||
-        (exists && (!approval || !S_ISREG(original.st_mode) || original.st_nlink != 1 ||
-                    [ext isEqual:@"otiod"] || [ext isEqual:@"otioz"] ||
-                    ![SpliceKit_XMLApprovedDestination(path) isEqual:approval])))
-        return @"Destination changed or cannot be replaced. Choose a new filename.";
+    if (stat(parent.fileSystemRepresentation, &directory) || !S_ISDIR(directory.st_mode))
+        return @{@"error": @"Invalid output directory"};
+    if (!lstat(path.fileSystemRepresentation, &original) || errno != ENOENT)
+        return @{@"error": @"Timeline bundles require a fresh filename."};
 
     NSString *folder = [parent stringByAppendingPathComponent:[@".splicekit-" stringByAppendingString:NSUUID.UUID.UUIDString]];
     NSString *stage = [folder stringByAppendingPathComponent:path.lastPathComponent];
     struct stat privateDirectory;
     if (mkdir(folder.fileSystemRepresentation, 0700) || lstat(folder.fileSystemRepresentation, &privateDirectory))
-        return @"Cannot stage the conversion";
+        return @{@"error": @"Cannot stage the conversion"};
     @try {
         NSString *failure = adapter(source, stage);
-        if (failure) return failure;
+        if (failure) return @{@"error": failure, @"stagingPath": stage};
         struct stat generated, current;
-        BOOL bundle = [ext isEqual:@"otiod"];
-        if (lstat(stage.fileSystemRepresentation, &generated) ||
-            (bundle ? (!S_ISDIR(generated.st_mode) || ![NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil].count)
-                    : (!S_ISREG(generated.st_mode) || generated.st_nlink != 1 || generated.st_size <= 0)))
-            return @"The adapter did not produce a complete timeline";
+        if (lstat(stage.fileSystemRepresentation, &generated) || !S_ISDIR(generated.st_mode) ||
+            ![NSFileManager.defaultManager contentsOfDirectoryAtPath:stage error:nil].count)
+            return @{@"error": @"The adapter did not produce a complete timeline bundle", @"stagingPath": stage};
         if (![SpliceKit_XMLApprovedDestination(source) isEqual:capture[@"fileIdentity"]] ||
             stat(parent.fileSystemRepresentation, &current) || current.st_dev != directory.st_dev || current.st_ino != directory.st_ino ||
             lstat(folder.fileSystemRepresentation, &current) || current.st_dev != privateDirectory.st_dev || current.st_ino != privateDirectory.st_ino)
-            return @"Source or directory changed during conversion";
-        if (exists && (![SpliceKit_XMLApprovedDestination(path) isEqual:approval] ||
-                       lstat(path.fileSystemRepresentation, &current) || !S_ISREG(current.st_mode) || current.st_nlink != 1))
-            return @"Destination changed during conversion";
-        int result = exists ? rename(stage.fileSystemRepresentation, path.fileSystemRepresentation) :
-            bundle ? renamex_np(stage.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL) :
-                     link(stage.fileSystemRepresentation, path.fileSystemRepresentation);
-        return result ? @"Cannot publish the converted timeline. Check the destination." : nil;
+            return @{@"error": @"Source or directory changed during conversion", @"stagingPath": stage};
+        if (renamex_np(stage.fileSystemRepresentation, path.fileSystemRepresentation, RENAME_EXCL))
+            return @{@"error": @"Choose a fresh bundle name on a writable volume supporting exclusive rename.",
+                     @"stagingPath": stage};
+        if (lstat(path.fileSystemRepresentation, &current) || !S_ISDIR(current.st_mode) ||
+            current.st_dev != generated.st_dev || current.st_ino != generated.st_ino)
+            return @{@"error": @"The published bundle changed. Inspect the destination before retrying.", @"uncertain": @YES};
+        return @{@"status": @"ok", @"path": path};
     } @finally {
         struct stat current;
         if (!lstat(folder.fileSystemRepresentation, &current) &&
             current.st_dev == privateDirectory.st_dev && current.st_ino == privateDirectory.st_ino)
-            [NSFileManager.defaultManager removeItemAtPath:folder error:nil];
+            rmdir(folder.fileSystemRepresentation);
     }
 }
 
@@ -1879,6 +1953,7 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
                 [UTType typeWithFilenameExtension:@"otiod"],
                 [UTType typeWithFilenameExtension:@"fcpxml"],
                 [UTType typeWithFilenameExtension:@"fcpxmld"],
+                [UTType typeWithFilenameExtension:@"xml"],
                 [UTType typeWithFilenameExtension:@"edl"],
                 [UTType typeWithFilenameExtension:@"aaf"],
             ];
@@ -1891,30 +1966,22 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
 
             NSString *outPath = panel.URL.path;
             NSString *ext = outPath.pathExtension.lowercaseString;
-            BOOL xml = [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
+            BOOL xml = SpliceKit_directTimelineXML(ext);
             NSDictionary *approval = SpliceKit_XMLApprovedDestination(outPath);
 
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                if (xml) {
-                    NSDictionary *published = SpliceKit_publishFCPXMLCopy(exportResult, outPath, approval);
-                    SpliceKit_removeXMLCapture(exportResult);
-                    if (published[@"error"]) {
-                        SpliceKit_showTimelineConversionError(@"Export Failed", published[@"error"]);
-                    } else {
-                        SpliceKit_log(@"[OTIO] Exported to %@ (%@)", outPath, ext.uppercaseString);
-                    }
-                    return;
-                }
-
-                NSString *error = SpliceKit_publishAdapterExport(exportResult, outPath, approval,
+                NSDictionary *published = xml ? SpliceKit_publishFCPXMLCopy(exportResult, outPath, approval) :
+                    SpliceKit_publishAdapterExport(exportResult, outPath, approval,
                     ^NSString *(NSString *source, NSString *stage) {
                         return SpliceKit_convertTimelineFile(@"export", source, stage, NULL);
                     });
                 SpliceKit_removeXMLCapture(exportResult);
-                if (error) {
-                    SpliceKit_showTimelineConversionError(@"Export Failed", error);
+                if (published[@"error"]) {
+                    SpliceKit_showTimelineConversionError(@"Export Failed", published[@"error"]);
                 } else {
                     SpliceKit_log(@"[OTIO] Exported to %@ (%@)", outPath, ext.uppercaseString);
+                    if (published[@"recoveryPath"])
+                        SpliceKit_log(@"[OTIO] Previous file retained at %@", published[@"recoveryPath"]);
                 }
             });
         });
@@ -1932,6 +1999,7 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
         [UTType typeWithFilenameExtension:@"aaf"],
         [UTType typeWithFilenameExtension:@"fcpxml"],
         [UTType typeWithFilenameExtension:@"fcpxmld"],
+        [UTType typeWithFilenameExtension:@"xml"],
     ];
     panel.allowsOtherFileTypes = YES;
     panel.allowsMultipleSelection = NO;
@@ -1939,8 +2007,9 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
     if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
 
     NSString *inPath = panel.URL.path;
+    NSDictionary *destinationCapture = SpliceKit_captureTimelineImport(inPath);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *reply = SpliceKit_importTimelineFile(inPath, ^NSString *(NSString *source, NSString *destination, NSString **xml) {
+        NSDictionary *reply = SpliceKit_importTimelineFile(inPath, destinationCapture, ^NSString *(NSString *source, NSString *destination, NSString **xml) {
             return SpliceKit_convertTimelineFile(@"import", source, destination, xml);
         });
         if (![reply[@"importOK"] boolValue]) {

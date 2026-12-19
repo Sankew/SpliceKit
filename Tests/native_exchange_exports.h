@@ -1,5 +1,42 @@
-// Included by native_bridge.m after the editor stand-ins. The production
-// writers run normally except for the final call to the editor or AV exporter.
+// Interpose only the final filesystem calls, after the production comparisons.
+// Run real exchanges where supported. On a fixture volume without SWAP, model
+// its two resulting entries in our isolated test directory for receipt checks.
+// This substitution cannot test kernel atomicity and is never in the dylib.
+static void (^beforeExportRename)(unsigned int flags);
+static dispatch_block_t afterExportRename;
+static BOOL refuseExportSwap, refuseExportExclusive;
+static int refuseExportLink;
+static NSUInteger refusedLinks;
+static int fixtureExportRename(int fromFD, const char *from, int toFD, const char *to, unsigned int flags) {
+    if (beforeExportRename) beforeExportRename(flags);
+    if ((flags == RENAME_SWAP && refuseExportSwap) || (flags == RENAME_EXCL && refuseExportExclusive)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    int result = renameatx_np(fromFD, from, toFD, to, flags);
+    if (result && flags == RENAME_SWAP && (errno == ENOTSUP || errno == EINVAL)) {
+        NSString *unused = NSUUID.UUID.UUIDString;
+        const char *temporary = unused.fileSystemRepresentation;
+        struct stat check;
+        CHECK(fstatat(fromFD, temporary, &check, AT_SYMLINK_NOFOLLOW) && errno == ENOENT);
+        CHECK(!renameat(toFD, to, fromFD, temporary));
+        CHECK(!renameat(fromFD, from, toFD, to));
+        CHECK(!renameat(fromFD, temporary, fromFD, from));
+        result = 0;
+    }
+    if (!result && afterExportRename) afterExportRename();
+    return result;
+}
+
+static int fixtureExportLink(int fromFD, const char *from, int toFD, const char *to, int flags) {
+    if (refuseExportLink) {
+        refusedLinks++;
+        errno = refuseExportLink;
+        return -1;
+    }
+    return linkat(fromFD, from, toFD, to, flags);
+}
+
 static NSString *testExportFolder(void) {
     NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
     CHECK([NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:NO
@@ -9,6 +46,15 @@ static NSString *testExportFolder(void) {
 
 static NSString *readExport(NSString *path) {
     return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+}
+
+static NSString *checkExchangeConflict(NSDictionary *reply, NSString *path) {
+    NSString *recovery = reply[@"recoveryPath"];
+    CHECK([reply[@"status"] isEqual:@"error"] && [reply[@"path"] isEqual:path]);
+    CHECK([reply[@"uncertain"] isEqual:@YES] && [reply[@"fileExchangeVerified"] isEqual:@NO]);
+    CHECK(recovery.length && ![recovery isEqual:path] && !reply[@"fileIdentity"]);
+    CHECK([reply[@"error"] containsString:path] && [reply[@"error"] containsString:recovery]);
+    return recovery;
 }
 
 static NSDictionary *existingOutput(NSString *path) {
@@ -196,11 +242,13 @@ static void checkXMLRevision(NSString *info, NSString *sidecar) {
     NSString *padding = [@"" stringByPaddingToLength:40000 withString:@" " startingAtIndex:0];
     NSString *large = [padding stringByAppendingString:first];
     NSData *different = [[padding stringByAppendingString:second] dataUsingEncoding:NSUTF8StringEncoding];
+    __block NSString *changedStage = nil;
     NSDictionary *tampered = SpliceKit_exportFile(info, @"fcpxml", @YES, existingOutput(info),
         NSProcessInfo.processInfo.systemUptime + 5, nil, ^NSString *(NSString *stage) {
             CHECK([large writeToFile:stage atomically:NO encoding:NSUTF8StringEncoding error:nil]);
             return nil;
         }, ^NSString *(NSString *stage, NSDictionary *candidate) {
+            changedStage = stage;
             CHECK(!lstat(stage.fileSystemRepresentation, &fixedExportStamp));
             freezeExportClock = YES;
             changeExportBytes(stage, different, candidate);
@@ -208,10 +256,93 @@ static void checkXMLRevision(NSString *info, NSString *sidecar) {
         });
     freezeExportClock = NO;
     CHECK([tampered[@"error"] containsString:@"staged output changed"]);
+    CHECK([[NSData dataWithContentsOfFile:changedStage] isEqual:different]);
     CHECK([readExport(info) isEqual:second] && [readExport(sidecar) isEqual:@"untouched"]);
     xmlWriter = nil;
     CHECK([previous writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     puts("PASS equal-stamp XML saves survive stale approval, mid-export edits and stale menu capture cleanup");
+}
+
+static void checkXMLExchange(NSString *info, NSString *sidecar) {
+    NSString *package = info.stringByDeletingLastPathComponent;
+    NSString *plain = [package.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"Approved.xml"];
+    NSString *original = readExport(info);
+    NSString *latest = [original stringByReplacingOccurrencesOfString:@"Previous" withString:@"New Edit"];
+    CHECK([original writeToFile:plain atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    xmlWriter = ^BOOL(NSURL *url) {
+        return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    for (NSString *target in @[plain, info]) {
+        NSDictionary *approval = existingOutput(target);
+        CHECK(!lstat(target.fileSystemRepresentation, &fixedExportStamp));
+        freezeExportClock = YES;
+        beforeExportRename = ^(unsigned int flags) {
+            CHECK(flags == RENAME_SWAP);
+            if ([target isEqual:plain])
+                CHECK([latest writeToFile:target atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            else
+                changeExportBytes(target, [latest dataUsingEncoding:NSUTF8StringEncoding], approval);
+        };
+        NSDictionary *response = SpliceKit_handleRequest(decodedExport([target isEqual:plain] ? target : package, approval));
+        beforeExportRename = nil;
+        freezeExportClock = NO;
+        CHECK(!response[@"result"] && [response[@"error"][@"code"] isEqual:@(-32000)]);
+        NSDictionary *failure = response[@"error"][@"data"];
+        NSString *recovery = checkExchangeConflict(failure, target);
+        CHECK([response[@"error"][@"message"] isEqual:failure[@"error"]]);
+        CHECK([readExport(target) isEqual:projectXML] && [readExport(recovery) isEqual:latest]);
+        CHECK(![recovery.stringByResolvingSymlinksInPath hasPrefix:package.stringByResolvingSymlinksInPath]);
+        CHECK([readExport(sidecar) isEqual:@"untouched"]);
+        CHECK([NSFileManager.defaultManager contentsOfDirectoryAtPath:package error:nil].count == 2);
+    }
+    puts("PASS XML and package exchanges retain a racing save after comparison including equal-stamp in-place edits");
+
+    // A second independent save after the exchange must survive too. Restoring
+    // the original path from the private entry would clobber this version.
+    NSDictionary *capture = SpliceKit_handleFCPXMLExport(@{});
+    CHECK([capture[@"status"] isEqual:@"ok"]);
+    beforeExportRename = ^(unsigned int flags) {
+        CHECK(flags == RENAME_SWAP);
+        CHECK([latest writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    };
+    afterExportRename = ^{
+        CHECK([original writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    };
+    NSDictionary *conflict = SpliceKit_publishFCPXMLCopy(capture, package, existingOutput(info));
+    beforeExportRename = nil;
+    afterExportRename = nil;
+    CHECK([readExport(checkExchangeConflict(conflict, info)) isEqual:latest]);
+    CHECK([readExport(info) isEqual:original] && [readExport(sidecar) isEqual:@"untouched"]);
+    __block NSUInteger withdrawals = 0;
+    beforeExportRename = ^(unsigned int flags) {
+        CHECK(flags == RENAME_EXCL);
+        if (withdrawals++ == 0)
+            CHECK([latest writeToFile:capture[@"path"] atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    };
+    SpliceKit_removeXMLCapture(capture);
+    beforeExportRename = nil;
+    CHECK([readExport(capture[@"path"]) isEqual:latest]);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:capture[@"path"] error:nil]);
+    puts("PASS menu XML conflict leaves the displaced save and subsequent destination edit intact");
+
+    NSDictionary *approved = existingOutput(plain);
+    refuseExportSwap = YES;
+    NSDictionary *refusal = SpliceKit_handleRequest(decodedExport(plain, approved));
+    refuseExportSwap = NO;
+    CHECK([refusal[@"error"][@"message"] containsString:@"fresh filename"] && !refusal[@"result"]);
+    CHECK([existingOutput(plain) isEqual:approved]);
+    NSFileHandle *writer = [NSFileHandle fileHandleForWritingAtPath:plain];
+    CHECK(writer);
+    NSDictionary *success = SpliceKit_handleRequest(decodedExport(plain, approved))[@"result"];
+    NSString *recovery = success[@"recoveryPath"];
+    CHECK([success[@"fileExchangeVerified"] isEqual:@YES] && [success[@"fileIdentity"] isEqual:existingOutput(plain)]);
+    CHECK([existingOutput(recovery)[@"inode"] isEqual:approved[@"inode"]]);
+    [writer truncateFileAtOffset:0];
+    [writer writeData:[latest dataUsingEncoding:NSUTF8StringEncoding]];
+    [writer closeFile];
+    CHECK([readExport(recovery) isEqual:latest] && [readExport(plain) isEqual:projectXML]);
+    xmlWriter = nil;
+    puts("PASS unavailable swaps require a fresh name and successful replacements keep a late descriptor write");
 }
 
 static void checkXMLExports(void) {
@@ -231,6 +362,7 @@ static void checkXMLExports(void) {
     CHECK([@"untouched" writeToFile:sidecar atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     checkXMLStructure(info, sidecar);
     checkXMLRevision(info, sidecar);
+    checkXMLExchange(info, sidecar);
     NSDictionary *identity = existingOutput(info);
     NSDictionary *replace = @{@"path": info, @"replaceExisting": @YES, @"expectedDestination": identity};
     NSString *dangling = [projectXML stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>"
@@ -333,6 +465,7 @@ static void checkXMLExports(void) {
     CHECK([published[@"projectName"] isEqual:@"Edit"] && [published[@"durationSeconds"] isEqual:@1]);
     CHECK([published[@"path"] isEqual:info] && [readExport(info) isEqual:projectXML]);
     CHECK([published[@"fileIdentity"] isEqual:existingOutput(info)]);
+    CHECK([published[@"fileExchangeVerified"] isEqual:@YES] && [readExport(published[@"recoveryPath"]) isEqual:previous]);
     puts("PASS fcpxml.export decodes exact destination integers and rejects invalid stamps before writing");
     CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"]);
     NSString *plain = [folder stringByAppendingPathComponent:@"Cut.xml"];
@@ -507,6 +640,16 @@ static NSUInteger musicSessions;
 }
 @end
 
+// Remove only entries deliberately created and identified by this fixture so
+// the next preparation can still check that it precedes creation of a stage.
+static void removeMusicFixture(NSString *folder, NSString *entry, NSData *expected) {
+    NSString *privateFolder = entry.stringByDeletingLastPathComponent;
+    CHECK([privateFolder.stringByDeletingLastPathComponent.stringByResolvingSymlinksInPath
+        isEqual:folder.stringByResolvingSymlinksInPath] && [privateFolder.lastPathComponent hasPrefix:@".splicekit-"]);
+    CHECK([[NSData dataWithContentsOfFile:entry] isEqual:expected]);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:entry error:nil] && !rmdir(privateFolder.fileSystemRepresentation));
+}
+
 static void checkMusicExports(void) {
     NSFileManager *files = NSFileManager.defaultManager;
     NSString *folder = testExportFolder();
@@ -569,12 +712,17 @@ static void checkMusicExports(void) {
     params[@"expectedDestination"] = existingOutput(path);
     for (NSString *mode in @[@"no session", @"failed", @"missing", @"invalid", @"late"]) {
         musicMode = mode;
-        CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 0.25)[@"error"]);
+        NSDictionary *failure = SpliceKit_renderMusic(params, TestMusicSession.class, [mode isEqual:@"late"] ? 0.25 : 5);
+        CHECK(failure[@"error"] && [readExport(path) isEqual:@"old"]);
+        if ([mode isEqual:@"late"]) {
+            CHECK(cancelledMusic && lateCompletion);
+            lateCompletion();
+            lateCompletion = nil;
+        }
+        if ([mode isEqual:@"failed"] || [mode isEqual:@"late"])
+            removeMusicFixture(folder, failure[@"stagingPath"], [@"partial" dataUsingEncoding:NSUTF8StringEncoding]);
         CHECK([readExport(path) isEqual:@"old"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 2);
     }
-    CHECK(cancelledMusic && lateCompletion);
-    lateCompletion();
-    lateCompletion = nil;
     CHECK([readExport(path) isEqual:@"old"]);
     musicMode = @"valid";
     for (NSArray *pair in @[@[@1.16, @1080], @[@1.08, @1160]]) {
@@ -600,6 +748,8 @@ static void checkMusicExports(void) {
     CHECK([result[@"durationToleranceSeconds"] isEqual:@0.1] && [readExport(alias) isEqual:@"original"]);
     CHECK([[NSData dataWithContentsOfFile:path] length] == 8044);
     CHECK([result[@"fileIdentity"] isEqual:existingOutput(path)]);
+    CHECK([result[@"fileExchangeVerified"] isEqual:@YES]);
+    removeMusicFixture(folder, result[@"recoveryPath"], [@"newer" dataUsingEncoding:NSUTF8StringEncoding]);
     NSDictionary *approval = result[@"fileIdentity"];
     CHECK(!lstat(path.fileSystemRepresentation, &fixedExportStamp));
     freezeExportClock = YES;
@@ -615,6 +765,25 @@ static void checkMusicExports(void) {
     song.onPrepare = nil;
     freezeExportClock = NO;
     puts("PASS rendered audio reports committed bytes and preserves equal-stamp PCM changes");
+    NSData *approvedPCM = [newPCM copy];
+    NSDictionary *approvedWAV = existingOutput(path);
+    params[@"expectedDestination"] = approvedWAV;
+    CHECK(!lstat(path.fileSystemRepresentation, &fixedExportStamp));
+    freezeExportClock = YES;
+    memset((uint8_t *)newPCM.mutableBytes + 44, 96, 4000);
+    beforeExportRename = ^(unsigned int flags) {
+        CHECK(flags == RENAME_SWAP);
+        changeExportBytes(path, newPCM, approvedWAV);
+    };
+    NSDictionary *conflict = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
+    beforeExportRename = nil;
+    freezeExportClock = NO;
+    NSString *recovery = checkExchangeConflict(conflict, path);
+    CHECK(![newPCM isEqual:approvedPCM] && [existingOutput(path)[@"sha256"] isEqual:approval[@"sha256"]]);
+    CHECK([existingOutput(recovery)[@"inode"] isEqual:approvedWAV[@"inode"]]);
+    removeMusicFixture(folder, recovery, newPCM);
+    CHECK([readExport(alias) isEqual:@"original"]);
+    puts("PASS WAV exchange checks actual displaced PCM after final comparison and retains conflicting bytes");
     [params removeObjectForKey:@"expectedDestination"];
     [params removeObjectForKey:@"replaceExisting"];
     [params removeObjectForKey:@"outputPath"];
@@ -622,6 +791,7 @@ static void checkMusicExports(void) {
     song.fittedMilliseconds = 1000;
     result = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
     CHECK([result[@"status"] isEqual:@"ok"] && [result[@"actualDurationSeconds"] isEqual:@1]);
+    CHECK(!result[@"recoveryPath"] && !result[@"fileExchangeVerified"]);
     CHECK([result[@"fileIdentity"] isEqual:existingOutput(result[@"path"])]);
     CHECK([newPCM writeToFile:result[@"path"] atomically:YES]);
     NSDictionary *competitor = existingOutput(result[@"path"]);
