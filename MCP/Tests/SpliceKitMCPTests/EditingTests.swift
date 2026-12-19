@@ -1177,19 +1177,53 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
 }
 
 @Test func convertedReplacementChecksBothEntriesAfterTheLastComparison() async throws {
+    let strict = ProcessInfo.processInfo.environment["SPLICEKIT_REQUIRE_REAL_EXCHANGE"] == "1"
+    try await replacementScenarios(["native", "native race"], strict: strict)
+}
+
+@Test func convertedReplacementModelsConflictsUnsupportedVolumesAndOpenWriters() async throws {
+    try await replacementScenarios(["new inode", "in place", "later save", "unsupported", "open writer", "unconfirmed"],
+                                   strict: false)
+}
+
+private func exchangeDirectory(_ url: URL) throws -> Value {
+    let info = try #require(try TimelineExchange.readFileInfo(url))
+    try #require(info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR))
+    try #require(url.path == url.resolvingSymlinksInPath().path)
+    let inode = try #require(Int(exactly: info.st_ino))
+    return ["path": .string(url.path), "device": .int(Int(info.st_dev)), "inode": .int(inode)]
+}
+
+private func replacementScenarios(_ scenarios: [String], strict: Bool) async throws {
     let files = FileManager.default
-    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let root = files.temporaryDirectory.resolvingSymlinksInPath()
+    let approved = try exchangeDirectory(root)
+    if strict {
+        let env = ProcessInfo.processInfo.environment
+        try #require(env["SPLICEKIT_EXCHANGE_ROOT"] == root.path)
+        try #require(Int(env["SPLICEKIT_EXCHANGE_DEVICE"] ?? "") == approved["device"].intValue)
+        try #require(Int(env["SPLICEKIT_EXCHANGE_INODE"] ?? "") == approved["inode"].intValue)
+    }
+    let folder = root.appendingPathComponent(UUID().uuidString)
     try files.createDirectory(at: folder, withIntermediateDirectories: false)
     defer { try? files.removeItem(at: folder) }
-    let target = folder.appendingPathComponent("Cut.otio")
+    let directory = try exchangeDirectory(folder)
+    try #require(directory["device"] == approved["device"])
+    try #require(folder.deletingLastPathComponent().path == root.path)
     let exchange = TimelineExchange(bridge: Bridge())
     let old = Data("old".utf8), saved = Data("new".utf8), output = Data("converted".utf8)
-    for scenario in ["new inode", "in place", "later save", "unsupported", "open writer", "native", "native race", "unconfirmed"] {
+    for scenario in scenarios {
+        let race = scenario == "native race"
+        let label = race ? "competitor" : "approved"
+        let target = folder.appendingPathComponent((strict ? label : "Cut") + ".otio")
+        try #require(try exchangeDirectory(root) == approved)
+        try #require(try exchangeDirectory(folder) == directory)
         try old.write(to: target)
         let original = try #require(try exchange.destinationStamp(target))
         let writer = try FileHandle(forWritingTo: target)
         defer { try? writer.close() }
         var displaced: Value?
+        var candidate: Value?
         var sidecar: URL?
         var attempts = 0
         var code: Int32 = 0
@@ -1203,6 +1237,7 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
             }, exchangeFiles: { stage, destination in
                 attempts += 1
                 #expect(try exchange.destinationStamp(destination) == original)
+                candidate = try exchange.destinationStamp(stage)
                 if scenario == "new inode" || scenario == "native race" { try saved.write(to: destination, options: .atomic) }
                 if scenario == "in place" {
                     try writer.write(contentsOf: saved)
@@ -1225,6 +1260,7 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
             #expect(result["fileExchangeVerified"] == true)
         } catch let failure as ToolFailure {
             if code != 0 {
+                try #require(!strict, "The focused exchange requires native RENAME_SWAP")
                 #expect(scenario == "unsupported" || scenario.hasPrefix("native"))
                 #expect([ENOTSUP, EOPNOTSUPP, ENOSYS, EINVAL].contains(code))
                 #expect(failure.message.contains("fresh filename"))
@@ -1256,6 +1292,36 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
         #expect(try Data(contentsOf: recovery) == expected)
         #expect(try Data(contentsOf: target) == (scenario == "later save" ? saved : output))
         #expect(try files.contentsOfDirectory(atPath: recovery.deletingLastPathComponent().path) == [target.lastPathComponent])
+        if strict {
+            try #require(scenario == "native" || race)
+            try #require(code == 0 && attempts == 1)
+            try #require(try exchangeDirectory(root) == approved)
+            try #require(try exchangeDirectory(folder) == directory)
+            try #require(recovery.deletingLastPathComponent().deletingLastPathComponent().path == folder.path)
+            let moved = try #require(displaced)
+            let staged = try #require(candidate)
+            let delivered = try #require(try exchange.destinationStamp(target))
+            try #require((moved["inode"] != original["inode"]) == race)
+            try #require(result["fileExchangeVerified"] == .bool(!race))
+            try #require((result.fields["uncertain"] ?? false) == .bool(race))
+            try #require(result["status"].text == (race ? "error" : "ok"))
+            try #require(try Data(contentsOf: recovery) == expected)
+            try #require(try Data(contentsOf: target) == output)
+            for key in ["device", "inode", "sha256"] {
+                try #require(previous[key] == moved[key])
+                try #require(delivered[key] == staged[key])
+            }
+            func record(_ url: URL, _ stamp: Value) throws -> Value {
+                try #require(url.resolvingSymlinksInPath().path == url.path)
+                try #require(stamp["device"] == approved["device"])
+                return ["path": .string(url.path), "device": stamp["device"], "inode": stamp["inode"], "sha256": stamp["sha256"]]
+            }
+            let evidence: Value = ["client": "swift", "scenario": .string(label), "nativeResult": .int(Int(code)),
+                                   "root": approved, "directory": directory, "output": try record(target, delivered),
+                                   "recovery": try record(recovery, previous), "displaced": try record(target, moved),
+                                   "fileExchangeVerified": result["fileExchangeVerified"], "uncertain": .bool(race)]
+            print("SPLICEKIT_EXCHANGE " + String(decoding: try JSONEncoder().encode(evidence), as: UTF8.self))
+        }
     }
 }
 
