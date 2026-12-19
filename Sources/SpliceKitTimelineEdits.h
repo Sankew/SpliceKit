@@ -31,6 +31,7 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 - (double)align:(double)seconds direction:(NSInteger)direction;
 - (NSDictionary *)rowAt:(double)time;
 - (NSString *)bladeAt:(double)time;
+- (NSString *)bladeAt:(double)time willDispatch:(void (^)(NSDictionary *change))progress;
 - (NSString *)selectAt:(double)time;
 - (NSString *)deleteItems:(NSArray *)selected attempted:(BOOL *)attempted;
 - (NSArray *)sourceRevision;

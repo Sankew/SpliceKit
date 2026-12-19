@@ -705,6 +705,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
         @"capabilities": @{
             @"transcriptRevision": @YES,
             @"guardedTimelineActions": @YES,
+            @"guardedTimelineActionsV2": @YES,
             @"volumeAtPlayhead": @YES,
             @"volumeKeyframeVerified": @YES,
             @"volumeCurveVerified": @YES,
@@ -5158,61 +5159,139 @@ static NSDictionary *SpliceKit_handleBatchAddMarkers(NSDictionary *params) {
     return SKAddMarkersForEdit(params, nil);
 }
 
+// A timed-out dispatcher cannot interrupt a main-thread call already in
+// progress. The caller closes this request on return and every subsequent
+// mutation checks the same monotonic deadline, including after a modal UI.
+@interface SKTimelineRequest : NSObject
+@property (nonatomic) NSTimeInterval deadline;
+@property (atomic) BOOL cancelled;
+@property (nonatomic, strong) SKTimelineRequest *parent;
+@property (atomic, copy) NSDictionary *reply, *progress;
+- (BOOL)active;
+- (NSURL *)chooseFolder;
+- (void)waitForSeconds:(double)seconds;
+@end
+
+// Beat detection runs outside the host. Hold the exact sequence, library,
+// spine and source rows across that work, independently of model plan tokens.
+static NSMutableDictionary *SKBladeTargets(void) {
+    static NSMutableDictionary *pending;
+    if (!pending) pending = [NSMutableDictionary dictionary];
+    return pending;
+}
+
+static NSDictionary *SKCaptureBladeTarget(void) {
+    __block NSDictionary *result;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+        if (!edit.sourceRevision || ![edit matches] || SKBladeTargets().count >= 32) return;
+        double end = [edit.rows.lastObject[@"end"] doubleValue];
+        if (end <= edit.origin) return;
+        NSString *revision = NSUUID.UUID.UUIDString;
+        SKBladeTargets()[revision] = @{@"edit":edit, @"expires":@(NSProcessInfo.processInfo.systemUptime + 300)};
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [SKBladeTargets() removeObjectForKey:revision];
+        });
+        result = @{@"status":@"ok", @"sequenceHandle":SpliceKit_storeHandle(edit.sequence), @"revision":revision,
+                   @"frameRate":@((double)edit.frame.timescale / edit.frame.value),
+                   @"startSeconds":@(edit.origin), @"endSeconds":@(end)};
+    });
+    return result ?: @{@"error":@"Cannot capture the current blade target. Check the project and media or retry later"};
+}
+
+static NSDictionary *SKBladeReceipt(NSArray *cuts, NSUInteger count, NSUInteger applied) {
+    NSMutableDictionary *result = [SKBatchSummary(cuts, count, @"ok") mutableCopy];
+    [result addEntriesFromDictionary:@{@"count":@(count), @"applied":@(applied), @"cuts":[cuts copy]}];
+    return result;
+}
+
 // Public timed edits are relative to the start of the project. Internal
 // scene and repeat helpers have already converted to absolute playhead time.
-static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *times, BOOL relative) {
+static NSDictionary *SpliceKit_bladeTimes(SpliceKitEditSession *edit, NSArray *times, BOOL relative,
+                                          SKTimelineRequest *request) {
     NSMutableArray *order = [NSMutableArray array], *results = [NSMutableArray array];
     for (NSUInteger i = 0; i < times.count; ++i) [order addObject:@(i)];
     [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
         return [times[a.unsignedIntegerValue] compare:times[b.unsignedIntegerValue]];
     }];
     NSUInteger applied = 0;
+    NSDictionary *state = nil;
     for (NSNumber *index in order) {
         NSNumber *time = times[index.unsignedIntegerValue];
         NSString *failure = nil;
         double aligned = [edit align:time.doubleValue + (relative ? edit.origin : 0) direction:0];
-        @try {
-            failure = edit ? [edit bladeAt:aligned] : @"Cannot verify timeline layout";
-        } @catch (NSException *e) { failure = e.reason ?: @"Split not confirmed"; }
-        NSMutableDictionary *entry = [@{@"index":index, @"time":time, @"success":failure ? @NO : @YES} mutableCopy];
+        NSMutableDictionary *entry = [@{@"index":index, @"time":time, @"success":@NO} mutableCopy];
         if (edit && isfinite(aligned)) entry[@"timelineTime"] = @(aligned);
+        @try {
+            failure = edit ? [edit bladeAt:aligned willDispatch:^(NSDictionary *change) {
+                if (!request) return;
+                NSMutableDictionary *pending = [entry mutableCopy];
+                pending[@"uncertain"] = @YES;
+                pending[@"attemptedChange"] = change;
+                pending[@"error"] = @"Split unconfirmed. Inspect the timeline before retrying";
+                request.progress = SKBladeReceipt([results arrayByAddingObject:pending], times.count, applied);
+            }] : @"Cannot verify timeline layout";
+        } @catch (NSException *e) { failure = e.reason ?: @"Split not confirmed"; }
         [results addObject:entry];
-        if (failure) { entry[@"error"] = failure; break; }
+        if (failure) {
+            state = [edit mutationFailure:failure];
+            entry[@"error"] = state[@"lastError"] ?: failure;
+            entry[@"uncertain"] = state[@"uncertain"] ?: @NO;
+            if (state[@"attemptedChange"]) entry[@"attemptedChange"] = state[@"attemptedChange"];
+            break;
+        }
+        entry[@"success"] = @YES;
         ++applied;
-        if (edit.selectionWarning) { entry[@"warning"] = edit.selectionWarning; break; }
+        if (edit.selectionWarning) {
+            entry[@"warning"] = edit.selectionWarning;
+            state = [edit mutationFailure:edit.selectionWarning];
+            break;
+        }
+        if (request) request.progress = SKBladeReceipt(results, times.count, applied);
     }
-    NSMutableDictionary *result = [SKBatchSummary(results, times.count, @"ok") mutableCopy];
-    [result addEntriesFromDictionary:@{@"count":@(times.count), @"applied":@(applied), @"cuts":results}];
-    return result;
+    NSMutableDictionary *receipt = [SKBladeReceipt(results, times.count, applied) mutableCopy];
+    if (state) [receipt addEntriesFromDictionary:state];
+    return receipt;
 }
 
-static NSDictionary *SKBladeForEdit(NSDictionary *params, SpliceKitEditSession *bound) {
+static NSDictionary *SKBladeForEdit(NSDictionary *params, SpliceKitEditSession *bound, SKTimelineRequest *request) {
     NSArray *times = params[@"times"];
-    if (!times || ![times isKindOfClass:[NSArray class]] || times.count == 0) {
-        return @{@"error": @"times array required (list of seconds, e.g. [3.0, 6.0, 9.0])"};
-    }
-
-    // Sort times ascending so we blade left-to-right (avoids offset issues)
-    for (id time in times) {
-        if (!SpliceKit_validSeconds(time)) return @{@"error": @"Cut times must be nonnegative numbers"};
-    }
-    __block NSDictionary *result = nil;
+    if (![times isKindOfClass:NSArray.class] || !times.count) return @{@"error":@"times array required"};
+    for (id time in times)
+        if (!SpliceKit_validSeconds(time)) return @{@"error":@"Cut times must be nonnegative numbers"};
+    __block NSDictionary *result;
     SpliceKit_executeOnMainThread(^{
-        SpliceKitEditSession *edit = bound ?: [SpliceKitEditSession capture];
+        if (!request.active) return;
+        SpliceKitEditSession *edit = bound;
+        id revision = params[@"expectedRevision"];
         id expected = params[@"expectedSequenceHandle"], rate = params[@"expectedFrameRate"];
+        if (revision) {
+            NSDictionary *capture = [revision isKindOfClass:NSString.class] ? SKBladeTargets()[revision] : nil;
+            if (capture) [SKBladeTargets() removeObjectForKey:revision];
+            edit = capture[@"edit"];
+            if (!expected || !rate || ![edit matches] || (bound && (bound.sequence != edit.sequence || ![bound matches])) ||
+                NSProcessInfo.processInfo.systemUptime >= [capture[@"expires"] doubleValue]) {
+                result = @{@"error":@"Blade target changed, expired or consumed. Analyze the original project again"};
+                return;
+            }
+            if (bound) edit = bound;
+        }
+        if (!edit) edit = [SpliceKitEditSession capture];
         if ((expected || rate) && (![expected isKindOfClass:NSString.class] || !SpliceKit_validSeconds(rate) ||
             !edit || SpliceKit_resolveHandle(expected) != edit.sequence ||
             fabs([rate doubleValue] - (double)edit.frame.timescale / edit.frame.value) > 1e-9)) {
             result = @{@"error":@"Sequence or frame rate changed since reading the beat offset"};
             return;
         }
-        result = SpliceKit_bladeTimes(edit, times, YES);
+        if (!bound) edit.mayEdit = ^BOOL{ return request.active; };
+        result = SpliceKit_bladeTimes(edit, times, YES, request);
     });
-    return result ?: @{@"error": @"Failed to blade at times"};
+    if (!result) request.cancelled = YES;
+    return result ?: request.progress ?: @{@"error":@"Blade expired before dispatch"};
 }
 
 static NSDictionary *SpliceKit_handleBladeAtTimes(NSDictionary *params) {
-    return SKBladeForEdit(params, nil);
+    return SKBladeForEdit(params, nil, [SKTimelineRequest new]);
 }
 
 static double SpliceKit_secondsFromTime(SpliceKit_CMTime t) {
@@ -6044,18 +6123,6 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 }
 
 // Batch timeline/playback actions executed server-side (no per-action round-trip)
-// A timed-out dispatcher cannot interrupt a main-thread call already in
-// progress. The caller closes this request on return and every subsequent
-// mutation checks the same monotonic deadline, including after a modal UI.
-@interface SKTimelineRequest : NSObject
-@property (nonatomic) NSTimeInterval deadline;
-@property (atomic) BOOL cancelled;
-@property (nonatomic, strong) SKTimelineRequest *parent;
-@property (atomic, copy) NSDictionary *reply, *progress;
-- (BOOL)active;
-- (NSURL *)chooseFolder;
-- (void)waitForSeconds:(double)seconds;
-@end
 @implementation SKTimelineRequest
 - (instancetype)init {
     if ((self = [super init])) _deadline = NSProcessInfo.processInfo.systemUptime + 19.5;
@@ -6102,7 +6169,7 @@ NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *a
         double t = interval * i;
         [entries addObject:blade ? (id)@(edit.origin + t) : @{@"time":@(t), @"kind":kind}];
     }
-    return blade ? SpliceKit_bladeTimes(edit, entries, NO) : SpliceKit_addMarkers(edit, entries);
+    return blade ? SpliceKit_bladeTimes(edit, entries, NO, nil) : SpliceKit_addMarkers(edit, entries);
 }
 
 // A range is a half-open CMTimeRange. Use the timeline's direct range
@@ -6404,26 +6471,38 @@ static NSString *SpliceKit_submitShare(id exporter, NSArray *sources, id dest, N
         !SpliceKit_shareContextValid(ctx)) return @"Source, range, target or project changed before submission";
     ctx[@"files"] = [files valueForKey:@"path"];
     SKTimelineRequest *request = ctx[@"request"];
-    NSMutableDictionary *attempt = [request.progress mutableCopy];
-    attempt[@"status"] = @"partial";
-    attempt[@"uncertain"] = @YES;
+    NSDictionary *prefix = request.progress;
+    NSMutableDictionary *pending = [ctx[@"entry"] mutableCopy];
+    NSDictionary *change = @{@"stage":@"queue", @"index":ctx[@"index"], @"files":ctx[@"files"]};
+    [pending addEntriesFromDictionary:@{@"success":@NO, @"uncertain":@YES, @"attempted":@YES,
+        @"files":ctx[@"files"], @"attemptedChange":change, @"status":@"partial", @"queueConfirmed":@NO,
+        @"error":@"Queue call unconfirmed. Check the share queue before retrying"}];
+    NSArray *attempts = [prefix[@"clips"] arrayByAddingObject:pending];
+    NSMutableDictionary *attempt = [prefix mutableCopy];
+    [attempt addEntriesFromDictionary:SKBatchSummary(attempts, [prefix[@"total"] unsignedIntegerValue], @"queued")];
+    attempt[@"clips"] = attempts;
     attempt[@"attemptedIndex"] = ctx[@"index"];
     attempt[@"attemptedFiles"] = ctx[@"files"];
-    attempt[@"lastError"] = @"Queue call unconfirmed. Check the share queue before retrying";
+    if (!request.active) return @"Share request expired before queue submission";
     request.progress = attempt;
-    if (![request active]) return @"Share request expired before queue submission";
+    if (!request.active) {
+        request.progress = prefix;
+        return @"Share request expired before queue submission";
+    }
     ctx[@"attempted"] = @YES;
+    ctx[@"attemptedChange"] = change;
     if (signature.methodReturnType[0] == 'v') {
         ((void (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queue, batches, NO);
         ctx[@"queueConfirmed"] = @NO;
     } else {
         if (!((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(exporter, queue, batches, NO)) {
-            [ctx removeObjectForKey:@"attempted"];
+            ctx[@"declined"] = @YES;
             return @"Host declined the share submission";
         }
         ctx[@"queueConfirmed"] = @YES;
     }
     ctx[@"submitted"] = @YES;
+    if (!request.active) return @"Queue call returned after expiry. Check the share queue before retrying";
     return nil;
 }
 
@@ -6532,6 +6611,7 @@ static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *
         NSMutableDictionary *ctx = [context mutableCopy];
         ctx[@"row"] = row;
         ctx[@"index"] = entry[@"index"];
+        ctx[@"entry"] = entry;
         NSString *failure = nil;
         @try {
             if (![request active]) failure = @"Share request expired. No further submissions";
@@ -6548,8 +6628,13 @@ static NSDictionary *SpliceKit_batchShare(SpliceKitEditSession *edit, NSString *
         BOOL sent = [ctx[@"submitted"] boolValue];
         if (sent) ++submitted;
         entry[@"success"] = @(sent);
-        if (!sent && ctx[@"attempted"]) entry[@"uncertain"] = @YES;
-        entry[@"status"] = sent ? @"queued" : @"error";
+        if (ctx[@"attempted"]) entry[@"attempted"] = @YES;
+        if (ctx[@"attempted"] && !ctx[@"declined"] &&
+            (!sent || (failure && ![ctx[@"queueConfirmed"] boolValue]))) {
+            entry[@"uncertain"] = @YES;
+            entry[@"attemptedChange"] = ctx[@"attemptedChange"];
+        }
+        entry[@"status"] = sent ? @"queued" : entry[@"uncertain"] ? @"partial" : @"error";
         entry[@"queueConfirmed"] = ctx[@"queueConfirmed"] ?: @NO;
         if (![entry[@"queueConfirmed"] boolValue]) confirmed = NO;
         if (ctx[@"files"]) entry[@"files"] = ctx[@"files"];
@@ -7445,7 +7530,7 @@ static NSDictionary *SpliceKit_applyScenes(SpliceKitEditSession *edit, NSArray *
         [visible addObject:@{@"time":scene[@"time"], @"score":scene[@"score"], @"timelineTime":@(frame)}];
         [arguments addObject:blade ? (id)@(frame) : @{@"time":@(frame - edit.origin)}];
     }
-    NSMutableDictionary *result = [(blade ? SpliceKit_bladeTimes(edit, arguments, NO) :
+    NSMutableDictionary *result = [(blade ? SpliceKit_bladeTimes(edit, arguments, NO, nil) :
                                              SpliceKit_addMarkers(edit, arguments)) mutableCopy];
     result[@"sceneChanges"] = visible;
     result[@"detectedCount"] = @(changes.count);
@@ -28569,6 +28654,12 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
 
     if (request[@"agentToken"])
         return SKAgentRequest(request[@"agentToken"], method, params, session);
+
+    // Capture is read-only and must not dismiss a prompt during analysis setup.
+    if ([method isEqual:@"timeline.captureBladeTarget"]) {
+        NSDictionary *capture = SKCaptureBladeTarget();
+        return capture[@"error"] ? @{@"error":@{@"code":@(-32000), @"message":capture[@"error"]}} : @{@"result":capture};
+    }
 
     // Native conversion is a preflight. An adapter may still be needed and
     // the conversion request must never alter the editor or dismiss a sheet.

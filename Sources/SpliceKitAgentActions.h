@@ -104,7 +104,7 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
     }
     if ([method isEqual:@"timeline.bladeAtTimes"] || [method isEqual:@"timeline.addMarkers"]) {
         BOOL blade = [method isEqual:@"timeline.bladeAtTimes"];
-        NSDictionary *r = blade ? SKBladeForEdit(params, edit) : SKAddMarkersForEdit(params, edit);
+        NSDictionary *r = blade ? SKBladeForEdit(params, edit, operation) : SKAddMarkersForEdit(params, edit);
         if (blade && [r[@"status"] isEqual:@"ok"]) {
             target.playhead = SKEditTime(edit.timeline, @"playheadTime");
             target.items = SKEditSelection(edit.timeline);
