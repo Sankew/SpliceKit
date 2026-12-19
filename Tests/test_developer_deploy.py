@@ -120,6 +120,31 @@ class DeveloperDeploymentTests(unittest.TestCase):
             deploy.select(self.parent, requested=self.app)
         self.assertEqual(deploy.select(self.parent, allow_running=True)[0], other)
 
+    def test_standalone_helpers_block_deployment_without_identifying_an_editor_pid(self):
+        stock = fixture(self.home / "Original.app", linked=(False, False))
+        unrelated = self.parent / "SpliceKit.app/Contents/MacOS/SpliceKit"
+        controls = [f"1 {stock}", f"2 {unrelated}"]
+        self.assertEqual(deploy.active_consumers(self.parent, controls), {})
+        for executable in (self.app / deploy.FRAMEWORK / "Versions/A/Resources/parakeet-transcriber",
+                           self.app / "Contents/Helpers/other",
+                           self.pending / "0/previous/Contents/Helpers/other",
+                           self.shared / "whisper-transcriber",
+                           self.home / deploy.SUPPORT / "tools/whisper-transcriber",
+                           self.home / "Library/Caches/SpliceKit/tools/parakeet-transcriber"):
+            with self.subTest(path=executable):
+                running = deploy.active_consumers(self.parent, controls + [f"  302 {executable}"])
+                self.assertEqual(running, {302: executable})
+                self.assertFalse(deploy.matches_consumer(self.app, running[302]))
+                self.consumers.return_value = running
+                for allow_running in (True, False):
+                    with self.assertRaises(RuntimeError):
+                        deploy.select(self.parent, requested=self.app, allow_running=allow_running)
+                self.assert_preserved()
+        self.consumers.return_value = {}
+        with patch.object(deploy, "sign_app"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(self.tool.read_text(), "new payload")
+
     def test_sign_copy_timeout_and_relaunch_failures_precede_publication(self):
         for failure in (OSError("disk full"), subprocess.TimeoutExpired("copy", 10)):
             with patch.object(deploy, "copy_app", side_effect=failure), self.assertRaises(type(failure)):

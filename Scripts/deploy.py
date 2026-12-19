@@ -179,22 +179,49 @@ def consumers(parent):
     """Return all enhanced editors and active users of shared tools, including renamed copies."""
     result = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,comm="],
                             capture_output=True, text=True, check=True, timeout=5)
+    return active_consumers(parent, result.stdout.splitlines())
+
+
+def active_consumers(parent, lines):
+    home = parent.parents[1]
+    roots = {parent, parent.resolve()}
+    tools = {parent / "tools", home / SUPPORT / "tools", home / "Library/Caches/SpliceKit/tools"}
+    tools |= {folder.resolve() for folder in tools}
     running = {}
-    for line in result.stdout.splitlines():
+    for line in lines:
         fields = line.strip().split(None, 1)
         if len(fields) != 2 or not fields[0].isdigit():
             continue
         executable = Path(fields[1])
+        root = next((r for r in roots if r in executable.parents), None)
+        pid = int(fields[0])
+        if any(folder in executable.parents for folder in tools):
+            running[pid] = executable
+            continue
         if executable.name == "Final Cut Pro" and executable.parts[-3:] == Path(BINARY).parts and len(executable.parts) > 3:
             app = executable.parents[2]
-            if parent not in executable.parents:
+            if root is None:
                 try:
                     managed_identity(app)
                 except (OSError, RuntimeError, ValueError, struct.error, plistlib.InvalidFileException):
                     continue  # A stock editor does not consume these tools.
-            running[int(fields[0])] = app
-        elif parent / "tools" in executable.parents:
-            running[int(fields[0])] = executable
+            running[pid] = parent / app.relative_to(root) if root and root in app.parents else app
+        elif root is not None:
+            # A standalone process can outlive the editor. Keep its executable
+            # path so MCP never mistakes a helper PID for the editor to quit.
+            first = executable.relative_to(root).parts[0]
+            if first.startswith(".SpliceKit-"):
+                running[pid] = executable
+            elif first.lower().endswith(".app"):
+                app = root / first
+                if app / FRAMEWORK in executable.parents:
+                    running[pid] = executable
+                    continue
+                try:
+                    managed_identity(app)
+                except (OSError, RuntimeError, ValueError, struct.error, plistlib.InvalidFileException):
+                    continue
+                running[pid] = executable
     return running
 
 

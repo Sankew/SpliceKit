@@ -640,11 +640,44 @@ int main(int argc, char **argv) {
         self.invoke("update", "consumer")
         self.invoke("access", "consumer")
 
+    def test_embedded_transcriber_blocks_both_publishers_until_offline_retry(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.original.rename(self.root / "Disconnected.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        helper = (self.destination / "Contents/Frameworks/SpliceKit.framework/Versions/A/Resources"
+                  / "parakeet-transcriber")
+        shutil.copy2(self.stock, helper)
+        with self.paused([helper, "--consumer-fixture"]):
+            before = self.snapshot()
+            self.assertIn("parakeet-transcriber", self.deployment("idle", refused=True))
+            for action in ("update", "access"):
+                self.assertIn("embedded SpliceKit tool", self.invoke(action, "consumer", success=False))
+            self.assertEqual(self.snapshot(), before)
+        self.deployment("idle")
+        self.invoke("update", "consumer")
+        self.invoke("access", "consumer")
+        self.assertFalse(helper.exists())
+
+    def test_support_and_cache_helpers_block_both_publishers(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        for folder in ("Library/Application Support", "Library/Caches"):
+            helper = self.root / folder / "SpliceKit/tools/whisper-transcriber"
+            helper.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.stock, helper)
+            with self.paused([helper, "--consumer-fixture"]):
+                self.assertIn("whisper-transcriber", self.deployment("idle", refused=True))
+                self.assertIn("shared SpliceKit tool", self.invoke("update", "consumer", success=False))
+        self.deployment("idle")
+        self.invoke("update", "consumer")
+
     def test_moved_enhanced_editor_blocks_setup_but_stock_editor_does_not(self):
         self.fixture()
         executable = "Contents/MacOS/Final Cut Pro"
         with self.paused([self.original / executable, "--consumer-fixture"]):
             self.invoke("install", "consumer")
+            self.deployment("idle")
             self.invoke("update", "consumer")
         # Relocate a real linked fixture executable and its mock dylib. This
         # binary has no editor code and only waits for the test pipe.
@@ -657,6 +690,7 @@ int main(int argc, char **argv) {
         shutil.copy2(self.library, library)
         with self.paused([moved / executable, "--consumer-fixture"]):
             before = self.snapshot()
+            self.assertIn("Renamed.app", self.deployment("idle", refused=True))
             self.assertIn("Renamed.app", self.invoke("rebuild", "consumer", success=False))
             self.assertIn("Renamed.app", self.invoke("access", "consumer", success=False))
             self.assertEqual(self.snapshot(), before)
