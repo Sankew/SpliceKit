@@ -11,6 +11,22 @@ struct PatchRecovery: Codable, Equatable, Sendable {
     let edition: String
     let transaction: UUID
     let incomingInode: ino_t
+    // Earlier records predate the content digest. They still require the
+    // original inode, matching edition, framework and signature below.
+    let incomingDigest: Data?
+    private(set) var recordContents: PatchContents? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case name, edition, transaction, incomingInode, incomingDigest
+    }
+
+    init(name: String, edition: String, transaction: UUID, incomingInode: ino_t, incomingDigest: Data) {
+        self.name = name
+        self.edition = edition
+        self.transaction = transaction
+        self.incomingInode = incomingInode
+        self.incomingDigest = incomingDigest
+    }
 
     static func record(for app: URL) -> URL {
         // A case-only difference must not allow another edition to claim a
@@ -28,10 +44,11 @@ struct PatchRecovery: Codable, Equatable, Sendable {
         folder(in: parent).appendingPathComponent("Replacement-\(transaction.uuidString).app")
     }
 
-    func save(in parent: URL) throws {
+    mutating func save(in parent: URL) throws {
         let target = Self.record(for: parent.appendingPathComponent(name))
         let staged = folder(in: parent).appendingPathComponent(target.lastPathComponent)
         try JSONEncoder().encode(self).write(to: staged, options: .withoutOverwriting)
+        recordContents = try PatchContents(staged)
         guard PatchTransaction.move(staged, target, UInt32(RENAME_EXCL)) == 0 else {
             throw PatchError.msg("Couldn’t save the recovery record at \(target.path). Check the folder and retry.")
         }
@@ -45,15 +62,20 @@ struct PatchRecovery: Codable, Equatable, Sendable {
         defer { close(descriptor) }
         let identity = try InstallationFile(descriptor, at: file)
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
-        guard identity.size > 0, identity.size <= 4096,
-              let data = try handle.read(upToCount: Int(identity.size)), data.count == identity.size,
-              let value = try? JSONDecoder().decode(Self.self, from: data),
+        guard identity.size > 0, identity.size <= 4096 else { throw problem }
+        let contents = try PatchContents(file)
+        guard let data = try handle.read(upToCount: Int(identity.size)), data.count == identity.size,
+              var value = try? JSONDecoder().decode(Self.self, from: data),
+              value.incomingDigest == nil || value.incomingDigest?.count == SHA256.Digest.byteCount,
               FinalCutBundle.identifiers.contains(value.edition),
               !value.name.contains("/"), !value.name.contains("\0"),
               value.name.lowercased().hasSuffix(".app"),
               record(for: file.deletingLastPathComponent().appendingPathComponent(value.name)).path == file.path else {
             throw problem
         }
+        guard try InstallationFile(descriptor, at: file) == identity else { throw problem }
+        try PatchContents.require(contents, at: file)
+        value.recordContents = contents
         return value
     }
 
@@ -95,18 +117,42 @@ struct PatchRecovery: Codable, Equatable, Sendable {
         guard fileType(parent) == .typeDirectory,
               let copy = ManagedCopy(app), copy.edition == edition, copy.inode == incomingInode,
               FinalCutBundle.hasCompatibleFramework(in: app),
+              incomingDigest == nil || (try? PatchContents(app).digest) == incomingDigest,
               run("/usr/bin/codesign", ["--verify", "--verbose", app.path]).status == 0 else {
             throw PatchError.msg("SpliceKit couldn’t verify the saved app. Keep \(folder(in: parent).path). Go back and select the matching original app to install again, or contact support.")
         }
         return app
     }
 
+    /// A second fallback must not discard the first receipt. Save it under
+    /// this transaction's lock and put it back on a clean rollback.
+    func relocate(in parent: URL, backup: URL, restoring: Bool) throws {
+        let active = Self.record(for: parent.appendingPathComponent(name))
+        let source = restoring ? backup : active
+        let target = restoring ? active : backup
+        guard let recordContents else { throw PatchContents.changed(source) }
+        try PatchContents.require(recordContents, at: source)
+        guard PatchTransaction.move(source, target, UInt32(RENAME_EXCL)) == 0 else {
+            throw PatchError.msg("Couldn’t move the recovery record at \(source.path). Keep both recovery folders.")
+        }
+        try PatchContents.require(recordContents, at: target)
+    }
+
+    func verify(in parent: URL) throws {
+        guard try Self.read(for: parent.appendingPathComponent(name)) == self else {
+            throw PatchError.msg("The recovery record for \(name) changed. Keep the recovery folder and contact support.")
+        }
+    }
+
     /// Called only under the publication lock. Retire the small record,
     /// leaving every file from the interrupted transaction in place.
-    func clear(in parent: URL) throws {
+    func clear(in parent: URL, using move: PatchTransaction.Move) throws {
         let app = parent.appendingPathComponent(name)
-        guard try Self.read(for: app) == self, unlink(Self.record(for: app).path) == 0 else {
-            throw PatchError.msg("The recovery record for \(name) changed. Keep the recovery folder and contact support.")
+        try verify(in: parent)
+        let record = Self.record(for: app)
+        guard let recordContents else { throw PatchContents.changed(record) }
+        try PatchTransaction.retireRecord(record, using: move) { file in
+            try PatchContents.require(recordContents, at: file)
         }
     }
 }

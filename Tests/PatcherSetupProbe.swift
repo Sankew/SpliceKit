@@ -16,6 +16,12 @@ struct PatcherSetupProbe {
         let sourceApp = root.appendingPathComponent("Original/" + name)
         let parent = root.appendingPathComponent("Applications/SpliceKit")
         let destination = parent.appendingPathComponent(name)
+        let executables: PatchConsumers.Paths = {
+            guard args.last?.contains("consumer") == true else { return [] }
+            let prefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+            // Use the real process list, but inspect only our disposable apps.
+            return try PatchConsumers.executablePaths().filter { $0.hasPrefix(prefix) }
+        }
         do {
             switch args[1] {
             case "inspect":
@@ -24,6 +30,11 @@ struct PatcherSetupProbe {
                 print(try PatchTransaction.pending(in: parent) != nil)
             case "record":
                 print(PatchRecovery.record(for: parent.appendingPathComponent(args[3])).lastPathComponent)
+            case "lua-review":
+                guard let copy = ManagedCopy(destination) else { throw PatchError.msg("Missing test copy") }
+                let review = LuaLaunchReview.required(in: root, for: copy)
+                precondition(review == nil || review?.copy == copy)
+                print(review?.reason.rawValue ?? "clear")
             case "status", "recovery":
                 let result = PatchStatus.inspect(source: sourceApp, app: destination,
                                                  edition: FinalCutBundle.identifier(of: sourceApp),
@@ -45,7 +56,7 @@ struct PatcherSetupProbe {
                     // Exercise the launch and removal gate without opening or trashing an app.
                     let lock = try InstallationLock(in: parent)
                     defer { withExtendedLifetime(lock) {} }
-                    try lock.checkAccess(to: destination, source: sourceApp, confirmed: copy)
+                    try lock.checkAccess(to: destination, source: sourceApp, confirmed: copy, executables: executables)
                     if args.last == "hold-access" { awaitResume() }
                 }
                 print(copy.edition)
@@ -54,10 +65,18 @@ struct PatcherSetupProbe {
                 defer { try? transaction.cleanUp() }
                 let staged = transaction.directory.appendingPathComponent("replacement")
                 try Data("new".utf8).write(to: staged)
-                transaction.add(staged, to: root.appendingPathComponent("old"), replacing: true)
-                transaction.add(transaction.directory.appendingPathComponent("missing"),
-                                to: root.appendingPathComponent("second"), replacing: false)
-                try transaction.publish()
+                let old = root.appendingPathComponent("old")
+                try transaction.add(staged, to: old, previous: PatchContents(old))
+                let second = transaction.directory.appendingPathComponent("other")
+                try Data("second".utf8).write(to: second)
+                try transaction.add(second, to: root.appendingPathComponent("second"), previous: nil)
+                try transaction.publish(using: { source, target, flags in
+                    if target.lastPathComponent == "second" {
+                        errno = EIO
+                        return -1
+                    }
+                    return PatchTransaction.move(source, target, flags)
+                })
             case "install", "rebuild", "update", "restore":
                 let operation: PatchOperation
                 switch args[1] {
@@ -96,6 +115,10 @@ struct PatcherSetupProbe {
                             return ("", 0)
                         }
                         precondition(program == "/usr/bin/codesign" || program == "/usr/bin/xattr")
+                        if scenario == "trust-saved-signature" && arguments.first == "--verify" &&
+                            arguments.last!.contains("/Replacement-") {
+                            return ("", 0) // Isolate the content check from signature validation.
+                        }
                         if scenario == "invalid" && arguments.first == "--verify" {
                             return ("invalid signature", 1)
                         }
@@ -106,6 +129,16 @@ struct PatcherSetupProbe {
                     },
                     signingIdentity: { nil }, locateTool: { _ in nil },
                     move: { source, target, flags in
+                        if source.deletingLastPathComponent().path == parent.path &&
+                            ((scenario == "hold-marker-retirement" && source.lastPathComponent == ".SpliceKit-install-pending") ||
+                             (scenario == "hold-receipt-retirement" && source.lastPathComponent.hasPrefix(".SpliceKit-recovery-"))) {
+                            awaitResume()
+                        }
+                        if scenario == "hold-script-failure", target.path == destination.path {
+                            awaitResume() // A user can now edit a successfully published script.
+                            errno = EIO
+                            return -1
+                        }
                         if scenario == "late-lua-edit" && target.lastPathComponent == "added.lua" {
                             precondition(flags == UInt32(RENAME_EXCL))
                             try! Data("my script".utf8).write(to: target, options: .withoutOverwriting)
@@ -125,6 +158,15 @@ struct PatcherSetupProbe {
                             errno = ENOTSUP
                             return -1
                         }
+                        if scenario == "fallback-retry-failure" && source.lastPathComponent.hasPrefix("Replacement-") &&
+                            target.path == destination.path {
+                            errno = EIO
+                            return -1
+                        }
+                        let mixer = parent.appendingPathComponent("tools/SpliceKitMixer").path
+                        let atSwap = scenario == "hold-swap-change" && flags == UInt32(RENAME_SWAP) && target.path == mixer
+                        let atFallback = scenario == "hold-fallback-change" && flags == UInt32(RENAME_EXCL) && source.path == mixer
+                        if atSwap || atFallback { awaitResume() }
                         if (scenario == "fallback-failed-rollback" || scenario == "interrupt-fallback-rollback")
                             && !inStaging && target.lastPathComponent == "FCP.app" {
                             if scenario == "interrupt-fallback-rollback" && source.lastPathComponent == "FCP.app" {
@@ -145,6 +187,15 @@ struct PatcherSetupProbe {
                             return -1
                         }
                         let status = PatchTransaction.move(source, target, flags)
+                        if status == 0 && scenario == "hold-retire" && target.path == destination.path {
+                            awaitResume() // Last move succeeded. Cleanup still owns the old items.
+                        }
+                        if status == 0 && scenario == "hold-consumer" && target.lastPathComponent == "last.lua" {
+                            awaitResume()
+                        }
+                        if status == 0 && scenario == "hold-fallback-consumer" && source.path == destination.path {
+                            awaitResume() // The former app is in staging. The final exclusive move is next.
+                        }
                         if status == 0 && scenario == "interrupt-fallback-incoming" &&
                             inStaging && target.lastPathComponent.hasPrefix("Replacement-") {
                             _exit(86) // The original enhanced copy is still live.
@@ -168,10 +219,10 @@ struct PatcherSetupProbe {
                     volume: { folder in
                         if scenario.hasPrefix("split-") { return folder.path.hasPrefix(library) ? 2 : 1 }
                         return try PatchTransaction.device(folder)
-                    })
+                    }, executables: executables)
                 try await installation.install(step: { step in
                     if (scenario == "hold-staging" && step == .copyApp) ||
-                       (scenario == "hold-publish" && step == .publish) ||
+                       ((scenario == "hold-publish" || scenario == "hold-fallback-publish") && step == .publish) ||
                        (scenario == "hold-cleanup" && step == .done) { awaitResume() }
                     if scenario == "cancel", step == .verifyApp {
                         withUnsafeCurrentTask { $0?.cancel() }

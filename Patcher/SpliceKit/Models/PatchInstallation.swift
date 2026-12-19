@@ -102,7 +102,8 @@ final class InstallationLock: Sendable {
     }
 
     /// Launch and Trash cannot repair or retire any pending installation.
-    func checkAccess(to app: URL, source: URL, confirmed: ManagedCopy) throws {
+    func checkAccess(to app: URL, source: URL, confirmed: ManagedCopy,
+                     executables: PatchConsumers.Paths = PatchConsumers.executablePaths) throws {
         try verify()
         guard app.deletingLastPathComponent().path == parent.path,
               try PatchTransaction.pending(in: parent) == nil,
@@ -110,6 +111,8 @@ final class InstallationLock: Sendable {
             throw PatchError.msg("Finish repairing this copy in SpliceKit before launching it or moving it to the Trash.")
         }
         _ = try ManagedCopy.selected(at: app, source: source, edition: confirmed.edition, matching: confirmed)
+        try PatchConsumers.requireIdle(in: parent.deletingLastPathComponent().deletingLastPathComponent(),
+                                       paths: executables())
     }
 }
 
@@ -158,6 +161,10 @@ struct PatchTransaction {
     typealias Volume = @Sendable (URL) throws -> dev_t
     private let volume: Volume
     private var staging: [dev_t: URL]
+    private var folders = [String: PatchContents.Identity]()
+    private var privateItems = [URL: PatchContents]()
+    private var payloadCopies = [URL: URL]()
+    private var preparingApp: (url: URL, identity: PatchContents.Identity)?
     var recoveryPaths: String { staging.values.map(\.path).sorted().joined(separator: "\n") }
 
     static func move(_ source: URL, _ target: URL, _ flags: UInt32) -> Int32 {
@@ -207,8 +214,24 @@ struct PatchTransaction {
         }
     }
 
-    private var changes: [(source: URL, target: URL, replacing: Bool)] = []
+    /// A writer can replace a record after the last check. Claim the name
+    /// exclusively and check the captured file before unlinking it.
+    static func retireRecord(_ url: URL, using move: Move, verify: (URL) throws -> Void) throws {
+        let captured = url.deletingLastPathComponent().appendingPathComponent(".SpliceKit-retiring-\(UUID().uuidString)")
+        try verify(url)
+        guard move(url, captured, UInt32(RENAME_EXCL)) == 0 else { throw PatchContents.changed(url) }
+        do {
+            try verify(captured)
+            guard unlink(captured.path) == 0 else { throw PatchContents.changed(url) }
+        } catch {
+            let saved = Self.move(captured, url, UInt32(RENAME_EXCL)) == 0 ? url : captured
+            throw PatchError.msg("Couldn’t safely clear \(url.path). Keep \(saved.path) and check the installation.")
+        }
+    }
+
+    private var changes: [PatchChange] = []
     private(set) var needsRecovery = false
+    private(set) var keptBackups = false
 
     init(lock: InstallationLock, pending: InstallationFile? = nil,
          volume: @escaping Volume = PatchTransaction.device) throws {
@@ -219,6 +242,7 @@ struct PatchTransaction {
         directory = parent.appendingPathComponent(".SpliceKit-\(identifier.uuidString)")
         staging = [try volume(parent): directory]
         try Self.createStaging(directory)
+        folders[directory.path] = try PatchContents.Identity.directory(directory)
     }
 
     private static func createStaging(_ url: URL) throws {
@@ -233,50 +257,118 @@ struct PatchTransaction {
         if let existing = staging[device] { return existing }
         let local = folder.appendingPathComponent(directory.lastPathComponent)
         try Self.createStaging(local)
+        folders[local.path] = try PatchContents.Identity.directory(local)
         staging[device] = local
         return local
     }
 
-    mutating func add(_ source: URL, to target: URL, replacing: Bool) {
-        changes.append((source, target, replacing))
+    mutating func registerPrivateItem(_ item: URL) throws {
+        privateItems[item] = try PatchContents(item)
+    }
+
+    mutating func copyApp(from input: URL, as name: String) throws -> URL {
+        let app = directory.appendingPathComponent(name)
+        guard try !hasInstallationEntry(app) else { throw PatchContents.changed(app) }
+        try FileManager.default.copyItem(at: input, to: app)
+        // The files inside are about to change. Until the prepared copy is
+        // registered, cancellation may only claim this exact scratch directory.
+        preparingApp = (app, try PatchContents.Identity.directory(app))
+        return app
+    }
+
+    mutating func add(_ source: URL, to target: URL, previous: PatchContents?, keepPayload: Bool = false) throws {
+        // A new script may be edited in place immediately after the move.
+        // An independent copy survives even when the original inode changes.
+        if keepPayload {
+            let backup = source.deletingLastPathComponent().appendingPathComponent("Incoming-\(UUID().uuidString)")
+            try Self.createStaging(backup)
+            // A split-volume recovery folder can be inside a watched Lua tree.
+            let saved = backup.appendingPathComponent(target.lastPathComponent + ".saved")
+            try FileManager.default.copyItem(at: source, to: saved)
+            try registerPrivateItem(backup)
+            payloadCopies[source] = backup
+        }
+        let change = try PatchChange(source, to: target, previous: previous)
+        if let preparingApp, preparingApp.url.path == source.path {
+            guard change.incoming.identity == preparingApp.identity else { throw PatchContents.changed(source) }
+            self.preparingApp = nil
+        }
+        changes.append(change)
+    }
+
+    private mutating func checkOwnership(_ check: () throws -> Void) throws {
+        do { try check() } catch {
+            needsRecovery = true
+            throw error
+        }
     }
 
     /// Preserve the original errno if replacement fails. HFS+ supports exclusive
     /// renames but not RENAME_SWAP. The pending marker covers the short gap
     /// between moves on such volumes, including an interruption during rollback.
-    private mutating func transfer(_ source: URL, to target: URL, replacing: Bool,
-                                   stagingDirectory: URL, using move: Move,
+    private mutating func transfer(_ change: PatchChange, reversing: Bool = false, using move: Move,
+                                   beforeMove: () throws -> Void = {},
                                    prepareFallback: () throws -> URL? = { nil }) throws {
+        let source = reversing ? change.target : change.source
+        let target = reversing ? change.source : change.target
         let exclusive = UInt32(RENAME_EXCL)
-        let flags = replacing ? UInt32(RENAME_SWAP) : exclusive
-        if move(source, target, flags) == 0 { return }
+        let flags = change.previous != nil ? UInt32(RENAME_SWAP) : exclusive
+        try checkOwnership { try change.verify(published: reversing) }
+        try beforeMove()
+        if move(source, target, flags) == 0 {
+            // Even a successful swap can pick up a different file between
+            // the last inspection and rename. Validate both sides.
+            try checkOwnership { try change.verify(published: !reversing, fullTree: false) }
+            return
+        }
         let failure = errno
-        guard replacing, failure == ENOTSUP || failure == EOPNOTSUPP else {
+        try checkOwnership { try change.verify(published: reversing, fullTree: false) }
+        guard let previous = change.previous, failure == ENOTSUP || failure == EOPNOTSUPP else {
             throw PatchError.msg(String(cString: strerror(failure)))
         }
 
         // Leave the old item at the staged path, just as a successful swap
         // would. Never overwrite another file that appeared between moves.
-        let temporary = try prepareFallback() ?? stagingDirectory.appendingPathComponent(UUID().uuidString)
+        let temporary = try prepareFallback() ?? change.source.deletingLastPathComponent()
+            .appendingPathComponent(UUID().uuidString)
         guard move(source, temporary, exclusive) == 0 else {
             throw PatchError.msg(String(cString: strerror(errno)))
         }
+        try checkOwnership {
+            try PatchContents.require(change.incoming, at: temporary, fullTree: false)
+            try PatchContents.require(previous, at: target, fullTree: false)
+        }
         guard move(target, source, exclusive) == 0 else {
             let reason = errno
+            try checkOwnership { try PatchContents.require(change.incoming, at: temporary) }
             if move(temporary, source, exclusive) != 0 { needsRecovery = true }
             throw PatchError.msg(String(cString: strerror(reason)))
         }
-        guard move(temporary, target, exclusive) == 0 else {
-            let reason = errno
+        try checkOwnership {
+            try PatchContents.require(previous, at: source, fullTree: false)
+            try PatchContents.require(change.incoming, at: temporary, fullTree: false)
+        }
+        do {
+            try beforeMove()
+            guard move(temporary, target, exclusive) == 0 else {
+                throw PatchError.msg(String(cString: strerror(errno)))
+            }
+        } catch {
+            try checkOwnership {
+                try PatchContents.require(previous, at: source)
+                try PatchContents.require(change.incoming, at: temporary)
+            }
             if move(source, target, exclusive) != 0 || move(temporary, source, exclusive) != 0 {
                 needsRecovery = true
             }
-            throw PatchError.msg(String(cString: strerror(reason)))
+            throw error
         }
+        try checkOwnership { try change.verify(published: !reversing, fullTree: false) }
     }
 
     mutating func publish(using move: Move = PatchTransaction.move, app: ManagedCopy? = nil,
-                          prior: PatchRecovery? = nil, beforeLast: () throws -> Void = {}) throws {
+                          prior: PatchRecovery? = nil, beforeLast: () throws -> Void = {},
+                          checkConsumers: () throws -> Void = {}) throws {
         try lock.verify()
         let parent = lock.parent
         try Self.checkPending(in: parent, matching: selectedPending)
@@ -295,66 +387,180 @@ struct PatchTransaction {
               try InstallationFile(handle.fileDescriptor, at: pending) == original else {
             throw PatchError.msg("The pending installation changed. Go back and check the installation.")
         }
-        func clearMarker() throws {
-            try lock.verify()
-            guard try InstallationFile(handle.fileDescriptor, at: pending) == original, unlink(pending.path) == 0 else {
-                throw PatchError.msg("Couldn’t clear \(pending.path). Go back and repair the installation.")
+        let publicationLock = lock
+        func verifyMarkerFile(_ file: URL) throws {
+            try publicationLock.verify()
+            try handle.seek(toOffset: 0)
+            guard try InstallationFile(handle.fileDescriptor, at: file) == original,
+                  try handle.read(upToCount: Self.markerData.count) == Self.markerData else {
+                throw PatchContents.changed(pending)
             }
+        }
+        func verifyMarker() throws { try verifyMarkerFile(pending) }
+        func clearMarker() throws {
+            try Self.retireRecord(pending, using: move, verify: verifyMarkerFile)
         }
 
         let transaction = identifier
+        let tools = parent.appendingPathComponent("tools").path
+        let priorBackup = directory.appendingPathComponent("PreviousRecovery.json")
+        var superseded: PatchRecovery?
         var created: PatchRecovery?
         for (index, change) in changes.enumerated() {
             let last = index == changes.count - 1
             do {
                 if last { try beforeLast() }
-                try transfer(change.source, to: change.target, replacing: change.replacing,
-                             stagingDirectory: change.source.deletingLastPathComponent(), using: move) {
+                try transfer(change, using: move, beforeMove: {
+                    try verifyMarker()
+                    if index == 0 || last || change.target.deletingLastPathComponent().path == tools {
+                        try checkConsumers()
+                    }
+                }) {
                     // The app is always last. The old copy is still live here.
                     // Only the non-atomic fallback needs a recovery record.
                     guard last, let app else { return nil }
-                    let record = PatchRecovery(name: change.target.lastPathComponent, edition: app.edition,
-                                               transaction: transaction, incomingInode: app.inode)
-                    try prior?.clear(in: parent)
+                    try checkConsumers()
+                    var record = PatchRecovery(name: change.target.lastPathComponent, edition: app.edition,
+                                               transaction: transaction, incomingInode: app.inode,
+                                               incomingDigest: change.incoming.digest)
+                    if let prior {
+                        try prior.relocate(in: parent, backup: priorBackup, restoring: false)
+                        superseded = prior
+                    }
                     try record.save(in: parent)
                     created = record
                     return record.incoming(in: parent)
                 }
             } catch {
-                let reason = error.localizedDescription
+                var reason = error.localizedDescription
                 for previous in changes.prefix(index).reversed() {
                     do {
-                        try transfer(previous.target, to: previous.source, replacing: previous.replacing,
-                                     stagingDirectory: previous.source.deletingLastPathComponent(), using: move)
+                        try transfer(previous, reversing: true, using: move, beforeMove: verifyMarker)
                     } catch {
                         needsRecovery = true
+                        reason += "\n\(previous.target.path)\n\(error.localizedDescription)"
+                    }
+                }
+                if !needsRecovery {
+                    do {
+                        if let superseded {
+                            try verifyMarker()
+                            try created?.clear(in: parent, using: move)
+                            created = nil
+                            try superseded.relocate(in: parent, backup: priorBackup, restoring: true)
+                        }
+                        try finish(published: false, keepDisplaced: false, record: created,
+                                   using: move, verifyMarker: verifyMarker)
+                        if !repairing { try clearMarker() }
+                    } catch {
+                        needsRecovery = true
+                        reason += "\n\(error.localizedDescription)"
                     }
                 }
                 if needsRecovery {
-                    throw PatchError.msg("Couldn’t restore every file. Keep each recovery folder below and contact support.\n\(recoveryPaths)\n\(reason)")
+                    throw PatchError.msg("Couldn’t safely restore every file. Check \(change.target.path). Keep each recovery folder below and contact support.\n\(recoveryPaths)\n\(reason)")
                 }
-                try created?.clear(in: parent)
-                if !repairing { try clearMarker() }
                 throw PatchError.msg("Couldn’t save \(change.target.path). The previous files were preserved.\n\(reason)")
             }
         }
         do {
-            try (created ?? prior)?.clear(in: parent)
+            if let superseded { privateItems[priorBackup] = superseded.recordContents }
+            try finish(published: true, keepDisplaced: repairing || prior != nil, record: created ?? prior,
+                       using: move, verifyMarker: verifyMarker)
             try clearMarker()
         } catch {
             needsRecovery = true
+            if staging.isEmpty { throw error }
             throw PatchError.msg("\(error.localizedDescription)\nKeep the recovery files at \(recoveryPaths).")
         }
     }
 
-    func cleanUp() throws {
-        guard !needsRecovery else { return }
-        var failure: Error?
-        for folder in staging.values {
-            do { try FileManager.default.removeItem(at: folder) }
-            catch { failure = error }
+    /// Check the live names again after the last move. Only retire known
+    /// objects. A changed backup or an unexpected entry belongs to the user.
+    private mutating func finish(published: Bool, keepDisplaced: Bool, record: PatchRecovery?,
+                                 using move: Move, verifyMarker: () throws -> Void) throws {
+        var disposable = privateItems
+        for change in changes.reversed() {
+            try change.verify(published: published)
+            disposable[change.source] = published ? change.previous : change.incoming
         }
-        if let failure { throw failure }
+        for (item, contents) in privateItems { try PatchContents.require(contents, at: item) }
+        try verifyInventory(disposable)
+        try verifyMarker()
+        try record?.verify(in: lock.parent)
+        // A previous interruption may have left edited files at managed
+        // paths. We no longer know their contents at the time of the move.
+        if keepDisplaced && changes.contains(where: { $0.previous != nil }) {
+            keptBackups = true
+            try record?.clear(in: lock.parent, using: move)
+            return
+        }
+        for change in changes {
+            try change.verify(published: published, fullTree: false)
+            if let copy = payloadCopies[change.source], let contents = disposable.removeValue(forKey: copy) {
+                try discard(copy, matching: contents)
+            }
+            if let contents = disposable.removeValue(forKey: change.source) {
+                try discard(change.source, matching: contents)
+            }
+        }
+        for (item, contents) in disposable { try discard(item, matching: contents) }
+        try verifyMarker()
+        try record?.clear(in: lock.parent, using: move)
+        try removeEmptyFolders()
+        staging.removeAll()
+    }
+
+    /// Move an exact backup out of its known name before retiring it. If a
+    /// writer beats that rename, retain the newly claimed item for inspection.
+    private func discard(_ item: URL, matching contents: PatchContents) throws {
+        let folder = item.deletingLastPathComponent()
+        try verifyFolder(folder)
+        let retiring = folder.appendingPathComponent(UUID().uuidString)
+        guard Self.move(item, retiring, UInt32(RENAME_EXCL)) == 0 else { throw PatchContents.changed(item) }
+        try PatchContents.require(contents, at: retiring)
+        try FileManager.default.removeItem(at: retiring)
+    }
+
+    private func verifyFolder(_ folder: URL) throws {
+        guard try PatchContents.Identity.directory(folder) == folders[folder.path] else {
+            throw PatchContents.changed(folder)
+        }
+    }
+
+    private func verifyInventory(_ contents: [URL: PatchContents]) throws {
+        for folder in staging.values {
+            try verifyFolder(folder)
+            let expected = contents.keys.filter { $0.deletingLastPathComponent().path == folder.path }
+            let entries = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            guard Set(entries) == Set(expected.map(\.lastPathComponent)) else { throw PatchContents.changed(folder) }
+        }
+    }
+
+    private func removeEmptyFolders() throws {
+        for folder in staging.values {
+            try verifyFolder(folder)
+            guard rmdir(folder.path) == 0 else { throw PatchContents.changed(folder) }
+        }
+    }
+
+    /// Only pre-publication errors reach here with disposable scratch data.
+    func cleanUp() throws {
+        guard !staging.isEmpty, !needsRecovery, !keptBackups else { return }
+        var disposable = privateItems
+        for change in changes { disposable[change.source] = change.incoming }
+        // Never infer ownership from predictable filenames. An interrupted
+        // copy or helper download may have left unverified files in staging.
+        if let preparingApp {
+            try verifyFolder(directory)
+            let app = try PatchContents(preparingApp.url)
+            guard app.identity == preparingApp.identity else { throw PatchContents.changed(preparingApp.url) }
+            disposable[preparingApp.url] = app
+        }
+        try verifyInventory(disposable)
+        for (item, contents) in disposable { try PatchContents.require(contents, at: item) }
+        for (item, contents) in disposable { try discard(item, matching: contents) }
+        try removeEmptyFolders()
     }
 }
 
@@ -374,6 +580,7 @@ struct PatchInstallation: Sendable {
     var locateTool: @Sendable (String) -> String? = resolveExecutable(named:)
     var move: PatchTransaction.Move = PatchTransaction.move
     var volume: PatchTransaction.Volume = PatchTransaction.device
+    var executables: PatchConsumers.Paths = PatchConsumers.executablePaths
 
     static func folder(in home: URL) -> URL { home.appendingPathComponent("Applications/SpliceKit") }
     private var folder: URL { Self.folder(in: home) }
@@ -451,10 +658,15 @@ struct PatchInstallation: Sendable {
         }
         let lock = try InstallationLock(in: folder)
         defer { withExtendedLifetime(lock) {} }
+        func checkConsumers() throws {
+            try PatchConsumers.requireIdle(in: home, paths: executables())
+        }
         try await checkRunning()
+        try checkConsumers()
         try PatchTransaction.checkPending(in: folder, matching: selectedPending)
         let selection = try validate()
         let input = selection.input
+        let previousApp = try selection.copy.map { _ in try PatchContents(destination) }
         var transaction = try PatchTransaction(lock: lock, pending: selectedPending, volume: volume)
         defer {
             let path = transaction.recoveryPaths
@@ -465,11 +677,14 @@ struct PatchInstallation: Sendable {
         try Task.checkCancellation()
         let helper = operation.needsHelper ?
             try SetupHelper(resources: resources, run: run).prepare(in: transaction.directory) : nil
+        if let helper, helper.deletingLastPathComponent().path == transaction.directory.path {
+            try transaction.registerPrivateItem(helper)
+            try transaction.registerPrivateItem(transaction.directory.appendingPathComponent("main.c"))
+        }
         try Task.checkCancellation()
         await step(.copyApp)
-        let app = transaction.directory.appendingPathComponent(destination.lastPathComponent)
         await log("Preparing \(input.path) for \(destination.path)")
-        try files.copyItem(at: input, to: app)
+        let app = try transaction.copyApp(from: input, as: destination.lastPathComponent)
         try Task.checkCancellation()
         // Only mutate ordinary files and directories in the disposable copy.
         for path in ["", "Contents", "Contents/MacOS", "Contents/Frameworks"] {
@@ -507,6 +722,7 @@ struct PatchInstallation: Sendable {
         try Task.checkCancellation()
         await step(.installTools)
         try stageCompanions(in: &transaction)
+        try transaction.add(app, to: destination, previous: previousApp)
         try Task.checkCancellation()
         await step(.publish)
         try await checkRunning()
@@ -520,8 +736,11 @@ struct PatchInstallation: Sendable {
             try selection.recovery?.requireEdition(FinalCutBundle.identifier(of: source))
         }
         try checkSelection()
-        transaction.add(app, to: destination, replacing: operation.replacesCopy)
-        try transaction.publish(using: move, app: prepared, prior: selection.recovery, beforeLast: checkSelection)
+        try transaction.publish(using: move, app: prepared, prior: selection.recovery,
+                                beforeLast: checkSelection, checkConsumers: checkConsumers)
+        if transaction.keptBackups {
+            await log("Repair kept the files it replaced. Check these recovery folders before removing anything.\n\(transaction.recoveryPaths)")
+        }
         await log("Installed SpliceKit \(version) (build \(build)) for Final Cut Pro \(readBundleVersion(destination.path)).")
         await step(.done)
     }
@@ -629,18 +848,20 @@ struct PatchInstallation: Sendable {
             if !bundles.contains(name) && (fileType(item) != .typeRegular || !files.isExecutableFile(atPath: item.path)) {
                 throw PatchError.msg("The bundled \(name) tool is missing or unusable. Download SpliceKit again.")
             }
-            if let existing = fileType(target), existing != fileType(item) {
+            let existing = fileType(target)
+            if let existing, existing != fileType(item) {
                 throw PatchError.msg("An unexpected item exists at \(target.path). Move it aside and click Retry.")
             }
+            let previous = try existing.map { _ in try PatchContents(target) }
             try files.copyItem(at: item, to: staged)
-            transaction.add(staged, to: target, replacing: fileType(target) != nil)
+            try transaction.add(staged, to: target, previous: previous, keepPayload: previous == nil)
         }
         for name in ["yt-dlp", "ffmpeg"] {
             let target = tools.appendingPathComponent(name)
             guard fileType(target) == nil, let resolved = locateTool(name), resolved != target.path else { continue }
             let staged = toolStaging.appendingPathComponent(name)
             try files.createSymbolicLink(atPath: staged.path, withDestinationPath: resolved)
-            transaction.add(staged, to: target, replacing: false)
+            try transaction.add(staged, to: target, previous: nil)
         }
 
         let lua = home.appendingPathComponent("Library/Application Support/SpliceKit/lua")
@@ -663,10 +884,13 @@ struct PatchInstallation: Sendable {
             if fileType(item) == .typeDirectory {
                 try requireDirectory(target)
                 try stageFiles(from: item, to: target, replace: replace, in: &transaction)
-            } else if fileType(target) == nil || (replace && fileType(target) == .typeRegular) {
+            } else {
+                let exists = try hasInstallationEntry(target)
+                guard !exists || (replace && fileType(target) == .typeRegular) else { continue }
+                let previous = exists ? (try PatchContents(target)) : nil
                 let staged = try transaction.stagingDirectory(for: folder).appendingPathComponent(UUID().uuidString)
                 try files.copyItem(at: item, to: staged)
-                transaction.add(staged, to: target, replacing: replace && fileType(target) != nil)
+                try transaction.add(staged, to: target, previous: previous, keepPayload: true)
             }
         }
     }

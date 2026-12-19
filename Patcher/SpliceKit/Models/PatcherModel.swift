@@ -507,8 +507,6 @@ class PatcherModel: ObservableObject {
                     if let currentStep { completedSteps.insert(currentStep) }
                     currentStep = step
                 }, log: appendLog, checkRunning: requireClosedCopies)
-                let snapshot = configureCloudContentDefaults(for: moddedApp)
-                appendLog("CloudContent defaults: \(snapshot)")
                 checkStatus()
                 currentPanel = status == .notInstalled ? .welcome : .complete
             } catch let issue as DeveloperToolsIssue {
@@ -536,8 +534,12 @@ class PatcherModel: ObservableObject {
         currentPanel = status == .notInstalled ? .welcome : .complete
     }
 
-    func launch() {
+    func launch(reviewed: LuaLaunchReview? = nil, requestReview: (LuaLaunchReview) -> Void) {
         guard canLaunchFCP, let selected = installedCopy else { return }
+        if let reviewed, reviewed.copy != selected {
+            errorMessage = "The selected copy changed. Check your installation before launching."
+            return
+        }
         let appURL = URL(fileURLWithPath: moddedApp)
         let lock: InstallationLock
         do {
@@ -555,10 +557,8 @@ class PatcherModel: ObservableObject {
         let launchTime = Date()
         let spliceKitLogURL = runtimeLogURL(named: "splicekit.log")
         let spliceKitLogDateBeforeLaunch = fileModificationDate(at: spliceKitLogURL)
-        let cloudContentSnapshot = configureCloudContentDefaults(for: moddedApp)
 
         appendLog("Launch binary: \(binary)")
-        appendLog("CloudContent defaults: \(cloudContentSnapshot)")
         if let previousLogDate = spliceKitLogDateBeforeLaunch {
             appendLog("Existing SpliceKit log mtime before launch: \(iso8601(previousLogDate))")
         } else {
@@ -587,6 +587,13 @@ class PatcherModel: ObservableObject {
             try lock.checkAccess(to: appURL, source: URL(fileURLWithPath: sourceApp), confirmed: selected)
         } catch {
             errorMessage = error.localizedDescription
+            return
+        }
+        // Release the lock while the user reads the guide or checks files.
+        // An explicit launch from the sheet repeats all selection and access checks.
+        if reviewed == nil,
+           let review = LuaLaunchReview.required(in: FileManager.default.homeDirectoryForCurrentUser, for: selected) {
+            requestReview(review)
             return
         }
         launchMonitorTask?.cancel()
@@ -678,40 +685,6 @@ class PatcherModel: ObservableObject {
             errorMessage = error.localizedDescription
             appendLog("Error: \(error.localizedDescription)")
         }
-    }
-
-    private nonisolated func cloudContentDefaultsDomain(for bundlePath: String) -> String {
-        let bundleID = readBundleIdentifier(bundlePath)
-        return bundleID.isEmpty ? "com.apple.FinalCut" : bundleID
-    }
-
-    private nonisolated func configureCloudContentDefaults(for bundlePath: String) -> String {
-        let domain = cloudContentDefaultsDomain(for: bundlePath)
-        CFPreferencesSetAppValue("CloudContentFirstLaunchCompleted" as CFString,
-                                 kCFBooleanTrue,
-                                 domain as CFString)
-        CFPreferencesSetAppValue("FFCloudContentDisabled" as CFString,
-                                 kCFBooleanTrue,
-                                 domain as CFString)
-        CFPreferencesAppSynchronize(domain as CFString)
-        return cloudContentDefaultsSnapshot(for: domain)
-    }
-
-    private nonisolated func cloudContentDefaultsSnapshot(for domain: String) -> String {
-        let firstLaunch = preferenceValueString(forKey: "CloudContentFirstLaunchCompleted", domain: domain)
-        let disabled = preferenceValueString(forKey: "FFCloudContentDisabled", domain: domain)
-        return "\(domain): CloudContentFirstLaunchCompleted=\(firstLaunch) FFCloudContentDisabled=\(disabled)"
-    }
-
-    private nonisolated func preferenceValueString(forKey key: String, domain: String) -> String {
-        let value = CFPreferencesCopyAppValue(key as CFString, domain as CFString)
-        if let bool = value as? Bool {
-            return bool ? "true" : "false"
-        }
-        if let value {
-            return String(describing: value)
-        }
-        return "unset"
     }
 
     private nonisolated func runtimeLogURL(named name: String) -> URL {
