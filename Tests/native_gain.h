@@ -264,6 +264,7 @@ static void checkGainPreservation(void) {
 @property (copy) dispatch_block_t duringBegin;
 @property (copy) dispatch_block_t duringActionBegin, duringActionEnd, duringSample;
 @property (strong) id replacementLevel;
+@property BOOL rejectEnd;
 @end
 @implementation GainLaneClip
 - (SpliceKit_CMTime)trimmedOffset { return (SpliceKit_CMTime){self.trim, 1, 1, 0}; }
@@ -275,7 +276,7 @@ static void checkGainPreservation(void) {
 - (BOOL)actionEnd:(NSString *)name save:(BOOL)save error:(NSError **)error {
     BOOL ended = [super actionEnd:name save:save error:error];
     if (self.duringActionEnd) self.duringActionEnd();
-    return ended;
+    return ended && !self.rejectEnd;
 }
 - (double)curveDoubleValueAtTime:(SpliceKit_CMTime)time {
     double value = [super curveDoubleValueAtTime:time];
@@ -530,6 +531,30 @@ static void checkConstantInspectorOwnership(void) {
         if ([fault isEqual:@"root"]) CHECK(project.replacementRoot == otherProject);
     }
     puts("PASS constant inspector refuses displaced owners and changed curves without a setter or rollback");
+
+    // A refusal before the setter reports `partial` as a JSON Boolean on the
+    // wire, never as the integer 0 or 1. A refused close stays partial.
+    for (NSNumber *closeFails in @[@NO, @YES]) {
+        GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
+        [source.points removeAllObjects];
+        GainTimeline *project = gainProject(@[source, other]);
+        project.selectedItems = @[source];
+        source.refuseBegin = YES;
+        source.rejectEnd = closeFails.boolValue;
+        NSMutableDictionary *response = [SpliceKit_handleRequest(request) mutableCopy];
+        response[@"jsonrpc"] = @"2.0";
+        response[@"id"] = @1;
+        NSString *json = [[NSString alloc] initWithData:SpliceKit_encodeResponse(response) encoding:NSUTF8StringEncoding];
+        id expected = closeFails.boolValue ? (__bridge id)kCFBooleanTrue : (__bridge id)kCFBooleanFalse;
+        CHECK(!response[@"result"] && [response[@"error"][@"code"] isEqual:@(-32000)]);
+        CHECK(response[@"error"][@"data"][@"partial"] == expected);
+        CHECK([json containsString:closeFails.boolValue ? @"\"partial\":true" : @"\"partial\":false"]);
+        CHECK(![json containsString:@"\"partial\":0"] && ![json containsString:@"\"partial\":1"]);
+        CHECK(source.begins == 1 && source.ends == 1 && !source.saves && !source.operationDepth);
+        CHECK(!source.staticWrites && !source.removals && !source.points.count && source.gain == 1);
+        CHECK(!other.begins && !other.staticWrites);
+    }
+    puts("PASS constant inspector refusal reports partial as a JSON Boolean before and after a refused close");
 
     for (NSString *fault in @[@"commit", @"operation", @"end selection", @"end gain", @"recovery", @"ignored"]) {
         GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);

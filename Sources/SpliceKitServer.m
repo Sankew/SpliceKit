@@ -14603,10 +14603,12 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(SKMixerSession *sessi
     BOOL keptOwner = attempted && attached();
     BOOL save = wrote && requested && ![observed[@"keys"] count] && keptOwner;
     BOOL ended = SpliceKit_endGainAction(stack, save);
+    // `!ended` is an int in Objective-C and would box as 0 or 1. Clients
+    // receive `partial` as a JSON Boolean on every inspector error.
     if (!attempted)
         return @{@"error": ended ? @"Volume target changed or operation refused. No gain written."
                                  : @"No gain written. Could not confirm the unused volume action closed.",
-                 @"partial": @(!ended)};
+                 @"partial": ended ? @NO : @YES};
     if (save && ended && SpliceKit_gainMatchesSnapshotWithPrecision(channel, observed, YES) && attached())
         return @{@"status": @"ok", @"property": @"volume", @"value": observed[@"gain"]};
 
