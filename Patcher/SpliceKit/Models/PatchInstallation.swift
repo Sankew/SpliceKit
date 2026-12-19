@@ -164,8 +164,12 @@ struct PatchTransaction {
     private var folders = [String: PatchContents.Identity]()
     private var privateItems = [URL: PatchContents]()
     private var payloadCopies = [URL: URL]()
+    private var scriptArchives = [URL: URL]()
+    private var retainedScripts = [URL: PatchContents.Identity]()
     private var preparingApp: (url: URL, identity: PatchContents.Identity)?
-    var recoveryPaths: String { staging.values.map(\.path).sorted().joined(separator: "\n") }
+    var recoveryPaths: String {
+        (staging.values.map(\.path) + retainedScripts.keys.map(\.path)).sorted().joined(separator: "\n")
+    }
 
     static func move(_ source: URL, _ target: URL, _ flags: UInt32) -> Int32 {
         renamex_np(source.path, target.path, flags)
@@ -276,7 +280,8 @@ struct PatchTransaction {
         return app
     }
 
-    mutating func add(_ source: URL, to target: URL, previous: PatchContents?, keepPayload: Bool = false) throws {
+    mutating func add(_ source: URL, to target: URL, previous: PatchContents?, keepPayload: Bool = false,
+                      scriptSupport: URL? = nil) throws {
         // A new script may be edited in place immediately after the move.
         // An independent copy survives even when the original inode changes.
         if keepPayload {
@@ -289,6 +294,13 @@ struct PatchTransaction {
             payloadCopies[source] = backup
         }
         let change = try PatchChange(source, to: target, previous: previous)
+        if let scriptSupport {
+            // The archive must stay on the script's volume and outside the
+            // watched lua tree. Applications can be on a separate volume.
+            let local = try volume(scriptSupport) == volume(target.deletingLastPathComponent())
+            let parent = local ? scriptSupport : lock.parent
+            scriptArchives[source] = parent.appendingPathComponent("Recovered Scripts \(identifier.uuidString)")
+        }
         if let preparingApp, preparingApp.url.path == source.path {
             guard change.incoming.identity == preparingApp.identity else { throw PatchContents.changed(source) }
             self.preparingApp = nil
@@ -307,7 +319,8 @@ struct PatchTransaction {
     /// renames but not RENAME_SWAP. The pending marker covers the short gap
     /// between moves on such volumes, including an interruption during rollback.
     private mutating func transfer(_ change: PatchChange, reversing: Bool = false, using move: Move,
-                                   beforeMove: () throws -> Void = {},
+                                   beforeMove: () throws -> Void,
+                                   beforeRestoring: () throws -> Void,
                                    prepareFallback: () throws -> URL? = { nil }) throws {
         let source = reversing ? change.target : change.source
         let target = reversing ? change.source : change.target
@@ -331,16 +344,21 @@ struct PatchTransaction {
         // would. Never overwrite another file that appeared between moves.
         let temporary = try prepareFallback() ?? change.source.deletingLastPathComponent()
             .appendingPathComponent(UUID().uuidString)
+        try beforeMove()
         guard move(source, temporary, exclusive) == 0 else {
             throw PatchError.msg(String(cString: strerror(errno)))
         }
         try checkOwnership {
             try PatchContents.require(change.incoming, at: temporary, fullTree: false)
             try PatchContents.require(previous, at: target, fullTree: false)
+            try beforeMove()
         }
         guard move(target, source, exclusive) == 0 else {
             let reason = errno
-            try checkOwnership { try PatchContents.require(change.incoming, at: temporary) }
+            try checkOwnership {
+                try PatchContents.require(change.incoming, at: temporary)
+                try beforeMove()
+            }
             if move(temporary, source, exclusive) != 0 { needsRecovery = true }
             throw PatchError.msg(String(cString: strerror(reason)))
         }
@@ -357,9 +375,16 @@ struct PatchTransaction {
             try checkOwnership {
                 try PatchContents.require(previous, at: source)
                 try PatchContents.require(change.incoming, at: temporary)
+                try beforeRestoring()
             }
-            if move(source, target, exclusive) != 0 || move(temporary, source, exclusive) != 0 {
+            if move(source, target, exclusive) != 0 {
                 needsRecovery = true
+            } else {
+                try checkOwnership {
+                    try PatchContents.require(previous, at: target, fullTree: false)
+                    try beforeMove()
+                }
+                if move(temporary, source, exclusive) != 0 { needsRecovery = true }
             }
             throw error
         }
@@ -368,10 +393,14 @@ struct PatchTransaction {
 
     mutating func publish(using move: Move = PatchTransaction.move, app: ManagedCopy? = nil,
                           prior: PatchRecovery? = nil, beforeLast: () throws -> Void = {},
-                          checkConsumers: () throws -> Void = {}) throws {
+                          checkConsumers: () throws -> Void = {},
+                          checkVacantEditor: () throws -> Void = {
+                              throw PatchError.msg("Couldn’t confirm that the editor is idle.")
+                          }) throws {
         try lock.verify()
         let parent = lock.parent
         try Self.checkPending(in: parent, matching: selectedPending)
+        try checkConsumers()
         let pending = parent.appendingPathComponent(Self.marker)
         let repairing = selectedPending != nil
         let markerSource = repairing ? pending : directory.appendingPathComponent(Self.marker)
@@ -396,13 +425,29 @@ struct PatchTransaction {
                 throw PatchContents.changed(pending)
             }
         }
-        func verifyMarker() throws { try verifyMarkerFile(pending) }
-        func clearMarker() throws {
-            try Self.retireRecord(pending, using: move, verify: verifyMarkerFile)
+        // Remember a busy or unavailable process check. A subsequent empty
+        // snapshot must never resume part of this transaction on its own.
+        var deferred: Error?
+        func verifyIdle() throws {
+            if let deferred { throw deferred }
+            do { try checkConsumers() } catch {
+                deferred = error
+                throw error
+            }
         }
+        func verifyAccess() throws {
+            try verifyMarkerFile(pending)
+            try verifyIdle()
+        }
+        func clearMarker() throws {
+            try Self.retireRecord(pending, using: move) { url in
+                try verifyMarkerFile(url)
+                try verifyIdle()
+            }
+        }
+        let advice = "Keep the recovery folders. Let all tools finish and close the enhanced editors. Click Back or reopen SpliceKit, then choose Repair, Restore or Continue as offered."
 
         let transaction = identifier
-        let tools = parent.appendingPathComponent("tools").path
         let priorBackup = directory.appendingPathComponent("PreviousRecovery.json")
         var superseded: PatchRecovery?
         var created: PatchRecovery?
@@ -410,16 +455,19 @@ struct PatchTransaction {
             let last = index == changes.count - 1
             do {
                 if last { try beforeLast() }
-                try transfer(change, using: move, beforeMove: {
-                    try verifyMarker()
-                    if index == 0 || last || change.target.deletingLastPathComponent().path == tools {
-                        try checkConsumers()
+                try transfer(change, using: move, beforeMove: verifyAccess, beforeRestoring: {
+                    do { try verifyAccess() } catch {
+                        // Only refill an empty editor name. Never move the
+                        // companion a running helper could still be reading.
+                        guard last, app != nil, deferred != nil else { throw error }
+                        try verifyMarkerFile(pending)
+                        try checkVacantEditor()
                     }
                 }) {
                     // The app is always last. The old copy is still live here.
                     // Only the non-atomic fallback needs a recovery record.
                     guard last, let app else { return nil }
-                    try checkConsumers()
+                    try verifyAccess()
                     var record = PatchRecovery(name: change.target.lastPathComponent, edition: app.edition,
                                                transaction: transaction, incomingInode: app.inode,
                                                incomingDigest: change.incoming.digest)
@@ -434,31 +482,43 @@ struct PatchTransaction {
             } catch {
                 var reason = error.localizedDescription
                 for previous in changes.prefix(index).reversed() {
+                    if deferred != nil { break }
                     do {
-                        try transfer(previous, reversing: true, using: move, beforeMove: verifyMarker)
+                        if let archive = scriptArchives[previous.source],
+                           try volume(archive.deletingLastPathComponent()) != volume(previous.target.deletingLastPathComponent()) {
+                            throw PatchError.msg("No safe archive on the script volume. Keep the script at \(previous.target.path).")
+                        }
+                        try transfer(previous, reversing: true, using: move,
+                                     beforeMove: verifyAccess, beforeRestoring: verifyAccess)
                     } catch {
                         needsRecovery = true
                         reason += "\n\(previous.target.path)\n\(error.localizedDescription)"
                     }
                 }
-                if !needsRecovery {
+                if !needsRecovery && deferred == nil {
                     do {
                         if let superseded {
-                            try verifyMarker()
+                            try verifyAccess()
                             try created?.clear(in: parent, using: move)
                             created = nil
                             try superseded.relocate(in: parent, backup: priorBackup, restoring: true)
                         }
-                        try finish(published: false, keepDisplaced: false, record: created,
-                                   using: move, verifyMarker: verifyMarker)
+                        try finish(published: false, keepDisplaced: false, record: created, rolledBack: index,
+                                   using: move, verifyAccess: verifyAccess)
                         if !repairing { try clearMarker() }
                     } catch {
                         needsRecovery = true
                         reason += "\n\(error.localizedDescription)"
                     }
                 }
-                if needsRecovery {
+                if let deferred {
+                    needsRecovery = true
+                    throw PatchError.msg("\(deferred.localizedDescription)\n\(advice)\n\(recoveryPaths)")
+                } else if needsRecovery {
                     throw PatchError.msg("Couldn’t safely restore every file. Check \(change.target.path). Keep each recovery folder below and contact support.\n\(recoveryPaths)\n\(reason)")
+                }
+                if !retainedScripts.isEmpty {
+                    reason += "\nCheck the scripts saved in the following folders before retrying.\n\(recoveryPaths)"
                 }
                 throw PatchError.msg("Couldn’t save \(change.target.path). The previous files were preserved.\n\(reason)")
             }
@@ -466,10 +526,13 @@ struct PatchTransaction {
         do {
             if let superseded { privateItems[priorBackup] = superseded.recordContents }
             try finish(published: true, keepDisplaced: repairing || prior != nil, record: created ?? prior,
-                       using: move, verifyMarker: verifyMarker)
+                       using: move, verifyAccess: verifyAccess)
             try clearMarker()
         } catch {
             needsRecovery = true
+            if let deferred {
+                throw PatchError.msg("\(deferred.localizedDescription)\n\(advice)\n\(recoveryPaths)")
+            }
             if staging.isEmpty { throw error }
             throw PatchError.msg("\(error.localizedDescription)\nKeep the recovery files at \(recoveryPaths).")
         }
@@ -477,8 +540,8 @@ struct PatchTransaction {
 
     /// Check the live names again after the last move. Only retire known
     /// objects. A changed backup or an unexpected entry belongs to the user.
-    private mutating func finish(published: Bool, keepDisplaced: Bool, record: PatchRecovery?,
-                                 using move: Move, verifyMarker: () throws -> Void) throws {
+    private mutating func finish(published: Bool, keepDisplaced: Bool, record: PatchRecovery?, rolledBack: Int = 0,
+                                 using move: Move, verifyAccess: () throws -> Void) throws {
         var disposable = privateItems
         for change in changes.reversed() {
             try change.verify(published: published)
@@ -486,7 +549,7 @@ struct PatchTransaction {
         }
         for (item, contents) in privateItems { try PatchContents.require(contents, at: item) }
         try verifyInventory(disposable)
-        try verifyMarker()
+        try verifyAccess()
         try record?.verify(in: lock.parent)
         // A previous interruption may have left edited files at managed
         // paths. We no longer know their contents at the time of the move.
@@ -495,30 +558,53 @@ struct PatchTransaction {
             try record?.clear(in: lock.parent, using: move)
             return
         }
-        for change in changes {
+        for (index, change) in changes.enumerated() {
             try change.verify(published: published, fullTree: false)
+            try verifyAccess()
+            if index < rolledBack, let archive = scriptArchives[change.source] {
+                // A writer may still hold the descriptor even though the bytes
+                // match. Keep this very inode, never just the original payload.
+                try retainScript(change, index: index, in: archive)
+                disposable.removeValue(forKey: change.source)
+            }
             if let copy = payloadCopies[change.source], let contents = disposable.removeValue(forKey: copy) {
                 try discard(copy, matching: contents)
             }
             if let contents = disposable.removeValue(forKey: change.source) {
-                try discard(change.source, matching: contents)
+                try discard(change.source, matching: contents, beforeRemoval: verifyAccess)
             }
         }
         for (item, contents) in disposable { try discard(item, matching: contents) }
-        try verifyMarker()
+        try verifyAccess()
         try record?.clear(in: lock.parent, using: move)
         try removeEmptyFolders()
         staging.removeAll()
     }
 
+    private mutating func retainScript(_ change: PatchChange, index: Int, in archive: URL) throws {
+        if retainedScripts[archive] == nil {
+            try Self.createStaging(archive)
+            retainedScripts[archive] = try PatchContents.Identity.directory(archive)
+        }
+        let saved = archive.appendingPathComponent("\(index)-\(change.target.lastPathComponent).saved")
+        guard try PatchContents.Identity.directory(archive) == retainedScripts[archive],
+              try volume(archive) == volume(change.source.deletingLastPathComponent()),
+              Self.move(change.source, saved, UInt32(RENAME_EXCL)) == 0 else {
+            throw PatchError.msg("Couldn’t retain the withdrawn script. Keep \(change.source.path) and \(archive.path).")
+        }
+        try PatchContents.require(change.incoming, at: saved)
+    }
+
     /// Move an exact backup out of its known name before retiring it. If a
     /// writer beats that rename, retain the newly claimed item for inspection.
-    private func discard(_ item: URL, matching contents: PatchContents) throws {
+    private func discard(_ item: URL, matching contents: PatchContents,
+                         beforeRemoval: () throws -> Void = {}) throws {
         let folder = item.deletingLastPathComponent()
         try verifyFolder(folder)
         let retiring = folder.appendingPathComponent(UUID().uuidString)
         guard Self.move(item, retiring, UInt32(RENAME_EXCL)) == 0 else { throw PatchContents.changed(item) }
         try PatchContents.require(contents, at: retiring)
+        try beforeRemoval()
         try FileManager.default.removeItem(at: retiring)
     }
 
@@ -737,7 +823,10 @@ struct PatchInstallation: Sendable {
         }
         try checkSelection()
         try transaction.publish(using: move, app: prepared, prior: selection.recovery,
-                                beforeLast: checkSelection, checkConsumers: checkConsumers)
+                                beforeLast: checkSelection, checkConsumers: checkConsumers,
+                                checkVacantEditor: {
+            try PatchConsumers.requireIdle(in: home, paths: executables(), restoringVacantEditor: true)
+        })
         if transaction.keptBackups {
             await log("Repair kept the files it replaced. Check these recovery folders before removing anything.\n\(transaction.recoveryPaths)")
         }
@@ -888,9 +977,15 @@ struct PatchInstallation: Sendable {
                 let exists = try hasInstallationEntry(target)
                 guard !exists || (replace && fileType(target) == .typeRegular) else { continue }
                 let previous = exists ? (try PatchContents(target)) : nil
-                let staged = try transaction.stagingDirectory(for: folder).appendingPathComponent(UUID().uuidString)
+                let support = home.appendingPathComponent("Library/Application Support/SpliceKit")
+                // Keep even an interrupted withdrawal outside automatic Lua
+                // loading when the support directory is on the same volume.
+                let useSupport = try !replace && volume(folder) == volume(support)
+                let local = try transaction.stagingDirectory(for: useSupport ? support : folder)
+                let staged = local.appendingPathComponent(UUID().uuidString)
                 try files.copyItem(at: item, to: staged)
-                try transaction.add(staged, to: target, previous: previous, keepPayload: true)
+                try transaction.add(staged, to: target, previous: previous, keepPayload: true,
+                                    scriptSupport: replace ? nil : support)
             }
         }
     }

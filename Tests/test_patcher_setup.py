@@ -69,11 +69,18 @@ class PatcherSetupTests(unittest.TestCase):
 #include <stdio.h>
 #include <string.h>
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "--consumer-fixture") == 0) {
+    if ((argc == 2 || argc == 4) && strcmp(argv[1], "--consumer-fixture") == 0) {
         puts("ready");
         fflush(stdout);
         char line[32];
-        return !fgets(line, sizeof line, stdin) || strcmp(line, "resume\n") != 0;
+        if (!fgets(line, sizeof line, stdin) || strcmp(line, "resume\n") != 0) return 1;
+        if (argc == 4) {
+            // Only open the resource after the publisher has already returned.
+            FILE *resource = fopen(argv[2], "r");
+            if (!resource || !fgets(line, sizeof line, resource)) return 2;
+            fclose(resource);
+            if (strcmp(line, argv[3])) return 3;
+        }
     }
     return 0;
 }
@@ -640,11 +647,44 @@ int main(int argc, char **argv) {
         self.invoke("update", "consumer")
         self.invoke("access", "consumer")
 
+    def test_embedded_transcriber_blocks_both_publishers_until_offline_retry(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.original.rename(self.root / "Disconnected.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        helper = (self.destination / "Contents/Frameworks/SpliceKit.framework/Versions/A/Resources"
+                  / "parakeet-transcriber")
+        shutil.copy2(self.stock, helper)
+        with self.paused([helper, "--consumer-fixture"]):
+            before = self.snapshot()
+            self.assertIn("parakeet-transcriber", self.deployment("idle", refused=True))
+            for action in ("update", "access"):
+                self.assertIn("embedded SpliceKit tool", self.invoke(action, "consumer", success=False))
+            self.assertEqual(self.snapshot(), before)
+        self.deployment("idle")
+        self.invoke("update", "consumer")
+        self.invoke("access", "consumer")
+        self.assertFalse(helper.exists())
+
+    def test_support_and_cache_helpers_block_both_publishers(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        for folder in ("Library/Application Support", "Library/Caches"):
+            helper = self.root / folder / "SpliceKit/tools/whisper-transcriber"
+            helper.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.stock, helper)
+            with self.paused([helper, "--consumer-fixture"]):
+                self.assertIn("whisper-transcriber", self.deployment("idle", refused=True))
+                self.assertIn("shared SpliceKit tool", self.invoke("update", "consumer", success=False))
+        self.deployment("idle")
+        self.invoke("update", "consumer")
+
     def test_moved_enhanced_editor_blocks_setup_but_stock_editor_does_not(self):
         self.fixture()
         executable = "Contents/MacOS/Final Cut Pro"
         with self.paused([self.original / executable, "--consumer-fixture"]):
             self.invoke("install", "consumer")
+            self.deployment("idle")
             self.invoke("update", "consumer")
         # Relocate a real linked fixture executable and its mock dylib. This
         # binary has no editor code and only waits for the test pipe.
@@ -657,43 +697,112 @@ int main(int argc, char **argv) {
         shutil.copy2(self.library, library)
         with self.paused([moved / executable, "--consumer-fixture"]):
             before = self.snapshot()
+            self.assertIn("Renamed.app", self.deployment("idle", refused=True))
             self.assertIn("Renamed.app", self.invoke("rebuild", "consumer", success=False))
             self.assertIn("Renamed.app", self.invoke("access", "consumer", success=False))
             self.assertEqual(self.snapshot(), before)
         self.invoke("rebuild", "consumer")
 
-    def test_real_helper_starting_after_last_companion_prevents_app_promotion(self):
+    def check_late_consumer(self, phase):
         self.fixture()
+        version = self.payload / "tools/Tokenizer.bundle/version"
+        version.parent.mkdir()
+        version.write_text("old")
         self.invoke("install", "ok")
+        self.original.rename(self.root / "Disconnected.app")
+        (self.payload / "tools/insert_dylib").unlink()
+        version.write_text("new")
         app = self.destination.stat()
         tools = self.destination.parent / "tools"
         previous = tools / "silence-detector"
         previous.write_text("previous revision")
+        second = tools / "structure-analyzer"
+        second.write_text("second tool")
         (self.payload / "Scripts/lua/last.lua").write_text("added")
+        script = self.root / "Library/Application Support/SpliceKit/lua/last.lua"
+        early = phase.endswith("-first-consumer") or phase == "hold-fallback-tool-gap-consumer"
+        reverse_gap = phase == "hold-fallback-reverse-gap-consumer"
+        embedded = phase == "hold-fallback-embedded-consumer"
+        app_gap = phase == "hold-fallback-consumer" or embedded
+        embedded_tool = "Contents/Frameworks/SpliceKit.framework/Versions/A/Resources/reader"
+        if embedded:
+            shutil.copy2(self.stock, self.destination / embedded_tool)
+        expected = "old" if early or reverse_gap else "new"
+        error = "embedded SpliceKit tool" if embedded else "shared SpliceKit tool"
         with ExitStack() as consumers:
-            with self.paused([self.probe, "update", self.root, "hold-consumer"], "shared SpliceKit tool"):
-                self.assertTrue((self.root / "Library/Application Support/SpliceKit/lua/last.lua").is_file())
+            with self.paused([self.probe, "update", self.root, phase], error) as messages:
+                self.assertEqual(self.destination.exists(), not app_gap)
+                helper = tools / ("beat-detector" if reverse_gap else "whisper-transcriber")
+                if embedded:
+                    helper, = self.destination.parent.glob(".SpliceKit-*/FCP.app/" + embedded_tool)
+                consumers.enter_context(self.paused([helper, "--consumer-fixture",
+                                                     tools / "Tokenizer.bundle/version", expected]))
+            self.assertIn("Click Back", messages[0])
+            self.assertEqual(self.invoke("pending"), "true")
+            self.deployment("check", refused=True)
+            self.assertIn(error, self.invoke("restore" if embedded else "update", "consumer", success=False))
+            if embedded:
+                self.assertFalse(self.destination.exists())
+                self.assertEqual(self.invoke("recovery"), "true FCP.app")
+            elif phase.endswith("-retire-consumer"):
+                self.assertFalse(os.path.samestat(app, self.destination.stat()))
+            else:
+                self.assertTrue(os.path.samestat(app, self.destination.stat()))
+                if app_gap:
+                    self.assertEqual(self.invoke("recovery"), "false FCP.app")
+            if early:
+                self.assertEqual(second.read_text(), "second tool")
+            if phase == "hold-fallback-tool-gap-consumer":
+                self.assertFalse(previous.exists())
+            else:
                 self.assertEqual(previous.read_bytes(), self.stock.read_bytes())
-                consumers.enter_context(self.paused([tools / "whisper-transcriber", "--consumer-fixture"]))
-            self.assertTrue(os.path.samestat(app, self.destination.stat()))
-            self.assertEqual(previous.read_text(), "previous revision")
-            self.assertFalse((self.root / "Library/Application Support/SpliceKit/lua/last.lua").exists())
-        self.invoke("update", "consumer")
+            if reverse_gap:
+                self.assertFalse((tools / "whisper-transcriber").exists())
+            self.assertEqual(script.exists(), not (early or reverse_gap or phase.endswith("-reversing-consumer")))
+            self.assertEqual((tools / "Tokenizer.bundle/version").read_text(), expected)
+        # One offline repair or restore after the reader has exited.
+        self.invoke("restore" if embedded else "update", "consumer")
+        self.assertEqual(self.invoke("pending"), "false")
+        self.assertEqual(self.invoke("recovery"), "false none")
+        self.deployment()
+        self.invoke("access", "consumer")
         self.assertEqual(previous.read_bytes(), self.stock.read_bytes())
+        self.assertEqual(second.read_bytes(), self.stock.read_bytes())
+        self.assertEqual((tools / "Tokenizer.bundle/version").read_text(), "new")
+        self.assertEqual(script.read_text(), "added")
+
+    def test_real_helper_starting_after_last_companion_prevents_app_promotion(self):
+        self.check_late_consumer("hold-consumer")
 
     def test_consumer_starting_in_exclusive_app_gap_restores_previous_editor(self):
-        self.fixture()
-        self.invoke("install", "ok")
-        app = self.destination.stat()
-        helper = self.destination.parent / "tools/whisper-transcriber"
-        with ExitStack() as consumers:
-            with self.paused([self.probe, "update", self.root, "hold-fallback-consumer"], "shared SpliceKit tool"):
-                self.assertFalse(self.destination.exists())
-                consumers.enter_context(self.paused([helper, "--consumer-fixture"]))
-            self.assertTrue(os.path.samestat(app, self.destination.stat()))
-            self.assertEqual(self.invoke("pending"), "false")
-            self.assertEqual(self.invoke("recovery"), "false none")
-        self.invoke("update", "consumer")
+        self.check_late_consumer("hold-fallback-consumer")
+
+    def test_displaced_editor_reader_prevents_refilling_vacancy_until_restore(self):
+        self.check_late_consumer("hold-fallback-embedded-consumer")
+
+    def test_reader_before_second_tool_blocks_next_promotion_and_rollback(self):
+        self.check_late_consumer("hold-first-consumer")
+
+    def test_reader_before_second_tool_blocks_next_exclusive_promotion(self):
+        self.check_late_consumer("hold-fallback-first-consumer")
+
+    def test_reader_in_exclusive_tool_gap_defers_final_move(self):
+        self.check_late_consumer("hold-fallback-tool-gap-consumer")
+
+    def test_reader_during_rollback_keeps_its_resource(self):
+        self.check_late_consumer("hold-reversing-consumer")
+
+    def test_reader_during_exclusive_rollback_keeps_its_resource(self):
+        self.check_late_consumer("hold-fallback-reversing-consumer")
+
+    def test_reader_in_reverse_exclusive_gap_defers_remaining_moves(self):
+        self.check_late_consumer("hold-fallback-reverse-gap-consumer")
+
+    def test_reader_after_editor_move_defers_retirement(self):
+        self.check_late_consumer("hold-retire-consumer")
+
+    def test_reader_after_exclusive_editor_move_defers_retirement(self):
+        self.check_late_consumer("hold-fallback-retire-consumer")
 
     def test_deployment_lock_excludes_swift_across_editions_until_release(self):
         self.fixture()
@@ -1023,6 +1132,43 @@ int main(int argc, char **argv) {
         self.assertEqual(self.script.read_bytes(), bundled)
         self.assertEqual(self.tool.read_bytes(), self.stock.read_bytes())
 
+    def check_late_script_writer(self):
+        bundled = self.new_script_update()
+        support = self.root / "Library/Application Support/SpliceKit"
+        with ExitStack() as files:
+            with self.paused([self.probe, "update", self.root, "hold-script-failure"],
+                             "previous files were preserved") as messages:
+                writer = files.enter_context(self.script.open("r+b"))
+                opened = os.fstat(writer.fileno())
+                self.assertEqual(self.script.read_bytes(), bundled)
+            # First write only after the publisher has finished all cleanup.
+            self.assertFalse(self.script.exists())
+            self.assertEqual(self.invoke("pending"), "false")
+            writer.write(b"late save")
+            writer.truncate()
+            writer.flush()
+            os.fsync(writer.fileno())
+        archive, = support.glob("Recovered Scripts */*-skducking_4_1.lua.saved")
+        self.assertIn(str(archive.parent), messages[0])
+        self.assertTrue(os.path.samestat(opened, archive.stat()))
+        self.assertEqual(archive.read_bytes(), b"late save")
+        self.assertNotIn((support / "lua").resolve(), archive.resolve().parents)
+        self.assertEqual(self.tool.read_text(), "old tool")
+        self.invoke("update", "missing")
+        self.assertEqual(self.script.read_bytes(), bundled)
+        self.assertEqual(archive.read_bytes(), b"late save")
+        self.assertFalse(archive.samefile(self.script))
+
+    def test_open_lua_writer_remains_reachable_after_rollback_cleanup(self):
+        self.check_late_script_writer()
+
+    @unittest.skipUnless(os.environ.get("SPLICEKIT_TEST_SECOND_VOLUME"), "requires a second disposable volume")
+    def test_open_lua_writer_retained_on_script_volume_when_app_is_elsewhere(self):
+        with tempfile.TemporaryDirectory(dir=os.environ["SPLICEKIT_TEST_SECOND_VOLUME"]) as other:
+            self.assertNotEqual(self.root.stat().st_dev, Path(other).stat().st_dev)
+            (self.root / "Applications").symlink_to(other, target_is_directory=True)
+            self.check_late_script_writer()
+
     def check_changed_tool(self, phase, *, atomic):
         self.fixture()
         self.invoke("install", "ok")
@@ -1319,11 +1465,22 @@ int main(int argc, char **argv) {
         tools = self.root / "tools"
         tools.mkdir()
         shutil.copy2(self.stock, tools / "insert_dylib")
-        self.assertTrue(self.invoke("helper", "1").endswith("/tools/insert_dylib"))
+        self.assertTrue(self.invoke("helper", "10").endswith("/tools/insert_dylib"))
 
     def test_missing_broken_and_retry_after_installation(self):
-        self.assertIn("Command Line Tools", self.invoke("helper", "1", success=False))
+        self.assertIn("Command Line Tools", self.invoke("helper", "10", success=False))
         self.assertIn("Locations", self.invoke("helper", "2", success=False))
+        self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
+
+    def test_temporary_storage_and_shell_errors_never_offer_to_install_tools(self):
+        for status, remedy in [("3", "free space and write access"), ("1", "check couldn’t run")]:
+            with self.subTest(status=status):
+                error = self.invoke("helper", status, success=False)
+                self.assertIn(remedy, error)
+                self.assertIn("fixture probe", error)
+                self.assertIn("Retry", error)
+                self.assertNotIn("Command Line Tools", error)
+                self.assertNotIn("Xcode", error)
         self.assertIn("fixture download failed", self.invoke("helper", "0", success=False))
 
     def test_wrong_helper_checksum_never_reaches_compiler(self):
@@ -1340,4 +1497,4 @@ int main(int argc, char **argv) {
     def test_request_is_only_a_request(self):
         self.assertIn("Installation requested", self.invoke("request", "0"))
         self.assertIn("couldn’t start", self.invoke("request", "1"))
-        self.assertIn("Command Line Tools", self.invoke("helper", "1", success=False))
+        self.assertIn("Command Line Tools", self.invoke("helper", "10", success=False))

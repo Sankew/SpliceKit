@@ -120,6 +120,31 @@ class DeveloperDeploymentTests(unittest.TestCase):
             deploy.select(self.parent, requested=self.app)
         self.assertEqual(deploy.select(self.parent, allow_running=True)[0], other)
 
+    def test_standalone_helpers_block_deployment_without_identifying_an_editor_pid(self):
+        stock = fixture(self.home / "Original.app", linked=(False, False))
+        unrelated = self.parent / "SpliceKit.app/Contents/MacOS/SpliceKit"
+        controls = [f"1 {stock}", f"2 {unrelated}"]
+        self.assertEqual(deploy.active_consumers(self.parent, controls), {})
+        for executable in (self.app / deploy.FRAMEWORK / "Versions/A/Resources/parakeet-transcriber",
+                           self.app / "Contents/Helpers/other",
+                           self.pending / "0/previous/Contents/Helpers/other",
+                           self.shared / "whisper-transcriber",
+                           self.home / deploy.SUPPORT / "tools/whisper-transcriber",
+                           self.home / "Library/Caches/SpliceKit/tools/parakeet-transcriber"):
+            with self.subTest(path=executable):
+                running = deploy.active_consumers(self.parent, controls + [f"  302 {executable}"])
+                self.assertEqual(running, {302: executable})
+                self.assertFalse(deploy.matches_consumer(self.app, running[302]))
+                self.consumers.return_value = running
+                for allow_running in (True, False):
+                    with self.assertRaises(RuntimeError):
+                        deploy.select(self.parent, requested=self.app, allow_running=allow_running)
+                self.assert_preserved()
+        self.consumers.return_value = {}
+        with patch.object(deploy, "sign_app"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(self.tool.read_text(), "new payload")
+
     def test_sign_copy_timeout_and_relaunch_failures_precede_publication(self):
         for failure in (OSError("disk full"), subprocess.TimeoutExpired("copy", 10)):
             with patch.object(deploy, "copy_app", side_effect=failure), self.assertRaises(type(failure)):
@@ -178,6 +203,317 @@ class DeveloperDeploymentTests(unittest.TestCase):
         self.assertEqual((self.scripts / "lib/skutil.lua").read_text(), "old custom helper")
         for relative in ("examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua"):
             self.assertEqual((self.scripts / relative).read_bytes(), (ROOT / "Lua Scripts" / relative).read_bytes())
+
+    def model_move(self, fallback):
+        """Choose the replacement style independently of the fixture volume."""
+        exclusive = deploy.move
+
+        def move(source, target, *, swap=False):
+            if not swap:
+                return exclusive(source, target)
+            if fallback:
+                raise OSError(errno.ENOTSUP, "No swap")
+            temporary = self.home / "swap"
+            source.rename(temporary)
+            target.rename(source)
+            temporary.rename(target)
+        return move
+
+    resource = Path("Contents/PlugIns/Other.bundle/Contents/Resources/version")
+
+    def check_app_revision(self, phase, *, atomic=False, fallback=False):
+        nested = self.app / self.resource
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"prior")
+        move = self.model_move(fallback)
+        cleanup = deploy.Publication.cleanup
+
+        def edit(path):
+            before = path.stat()
+            if atomic:
+                replacement = self.home / "editor-save"
+                replacement.write_bytes(b"saved")
+                replacement.replace(path)
+            else:
+                path.write_bytes(b"saved")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(os.path.samestat(before, path.stat()), not atomic)
+
+        def sign(*_):
+            if phase == "prepare":
+                edit(nested)
+                self.assertEqual(deploy.managed_identity(self.app), self.saved)
+
+        def race(source, target, *, swap=False):
+            if phase == "rollback-cleanup" and swap and target == self.app:
+                raise OSError("injected publication failure")
+            if phase == "move" and ((not fallback and swap and target == self.app) or
+                                    (fallback and source == self.app)):
+                edit(nested)
+            move(source, target, swap=swap)
+            if source == self.pending and phase == "retire":
+                slot = target / str(len(json.loads((target / "plan.json").read_text())) - 1)
+                edit(slot / ("previous" if fallback else self.app.name) / self.resource)
+
+        def clean(transaction):
+            if phase in ("cleanup", "rollback-cleanup"):
+                slot = transaction.folder / str(len(transaction.items) - 1)
+                edit(slot / ("previous" if fallback else self.app.name) / self.resource)
+            cleanup(transaction)
+
+        with patch.object(deploy, "sign_app", side_effect=sign), patch.object(deploy, "move", side_effect=race), \
+                patch.object(deploy.Publication, "cleanup", clean):
+            if phase == "ordinary":
+                deploy.deploy(self.parent, self.args)
+                self.assertEqual(nested.read_bytes(), b"prior")
+                self.assertNotEqual(deploy.managed_identity(self.app), self.saved)
+                self.assertEqual(self.tool.read_text(), "new payload")
+                self.assertFalse(list(self.parent.glob(".SpliceKit-deploy-*")))
+                return
+            with self.assertRaisesRegex(RuntimeError, "changed") as failure:
+                deploy.deploy(self.parent, self.args)
+        # An automatic rollback can also keep an independent Lua writer archive.
+        retained, = (p for p in self.parent.glob(".SpliceKit-deploy-*")
+                     if not p.name.startswith(".SpliceKit-deploy-recovered-"))
+        self.assertIn(str(retained), str(failure.exception))
+        if phase == "prepare":
+            self.assert_preserved()
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(nested.read_bytes(), b"saved")
+            self.assertEqual((retained / self.app.name / self.resource).read_bytes(), b"prior")
+            return
+        self.assertEqual(retained, self.pending)
+        plan = json.loads((self.pending / "plan.json").read_text())
+        self.assertTrue(plan[-1]["original"].startswith("app:"))
+        self.assertTrue(plan[-1]["payload"].startswith("app:"))
+        slot = self.pending / str(len(plan) - 1)
+        displaced = slot / ("previous" if fallback else self.app.name) / self.resource
+        incoming = nested if nested.exists() else slot / self.app.name / self.resource
+        self.assertEqual(displaced.read_bytes(), b"saved")
+        self.assertEqual(incoming.read_bytes(), b"prior")
+        with deploy.install_lock(self.parent) as verify, self.assertRaisesRegex(RuntimeError, "changed"):
+            deploy.restore(self.parent, verify)
+        self.assertEqual(displaced.read_bytes(), b"saved")
+        self.assertEqual(incoming.read_bytes(), b"prior")
+        self.assertTrue(self.pending.is_dir())
+
+    def test_nested_resource_edit_after_copy_preserves_signed_and_live_trees(self):
+        self.check_app_revision("prepare")
+
+    def test_nested_atomic_save_after_copy_preserves_signed_and_live_trees(self):
+        self.check_app_revision("prepare", atomic=True)
+
+    def test_added_resource_after_copy_survives_clean_retry(self):
+        added = self.app / "Contents/Resources/local"
+
+        def sign(*_):
+            added.parent.mkdir(exist_ok=True)
+            added.write_bytes(b"unrelated")
+
+        with patch.object(deploy, "sign_app", side_effect=sign), self.assertRaisesRegex(RuntimeError, "changed"):
+            deploy.deploy(self.parent, self.args)
+        self.assert_preserved()
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(added.read_bytes(), b"unrelated")
+        retained, = self.parent.glob(".SpliceKit-deploy-*")
+        self.assertFalse((retained / self.app.name / added.relative_to(self.app)).exists())
+        with patch.object(deploy, "sign_app"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(added.read_bytes(), b"unrelated")
+        self.assertEqual(self.tool.read_text(), "new payload")
+        self.assertTrue(retained.is_dir())
+
+    def test_swap_checks_displaced_resource_after_in_place_save(self):
+        self.check_app_revision("move")
+
+    def test_swap_checks_displaced_resource_after_atomic_save(self):
+        self.check_app_revision("move", atomic=True)
+
+    def test_fallback_checks_displaced_resource_after_in_place_save(self):
+        self.check_app_revision("move", fallback=True)
+
+    def test_fallback_checks_displaced_resource_after_atomic_save(self):
+        self.check_app_revision("move", atomic=True, fallback=True)
+
+    def test_swap_retirement_preserves_late_nested_edit_and_journal(self):
+        self.check_app_revision("retire")
+
+    def test_fallback_retirement_preserves_late_nested_edit_and_journal(self):
+        self.check_app_revision("retire", atomic=True, fallback=True)
+
+    def test_nested_edit_at_final_cleanup_retains_both_editor_trees(self):
+        self.check_app_revision("cleanup", fallback=True)
+
+    def test_nested_edit_at_rollback_cleanup_retains_withdrawn_tree(self):
+        self.check_app_revision("rollback-cleanup", atomic=True)
+
+    def test_automatic_rollback_refuses_a_plan_that_lost_its_editor_revisions(self):
+        move = self.model_move(False)
+        plan_path = self.pending / "plan.json"
+
+        def drop_revisions(source, target, *, swap=False):
+            if swap and target == self.app:
+                plan = json.loads(plan_path.read_text())
+                del plan[-1]["original"], plan[-1]["payload"]
+                plan_path.write_text(json.dumps(plan))
+                raise OSError("injected publication failure")
+            move(source, target, swap=swap)
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=drop_revisions), \
+                self.assertRaisesRegex(RuntimeError, "deployment record changed"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(deploy.managed_identity(self.app), self.saved)
+        slot = self.pending / str(len(json.loads(plan_path.read_text())) - 1)
+        self.assertTrue((slot / self.app.name / deploy.BINARY).is_file())
+        self.assertEqual(self.tool.read_text(), "new payload")
+
+    def test_unchanged_nested_resource_survives_swap(self):
+        self.check_app_revision("ordinary")
+
+    def test_unchanged_nested_resource_survives_fallback(self):
+        self.check_app_revision("ordinary", fallback=True)
+
+    def test_recovery_verifies_signed_tree_before_restoring_vacant_app(self):
+        move = self.model_move(True)
+
+        def stop(source, target, *, swap=False):
+            # Let the unsupported swap reach the exclusive fallback. Fail both
+            # the final promotion and its attempted compensation.
+            if not swap and target == self.app:
+                raise OSError("offline")
+            move(source, target, swap=swap)
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=stop), \
+                self.assertRaisesRegex(RuntimeError, "recover-deploy"):
+            deploy.deploy(self.parent, self.args)
+        plan = json.loads((self.pending / "plan.json").read_text())
+        slot = self.pending / str(len(plan) - 1)
+        resource = slot / self.app.name / deploy.FRAMEWORK / "Versions/A/Resources/Lua-LICENSE.txt"
+        original = resource.read_bytes()
+        resource.write_bytes(b"later change")
+        with deploy.install_lock(self.parent) as verify, self.assertRaisesRegex(RuntimeError, "changed"):
+            deploy.restore(self.parent, verify)
+        self.assertFalse(self.app.exists())
+        self.assertEqual(resource.read_bytes(), b"later change")
+        self.assertEqual((slot / "previous/prior").read_text(), "prior installation")
+        resource.write_bytes(original)
+        with deploy.install_lock(self.parent) as verify:
+            archive = deploy.restore(self.parent, verify)
+        self.assertEqual((archive / resource.relative_to(self.pending)).read_bytes(), original)
+        self.assert_preserved()
+
+    def check_late_consumer(self, phase, *, fallback=False):
+        move = self.model_move(fallback)
+        helper = self.shared / "whisper-transcriber"
+        helper.write_text("old reader")
+        incoming = self.root / "build" / helper.name
+        incoming.write_text("new reader")
+        incoming.chmod(0o700)
+        resource = self.shared / "Tokenizer.bundle/version"
+        resource.parent.mkdir()
+        resource.write_text("old data")
+        bundle = self.root / "build" / resource.parent.name
+        bundle.mkdir()
+        (bundle / "version").write_text("new data")
+        self.args.tool.extend([incoming, bundle])
+        first_script = self.scripts / "lib/skducking_4_1.lua"
+        helper_revision = []
+
+        def race(source, target, *, swap=False):
+            if phase.startswith("reverse") and target == self.app:
+                raise OSError("could not promote editor")
+            move(source, target, swap=swap)
+            if ((phase == "second" and target == self.tool)
+                    or (phase == "tool-gap" and source == self.tool)
+                    or (phase in ("app-gap", "embedded-gap") and source == self.app)
+                    or (phase == "final" and target == self.app)
+                    or (phase == "retired" and source == self.pending)
+                    or (phase == "reverse" and source == first_script)
+                    or (phase == "reverse-gap" and source == helper and target.name == helper.name)):
+                # A process starts at this boundary and continues to use its
+                # version of the resource until after the publisher exits.
+                busy = helper
+                if phase == "embedded-gap":
+                    busy = target / deploy.FRAMEWORK / "Versions/A/Resources/parakeet-transcriber"
+                if phase == "reverse-gap":
+                    busy = self.tool
+                self.consumers.return_value = {307: busy}
+                helper_revision.append((busy, resource.read_text()))
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=race), \
+                self.assertRaisesRegex(RuntimeError, "recover-deploy") as failure:
+            deploy.deploy(self.parent, self.args)
+        self.assertIn(str(self.pending), str(failure.exception))
+        self.assertTrue((self.pending / "plan.json").is_file())
+        (busy, version), = helper_revision
+        self.assertEqual(resource.read_text(), version)
+        if phase in ("second", "tool-gap"):
+            self.assertEqual(helper.read_text(), "old reader")
+            self.assertEqual(version, "old data")
+        elif phase == "reverse-gap":
+            self.assertFalse(helper.exists())
+            self.assertEqual(self.tool.read_text(), "new payload")
+        else:
+            self.assertEqual(helper.read_text(), "new reader")
+            self.assertEqual(version, "new data")
+        if phase == "tool-gap":
+            self.assertFalse(self.tool.exists())
+        if phase == "embedded-gap":
+            self.assertFalse(self.app.exists())
+            self.assertIn(self.pending, busy.parents)
+        elif phase in ("final", "retired"):
+            self.assertNotEqual(deploy.managed_identity(self.app), self.saved)
+        else:
+            self.assertEqual(deploy.managed_identity(self.app), self.saved)
+        with deploy.install_lock(self.parent) as verify, self.assertRaisesRegex(RuntimeError, "Close"):
+            deploy.restore(self.parent, verify)
+        self.assertEqual(resource.read_text(), version)
+        self.consumers.return_value = {}
+        with patch.object(deploy, "move", side_effect=move), deploy.install_lock(self.parent) as verify:
+            archive = deploy.restore(self.parent, verify)
+        self.assertTrue((archive / "plan.json").is_file())
+        self.assert_preserved()
+        self.assertEqual(helper.read_text(), "old reader")
+        self.assertEqual(resource.read_text(), "old data")
+        self.assertFalse(self.pending.exists())
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=move):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(helper.read_text(), "new reader")
+        self.assertEqual(resource.read_text(), "new data")
+        self.assertFalse(self.pending.exists())
+
+    def test_busy_before_second_tool_stops_swap(self):
+        self.check_late_consumer("second")
+
+    def test_busy_before_second_tool_stops_fallback(self):
+        self.check_late_consumer("second", fallback=True)
+
+    def test_busy_in_exclusive_tool_gap_stops_final_rename(self):
+        self.check_late_consumer("tool-gap", fallback=True)
+
+    def test_busy_in_exclusive_editor_gap_restores_only_vacant_editor(self):
+        self.check_late_consumer("app-gap", fallback=True)
+
+    def test_process_inside_displaced_app_defers_even_editor_restoration(self):
+        self.check_late_consumer("embedded-gap", fallback=True)
+
+    def test_busy_after_editor_swap_defers_retirement(self):
+        self.check_late_consumer("final")
+
+    def test_busy_after_exclusive_editor_promotion_defers_retirement(self):
+        self.check_late_consumer("final", fallback=True)
+
+    def test_busy_during_retirement_restores_journal(self):
+        self.check_late_consumer("retired")
+
+    def test_busy_during_swap_rollback_preserves_remaining_resources(self):
+        self.check_late_consumer("reverse")
+
+    def test_busy_during_fallback_rollback_preserves_remaining_resources(self):
+        self.check_late_consumer("reverse", fallback=True)
+
+    def test_busy_in_reverse_exclusive_gap_resumes_from_withdrawn_tool(self):
+        self.check_late_consumer("reverse-gap", fallback=True)
 
     def check_script_conflict(self, mode):
         original = deploy.move

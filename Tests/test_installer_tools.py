@@ -117,6 +117,53 @@ esac
         self.assertIn("Locations", output)
         self.assertEqual(self.calls(), "select --print-path\n")
 
+    def test_patcher_reserves_missing_status_for_an_absent_selection(self):
+        status, output = self.run_script(CHECK, "patcher", "install", answer="y")
+        self.assertEqual(status, 10, output)
+        self.assertNotIn("[y/N]", output)
+        self.env["DEV"] = str(self.root / "gone")
+        status, output = self.run_script(CHECK, "patcher")
+        self.assertEqual(status, 2, output)
+        self.assertIn("Locations", output)
+        self.assertNotIn("--install", self.calls())
+        self.assertNotIn("xcrun", self.calls())
+
+    def test_temporary_directory_failure_reports_storage_then_retries(self):
+        self.developer()
+        blocked = self.root / "not a directory"
+        blocked.write_text("keep")
+        self.env["TMPDIR"] = str(blocked)
+        for command in [(CHECK, "patcher"), (MIXER, "--check-tools"), (TOOLKIT, "--check-tools")]:
+            with self.subTest(command=command):
+                status, output = self.run_script(*command)
+                self.assertEqual(status, 3, output)
+                self.assertIn(str(blocked), output)
+                self.assertIn("free space and write access", output)
+                self.assertIn("mktemp", output)
+                self.assertNotIn("--install", output)
+        self.assertEqual(blocked.read_text(), "keep")
+        self.assertNotIn("xcrun", self.calls())
+        self.assertNotIn("--install", self.calls())
+        self.env["TMPDIR"] = str(self.root)
+        self.assertEqual(self.run_script(CHECK, "patcher")[0], 0)
+
+    def test_scratch_source_write_failure_does_not_prompt_or_reach_compiler(self):
+        self.developer(xcode=True)
+        self.write("bin/mktemp", """#!/bin/bash
+mkdir -p "$HOME/private scratch/check.m" || exit 1
+printf '%s\\n' "$HOME/private scratch"
+""")
+        self.env["PATH"] = str(self.root / "bin") + ":" + self.env["PATH"]
+        status, output = self.run_script(MIXER, "build", answer="yes")
+        self.assertEqual(status, 3, output)
+        self.assertIn("check.m", output)
+        self.assertIn("free space and write access", output)
+        self.assertNotIn("--install", self.calls())
+        self.assertNotIn("xcrun", self.calls())
+        self.assertFalse((self.root / "private scratch").exists())
+        (self.root / "bin/mktemp").unlink()
+        self.assertEqual(self.run_script(MIXER, "--check-tools")[0], 0)
+
     def test_broken_compiler_or_sdk_with_license_message(self):
         self.developer(xcode=True)
         self.env["CLANG_ERROR"] = "Review the Xcode license"

@@ -179,22 +179,53 @@ def consumers(parent):
     """Return all enhanced editors and active users of shared tools, including renamed copies."""
     result = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,comm="],
                             capture_output=True, text=True, check=True, timeout=5)
+    return active_consumers(parent, result.stdout.splitlines())
+
+
+def shared_tools(parent):
+    home = parent.parents[1]
+    tools = {parent / "tools", home / SUPPORT / "tools", home / "Library/Caches/SpliceKit/tools"}
+    return tools | {folder.resolve() for folder in tools}
+
+
+def active_consumers(parent, lines):
+    roots = {parent, parent.resolve()}
+    tools = shared_tools(parent)
     running = {}
-    for line in result.stdout.splitlines():
+    for line in lines:
         fields = line.strip().split(None, 1)
         if len(fields) != 2 or not fields[0].isdigit():
             continue
         executable = Path(fields[1])
+        root = next((r for r in roots if r in executable.parents), None)
+        pid = int(fields[0])
+        if any(folder in executable.parents for folder in tools):
+            running[pid] = executable
+            continue
         if executable.name == "Final Cut Pro" and executable.parts[-3:] == Path(BINARY).parts and len(executable.parts) > 3:
             app = executable.parents[2]
-            if parent not in executable.parents:
+            if root is None:
                 try:
                     managed_identity(app)
                 except (OSError, RuntimeError, ValueError, struct.error, plistlib.InvalidFileException):
                     continue  # A stock editor does not consume these tools.
-            running[int(fields[0])] = app
-        elif parent / "tools" in executable.parents:
-            running[int(fields[0])] = executable
+            running[pid] = parent / app.relative_to(root) if root and root in app.parents else app
+        elif root is not None:
+            # A standalone process can outlive the editor. Keep its executable
+            # path so MCP never mistakes a helper PID for the editor to quit.
+            first = executable.relative_to(root).parts[0]
+            if first.startswith(".SpliceKit-"):
+                running[pid] = executable
+            elif first.lower().endswith(".app"):
+                app = root / first
+                if app / FRAMEWORK in executable.parents:
+                    running[pid] = executable
+                    continue
+                try:
+                    managed_identity(app)
+                except (OSError, RuntimeError, ValueError, struct.error, plistlib.InvalidFileException):
+                    continue
+                running[pid] = executable
     return running
 
 
@@ -235,12 +266,41 @@ def select(parent, *, edition="", requested=None, allow_running=False):
     return (*candidates[0], set(running))
 
 
+class BusyInstallation(RuntimeError):
+    """Once observed, defer the entire remaining transaction until explicit recovery."""
+
+
+def require_idle(parent, *, restoring_editor=False):
+    active = consumers(parent)
+    if not active:
+        return
+    if restoring_editor:
+        # Only an empty editor name can be restored alongside unrelated shared
+        # tools. A process in the editor, its backup or a staging tree forbids it.
+        tools = shared_tools(parent)
+        if all(any(folder in path.parents for folder in tools) for path in active.values()):
+            return
+    raise BusyInstallation("An enhanced editor or shared tool started. Close it and retry.")
+
+
+def publication_guard(parent, verify_lock):
+    pending = parent / PENDING
+    directory(pending)
+    journal = identity(pending)
+
+    def check(*, restoring_editor=False, retired=None):
+        verify_lock()
+        check_pending(parent, recovering=retired is None)
+        verify_item(retired or pending, journal, None)
+        require_idle(parent, restoring_editor=restoring_editor)
+    return check
+
+
 def ready(app, expected, *, runnable=False, recovering=False):
     check_pending(app.parent, recovering=recovering)
     if managed_identity(app, runnable=runnable) != expected:
         raise RuntimeError(f"The managed copy changed at {app}. Select it again.")
-    if consumers(app.parent):
-        raise RuntimeError("An enhanced editor or shared tool started. Close it and retry.")
+    require_idle(app.parent)
 
 
 def launch(app, expected):
@@ -270,6 +330,7 @@ def install_media_helpers(parent):
         for source, target in media_links(tools):
             verify()
             check_pending(parent)
+            require_idle(parent)
             try:
                 target.symlink_to(source)
             except FileExistsError:
@@ -302,16 +363,60 @@ def companion_digest(path):
     return file_digest(path, (item.st_dev, item.st_ino))
 
 
+def app_digest(path):
+    """Bind a whole revision across renames, including nested replacements and literal links."""
+    device = path.lstat().st_dev
+
+    def revision(entry):
+        before = entry.lstat()
+        if before.st_dev != device:
+            raise RuntimeError(f"Cannot replace a mounted item at {entry}")
+        if stat.S_ISDIR(before.st_mode):
+            content = [(child.name, revision(child)) for child in sorted(entry.iterdir())]
+        elif stat.S_ISLNK(before.st_mode):
+            content = os.readlink(entry)
+        elif stat.S_ISREG(before.st_mode):
+            content = file_digest(entry, (device, before.st_ino))
+        else:
+            raise RuntimeError(f"Unexpected item in editor at {entry}")
+        after = entry.lstat()
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise RuntimeError(f"Editor changed during verification at {entry}")
+        # A rename can change ctime. Compare it during a read, never across moves.
+        return hashlib.sha256(json.dumps([before.st_ino, before.st_mode, content]).encode()).hexdigest()
+
+    directory(path)
+    return "app:" + revision(path)
+
+
 def verify_item(path, expected, digest):
+    read = app_digest if digest and digest.startswith("app:") else companion_digest
     if (identity(path) != expected or
-            (digest is not None and (companion_digest(path) != digest or identity(path) != expected))):
+            (digest is not None and (read(path) != digest or identity(path) != expected))):
         raise RuntimeError(f"Destination changed at {path}. Stop and inspect it.")
 
 
-def replace_item(staged, target, backup, previous, record):
+def fill_vacancy(backup, target, previous, digest, guard, *, editor):
+    """Restore only a verified object into its still-empty public name."""
+    verify_item(backup, previous, digest)
+    verify_item(target, None, None)
+    try:
+        guard()
+    except BusyInstallation:
+        if editor:
+            guard(restoring_editor=True)
+            move(backup, target)
+            verify_item(target, previous, digest)
+        raise
+    move(backup, target)
+    verify_item(target, previous, digest)
+
+
+def replace_item(staged, target, backup, previous, record, guard, *, editor):
     verify_item(staged, record["incoming"], record.get("payload"))
     verify_item(target, previous, record.get("original"))
     if previous is not None:
+        guard()
         try:
             move(staged, target, swap=True)
         except OSError as exc:
@@ -323,8 +428,15 @@ def replace_item(staged, target, backup, previous, record):
             return
         # HFS+ lacks RENAME_SWAP. The recovery directory stays visible across
         # the gap, including if the process stops between these two renames.
+        guard()
         move(target, backup)
         verify_item(backup, previous, record.get("original"))
+    try:
+        guard()
+    except BusyInstallation:
+        if editor and previous is not None:
+            fill_vacancy(backup, target, previous, record["original"], guard, editor=True)
+        raise
     move(staged, target)
     verify_item(target, record["incoming"], record.get("payload"))
 
@@ -358,9 +470,12 @@ class Publication:
         self.parent = parent
         self.home = parent.parents[1]
         self.folder = Path(tempfile.mkdtemp(prefix=".SpliceKit-deploy-", dir=parent))
+        self.folder_identity = identity(self.folder)
         self.items = []
         self.originals = {}
         self.created = []
+        self.keep = False
+        self.verify_disposal = None
 
     def directory(self, path):
         if not path.is_relative_to(self.home) or ".." in path.parts:
@@ -422,7 +537,7 @@ class Publication:
             if not any(name.startswith(".") for name in relative.parts) and source.is_file():
                 self.file(source, support / "lua" / relative)
 
-    def publish(self, app, expected, verify_lock):
+    def publish(self, app, expected, signed, verify_lock):
         plan = []
         for index, (target, previous) in enumerate(self.items):
             source = self.folder / str(index) / target.name
@@ -430,6 +545,8 @@ class Publication:
             if incoming is None or identity(target) != previous:
                 raise RuntimeError(f"Missing staged file or changed destination at {target}")
             record = {"name": str(target.relative_to(self.home)), "before": previous, "incoming": incoming}
+            if target == app:
+                record.update(original=self.originals[app], payload=signed)
             if target.parent == self.parent / "tools":
                 record.update(original=self.originals.get(target), payload=companion_digest(source))
             if self.home / SUPPORT / "lua" in target.parents:
@@ -441,45 +558,51 @@ class Publication:
                     raise RuntimeError(f"Changed script during staging at {source}")
                 write_record(source.parent / ".incoming-script", payload)
             plan.append(record)
-        write_record(self.folder / "plan.json", json.dumps(plan, indent=2).encode())
+        self.journal = json.dumps(plan, indent=2).encode()
+        write_record(self.folder / "plan.json", self.journal)
+        self.journal_identity = identity(self.folder / "plan.json")
         pending = self.parent / PENDING
         verify_lock()
         ready(app, expected)
         move(self.folder, pending)
+        self.keep = True
         try:
+            guard = publication_guard(self.parent, verify_lock)
             for index, (target, previous) in enumerate(self.items):
                 if target == app:
                     verify_lock()
                     ready(app, expected, recovering=True)
                 slot = pending / str(index)
                 check_parents(target.parent, self.home)
-                replace_item(slot / target.name, target, slot / "previous", previous, plan[index])
+                replace_item(slot / target.name, target, slot / "previous", previous, plan[index],
+                             guard, editor=target == app)
             verify_lock()
             check_pending(self.parent, recovering=True)
             if identity(app) != plan[-1]["incoming"] or managed_identity(app, runnable=True)[0] != expected[0]:
                 raise RuntimeError("Cannot verify the published edition.")
-            for index, (target, previous) in enumerate(self.items):
-                record = plan[index]
-                if "payload" in record:
-                    verify_item(target, record["incoming"], record["payload"])
-                    if previous:
-                        slot = pending / str(index)
-                        saved = slot / target.name if identity(slot / target.name) else slot / "previous"
-                        verify_item(saved, previous, record["original"])
-            move(pending, self.folder)
+            retire(self.parent, plan, self.folder, guard, published=True, owner=self)
+            self.keep = False
+        except BusyInstallation as failure:
+            raise RuntimeError(f"{failure} Keep {pending}. After the editors and tools close, "
+                               "run make -f Scripts/Makefile recover-deploy before retrying.") from failure
         except BaseException as failure:
             try:
-                restore(self.parent, verify_lock, self.folder)
+                restore(self.parent, verify_lock, self.folder, owner=self)
+                self.keep = False
             except BaseException as recovery:
                 raise RuntimeError(f"{failure}. Rollback needs attention. Keep {pending} and run "
                                    f"make -f Scripts/Makefile recover-deploy after closing the editors. {recovery}") from failure
             raise
 
     def cleanup(self):
-        if identity(self.parent / PENDING):
+        if self.keep:
             return
-        if identity(self.folder):
-            shutil.rmtree(self.folder)
+        if self.verify_disposal is not None:
+            self.verify_disposal()
+        elif identity(self.parent / PENDING):
+            return
+        verify_item(self.folder, self.folder_identity, None)
+        shutil.rmtree(self.folder)
         for path in reversed(self.created):
             try:
                 path.rmdir()  # Never remove a populated directory.
@@ -499,18 +622,82 @@ def recovery_target(parent, name):
     raise RuntimeError(f"Unexpected recovery target {name}")
 
 
-def restore(parent, verify_lock, retired=None):
+def retire(parent, plan, archive, guard, *, published, owner=None):
+    """Recheck both sides after all moves and the captured backups at their disposal names."""
+    pending = parent / PENDING
+    captured = []
+    for index, record in enumerate(plan):
+        if "payload" not in record:
+            continue  # Scripts have a separate preservation protocol.
+        target = recovery_target(parent, record["name"])
+        slot = pending / str(index)
+        directory(slot)
+        old = tuple(record["before"]) if record["before"] else None
+        new = tuple(record["incoming"])
+        original = record.get("original")
+        payload = record["payload"]
+        staged = slot / target.name
+        backup = slot / "previous"
+        if published:
+            verify_item(target, new, payload)
+            if identity(backup) is not None:
+                verify_item(staged, None, None)
+                staged = backup
+            saved, digest = old, original
+        else:
+            verify_item(target, old, original)
+            verify_item(backup, None, None)
+            saved, digest = new, payload
+        verify_item(staged, saved, digest)
+        captured.append((staged.relative_to(pending), saved, digest, target,
+                         new if published else old, payload if published else original))
+    journal = identity(pending)
+    guard()
+    move(pending, archive)
+
+    def verify_archive():
+        try:
+            verify_item(archive, journal, None)
+            if owner is not None:
+                verify_item(archive / "plan.json", owner.journal_identity, hashlib.sha256(owner.journal).hexdigest())
+            for relative, saved, digest, target, live, revision in captured:
+                verify_item(target, live, revision)
+                verify_item(archive / relative, saved, digest)
+            guard(retired=archive)
+        except BaseException as failure:
+            # Keep the recovery gate in place on a late edit. Never overwrite a
+            # newly created marker or discard the private directory on failure.
+            try:
+                verify_item(archive, journal, None)
+                move(archive, pending)
+            except BaseException as conflict:
+                raise RuntimeError(f"Keep {archive} and {pending}. {conflict}") from failure
+            raise RuntimeError(f"Cleanup stopped. Keep {pending} and run make -f Scripts/Makefile recover-deploy "
+                               f"after the editors and tools close. {failure}") from failure
+
+    if owner is None:
+        verify_archive()  # Explicit recovery keeps this archive permanently.
+    else:
+        # Final validation belongs at the point of recursive removal, after
+        # either direction of publication. Use the in-memory revisions.
+        owner.verify_disposal = verify_archive
+
+
+def restore(parent, verify_lock, retired=None, *, owner=None):
     """Undo the named promotions, leaving conflicting scripts and the journal intact."""
     verify_lock()
     check_pending(parent, recovering=True)
     if consumers(parent):
         raise RuntimeError("Close all enhanced copies and shared tools before recovery.")
     pending = parent / PENDING
-    directory(pending)
+    guard = publication_guard(parent, verify_lock)
     plan_path = pending / "plan.json"
     if not regular(plan_path):
         raise RuntimeError("Unexpected recovery plan. Keep the folder and contact support.")
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    contents = plan_path.read_bytes()
+    if owner is not None and contents != owner.journal:
+        raise RuntimeError("The deployment record changed. Keep the saved files and contact support.")
+    plan = json.loads(contents.decode("utf-8"))
     if not isinstance(plan, list) or not plan:
         raise RuntimeError("Incomplete deployment recovery plan")
     scripts = []
@@ -532,6 +719,7 @@ def restore(parent, verify_lock, retired=None):
                 if actual != new or not digest or file_digest(target, new) != digest:
                     conflicts.append(str(target))
                     continue
+                guard()
                 move(target, staged)
             if identity(staged) is not None:
                 scripts.append((index, target, staged, new, digest))
@@ -547,15 +735,21 @@ def restore(parent, verify_lock, retired=None):
             verify_item(target, new, record.get("payload"))
         if old and identity(staged) == old and actual == new:
             verify_item(staged, old, record.get("original"))
+            guard()
             move(staged, target, swap=True)
         else:
             if old and identity(backup) != old:
                 raise RuntimeError(f"Cannot verify the previous copy of {target}")
-            if actual == new:
-                move(target, staged)
             if old:
                 verify_item(backup, old, record.get("original"))
-                move(backup, target)
+            if actual is None:
+                verify_item(staged, new, record.get("payload"))
+            if actual == new:
+                guard()
+                move(target, staged)
+                verify_item(staged, new, record.get("payload"))
+            if old:
+                fill_vacancy(backup, target, old, record.get("original"), guard, editor=target.parent == parent)
         verify_item(target, old, record.get("original"))
         if "payload" in record:
             verify_item(staged, new, record["payload"])
@@ -566,6 +760,7 @@ def restore(parent, verify_lock, retired=None):
     for index, target, staged, new, digest in scripts:
         if digest and (identity(staged) != new or file_digest(staged, new) != digest):
             if identity(staged) == new and identity(target) is None:
+                guard()
                 move(staged, target)
             conflicts.append(f"{target} (check {staged} too)")
     if conflicts:
@@ -587,7 +782,7 @@ def restore(parent, verify_lock, retired=None):
     # Explicit recovery keeps the incoming files for inspection. Never recursively
     # delete a directory read from a journal.
     archive = retired or parent / (".SpliceKit-deploy-recovered-" + uuid.uuid4().hex)
-    move(pending, archive)
+    retire(parent, plan, archive, guard, published=False, owner=owner)
     return archive
 
 
@@ -692,6 +887,7 @@ def deploy(parent, args):
         transaction = Publication(parent)
         try:
             staged = transaction.folder / app.name
+            transaction.originals[app] = app_digest(app)
             copy_app(app, staged)
             if managed_identity(staged)[0] != expected[0]:
                 raise RuntimeError("Unexpected editor edition after copying")
@@ -700,9 +896,15 @@ def deploy(parent, args):
             incoming = managed_identity(staged, runnable=True)
             if incoming[0] != expected[0]:
                 raise RuntimeError("Unexpected staged edition")
+            signed = app_digest(staged)
             transaction.companions(Path("Lua Scripts"), tools)
+            try:
+                verify_item(app, expected[1:3], transaction.originals[app])
+            except (OSError, RuntimeError) as conflict:
+                transaction.keep = True
+                raise RuntimeError(f"Editor changed during preparation. Keep {app} and {staged}. {conflict}") from conflict
             staged.rename(transaction.add(app, replace=True))
-            transaction.publish(app, expected, verify)
+            transaction.publish(app, expected, signed, verify)
             transaction.created.clear()
         finally:
             transaction.cleanup()

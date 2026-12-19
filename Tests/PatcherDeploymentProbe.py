@@ -1,6 +1,7 @@
-"""Exercise only the deployment lock and recovery guards in a disposable home."""
+"""Exercise the deployment lock, recovery and process guards in a disposable home."""
 import importlib.util
 from pathlib import Path
+import subprocess
 import sys
 
 
@@ -18,7 +19,7 @@ def main():
     if action == "record":
         print(deploy.recovery_path(parent / args[0]).name)
         return 0
-    if action not in ("hold", "check"):
+    if action not in ("hold", "check", "idle"):
         raise ValueError(action)
 
     phase = "lock"
@@ -27,6 +28,17 @@ def main():
             verify()
             phase = "recovery"
             deploy.check_pending(parent)
+            if action == "idle":
+                phase = "consumer"
+                # Inspect only disposable fixture paths, including relocated apps.
+                listing = subprocess.run(["/bin/ps", "-axww", "-o", "pid=,comm="],
+                                         capture_output=True, text=True, check=True, timeout=3)
+                roots = (str(home) + "/", str(home.resolve()) + "/")
+                lines = [line for line in listing.stdout.splitlines()
+                         if len(line.split(None, 1)) == 2 and line.split(None, 1)[1].startswith(roots)]
+                running = deploy.active_consumers(parent, lines)
+                if running:
+                    raise RuntimeError(str(list(running.values())))
             if action == "hold":
                 print("ready", flush=True)
                 if sys.stdin.readline() != "resume\n":

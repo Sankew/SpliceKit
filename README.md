@@ -164,6 +164,8 @@ For a **new installation** or **Rebuild**, the release patcher downloads the sou
 
 If the installer is already open, finish it first. If no window appears or macOS says the tools are already installed, check **System Settings → General → Software Update**. If you use Xcode, open it to finish setup and check **Xcode → Settings → Locations → Command Line Tools**. See [Apple’s installation guide](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools) for other download options and [Apple’s selection guide](https://developer.apple.com/documentation/xcode/configuring-command-line-tools-settings) for an incorrect or missing developer directory.
 
+If the check can’t create temporary files, check free space and write access to the temporary folder shown in the error. Click **Retry** or rerun the plug-in command once the folder is writable. Reinstalling Command Line Tools won’t fix a storage error.
+
 ### Optional plug-ins
 
 [Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
@@ -192,6 +194,10 @@ Quit both enhanced Final Cut Pro editions and any running SpliceKit tools. [Chec
 #### If setup stops
 
 For a reported error, fix the issue and click **Retry**. After an unexpected quit, reopen SpliceKit before opening the enhanced editor, including from Finder. Keep any recovery folders shown in a message.
+
+If a transcription or another tool starts during setup, let it finish and quit any enhanced editors. SpliceKit may pause with the previous files saved. Click **Back** or reopen SpliceKit and follow the option below that appears. Leave the saved folders in place until the installation works and you’ve checked for edits.
+
+If setup rolls back a new Lua script, the message lists a **Recovered Scripts** folder, usually in `~/Library/Application Support/SpliceKit/`. Finish saving and close any open script editors. The `.saved` files there can contain changes made even after rollback. Back them up and compare them with your installed scripts before merging edits. SpliceKit leaves those files outside the folders that load scripts automatically.
 
 | What you see | What to do |
 | --- | --- |
@@ -229,6 +235,8 @@ Use the `launch` target to open the same verified app after deployment. The Pyth
 The Patcher and developer commands share a persistent `.splicekit-install.lock`. Leave that file in place. If a command reports contention, wait for the other operation to finish and retry. For a pending Patcher installation, reopen SpliceKit to finish recovery.
 
 If developer deployment reports an incomplete rollback or leaves `~/Applications/SpliceKit/.SpliceKit-deploy-pending`, keep that directory intact. Quit both enhanced editors and shared tools, then run `make -f Scripts/Makefile recover-deploy` from this checkout. This restores only the recorded originals whose identities can be verified. On success the command prints the path of a retained recovery archive. Check the restored installation before retrying. If recovery cannot verify a file, leave the marker and backups in place and contact support with the exact error.
+
+Keep the installed app and its plug-ins unchanged until deployment finishes. Deployment checks files inside both copies of the app. If a resource changes, keep both paths in the error message, including any hidden `.SpliceKit-deploy-…` folder. A conflict during preparation leaves the original in place. Back up any edits and finish saving before you retry. If a recovery record exists, follow the recovery steps above first.
 
 If a newly installed Lua script changes before rollback, deployment reports its path and retains the incoming copy and journal. Preserve the edited script outside the installation, recovery and watched directories, then move it out of the reported public location before running recovery again. Review the retained scripts in the printed archive before merging any edits back. Automatic rollback can also leave a small archive for scripts that were open in another editor.
 

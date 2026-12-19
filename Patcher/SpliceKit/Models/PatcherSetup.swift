@@ -49,8 +49,15 @@ struct SetupHelper {
         }
         let check = resources.appendingPathComponent("developer-tools.sh")
         let probe = run("/bin/bash", [check.path, "patcher"])
-        if probe.status == 1 { throw DeveloperToolsIssue.missing }
-        guard probe.status == 0 else { throw DeveloperToolsIssue.repair(probe.output) }
+        // Only the explicit missing-selection result offers Apple's installer.
+        // A shell failure (often 1) or a full temporary volume needs a different remedy.
+        switch probe.status {
+        case 0: break
+        case 10: throw DeveloperToolsIssue.missing
+        case 2: throw DeveloperToolsIssue.repair(probe.output)
+        case 3: throw PatchError.msg("Check free space and write access to the temporary folder, then click Retry.\n\n\(probe.output)")
+        default: throw PatchError.msg("The developer tools check couldn’t run. Check the error below and click Retry.\n\n\(probe.output)")
+        }
         try Task.checkCancellation()
 
         // Pin both the upstream revision and the individual source file.
@@ -209,22 +216,35 @@ enum PatchConsumers {
         throw unavailable
     }
 
-    static func requireIdle(in home: URL, paths: [String]) throws {
+    static func requireIdle(in home: URL, paths: [String], restoringVacantEditor: Bool = false) throws {
         let parent = PatchInstallation.folder(in: home)
-        let directory = parent.resolvingSymlinksInPath().standardizedFileURL.path + "/"
-        let tools = [parent.appendingPathComponent("tools"),
-                     home.appendingPathComponent("Library/Caches/SpliceKit/tools"),
-                     home.appendingPathComponent("Library/Application Support/SpliceKit/tools")]
-            .map { $0.resolvingSymlinksInPath().standardizedFileURL.path + "/" }
+        func roots(_ folder: URL) -> [String] {
+            [folder, folder.resolvingSymlinksInPath()].map { $0.standardizedFileURL.path + "/" }
+        }
+        let directories = roots(parent)
+        let tools = roots(parent.appendingPathComponent("tools"))
+            + roots(home.appendingPathComponent("Library/Caches/SpliceKit/tools"))
+            + roots(home.appendingPathComponent("Library/Application Support/SpliceKit/tools"))
         let suffix = "/" + FinalCutBundle.executable
         for path in paths {
             if tools.contains(where: { path.hasPrefix($0) }) {
+                if restoringVacantEditor { continue }
                 throw PatchError.msg("A shared SpliceKit tool is running at \(path). Let it finish, then retry.")
             }
-            guard path.hasSuffix(suffix) else { continue }
-            let app = URL(fileURLWithPath: String(path.dropLast(suffix.count)), isDirectory: true)
-            if path.hasPrefix(directory) || ManagedCopy(app) != nil {
-                throw PatchError.msg("Quit the enhanced Final Cut Pro copy at \(app.path), then retry.")
+            let directory = directories.first(where: { path.hasPrefix($0) })
+            if path.hasSuffix(suffix) {
+                let app = URL(fileURLWithPath: String(path.dropLast(suffix.count)), isDirectory: true)
+                if directory != nil || ManagedCopy(app) != nil {
+                    throw PatchError.msg("Quit the enhanced Final Cut Pro copy at \(app.path), then retry.")
+                }
+            } else if let directory, let name = path.dropFirst(directory.count).split(separator: "/").first {
+                // Helpers can outlive Final Cut and have no NSRunningApplication.
+                // Include the displaced tree if its process path followed a rename.
+                let app = URL(fileURLWithPath: directory + String(name), isDirectory: true)
+                if name.hasPrefix(".SpliceKit-") || (name.lowercased().hasSuffix(".app") &&
+                    (path.hasPrefix(app.path + "/" + FinalCutBundle.framework + "/") || ManagedCopy(app) != nil)) {
+                    throw PatchError.msg("An embedded SpliceKit tool is running at \(path). Let it finish, then retry.")
+                }
             }
         }
     }
