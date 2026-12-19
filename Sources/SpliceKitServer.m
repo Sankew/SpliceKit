@@ -706,6 +706,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"volumeAtPlayhead": @YES,
             @"volumeKeyframeVerified": @YES,
             @"volumeCurveVerified": @YES,
+            @"duckingSnapshotVerified": @YES,
             // The protected flexmusic.renderToFile publisher is part of this server.
             @"flexMusicSafePublication": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
@@ -1162,6 +1163,32 @@ static NSDictionary *SpliceKit_handleSetProperty(NSDictionary *params) {
     return result;
 }
 
+@class SKDuckingSnapshot;
+
+// RPC handles are process-wide and can outlive a project. Only accept mixer
+// handles returned to this connection, and re-resolve their live owners on
+// the main thread. A new connection always gets a distinct identity, even
+// when the kernel immediately recycles its file descriptor.
+@interface SKMixerSession : NSObject
+@property (nonatomic, copy) NSString *identifier, *sequenceHandle, *rootHandle;
+@property (nonatomic, copy) NSArray<NSDictionary *> *faders;
+@property (atomic) BOOL closed;
+@property (nonatomic, strong) SKDuckingSnapshot *ducking; // Only accessed on the main thread.
+@end
+@implementation SKMixerSession
+- (instancetype)init {
+    if ((self = [super init])) _identifier = NSUUID.UUID.UUIDString;
+    return self;
+}
+@end
+
+static SKMixerSession *SpliceKit_localMixerSession(void) {
+    static SKMixerSession *session;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ session = [SKMixerSession new]; });
+    return session;
+}
+
 #pragma mark - timeline.getDetailedState
 //
 // Returns everything about the current timeline: sequence name, playhead position,
@@ -1173,7 +1200,9 @@ static NSDictionary *SpliceKit_handleSetProperty(NSDictionary *params) {
 // Each item is an FFAnchoredMediaComponent (clip), FFAnchoredTransition, or gap.
 //
 
-NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
+static NSDictionary *SpliceKit_readDuckingState(SKMixerSession *session, id timeline, id sequence, NSNumber *lane);
+
+static NSDictionary *SpliceKit_timelineGetDetailedState(SKMixerSession *session, NSDictionary *params) {
     SpliceKit_installEffectDragSwizzlesNow();
     NSInteger limit = [params[@"limit"] integerValue] ?: 200;
     BOOL includeNested = [params[@"include_nested"] boolValue];
@@ -1181,6 +1210,7 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
+            if (params[@"duckingLane"]) session.ducking = nil;
             id timeline = SpliceKit_getActiveTimelineModule();
             if (!timeline) {
                 result = @{@"error": @"No active timeline module. Is a project open?"};
@@ -1196,6 +1226,11 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
 
             if (!sequence) {
                 result = @{@"error": @"No sequence in timeline. Open a project first."};
+                return;
+            }
+
+            if (params[@"duckingLane"]) {
+                result = SpliceKit_readDuckingState(session, timeline, sequence, params[@"duckingLane"]);
                 return;
             }
 
@@ -1392,6 +1427,10 @@ NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
         }
     });
     return result;
+}
+
+NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params) {
+    return SpliceKit_timelineGetDetailedState(SpliceKit_localMixerSession(), params);
 }
 
 #pragma mark - Spine Manipulation (spine.*)
@@ -14885,8 +14924,8 @@ static NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
     return result ?: @{@"error": @"Inspector get failed"};
 }
 
-static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain,
-                                                              NSNumber *expectedSeconds);
+static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *session, id timeline,
+                                                              NSDictionary *params, double gain);
 static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double gain);
 
 static BOOL SpliceKit_readFiniteNumber(id value, double *gain) {
@@ -14899,7 +14938,13 @@ static BOOL SpliceKit_readFiniteNumber(id value, double *gain) {
     return isfinite(*gain);
 }
 
-static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
+static BOOL SpliceKit_hasDuckingGuard(NSDictionary *params) {
+    // A partially supplied guard (including receipt fields sent back under
+    // their response names) must never downgrade to an ordinary edit.
+    return params[@"expectedSequenceHandle"] || params[@"expectedDuckingRevision"] || params[@"duckingRevision"];
+}
+
+static NSDictionary *SpliceKit_inspectorSet(SKMixerSession *session, NSDictionary *params) {
     NSString *property = params[@"property"]; // "opacity", "positionX", "positionY", "rotation", "scaleX", "scaleY", "volume", etc.
     NSNumber *value = params[@"value"];
     if (![property isKindOfClass:NSString.class] || !value)
@@ -14915,6 +14960,8 @@ static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
     NSNumber *expectedSeconds = params[@"expectedPlayheadSeconds"];
     if (expectedSeconds && (!atPlayhead || !SpliceKit_validSeconds(expectedSeconds)))
         return @{@"error": @"expectedPlayheadSeconds requires a timed volume write and a nonnegative time"};
+    if (SpliceKit_hasDuckingGuard(params) && (!atPlayhead || !expectedSeconds || ![params[@"clipHandle"] length]))
+        return @{@"error": @"Guarded ducking requires timed volume, clipHandle and expectedPlayheadSeconds"};
     double gain = 0;
     if ([property isEqualToString:@"volume"] && (!SpliceKit_readFiniteNumber(value, &gain) || gain < 0))
         return @{@"error": @"Volume must be a finite nonnegative linear gain"};
@@ -14926,7 +14973,7 @@ static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
             if (!timeline) { result = @{@"error": @"No active timeline module"}; return; }
 
             if (atPlayhead) {
-                result = SpliceKit_writeSelectedVolumeAtPlayhead(timeline, params[@"clipHandle"], gain, expectedSeconds);
+                result = SpliceKit_writeSelectedVolumeAtPlayhead(session, timeline, params, gain);
                 return;
             }
             if ([property isEqualToString:@"volume"]) {
@@ -15023,6 +15070,10 @@ static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
         }
     });
     return result ?: @{@"error": @"Inspector set failed"};
+}
+
+static NSDictionary *SpliceKit_handleInspectorSet(NSDictionary *params) {
+    return SpliceKit_inspectorSet(SpliceKit_localMixerSession(), params);
 }
 
 #pragma mark - Title Text Inspection
@@ -15425,12 +15476,13 @@ static BOOL SpliceKit_gainOperation(id channel, BOOL (^edit)(void)) {
 }
 
 static BOOL SpliceKit_writeGain(id channel, double value, SpliceKit_CMTime time, BOOL timed, BOOL replace,
-                                NSDictionary *before) {
+                                NSDictionary *before, BOOL (^stillCurrent)(void)) {
     @try {
         if (timed && (!before[@"keys"] || !SpliceKit_canInspectGainKeys(channel))) return NO;
         BOOL wrote = SpliceKit_gainOperation(channel, ^BOOL{
             // FCP's slider touches the value inside operationBegin/End.
             if (!isfinite(SpliceKit_checkedGain(channel, time))) return NO;
+            if (stillCurrent && !stillCurrent()) return NO;
             if (replace && !SpliceKit_removeChannelKeyframes(channel)) return NO;
             SEL set = NSSelectorFromString(@"setCurveDoubleValue:atTime:options:");
             if (SpliceKit_returnsBool(channel, set))
@@ -15628,7 +15680,7 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double g
         return @{@"error": @"Cannot safely edit the selected clip's gain"};
     // Keep the inspector's existing constant setter. Only an explicit mixer
     // replacement clears automation before setting the new value.
-    BOOL wrote = SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO, before);
+    BOOL wrote = SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO, before, nil);
     BOOL saved = SpliceKit_endGainAction(stack, wrote);
     @try {
         double actual = SpliceKit_checkedGain(channel, SKGainConstantTime);
@@ -15641,10 +15693,172 @@ static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double g
              @"partial": restored ? @NO : @YES};
 }
 
+// Ducking reads use the complete ordered primary and a single connected
+// target. Keep one operation per connection without filling the process handle
+// table with primary clips or retaining every object of a closed project.
+@interface SKDuckingSnapshot : NSObject
+@property (nonatomic, copy) NSString *revision, *sequenceHandle, *clipHandle;
+@property (nonatomic, strong) NSPointerArray *objects;
+@property (nonatomic, copy) NSArray<NSDictionary *> *items;
+@property (nonatomic, copy) NSDictionary *music, *expectedGain;
+@property (nonatomic, weak) id clip, channel;
+@property (nonatomic) CMTime frame;
+@property (nonatomic) BOOL selected;
+@end
+@implementation SKDuckingSnapshot @end
+
+static BOOL SpliceKit_validDuckingLane(id lane) {
+    return [lane isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)lane) != CFBooleanGetTypeID() &&
+           [lane longLongValue] != 0 && [lane isEqual:@([lane longLongValue])];
+}
+
+static NSDictionary *SpliceKit_duckingRow(id root, id item, long long lane, SpliceKit_CMTimeRange *range) {
+    if (!SpliceKit_tryReadTimelineRange(root, item, range) || range->start.epoch ||
+        range->duration.value <= 0) return nil;
+    NSDictionary *end = SpliceKit_serializedRangeEnd(*range);
+    if (!end) return nil;
+    NSMutableDictionary *row = [@{@"class": NSStringFromClass([item class]), @"lane": @(lane),
+        @"startTime": SpliceKit_serializeCMTime(range->start), @"endTime": end,
+        @"duration": SpliceKit_serializeCMTime(range->duration)} mutableCopy];
+    if ([item respondsToSelector:NSSelectorFromString(@"trimmedOffset")]) {
+        CMTime trim = SKEditTime(item, @"trimmedOffset");
+        if (CMTIME_IS_NUMERIC(trim)) row[@"trimmedOffset"] = SpliceKit_serializeCMTime(
+            (SpliceKit_CMTime){trim.value, trim.timescale, trim.flags, trim.epoch});
+    }
+    CMTimeRange clipped = SKEditRange(item, @"clippedRange");
+    if (CMTIMERANGE_IS_VALID(clipped)) {
+        row[@"sourceRange"] = @[@(clipped.start.value), @(clipped.start.timescale), @(clipped.start.epoch),
+                                @(clipped.duration.value), @(clipped.duration.timescale)];
+    }
+    return [row copy];
+}
+
+static id SpliceKit_timedGainStack(id clip) {
+    return SpliceKit_gainStack(clip, nil) ?: SKEditObject(clip, @"effectStack");
+}
+
+// Only content affecting the envelope or its target belongs to the revision.
+// Selection and playhead position change intentionally. The expected gain
+// advances independently, and only after a fully verified point.
+static SKDuckingSnapshot *SpliceKit_duckingContent(id timeline, id sequence, long long lane, SpliceKit_CMTime at) {
+    if (!SKEditActive(timeline, sequence) || !SpliceKit_isNumericTime(at) || at.epoch) return nil;
+    id root = SKEditObject(sequence, @"primaryObject");
+    NSArray *spine = SKEditObject(root, @"containedItems");
+    if (![spine isKindOfClass:NSArray.class] || !spine.count) return nil;
+    SKDuckingSnapshot *snapshot = [SKDuckingSnapshot new];
+    snapshot.frame = SKEditTime(sequence, @"frameDuration");
+    if (!CMTIME_IS_NUMERIC(snapshot.frame) || snapshot.frame.value <= 0) return nil;
+    NSPointerArray *objects = [NSPointerArray weakObjectsPointerArray];
+    [objects addPointer:(__bridge void *)timeline];
+    [objects addPointer:(__bridge void *)root];
+    NSMutableArray *items = [NSMutableArray arrayWithCapacity:spine.count];
+    SEL laneSel = NSSelectorFromString(@"anchoredLane");
+    for (id item in [spine copy]) {
+        long long primaryLane = [item respondsToSelector:laneSel]
+            ? ((long long (*)(id, SEL))objc_msgSend)(item, laneSel) : 0;
+        SpliceKit_CMTimeRange range;
+        NSDictionary *row = SpliceKit_duckingRow(root, item, primaryLane, &range);
+        if (!row) return nil;
+        [items addObject:row];
+        [objects addPointer:(__bridge void *)item];
+        [objects addPointer:(__bridge void *)(SKEditObject(item, @"media") ?: NSNull.null)];
+
+        id anchored = SKEditObject(item, @"anchoredItems");
+        NSArray *children = [anchored isKindOfClass:NSOrderedSet.class] ? [anchored array]
+                                                                       : SpliceKit_mixerArrayFromContainer(anchored);
+        if (anchored && !children) return nil;
+        for (id connected in [children copy]) {
+            if (![connected respondsToSelector:laneSel]) return nil;
+            if (((long long (*)(id, SEL))objc_msgSend)(connected, laneSel) != lane) continue;
+            NSDictionary *music = SpliceKit_duckingRow(root, connected, lane, &range);
+            if (!music) return nil;
+            if (!SpliceKit_rangeContainsPlayhead(range, at)) continue;
+            if (snapshot.music) return nil; // More than one possible level channel on this lane.
+            snapshot.clip = connected;
+            snapshot.music = music;
+            [objects addPointer:(__bridge void *)connected];
+            [objects addPointer:(__bridge void *)(SKEditObject(connected, @"media") ?: NSNull.null)];
+        }
+    }
+    id stack = SpliceKit_timedGainStack(snapshot.clip);
+    id channel = SKEditObject(stack, @"audioLevelChannel");
+    if (!channel || !SKEditActive(timeline, sequence) || SKEditObject(sequence, @"primaryObject") != root) return nil;
+    [objects addPointer:(__bridge void *)stack];
+    [objects addPointer:(__bridge void *)channel];
+    snapshot.channel = channel;
+    snapshot.objects = objects;
+    snapshot.items = items;
+    return snapshot;
+}
+
+static NSDictionary *SpliceKit_readDuckingState(SKMixerSession *session, id timeline, id sequence, NSNumber *lane) {
+    if (!SpliceKit_validDuckingLane(lane) || session.closed || sMixerGesture)
+        return @{@"error": @"Ducking requires a connected lane and an idle mixer"};
+    CMTime time = SKEditTime(timeline, @"playheadTime");
+    SpliceKit_CMTime at = {time.value, time.timescale, time.flags, time.epoch};
+    SKDuckingSnapshot *snapshot = SpliceKit_duckingContent(timeline, sequence, lane.longLongValue, at);
+    if (!snapshot) return @{@"error": @"Cannot confirm the complete primary and a unique music clip on this lane"};
+    snapshot.expectedGain = SpliceKit_captureGain(snapshot.channel);
+    if (!snapshot.expectedGain || !SpliceKit_canInspectGainKeys(snapshot.channel))
+        return @{@"error": @"Cannot verify and recover the music clip's gain"};
+    snapshot.revision = NSUUID.UUID.UUIDString;
+    snapshot.sequenceHandle = SpliceKit_storeHandle(sequence);
+    snapshot.clipHandle = SpliceKit_storeHandle(snapshot.clip);
+    if (SpliceKit_resolveHandle(snapshot.sequenceHandle) != sequence || !snapshot.clipHandle)
+        return @{@"error": @"Ducking handles expired. Refresh the timeline."};
+    session.ducking = snapshot;
+    return @{@"sequenceHandle": snapshot.sequenceHandle, @"duckingRevision": snapshot.revision,
+             @"items": snapshot.items, @"itemCount": @(snapshot.items.count),
+             @"playheadTime": SpliceKit_serializeCMTime(at)};
+}
+
+static BOOL SpliceKit_duckingMatches(SKMixerSession *session, NSDictionary *params, id timeline, id sequence,
+                                      SpliceKit_CMTime at, BOOL checkGain) {
+    SKDuckingSnapshot *saved = session.ducking;
+    if (!saved || session.closed || ![saved.revision isEqual:params[@"expectedDuckingRevision"]] ||
+        ![saved.sequenceHandle isEqual:params[@"expectedSequenceHandle"]] ||
+        SpliceKit_resolveHandle(saved.sequenceHandle) != sequence ||
+        !saved.clip || SpliceKit_resolveHandle(saved.clipHandle) != saved.clip) return NO;
+    SKDuckingSnapshot *now = SpliceKit_duckingContent(timeline, sequence, [saved.music[@"lane"] longLongValue], at);
+    if (!now || CMTimeCompare(saved.frame, now.frame) ||
+        ![saved.items isEqual:now.items] || ![saved.music isEqual:now.music] ||
+        saved.objects.count != now.objects.count) return NO;
+    for (NSUInteger i = 0; i < now.objects.count; i++) {
+        void *expected = [saved.objects pointerAtIndex:i];
+        if (!expected || expected != [now.objects pointerAtIndex:i]) return NO;
+    }
+    return (!checkGain || SpliceKit_gainMatchesSnapshot(now.channel, saved.expectedGain)) &&
+           SKEditActive(timeline, sequence) && session.ducking == saved && !session.closed;
+}
+
+static NSDictionary *SpliceKit_selectDuckingClip(SKMixerSession *session, NSDictionary *params, id timeline,
+                                                 id sequence, SpliceKit_CMTime at) {
+    SKDuckingSnapshot *saved = session.ducking;
+    if (sMixerGesture || ![saved.music[@"lane"] isEqual:params[@"lane"]] ||
+        !SpliceKit_duckingMatches(session, params, timeline, sequence, at, YES))
+        return @{@"error": @"Ducking source or lane changed. Read the complete timeline again."};
+    id clip = saved.clip;
+    SEL select = [timeline respondsToSelector:@selector(setSelectedItems:)] ? @selector(setSelectedItems:)
+                                                                             : NSSelectorFromString(@"selectItems:");
+    if (![timeline respondsToSelector:select]) return @{@"error": @"Cannot select the music clip"};
+    saved.selected = NO;
+    ((void (*)(id, SEL, id))objc_msgSend)(timeline, select, @[clip]);
+    if (!SKEditSameItems(SKEditSelection(timeline), @[clip]) ||
+        !SpliceKit_duckingMatches(session, params, timeline, sequence, at, YES))
+        return @{@"error": @"Music selection unconfirmed. Inspect the timeline before continuing."};
+    saved.selected = YES;
+    return @{@"status": @"ok", @"lane": saved.music[@"lane"], @"handle": saved.clipHandle,
+             @"clip": SKEditObject(clip, @"displayName") ?: @"", @"class": saved.music[@"class"],
+             @"startTime": saved.music[@"startTime"], @"endTime": saved.music[@"endTime"],
+             @"sequenceHandle": saved.sequenceHandle, @"duckingRevision": saved.revision};
+}
+
 // A timed RPC must never substitute the first child, the previous clip, a
 // timeline-relative time or an indefinite (whole-clip) write.
-static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSString *handle, double gain,
-                                                              NSNumber *expectedSeconds) {
+static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *session, id timeline,
+                                                              NSDictionary *params, double gain) {
+    NSString *handle = params[@"clipHandle"];
+    NSNumber *expectedSeconds = params[@"expectedPlayheadSeconds"];
     id selection = nil;
     SEL selected = NSSelectorFromString(@"selectedItems:includeItemBeforePlayheadIfLast:");
     if ([timeline respondsToSelector:@selector(selectedItems)])
@@ -15675,9 +15889,7 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
         clip, convert, playhead, primary);
     if (!SpliceKit_isNumericTime(local)) return @{@"error": @"Invalid clip-local playhead time"};
 
-    id stack = SpliceKit_gainStack(clip, nil);
-    if (!stack && [clip respondsToSelector:@selector(effectStack)])
-        stack = ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effectStack));
+    id stack = SpliceKit_timedGainStack(clip);
     SEL volume = NSSelectorFromString(@"audioLevelChannel");
     id channel = [stack respondsToSelector:volume] ? ((id (*)(id, SEL))objc_msgSend)(stack, volume) : nil;
     SEL read = NSSelectorFromString(@"curveDoubleValueAtTime:");
@@ -15689,12 +15901,39 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
     if (!before || !SpliceKit_canInspectGainKeys(channel) ||
         ![channel respondsToSelector:NSSelectorFromString(@"removeAllKeyframes:")])
         return @{@"error": @"Cannot verify and recover this volume curve. No point written."};
-    BOOL wrote = SpliceKit_writeGain(channel, gain, local, YES, NO, before);
+    SKDuckingSnapshot *saved = SpliceKit_hasDuckingGuard(params) ? session.ducking : nil;
+    BOOL (^current)(void) = nil;
+    __block BOOL mayHaveWritten = NO;
+    if (SpliceKit_hasDuckingGuard(params)) {
+        if (!saved.selected || ![saved.clipHandle isEqual:handle] || saved.clip != clip || saved.channel != channel ||
+            !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES))
+            return @{@"error": @"Ducking selection, project, source or curve changed. No point written."};
+        current = ^BOOL{
+            CMTime live = SKEditTime(timeline, @"playheadTime");
+            if (!CMTIME_IS_NUMERIC(live) ||
+                CMTimeCompare(live, CMTimeMakeWithEpoch(playhead.value, playhead.timescale, playhead.epoch)) ||
+                !SKEditSameItems(SKEditSelection(timeline), @[clip]) ||
+                !SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, YES)) return NO;
+            mayHaveWritten = YES;
+            return YES;
+        };
+    }
+    BOOL wrote = SpliceKit_writeGain(channel, gain, local, YES, NO, before, current);
+    if (saved && !mayHaveWritten)
+        return @{@"error": @"Ducking operation or target changed before the setter. No point written."};
     double actual = NAN;
     @try {
         if (wrote) actual = SpliceKit_checkedGain(channel, local);
-    } @catch (NSException *e) {}
+        if (saved && wrote && SpliceKit_gainEquals(actual, gain)) {
+            NSDictionary *after = SpliceKit_captureGain(channel);
+            wrote = SpliceKit_gainPointMatches(before[@"keys"], after[@"keys"], local, gain) &&
+                    SKEditSameItems(SKEditSelection(timeline), @[clip]) &&
+                    SpliceKit_duckingMatches(session, params, timeline, sequence, playhead, NO);
+            if (wrote) saved.expectedGain = after;
+        }
+    } @catch (NSException *e) { wrote = NO; }
     if (!wrote || !SpliceKit_gainEquals(actual, gain)) {
+        saved.selected = NO;
         BOOL restored = SpliceKit_restoreTimedGain(channel, before);
         return @{@"error": restored ? @"Timed volume rejected. Original curve verified."
                                     : @"Timed volume failed and recovery is unconfirmed. Inspect the affected curve.",
@@ -15702,10 +15941,15 @@ static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(id timeline, NSStri
                  @"clipHandle": handle ?: SpliceKit_storeHandle(clip),
                  @"playheadTime": SpliceKit_serializeCMTime(playhead), @"localTime": SpliceKit_serializeCMTime(local)};
     }
-    return @{@"status": @"ok", @"property": @"volume", @"value": @(actual), @"atPlayhead": @YES,
-             @"keyframeVerified": @YES, @"volumeCurveVerified": @YES,
-             @"clipHandle": SpliceKit_storeHandle(clip), @"playheadTime": SpliceKit_serializeCMTime(playhead),
-             @"localTime": SpliceKit_serializeCMTime(local)};
+    NSMutableDictionary *receipt = [@{@"status": @"ok", @"property": @"volume", @"value": @(actual),
+             @"atPlayhead": @YES, @"keyframeVerified": @YES, @"volumeCurveVerified": @YES,
+             @"clipHandle": saved.clipHandle ?: SpliceKit_storeHandle(clip),
+             @"playheadTime": SpliceKit_serializeCMTime(playhead), @"localTime": SpliceKit_serializeCMTime(local)} mutableCopy];
+    if (saved) {
+        receipt[@"sequenceHandle"] = saved.sequenceHandle;
+        receipt[@"duckingRevision"] = saved.revision;
+    }
+    return receipt;
 }
 
 static NSNumber *SpliceKit_mixerJSONDBNumber(double db, double floorDB);
@@ -17252,29 +17496,6 @@ static BOOL SpliceKit_mixerSetAudioRolesEnabled(id rootObject,
     return YES;
 }
 
-// RPC handles are process-wide and can outlive a project. Only accept mixer
-// handles returned to this connection, and re-resolve their live owners on
-// the main thread. A new connection always gets a distinct identity, even
-// when the kernel immediately recycles its file descriptor.
-@interface SKMixerSession : NSObject
-@property (nonatomic, copy) NSString *identifier, *sequenceHandle, *rootHandle;
-@property (nonatomic, copy) NSArray<NSDictionary *> *faders;
-@property (atomic) BOOL closed;
-@end
-@implementation SKMixerSession
-- (instancetype)init {
-    if ((self = [super init])) _identifier = NSUUID.UUID.UUIDString;
-    return self;
-}
-@end
-
-static SKMixerSession *SpliceKit_localMixerSession(void) {
-    static SKMixerSession *session;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ session = [SKMixerSession new]; });
-    return session;
-}
-
 @interface SKGainTarget : NSObject
 @property (nonatomic, strong) id channel, stack, clip;
 @property (nonatomic, copy) NSDictionary *fader, *before, *after;
@@ -17343,6 +17564,7 @@ static void SpliceKit_expireMixerGesture(SKMixerGesture *gesture) {
 static void SpliceKit_closeMixerSession(SKMixerSession *session) {
     session.closed = YES;
     void (^cleanup)(void) = ^{
+        session.ducking = nil;
         session.faders = nil;
         if (sMixerGesture.session != session) return;
         NSDictionary *result = SpliceKit_finishMixerGesture(YES);
@@ -18242,7 +18464,7 @@ static NSDictionary *SpliceKit_applyMixerGain(SKMixerSession *session, NSDiction
             // Only the first armed sample replaces a curve. Subsequent
             // samples must retain the preceding points from this pass.
             BOOL replace = !timed || !gesture.target.after;
-            if (!SpliceKit_writeGain(target.channel, target.requested, time, timed, replace, target.before)) {
+            if (!SpliceKit_writeGain(target.channel, target.requested, time, timed, replace, target.before, nil)) {
                 error = timed ? @"Automation point unconfirmed" : @"Static gain or key removal unconfirmed";
                 break;
             }
@@ -19587,9 +19809,11 @@ NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
 
 #pragma mark - Select Clip at Playhead with Lane
 
-static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *params) {
+static NSDictionary *SpliceKit_selectClipAtPlayheadLane(SKMixerSession *session, NSDictionary *params) {
     NSNumber *laneParam = params[@"lane"];
     if (!laneParam) return @{@"error": @"lane parameter required"};
+    if (SpliceKit_hasDuckingGuard(params) && !SpliceKit_validDuckingLane(laneParam))
+        return @{@"error": @"A guarded selection requires a valid connected lane"};
     long long targetLane = [laneParam longLongValue];
 
     __block NSDictionary *result = nil;
@@ -19622,6 +19846,11 @@ static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *para
             }
             if (!primaryObj) {
                 result = @{@"error": @"No primary object on sequence"};
+                return;
+            }
+
+            if (SpliceKit_hasDuckingGuard(params)) {
+                result = SpliceKit_selectDuckingClip(session, params, timeline, sequence, playhead);
                 return;
             }
 
@@ -19732,6 +19961,10 @@ static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *para
     });
 
     return result;
+}
+
+static NSDictionary *SpliceKit_handleSelectClipAtPlayheadLane(NSDictionary *params) {
+    return SpliceKit_selectClipAtPlayheadLane(SpliceKit_localMixerSession(), params);
 }
 
 #pragma mark - Capture Viewer Screenshot
@@ -27888,7 +28121,7 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     } else if ([method isEqualToString:@"timeline.getState"]) {
         result = SpliceKit_handleTimelineGetState(params);
     } else if ([method isEqualToString:@"timeline.getDetailedState"]) {
-        result = SpliceKit_handleTimelineGetDetailedState(params);
+        result = SpliceKit_timelineGetDetailedState(session, params);
     } else if ([method isEqualToString:@"timeline.setRange"]) {
         result = SpliceKit_handleSetRange(params);
     } else if ([method isEqualToString:@"timeline.addMarkers"]) {
@@ -28087,7 +28320,7 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     else if ([method isEqualToString:@"inspector.get"]) {
         result = SpliceKit_handleInspectorGet(params);
     } else if ([method isEqualToString:@"inspector.set"]) {
-        result = SpliceKit_handleInspectorSet(params);
+        result = SpliceKit_inspectorSet(session, params);
     } else if ([method isEqualToString:@"inspector.getTitle"]) {
         result = SpliceKit_handleInspectorGetTitle(params);
     }
@@ -28181,7 +28414,7 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     }
     // timeline lane selection
     else if ([method isEqualToString:@"timeline.selectClipInLane"]) {
-        result = SpliceKit_handleSelectClipAtPlayheadLane(params);
+        result = SpliceKit_selectClipAtPlayheadLane(session, params);
     }
     // viewer capture
     else if ([method isEqualToString:@"viewer.capture"]) {

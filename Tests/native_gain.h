@@ -249,6 +249,163 @@ static void checkGainPreservation(void) {
     puts("PASS loss of a preceding armed sample rolls the full pass back to its original automation");
 }
 
+// Use the same JSON-RPC request path as the Lua pair. A primary read
+// captures the connected lane too, without making a selection.
+@interface GainLaneClip : GainClip
+@property long long anchoredLane;
+@property (copy) NSArray *anchoredItems;
+@property (copy) NSString *displayName;
+@property NSInteger trim;
+@property (copy) dispatch_block_t duringBegin;
+@end
+@implementation GainLaneClip
+- (SpliceKit_CMTime)trimmedOffset { return (SpliceKit_CMTime){self.trim, 1, 1, 0}; }
+- (void)operationBegin {
+    [super operationBegin];
+    if (self.duringBegin) self.duringBegin();
+}
+@end
+
+static GainLaneClip *gainLaneClip(NSInteger lane, NSInteger start) {
+    GainLaneClip *clip = [GainLaneClip new];
+    clip.audioRoleIdentifier = lane ? @"Music" : @"Dialogue";
+    clip.displayName = clip.audioRoleIdentifier;
+    clip.anchoredLane = lane;
+    clip.start = start;
+    clip.points = [@{@4:@1} mutableCopy];
+    clip.gain = 1;
+    clip.interpolation = @"ease";
+    return clip;
+}
+
+static NSDictionary *duckingRead(void) {
+    NSDictionary *request = @{@"method":@"timeline.getDetailedState", @"params":@{@"duckingLane":@(-1)}};
+    return SpliceKit_handleRequest(request)[@"result"];
+}
+
+static NSMutableDictionary *duckingGuard(NSDictionary *state) {
+    CHECK([state[@"sequenceHandle"] length] && [state[@"duckingRevision"] length]);
+    return [@{@"lane":@(-1), @"expectedSequenceHandle":state[@"sequenceHandle"],
+              @"expectedDuckingRevision":state[@"duckingRevision"]} mutableCopy];
+}
+
+static NSMutableDictionary *duckingSelect(NSDictionary *state) {
+    NSMutableDictionary *guard = duckingGuard(state);
+    NSDictionary *request = @{@"method":@"timeline.selectClipInLane", @"params":guard};
+    NSDictionary *selection = SpliceKit_handleRequest(request)[@"result"];
+    CHECK([selection[@"status"] isEqual:@"ok"] && [selection[@"lane"] isEqual:@(-1)]);
+    CHECK([selection[@"sequenceHandle"] isEqual:state[@"sequenceHandle"]] &&
+          [selection[@"duckingRevision"] isEqual:state[@"duckingRevision"]]);
+    CHECK([selection[@"startTime"][@"seconds"] isEqual:@0] && [selection[@"endTime"][@"seconds"] isEqual:@3]);
+    [guard removeObjectForKey:@"lane"];
+    [guard addEntriesFromDictionary:@{@"property":@"volume", @"atPlayhead":@YES, @"clipHandle":selection[@"handle"],
+                                     @"expectedPlayheadSeconds":@1, @"value":@0.5}];
+    return guard;
+}
+
+static void checkDuckingGuards(void) {
+    NSDictionary *version = SpliceKit_handleRequest(@{@"method":@"system.version"})[@"result"];
+    CHECK(version[@"capabilities"][@"duckingSnapshotVerified"] == (__bridge id)kCFBooleanTrue);
+    GainLaneClip *music = gainLaneClip(-1, 0), *anchor = gainLaneClip(0, 0), *dialogue = gainLaneClip(0, 3);
+    anchor.anchoredItems = @[music];
+    GainTimeline *project = gainProject(@[anchor, dialogue]);
+    for (id lane in @[@0, @YES, @1.5, @"-1", NSNull.null, @2]) {
+        CHECK(SpliceKit_handleTimelineGetDetailedState(@{@"duckingLane":lane})[@"error"]);
+    }
+    NSMutableArray *many = [project.clips mutableCopy];
+    for (NSInteger i = 2; i < 205; i++) [many addObject:gainLaneClip(0, 3 * i)];
+    project.clips = many;
+    NSDictionary *complete = duckingRead();
+    CHECK([complete[@"items"] count] == 205 && [complete[@"itemCount"] isEqual:@205]);
+    CHECK([complete[@"items"][204][@"startTime"][@"seconds"] isEqual:@612] && !project.selectedItems);
+    CHECK([SpliceKit_handleTimelineGetDetailedState(@{@"limit":@1})[@"items"] count] == 1);
+    project.clips = @[anchor, dialogue];
+    CHECK(SpliceKit_handleSelectClipAtPlayheadLane(duckingGuard(complete))[@"error"] && !project.selectedItems);
+    puts("PASS guarded primary reads include every clip and preserve ordinary limited reads");
+
+    NSDictionary *state = duckingRead();
+    NSMutableDictionary *guard = duckingGuard(state);
+    SKMixerSession *foreign = [SKMixerSession new];
+    CHECK(SpliceKit_selectClipAtPlayheadLane(foreign, guard)[@"error"]);
+    GainLaneClip *otherMusic = gainLaneClip(-1, 0), *otherAnchor = gainLaneClip(0, 0);
+    otherAnchor.anchoredItems = @[otherMusic];
+    GainTimeline *other = gainProject(@[otherAnchor, dialogue]);
+    CHECK(SpliceKit_handleSelectClipAtPlayheadLane(guard)[@"error"] && !other.selectedItems);
+    timeline = project;
+    project.clips = @[dialogue, anchor];
+    CHECK(SpliceKit_handleSelectClipAtPlayheadLane(guard)[@"error"] && !project.selectedItems);
+    project.clips = @[anchor, dialogue];
+    anchor.anchoredItems = @[otherMusic];
+    CHECK(SpliceKit_handleSelectClipAtPlayheadLane(guard)[@"error"] && !project.selectedItems);
+    anchor.anchoredItems = @[music, otherMusic];
+    CHECK(SpliceKit_handleSelectClipAtPlayheadLane(guard)[@"error"] && !project.selectedItems);
+    CHECK(!duckingRead() && !project.selectedItems);
+    anchor.anchoredItems = @[music];
+    state = duckingRead();
+    CHECK(SpliceKit_handleSelectClipAtPlayheadLane(guard)[@"error"]); // superseded by a fresh read
+    guard = duckingGuard(state);
+    guard[@"lane"] = @1;
+    CHECK(SpliceKit_handleSelectClipAtPlayheadLane(guard)[@"error"] && !project.selectedItems);
+    CHECK(!music.timedWrites && !otherMusic.timedWrites);
+    puts("PASS session, project, primary order, target replacement, lane and ambiguity checked before selection");
+
+    NSMutableDictionary *point = duckingSelect(state);
+    CHECK(project.selectedItems.firstObject == music);
+    NSDictionary *request = @{@"method":@"inspector.set", @"params":point};
+    for (NSString *key in @[@"expectedSequenceHandle", @"expectedDuckingRevision", @"clipHandle",
+                             @"expectedPlayheadSeconds", @"atPlayhead"]) {
+        NSMutableDictionary *bad = [point mutableCopy];
+        [bad removeObjectForKey:key];
+        CHECK(SpliceKit_handleInspectorSet(bad)[@"error"]);
+    }
+    CHECK(SpliceKit_handleSessionRequest(request, foreign)[@"error"]);
+    other.selectedItems = @[music];
+    otherAnchor.anchoredItems = @[music]; // even sharing the same clip cannot bypass the sequence guard
+    timeline = other;
+    CHECK(SpliceKit_handleRequest(request)[@"error"]);
+    timeline = project;
+    dialogue.trim++;
+    CHECK(SpliceKit_handleRequest(request)[@"error"]);
+    dialogue.trim--;
+    dialogue.start++;
+    CHECK(SpliceKit_handleRequest(request)[@"error"]);
+    dialogue.start--;
+    project.clips = @[dialogue, anchor];
+    CHECK(SpliceKit_handleRequest(request)[@"error"]);
+    project.clips = @[anchor, dialogue];
+    anchor.anchoredItems = @[music, otherMusic];
+    CHECK(SpliceKit_handleRequest(request)[@"error"]);
+    anchor.anchoredItems = @[music];
+    music.duringBegin = ^{ dialogue.trim++; };
+    CHECK(SpliceKit_handleRequest(request)[@"error"] && !music.operationDepth);
+    music.duringBegin = nil;
+    CHECK(!music.timedWrites && !music.staticWrites && !otherMusic.timedWrites);
+    puts("PASS guarded writes stop on changed selection context, order, range, trim and an in-operation edit");
+
+    state = duckingRead();
+    point = duckingSelect(state);
+    request = @{@"method":@"inspector.set", @"params":point};
+    for (NSInteger i = 0; i < 3; i++) {
+        project.playhead = (SpliceKit_CMTime){i, 1, 1, 0};
+        point[@"expectedPlayheadSeconds"] = @(i);
+        point[@"value"] = i == 1 ? @0.125 : @1;
+        NSDictionary *result = SpliceKit_handleRequest(request)[@"result"];
+        CHECK([result[@"sequenceHandle"] isEqual:state[@"sequenceHandle"]] &&
+              [result[@"duckingRevision"] isEqual:state[@"duckingRevision"]]);
+        CHECK(result[@"volumeCurveVerified"] == (__bridge id)kCFBooleanTrue &&
+              result[@"keyframeVerified"] == (__bridge id)kCFBooleanTrue);
+    }
+    CHECK([music.points isEqual:@{@4:@1, @5:@1, @6:@0.125, @7:@1}]);
+    NSDictionary *written = music.channelState;
+    dialogue.trim++;
+    CHECK(SpliceKit_handleRequest(request)[@"error"] && [written isEqual:music.channelState]);
+    dialogue.trim--;
+    music.points[@5] = @0.75;
+    CHECK(SpliceKit_handleRequest(request)[@"error"] && [music.points[@5] isEqual:@0.75]);
+    CHECK(music.timedWrites == 3 && !music.staticWrites && !music.operationDepth);
+    puts("PASS confirmed points advance only their own gain baseline and survive stale later writes");
+}
+
 static void checkMixerGain(void) {
     GainClip *a = gainClip(@"Dialogue"), *b = gainClip(@"Music");
     GainTimeline *project = gainProject(@[a, b]);

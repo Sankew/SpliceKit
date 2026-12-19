@@ -537,6 +537,7 @@ static void checkGain(void) {
     puts("PASS invalid single and batch gain never clear automation");
     checkGainKeys(b, point);
     checkGainPreservation();
+    checkDuckingGuards();
     // This stand-in's constant setter leaves existing keys in place. Exercise
     // the dispatcher's recovery details whether the saved curve restores or not.
     for (NSNumber *reject in @[@NO, @YES]) {
