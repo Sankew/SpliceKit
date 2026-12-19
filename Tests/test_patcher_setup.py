@@ -30,7 +30,7 @@ class PatcherSetupTests(unittest.TestCase):
                         "-module-cache-path", directory / "modules",
                         "-import-objc-header", MODELS / "Patcher-Bridging-Header.h",
                         MODELS / "PatcherSetup.swift", MODELS / "ShellHelpers.swift",
-                        MODELS / "PatchInstallation.swift", MODELS / "PatchRecovery.swift",
+                        MODELS / "PatchInstallation.swift", MODELS / "PatchRecovery.swift", MODELS / "PatchContents.swift",
                         ROOT / "Tests/PatcherSetupProbe.swift", "-o", cls.probe], check=True)
         source = directory / "fixture.c"
         source.write_text(r"""
@@ -312,6 +312,12 @@ int main(int argc, char **argv) {
         self.assertEqual(tool.read_text(), "old")
         self.assertTrue(self.destination.is_dir())
         self.assertTrue((self.root / "Prior.app").is_dir())
+        # The rollback must not discard the staged app when the confirmed
+        # public directory no longer matches the one selected for the update.
+        self.assertEqual(self.invoke("pending"), "true")
+        replacement, = self.destination.parent.glob(".SpliceKit-*/FCP.app")
+        self.invoke("update", "ok")
+        self.assertTrue(replacement.is_dir())
         self.assertEqual(self.invoke("pending"), "false")
 
     def test_too_new_source_stops_before_copy(self):

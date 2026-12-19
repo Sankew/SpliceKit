@@ -60,10 +60,18 @@ struct PatcherSetupProbe {
                 defer { try? transaction.cleanUp() }
                 let staged = transaction.directory.appendingPathComponent("replacement")
                 try Data("new".utf8).write(to: staged)
-                transaction.add(staged, to: root.appendingPathComponent("old"), replacing: true)
-                transaction.add(transaction.directory.appendingPathComponent("missing"),
-                                to: root.appendingPathComponent("second"), replacing: false)
-                try transaction.publish()
+                let old = root.appendingPathComponent("old")
+                try transaction.add(staged, to: old, previous: PatchContents(old))
+                let second = transaction.directory.appendingPathComponent("other")
+                try Data("second".utf8).write(to: second)
+                try transaction.add(second, to: root.appendingPathComponent("second"), previous: nil)
+                try transaction.publish(using: { source, target, flags in
+                    if target.lastPathComponent == "second" {
+                        errno = EIO
+                        return -1
+                    }
+                    return PatchTransaction.move(source, target, flags)
+                })
             case "install", "rebuild", "update", "restore":
                 let operation: PatchOperation
                 switch args[1] {
