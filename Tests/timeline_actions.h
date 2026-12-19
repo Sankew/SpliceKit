@@ -250,13 +250,30 @@ static void checkCommandAlias(void) {
         CHECK([SpliceKit_handleRequest(request)[@"result"][@"status"] isEqual:@"ok"]);
         CHECK([host.deletions isEqual:@[@[@0, @10]]] && host.clips.count == 1);
     }
-    FILE *stream = tmpfile();
-    CHECK(stream && fputs("{\"method\":\"command.execute\",\"params\":{\"action\":\"delete\","
-                          "\"dry_run\":true,\"dry_\\u0072un\":false}}\n", stream) >= 0);
-    rewind(stream);
-    NSDictionary *error = nil;
-    CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32600)]);
-    fclose(stream);
+    FixtureTimeline *host = twoTargets();
+    id selection = host.selectedItems.firstObject;
+    timeoutMain = YES;
+    for (NSString *method in @[@"command.execute", @"timeline.action"]) {
+        for (NSString *members in @[@"\"action\":\"copy\",\"action\":\"delete\"",
+                                     @"\"action\":\"copy\",\"\\u0061ction\":\"delete\"",
+                                     @"\"action\":\"delete\",\"dry_run\":true,\"dry_\\u0072un\":false",
+                                     @"\"action\":\"delete\",\"range\":{\"end\":4,\"\\u0065nd\":9}",
+                                     @"\"action\":\"copy\"},\"p\\u0061rams\":{\"action\":\"delete\""]) {
+            FILE *stream = tmpfile();
+            CHECK(stream && fprintf(stream, "{\"method\":\"%s\",\"params\":{%s}}\n",
+                                    method.UTF8String, members.UTF8String) > 0);
+            rewind(stream);
+            NSDictionary *error = nil;
+            CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32600)]);
+            fclose(stream);
+        }
+        CHECK(SpliceKit_handleRequest(@{@"method":method, @"params":@{@"action":@"delete"}, @"start":@2})[@"error"]);
+        CHECK(!deferredMain && !host.deletions.count && !host.targets.count && host.selectedItems.firstObject == selection);
+    }
+    timeoutMain = NO;
+    NSDictionary *playback = SpliceKit_handleRequest(@{@"method":@"command.execute",
+        @"params":@{@"action":@"playPause", @"type":@"playback"}})[@"result"];
+    CHECK([playback[@"paletteType"] isEqual:@"playback"] && [playback[@"paletteAction"] isEqual:@"playPause"]);
     puts("PASS command alias preserves previews and rejects delete bounds, duplicate fields and invalid options");
 }
 

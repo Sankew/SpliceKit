@@ -96,6 +96,10 @@ static dispatch_block_t fixtureInference;
 static NSData *fixtureModelOutput;
 @implementation SpliceKitCommandPalette
 + (instancetype)sharedPalette { return [self new]; }
+- (NSDictionary *)executeCommand:(NSString *)action type:(NSString *)type {
+    // Echo the delegate boundary without dispatching through NSApp.
+    return @{@"paletteAction":action, @"paletteType":type};
+}
 - (void)executeNaturalLanguage:(NSString *)query completion:(void(^)(NSArray<NSDictionary *> *, NSString *))completion {
     if (fixtureInference) fixtureInference();
     if (fixtureModelOutput) {
