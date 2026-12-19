@@ -350,8 +350,7 @@ static id rbn_findProject(id lib, NSString *name) {
     }
     return nil;
 }
-// 2026-12-05 (Brian): the plugin is switched OFF while the copy is rebuilt (busses are read before); only this variable, nothing persisted, no hide/show sweep
-static BOOL gRBNPlugOff;
+static id gRBNConvertingSequence;
 static NSString *gRBNConvertingFile;
 static NSMutableSet *gRBNNativeFiles;
 static id gRBN2Orig, gRBN2Event;
@@ -359,14 +358,20 @@ static _Thread_local BOOL tRBNCommand;
 static _Thread_local int tRBNTaskCount;
 static NSDictionary *gRBNTransfer, *gRBNPlan;
 static NSDictionary *rbdup_completed(NSDictionary *ticket);
+static void rbn_beginCopy(id seq, NSString *key) {
+    gRBNConvertingSequence = seq;
+    gRBNConvertingFile = key;
+    objc_setAssociatedObject(seq, &rbConversion, key, OBJC_ASSOCIATION_COPY);
+}
 static void rbn_finish(NSString *text, BOOL alert) {
     if (gRBNConvertingFile) {
+        objc_setAssociatedObject(gRBNConvertingSequence, &rbConversion, nil, OBJC_ASSOCIATION_COPY);
+        gRBNConvertingSequence = nil;
         [gRBNNativeFiles removeObject:gRBNConvertingFile];
         rbNativeForget(gRBNConvertingFile);
         gRBNConvertingFile = nil;
     }
     gRBN2Orig = nil; gRBN2Event = nil; gRBNTransfer = nil; gRBNPlan = nil;
-    if (gRBNPlugOff) { gRBNPlugOff = NO; rbSetEngineEnabled(YES); gRBGen++; rb_log(@"native2: Role Bus back on"); }
     gRBNLast = text; gRBNBusy = NO; rb_log(@"native: %@", [text stringByReplacingOccurrencesOfString:@"\n" withString:@" | "]);
     if (!alert) return;
     NSAlert *a = [[NSAlert alloc] init]; a.messageText = @"Convert to Native Mix"; a.informativeText = text; [a addButtonWithTitle:@"OK"]; [a runModal];
@@ -1040,7 +1045,7 @@ static void rbn2_convertCopy(id pr, id lib, NSString *origName, NSString *newNam
         rbn_finish(@"The active project changed or the copy has no separate store. Nothing was converted.", alert);
         return;
     }
-    gRBNConvertingFile = sf;
+    rbn_beginCopy(seq, sf);
     {
         if (!gRBNNativeFiles) gRBNNativeFiles = [NSMutableSet set];
         [gRBNNativeFiles addObject:sf];
@@ -1223,7 +1228,6 @@ static NSString *rbn2_run(BOOL alert) {
         rbn_finish(@"The original project changed. Nothing was converted.", alert); return gRBNLast;
     }
     gRBN2Orig = seq;
-    if (gEnabled) { gRBNPlugOff = YES; rbSetEngineEnabled(NO); gRBGen++; rb_log(@"native2: Role Bus off while converting"); }
     tRBNTaskCount = 0; tRBNCommand = YES; gRBNTransfer = nil;
     @try {
         ((void(*)(id,SEL,id))objc_msgSend)(ec, SEL_("timelineHeaderMenuItemDuplicateProject:"), nil);

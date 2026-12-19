@@ -68,6 +68,95 @@ static FixtureStack *playDialogue(NSDictionary *plan) {
     return nil;
 }
 static void audioTests(void) {
+    test("hidden mute refuses missing, unreadable and malformed disk at the stream caller and recovers", ^BOOL{
+        project(YES); host.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        NSString *key = storeFile();
+        NSDictionary *saved = file();
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            if (![NSFileManager.defaultManager removeItemAtPath:key error:nil]) return NO;
+            if (fixtureRequest(src, opts) || rbPlaybackPlan(rbm_root()) || rb_storeForUpdate(key, nil)) return NO;
+            if (![[@"broken" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:key atomically:YES] ||
+                fixtureRequest(src, opts)) return NO;
+            for (id invalid in @[@"bad", @{@"dialogue":@{@"stackData":archive(@"wrong class")}},
+                                  @{@"dialogue":@{@"stackData":archive([FixtureStack new]), @"enabled":@2}}]) {
+                if (![@{@"busses":invalid} writeToFile:key atomically:YES] ||
+                    fixtureRequest(src, opts) || rbPlaybackPlan(rbm_root())) return NO;
+            }
+            return [saved writeToFile:key atomically:YES] && fixtureRequest(src, opts) && !fixtureChildren.count;
+        });
+    });
+    test("nil spine or anchors block local and detached reads and rival Show", ^BOOL{
+        FixtureProject *copy = project(YES); project(YES); copy.URL = host.URL;
+        FixtureRoot *root = host.primaryObject;
+        NSArray *spine = root.containedItems;
+        NSMutableArray *anchors = root.anchoredItems;
+        root.anchoredItems = nil;
+        if (rbPlaybackPlan(root) || rbPlanForRequest(copy.primaryObject, YES) ||
+            [doShow() hasPrefix:@"shown"]) return NO;
+        root.anchoredItems = anchors; root.containedItems = nil;
+        if (rbPlaybackPlan(root)) return NO;
+        root.containedItems = spine;
+        FFAnchoredClip *item = spine.firstObject;
+        item.anchoredItems = nil;
+        if (rbPlanForRequest(copy.primaryObject, YES) || rbPlaybackPlan(root)) return NO;
+        item.anchoredItems = @[];
+        return playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain == 0.5 && countMixes() == 3;
+    });
+    test("a readable live mute wins without a stack over both absent and enabled archives", ^BOOL{
+        for (int saved = 0; saved < 2; ++saved) {
+            project(YES);
+            if (saved) { host.removalLimit = 0; toggle(); toggle(); }
+            FFAnchoredClip *clip = rbm_clipFor(rbm_root(), @"dialogue");
+            clip.localAudioEffects = nil; clip.isPlaybackEnabled = NO;
+            if (!fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+                for (int i = 0; i < 2; ++i) {
+                    opts.isForPlayback = i;
+                    if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+                }
+                return YES;
+            })) return NO;
+            clip.throwPlayback = YES;
+            if (rbPlaybackPlan(rbm_root())) return NO;
+        }
+        return YES;
+    });
+    test("hidden automation needs the current rational start before and after an unsuccessful shift", ^BOOL{
+        project(YES); [dialogue().points addObject:@[@1,@24,@1]];
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        host.start = CMTimeMake(3600, 1);
+        NSDictionary *before = file();
+        if (rbPlaybackPlan(rbm_root()) || rbPlanForRequest(rbm_root(), YES)) return NO;
+        rbm_begin(@"block shift"); BOOL shifted = rbs_sync(storeFile(), host); rbm_end();
+        if (shifted || ![before isEqual:file()] || rbPlanForRequest(rbm_root(), YES)) return NO;
+        if (!rbs_sync(storeFile(), host)) return NO;
+        return playDialogue(rbPlaybackPlan(rbm_root())).gain == 0.5 &&
+            playDialogue(rbPlanForRequest(rbm_root(), YES)).points.count == 1;
+    });
+    test("Duplicate pending, conversion, timeout and completion leave other muted streams and guards active", ^BOOL{
+        FixtureProject *other = project(YES), *copy = project(YES); project(YES);
+        host.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
+        other.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
+        unsigned long epoch = gStreamEpoch;
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            gRBNBusy = YES; gRBN2Orig = host;
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            rbn_finish(@"timeout", NO);
+            gRBNBusy = YES; gRBN2Orig = host;
+            rbn_beginCopy(copy, rbdup_storeFile(copy));
+            BOOL removed = NO;
+            if ([rbg_filterItems(host.primaryObject.anchoredItems, &removed) count] || !removed) return NO;
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            src.anchoredObject = other.primaryObject;
+            if (!fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            src.anchoredObject = copy.primaryObject;
+            if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] || fixtureChildren.count != 1) return NO;
+            rbn_finish(@"complete", NO);
+            src.anchoredObject = host.primaryObject;
+            return fixtureRequest(src, opts) && fixtureChildren.count == 1 && gStreamEpoch == epoch && !rb_converting(copy);
+        });
+    });
     test("a proven same-library export uses a private snapshot and keeps it after a project switch", ^BOOL{
         FixtureProject *src = project(YES);
         rbRefreshLiveMix();

@@ -65,15 +65,16 @@ static BOOL rbs_sync(NSString *key, id seq) {
         double seconds = CMTimeGetSeconds(current);
         NSDictionary *entries = savedBusses(key, nil);
         NSNumber *rec = gStartRec[key];
-        if (!entries && [[NSFileManager defaultManager] fileExistsAtPath:key]) return NO;
+        if (!entries && !rb_verifiedAbsent(key)) return NO;
         if (!entries.count) { gStartRec[key] = @(seconds); return YES; }
         rec = gStartRec[key];
         NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
-        if (!file || (file[@"startTC"] && ![file[@"startTC"] isKindOfClass:[NSNumber class]])) return NO;
+        if (!file || !rb_cacheMatches(key, file) || (file[@"startTC"] && ![file[@"startTC"] isKindOfClass:[NSNumber class]])) return NO;
         CMTime previous = current; // legacy stores used absolute keys at the current start
         if ([rec isKindOfClass:[NSNumber class]]) {
             if (!isfinite(rec.doubleValue)) return NO;
-            if (fabs(seconds - rec.doubleValue) < 1e-9) return YES;
+            if (fabs(seconds - rec.doubleValue) < 1e-9)
+                return !file[@"startTime"] || !CMTimeCompare(current, rbs_time(file[@"startTime"]));
             if (file[@"startTime"]) previous = rbs_time(file[@"startTime"]);
             else {
                 previous = CMTimeMakeWithSeconds(rec.doubleValue, current.timescale);

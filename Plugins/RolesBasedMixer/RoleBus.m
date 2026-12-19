@@ -267,9 +267,12 @@ static NSArray *scanBusClips(id root) {
     @try {
         NSMutableArray *parents = [NSMutableArray arrayWithObject:root];
         id items = msg0(root, "containedItems");
-        if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:[items copy]];
+        if (![items isKindOfClass:NSArray.class]) return nil;
+        [parents addObjectsFromArray:[items copy]];
         for (id p in parents) {
             id anch = [msg0(p, "anchoredItems") copy];
+            if (![anch isKindOfClass:NSArray.class] && ![anch isKindOfClass:NSSet.class] &&
+                ![anch isKindOfClass:NSOrderedSet.class]) return nil;
             for (id a in anch) {
                 if (isBusClip(a)) [out addObject:@{ @"clip": a, @"parent": p }];
                 else if (rb_sourceConflict(a)) [out addObject:@{ @"clip":a, @"parent":p, @"conflict":@YES }];
@@ -429,8 +432,16 @@ static BOOL rbIsNative(NSString *key) {
 // 2026-12-16: the plugin keeps its hands off (no polls, no lane/focus upkeep, no filter reloads) while the timeline shows something that is not a
 // plain project of ours: a Native Mix project, or the inside of a compound / opened clip (activeSequence is then not a project). Brian's crash: drilling in
 // and out of the compounds of a Native Mix copy made the Marcus Mode check rewrite the lane focus at every step, then Final Cut threw and hung on quit.
+// Only the proven Duplicate result can bypass processing during compound edits.
+// A delayed task or a second root sharing a project name is never permission.
+static char rbConversion;
+static BOOL rb_converting(id seq) {
+    NSString *path = seq ? objc_getAssociatedObject(seq, &rbConversion) : nil;
+    return path && [path isEqual:rbdup_storeFile(seq)];
+}
 static BOOL rb_idleHere(void) {
     id seq = activeSequence(); if (!seq) return YES;
+    if (rb_converting(seq)) return YES;
     if ([seq respondsToSelector:SEL_("isProject")] && !((BOOL(*)(id,SEL))objc_msgSend)(seq, SEL_("isProject"))) return YES;
     return rbIsNative(seqKeyOf(msg0(seq, "primaryObject")));
 }
@@ -462,6 +473,42 @@ static NSArray *rb_fileStamp(NSString *key) {
     return @[@(s.st_dev), @(s.st_ino), @(s.st_size), @(s.st_mtimespec.tv_sec), @(s.st_mtimespec.tv_nsec),
              @(s.st_ctimespec.tv_sec), @(s.st_ctimespec.tv_nsec)];
 }
+// The graph must not consult the mutable editor cache. Remember existence
+// separately so that a lost file cannot turn a known project into a new one.
+static NSMutableSet *gExpectedStores;
+static BOOL rb_expectedStore(NSString *key, BOOL remember) {
+    @synchronized ([NSValue class]) {
+        if (remember) {
+            if (!gExpectedStores) gExpectedStores = [NSMutableSet set];
+            [gExpectedStores addObject:key];
+        }
+        return [gExpectedStores containsObject:key];
+    }
+}
+static BOOL rb_verifiedAbsent(NSString *key) {
+    struct stat s;
+    if (!key.length || !lstat(key.fileSystemRepresentation, &s) || errno != ENOENT ||
+        rb_expectedStore(key, NO)) return NO;
+    NSString *dir = key.stringByDeletingLastPathComponent;
+    if (lstat(dir.fileSystemRepresentation, &s)) {
+        if (errno != ENOENT || lstat(dir.stringByDeletingLastPathComponent.fileSystemRepresentation, &s)) return NO;
+    }
+    return S_ISDIR(s.st_mode);
+}
+static BOOL rb_optionalFlag(id value) {
+    return !value || ([value isKindOfClass:NSNumber.class] && ([value isEqual:@YES] || [value isEqual:@NO]));
+}
+static BOOL rb_validStore(NSDictionary *file) {
+    if (![file isKindOfClass:NSDictionary.class] || ![file[@"busses"] isKindOfClass:NSDictionary.class] ||
+        !rb_optionalFlag(file[@"native"]) || ([file[@"native"] boolValue] && [file[@"busses"] count])) return NO;
+    for (NSString *uid in file[@"busses"]) {
+        NSDictionary *e = file[@"busses"][uid];
+        if (![uid isKindOfClass:NSString.class] || !uid.length || ![e isKindOfClass:NSDictionary.class] ||
+            !rb_optionalFlag(e[@"enabled"]) || !rb_optionalFlag(e[@"subMix"]) ||
+            ![e[@"stackData"] isKindOfClass:NSData.class] || ![e[@"stackData"] length]) return NO;
+    }
+    return YES;
+}
 static NSArray *rb_mixImage(NSDictionary *file) {
     return @[file[@"busses"] ?: @{}, file[@"startTC"] ?: NSNull.null,
              file[@"startTime"] ?: NSNull.null, @([file[@"native"] boolValue])];
@@ -472,6 +519,7 @@ static NSArray *rb_storeOwner(NSString *key) {
     return @[rb_ownerToken(seq), rb_ownerToken(msg0(seq, "library")) ?: NSNull.null];
 }
 static void rb_rememberStore(NSString *key, NSDictionary *file, NSArray *owner, NSArray *stamp) {
+    if (file) rb_expectedStore(key, YES);
     rb_revisions()[key] = @{@"image":rb_mixImage(file), @"owner":owner ?: @[], @"stamp":stamp ?: @[]};
 }
 static BOOL rb_cacheMatches(NSString *key, NSDictionary *file) {
@@ -492,7 +540,7 @@ static NSDictionary *savedBusses(NSString *seqID, NSString *seqName) {
         BOOL same = [record[@"owner"] isEqual:owner];
         if (cached && same && (!stamp || [record[@"stamp"] isEqual:stamp])) return [cached copy];
         NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:seqID];
-        if ((!file && [NSFileManager.defaultManager fileExistsAtPath:seqID]) ||
+        if ((file ? !rb_validStore(file) : !rb_verifiedAbsent(seqID)) ||
             (stamp && ![stamp isEqual:rb_fileStamp(seqID)])) return nil;
         if (cached && same && [record[@"image"] isEqual:rb_mixImage(file)]) {
             rb_rememberStore(seqID, file, owner, stamp);
@@ -531,6 +579,7 @@ static BOOL rb_publishStore(NSString *key, NSDictionary *file, NSDictionary *bef
         }
     }];
     if (!written || error) return NO;
+    rb_expectedStore(key, YES);
     rbNativeForget(key);
     return YES;
 }
@@ -543,11 +592,13 @@ static NSMutableDictionary *rb_storeForUpdate(NSString *key, NSString *name) {
     if (!key.length) return nil;
     NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
     if (file) {
+        rb_expectedStore(key, YES);
+        if (!rb_validStore(file)) return nil;
         NSMutableDictionary *edit = [file mutableCopy];
         objc_setAssociatedObject(edit, &rbStorePreimage, file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return edit;
     }
-    if ([[NSFileManager defaultManager] fileExistsAtPath:key]) return nil;
+    if (!rb_verifiedAbsent(key)) return nil;
     return [@{ @"project": name ?: @"", @"id": key, @"busses": @{}, @"version": @2 } mutableCopy];
 }
 static NSString *const kOffRecovery = @"offRecovery";
@@ -701,6 +752,20 @@ static NSDictionary *gLiveMix;
 static NSString *gLiveMixKey;
 static __weak id gLiveRoot;
 static long gLiveGen;
+// Routing needs a confirmed playback bit even when a stack is unavailable.
+// Destructive edits still require rb_liveByKey and a complete readable stack.
+static NSDictionary *rb_routingClips(id root) {
+    NSArray *records = scanBusClips(root);
+    if (!records) return nil;
+    NSMutableDictionary *live = [NSMutableDictionary dictionary];
+    for (NSDictionary *record in records) {
+        id clip = record[@"clip"];
+        NSString *uid = busKeyOfClip(clip);
+        if (record[@"conflict"] || !uid.length || live[uid] || !rb_busRoleMatchesTitle(clip) || !rb_playback(clip)) return nil;
+        live[uid] = clip;
+    }
+    return live;
+}
 static void rbRefreshLiveMix(void) {
     if (![NSThread isMainThread]) return;
     id root = msg0(activeSequence(), "primaryObject");
@@ -714,13 +779,19 @@ static void rbRefreshLiveMix(void) {
     NSMutableDictionary *next = [NSMutableDictionary dictionary];
     if (key) {
         if (rb_editingStore(key)) return;
-        NSDictionary *live = rb_liveByKey(scanBusClips(root));
+        NSDictionary *live = rb_routingClips(root);
         if (!live) return;
         for (NSString *uid in live) {
-            id clip = live[uid]; NSData *stack = archive(msg0(clip, "localAudioEffects"));
+            id clip = live[uid];
             NSNumber *on = rb_playback(clip); NSString *main = mainUUIDOfClip(clip);
+            if (!on || !main.length) return;
+            if (!on.boolValue) {
+                next[[uid copy]] = @{@"enabled":@NO, @"main":[main copy], @"subMix":@(isSubMixClip(clip))};
+                continue;
+            }
+            NSData *stack = archive(msg0(clip, "localAudioEffects"));
             NSData *owner = archive(clip);
-            if (!stack || !on || !main || !owner || !rbm_channelsMatch(unarchive(stack), msg0(clip, "localAudioEffects"))) return;
+            if (!stack || !owner || !rbm_channelsMatch(unarchive(stack), msg0(clip, "localAudioEffects"))) return;
             next[[uid copy]] = @{@"stackData":[stack copy], @"clipData":[owner copy], @"enabled":on,
                                  @"main":[main copy], @"subMix":@(isSubMixClip(clip))};
         }
@@ -788,32 +859,25 @@ static NSString *seqIDOf(id obj) { return str(msg0(msg0(obj, "sequence"), "media
 // One immutable input per graph, including Master. The host still owns
 // the local shown clips and their running native AU editors. Hidden and
 // export stacks are always decoded privately for this graph.
-static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
-    NSString *key = seqKeyOf(root);
-    NSDictionary *disk = key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
-    if ([disk[@"native"] boolValue]) return @{};
-    NSDictionary *saved = [disk[@"busses"] isKindOfClass:NSDictionary.class] ? disk[@"busses"] : @{};
+static CMTime rbs_time(id dictionary);
+static BOOL rb_matchingStart(NSDictionary *disk, id seq) {
+    if (!disk[@"startTime"] && !disk[@"startTC"]) return YES; // legacy absolute keys
+    CMTime start = rbs_time(msg0(seq, "startTimeDict"));
+    if (!CMTIME_IS_NUMERIC(start)) return NO;
+    if (disk[@"startTime"]) {
+        CMTime stored = rbs_time(disk[@"startTime"]);
+        if (!CMTIME_IS_NUMERIC(stored) || CMTimeCompare(start, stored)) return NO;
+    }
+    NSNumber *tc = disk[@"startTC"];
+    return !tc || ([tc isKindOfClass:NSNumber.class] && fabs(CMTimeGetSeconds(start) - tc.doubleValue) < 1e-9);
+}
+static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSDictionary *disk) {
+    NSDictionary *saved = disk[@"busses"] ?: @{};
     BOOL blocked = NO;
     NSDictionary *published = rbExportMix(root, key, exporting, &blocked);
     if (blocked) return nil;
-    NSMutableDictionary *local = [NSMutableDictionary dictionary];
-    if (!published) {
-        // A temporarily unreadable survivor cannot mask its last durable
-        // stack, or force unrelated roles and Master to play dry.
-        NSMutableSet *seen = [NSMutableSet set];
-        NSArray *clips = scanBusClips(root);
-        if (!clips) return nil;
-        for (NSDictionary *record in clips) {
-            if (record[@"conflict"]) return nil;
-            id clip = record[@"clip"];
-            NSString *uid = busKeyOfClip(clip);
-            if (!uid) continue;
-            if ([seen containsObject:uid] || !rb_busRoleMatchesTitle(clip)) return nil;
-            [seen addObject:uid];
-            if (rb_playback(clip) &&
-                rbm_stackState(msg0(clip, "localAudioEffects"))) local[uid] = clip;
-        }
-    }
+    NSDictionary *local = published ? @{} : rb_routingClips(root);
+    if (!local) return nil;
     NSMutableSet *uids = [NSMutableSet setWithArray:saved.allKeys];
     if (published) [uids addObjectsFromArray:published.allKeys];
     [uids addObjectsFromArray:local.allKeys];
@@ -823,18 +887,28 @@ static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
     for (NSString *uid in uids) {
         id clip = local[uid];
         NSDictionary *entry = published[uid] ?: saved[uid];
-        if (!clip && ![entry isKindOfClass:NSDictionary.class]) continue;
-        BOOL silent = clip ? !clipOn(clip) : !entryOn(entry);
+        NSNumber *on = clip ? rb_playback(clip) : @(entryOn(entry));
+        if (!on) return nil;
+        BOOL silent = !on.boolValue;
         id stack = nil;
         if (!silent) {
             if (clip) stack = msg0(clip, "localAudioEffects");
-            else if ([entry[@"stackData"] isKindOfClass:NSData.class]) stack = unarchive(entry[@"stackData"]);
+            if (clip && !rbm_stackState(stack)) {
+                // A surviving enabled anchor can still use its committed
+                // stack. Unknown playback and unknown archives never imply unity.
+                if (!entry || !entryOn(entry) || exporting) return nil;
+                stack = nil;
+            }
+            if (!stack && [entry[@"stackData"] isKindOfClass:NSData.class]) {
+                if (!published[uid] && !rb_matchingStart(disk, msg0(root, "sequence"))) return nil;
+                stack = unarchive(entry[@"stackData"]);
+            }
+            if (!rbm_stackState(stack)) return nil;
             if (clip && exporting) {
                 id copy = unarchive(archive(stack));
                 if (!rbm_channelsMatch(copy, stack)) return nil;
                 stack = copy;
             }
-            if (!stack && (exporting || published[uid])) return nil;
             if (!stackActive(stack)) continue;
             if (!clip) rbEnsureOwner(stack, entry);
         }
@@ -855,6 +929,24 @@ static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
     plan[@"busses"] = [busses copy];
     if (published && !rb_stillPublished(published)) return nil;
     return [plan copy];
+}
+static NSDictionary *rbPlanForRequest(id root, BOOL exporting) {
+    if (rb_converting(msg0(root, "sequence"))) return @{};
+    NSString *key = seqKeyOf(root);
+    if (!key) return rb_planSnapshot(root, exporting, nil, nil);
+    // A writer publishes with atomic replacement. Retry the whole snapshot
+    // on a racing revision, without ever using the editor's mutable stacks.
+    for (int i = 0; i < 4; i++) {
+        NSArray *stamp = rb_fileStamp(key);
+        if (stamp) rb_expectedStore(key, YES);
+        else if (!rb_verifiedAbsent(key)) return nil;
+        NSDictionary *disk = stamp ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
+        if (stamp && !rb_validStore(disk)) return nil;
+        NSDictionary *plan = [disk[@"native"] boolValue] ? @{} : rb_planSnapshot(root, exporting, key, disk);
+        if (![key isEqual:seqKeyOf(root)]) return nil;
+        if (stamp ? [stamp isEqual:rb_fileStamp(key)] : rb_verifiedAbsent(key)) return plan;
+    }
+    return nil;
 }
 static NSDictionary *rbPlaybackPlan(id root) { return rbPlanForRequest(root, NO); }
 static NSArray *bussesFor(id root, BOOL *fromClips) {

@@ -209,7 +209,7 @@ static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s wh
 }
 static void rbui_onEnabledChanged(BOOL on); static void rbmn_syncButton(void);
 static void menuEnable(id self, SEL _cmd, id sender) {
-    if (gRBNBusy || gSwitchBusy || gOwnEdit) { NSBeep(); return; }      // Convert to Native Mix has the switch off while it works and turns it back on itself
+    if (gRBNBusy || gSwitchBusy || gOwnEdit) { NSBeep(); return; }
     BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
     rb_log(@"menu: Role Bus Enabled=%d", v);
     if (!v) @try { rbx_beforeHide(); rbx_linkClose(@"Role Bus off"); }
