@@ -338,7 +338,9 @@ static NSString *rbn_transform(NSXMLDocument *doc, NSString *newName, NSXMLDocum
     // 2. the edit without the mix clips, and its canonical text
     for (NSXMLElement *m in mixes) [m detach];
     for (NSString *rid in silent) {
-        if ([[seq nodesForXPath:[NSString stringWithFormat:@".//*[@ref='%@']", rid] error:nil] count]) continue;
+        BOOL referenced = NO;
+        for (NSXMLElement *e in rbn_descendants(seq, nil, @"ref")) if ([rbn_attr(e, @"ref") isEqualToString:rid]) { referenced = YES; break; }
+        if (referenced) continue;
         for (NSXMLElement *r in [resources.children copy]) if ([r isKindOfClass:[NSXMLElement class]] && [rbn_attr(r, @"id") isEqualToString:rid]) [r detach];
     }
     if (canonOrig) *canonOrig = rbn_canonOf(seq, rbn_idsig(resources), origCount);
