@@ -77,6 +77,34 @@ static BOOL publishGain(NSString *uid, double gain) {
     return [out writeToFile:storeFile() atomically:YES];
 }
 static void audioTests(void) {
+    test("a marker vetoes a wheel edit and live trim while an owned gesture reaches both", ^BOOL{
+        project(YES); id root = rbm_root(); NSString *key = seqKeyOf(root);
+        FFAnchoredClip *clip = rbx_levelOwner(root, key, @"dialogue");
+        NSString *meter = rbm_meterKey(root, @"dialogue");
+        uintptr_t cookie = rbm_reserveMeter(meter, gStreamEpoch);
+        if (!cookie) return NO;
+        @try {
+            if (!clip || !rbm_trimBegin(@"dialogue")) return NO;
+            clip.markers = @[@"protected"];
+            rbm_begin(@"Wheel");
+            BOOL changed = rbx_liveLevel(root, key, @"dialogue", clip, -12, -6, -6, meter);
+            rbm_end();
+            float x[] = {1,1,1};
+            AudioBufferList list = {.mNumberBuffers=1, .mBuffers={{1,sizeof x,x}}};
+            AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
+            rbm_meterNotify((void *)cookie, &flags, NULL, 0, 3, &list);
+            if (changed || clip.localAudioEffects.gain != 0.5 || x[0] != 1 || x[2] != 1 ||
+                rbx_levelOwner(root, key, @"dialogue")) return NO;
+            clip.markers = @[];
+            if (!rbm_trimBegin(@"dialogue")) return NO;
+            rbm_begin(@"Wheel");
+            changed = rbx_liveLevel(root, key, @"dialogue", clip, -12, -6, -6, meter);
+            rbm_meterNotify((void *)cookie, &flags, NULL, 0, 3, &list);
+            NSString *result = rbm_end();
+            return changed && [result hasPrefix:@"edit ended:"] && x[2] < 1 &&
+                   fabs(clip.localAudioEffects.gain - rbm_lin(-12)) < 1e-5;
+        } @finally { rbm_trimClearKey(meter); rbm_retire(cookie); }
+    });
     test("grouped stereo and planar buffers share one gain per frame with bounded writes", ^BOOL{
         for (UInt32 nc = 1; nc <= 2; ++nc) {
             RBMeterSlot slot = {0}; slot.trimGen = 1;

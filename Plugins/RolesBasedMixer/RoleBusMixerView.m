@@ -559,6 +559,24 @@ static BOOL rbx_reveal(id root, NSString *key, NSString *uid, NSString *what) {
     if (uid && (!rbm_controlTarget(root, uid, &clip) || !clip)) return NO;
     return gEnabled && root == rbm_root() && [key isEqual:seqKeyOf(root)] && !rbx_hiddenNow();
 }
+static id rbx_levelOwner(id root, NSString *key, NSString *uid) {
+    id clip = nil;
+    if (!gEnabled || !root || root != rbm_root() || ![key isEqual:seqKeyOf(root)] ||
+        !rbm_controlTarget(root, uid, &clip) || ![key isEqual:seqKeyOf(root)]) return nil;
+    return clip;
+}
+// Called inside the gesture group. A refusal must never reach the render callback.
+static BOOL rbx_liveLevel(id root, NSString *key, NSString *uid, id clip, double dB,
+                          double current, double initial, NSString *trimKey) {
+    if (clip && isfinite(dB) && gEditDepth && clip == rbx_levelOwner(root, key, uid) &&
+        [[RBBusModel faderSetDB:dB currentDB:current forRole:uid] isEqual:@"edit pending"] &&
+        clip == rbx_levelOwner(root, key, uid)) {
+        if (trimKey) rbm_trimSet(uid, pow(10, (dB - initial) / 20.0));
+        return YES;
+    }
+    rbm_trimClearKey(trimKey);
+    return NO;
+}
 static BOOL rbx_ensureShown(NSString *uid, NSString *what) {
     id root = rbm_root();
     return rbx_reveal(root, seqKeyOf(root), uid, what);
@@ -598,7 +616,9 @@ static BOOL rbx_ensureShown(NSString *uid, NSString *what) {
     RBBall _bl, _br; BOOL _dragging, _panDrag, _meterHover; NSTimeInterval _lastDownT; NSPoint _lastDownP; double _grab, _panY0, _pan0; NSTextField *_field; NSPopover *_pop;
     double _lastL, _lastR; double _thumbA; id _fade; CFAbsoluteTime _fadeT; CFAbsoluteTime _clipT; BOOL _wasPlaying;
     double _dB0, _virtY, _lastPY; BOOL _trim, _pendJump, _scrollEdit, _handPushed; NSPoint _pendP;      // v551 fader feel
-    __weak id _levelRoot, _fieldRoot;
+    __weak id _levelRoot, _fieldRoot, _levelClip, _fieldClip;
+    NSString *_levelKey, *_levelUID, *_trimKey, *_fieldKey, *_fieldUID;
+    BOOL _levelEditing;
     double _pk; NSString *_pkShown; NSMenu *_addMenu;      // v563: held peak (linear, click resets), the open "+" menu
     double _pkL, _pkR, _vL, _vR, _hL, _hR; CFAbsoluteTime _htL, _htR, _lastTick;      // v611 (style A, FCP meters): per-channel held peaks (linear), shown level + peak-hold line (dB)
 }
@@ -1075,37 +1095,51 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     return NSIntersectionRect(NSMakeRect(g.fpanel.origin.x, fy - 17, g.fpanel.size.width, 34), g.fpanel); }
 - (void)resetCursorRects { if (!_dragging && !_dim) [self addCursorRect:[self capZone] cursor:[NSCursor openHandCursor]]; }
 - (void)levelMoved { [self.window invalidateCursorRectsForView:self]; }
-- (void)applyDB:(double)dB {
-    if (!isfinite(dB)) { rb_log(@"mixer fader: non-finite dB ignored"); return; }
-    if (dB < -59.95) dB = -100;
-    [RBBusModel faderSetDB:dB currentDB:_levelDB forRole:_uid];      // arm off: absolute level / shift the curve; arm on while playing: key at the playhead
-    _levelDB = dB; self.needsDisplay = YES; [self levelMoved];
+- (void)refusedLevel {
+    rbm_trimClearKey(_trimKey); _trimKey = nil; _trim = NO;
+    if (_levelRoot == rbm_root() && [_levelUID isEqual:_uid] && _levelClip &&
+        _levelClip == rbm_clipFor(_levelRoot, _uid)) {
+        id stack = msg0(_levelClip, "localAudioEffects");
+        if (stack) _levelDB = rbm_dB(rbm_levelAt(stack, rbx_now()));
+    }
+    self.needsDisplay = YES; [self levelMoved];
 }
-// ---- v551: one level edit = one undo step; while playing the new level is heard live (bus output trim) ----
-- (NSString *)trimUID { return _bus.roleUID ?: _uid; }
 - (void)beginLevelEdit {
-    _levelRoot = rbm_root();
-    [RBBusModel beginEdit:@"Set Bus Level"]; _dB0 = _levelDB;
+    if (_levelEditing) return;
+    _levelRoot = rbm_root(); _levelKey = seqKeyOf(_levelRoot); _levelUID = [_uid copy];
+    _levelClip = rbx_levelOwner(_levelRoot, _levelKey, _levelUID);
+    if (!_levelClip || gEditDepth) { [self refusedLevel]; return; }
+    rbm_begin(@"Set Bus Level"); _levelEditing = YES; _dB0 = _levelDB;
     BOOL playing = NO; @try { playing = bool0(activeTimeline(), "isPlaying"); } @catch (id x) {}
-    _trim = playing && isfinite(_dB0) && _dB0 > -95 && rbm_trimBegin([self trimUID]);
+    _trim = playing && isfinite(_dB0) && _dB0 > -95 && rbm_trimBegin(_levelUID);
+    _trimKey = _trim ? rbm_meterKey(_levelRoot, _levelUID) : nil;
 }
 - (void)setLiveDB:(double)dB {
-    if (!_levelRoot || _levelRoot != rbm_root()) return;
-    [self applyDB:dB];
-    if (_trim) rbm_trimSet([self trimUID], pow(10, _levelDB / 20.0) / pow(10, _dB0 / 20.0));
+    if (!_levelEditing) return;
+    if (dB < -59.95) dB = -100;
+    if (![_levelUID isEqual:_uid] || !rbx_liveLevel(_levelRoot, _levelKey, _levelUID, _levelClip,
+                                                      dB, _levelDB, _dB0, _trimKey)) {
+        [self refusedLevel]; return;
+    }
+    _levelDB = dB; self.needsDisplay = YES; [self levelMoved];
 }
 - (void)endLevelEdit {
-    [RBBusModel endEdit];      // commit: undo step + save + playback rebuild (the rebuilt stream carries the level, the trim stays on the old one)
+    if (!_levelEditing) return;
+    _levelEditing = NO;
+    NSString *result = rbm_end();
     BOOL playing = NO; @try { playing = bool0(activeTimeline(), "isPlaying"); } @catch (id x) {}
-    if (_trim && !playing && _levelRoot == rbm_root()) rbm_trimClear([self trimUID]);
-    _trim = NO;
+    if (![result hasPrefix:@"edit ended:"] || !_levelClip ||
+        _levelClip != rbx_levelOwner(_levelRoot, _levelKey, _levelUID)) [self refusedLevel];
+    if (_trim && !playing) rbm_trimClearKey(_trimKey);
+    _trim = NO; _trimKey = nil;
 }
 // soft stop at 0 dB: 3 px of travel hold the fader at unity in each direction
 - (double)detentY:(double)raw geom:(RBXGeom)g { double y0 = [self yForDB:0 geom:g], d = raw - y0; return fabs(d) <= 3 ? y0 : raw - copysign(3, d); }
 - (double)rawForY:(double)y geom:(RBXGeom)g { double y0 = [self yForDB:0 geom:g], d = y - y0; return fabs(d) < 0.5 ? y0 : y + copysign(3, d); }
 - (void)applyPendingJump {
     if (!_pendJump) return; _pendJump = NO;
-    if (!gEnabled || !_levelRoot || _levelRoot != rbm_root() || rbx_hiddenNow()) return;
+    if (!_levelClip || ![_levelUID isEqual:_uid] ||
+        _levelClip != rbx_levelOwner(_levelRoot, _levelKey, _levelUID)) { [self refusedLevel]; return; }
     RBXGeom g = [self geom]; double y0 = [self yForDB:0 geom:g], y = fabs(_pendP.y - y0) <= 3 ? y0 : _pendP.y;      // a jump lands where clicked (snaps only within 3 px of 0 dB)
     [self beginLevelEdit]; [self setLiveDB:[self dBForY:y geom:g]]; [self endLevelEdit];
 }
@@ -1202,7 +1236,9 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 
 // ---- dB field ----
 - (void)beginField:(NSRect)r {
-    _fieldRoot = rbm_root();
+    _fieldRoot = rbm_root(); _fieldKey = seqKeyOf(_fieldRoot); _fieldUID = [_uid copy];
+    _fieldClip = rbx_levelOwner(_fieldRoot, _fieldKey, _fieldUID);
+    if (!_fieldClip) return;
     _field = [[NSTextField alloc] initWithFrame:r]; _field.font = [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightRegular]; _field.alignment = NSTextAlignmentCenter;
     _field.bezeled = NO; _field.drawsBackground = YES; _field.backgroundColor = rbx_rgb(12, 12, 14, 1); _field.textColor = [NSColor whiteColor]; _field.focusRingType = NSFocusRingTypeNone;
     _field.stringValue = rbx_dbText(_levelDB); _field.target = self; _field.action = @selector(commitField:); _field.delegate = (id)self;
@@ -1214,8 +1250,9 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     NSString *s = [f.stringValue lowercaseString]; double dB = [s doubleValue]; BOOL inf = [s containsString:@"inf"] || [s containsString:@"∞"];
     [self cancelField];
     if (!inf && s.length == 0) return;
-    if (!rbx_ensureShown(_uid, @"dB field")) return;
-    [RBBusModel beginEdit:@"Set Bus Level"]; [self applyDB:inf ? -100 : MAX(-96, MIN(kRBLaneMaxDB, dB))]; [RBBusModel endEdit];
+    if (!_fieldClip || ![_fieldUID isEqual:_uid] ||
+        _fieldClip != rbx_levelOwner(_fieldRoot, _fieldKey, _fieldUID)) return;
+    [self beginLevelEdit]; [self setLiveDB:inf ? -100 : MAX(-96, MIN(kRBLaneMaxDB, dB))]; [self endLevelEdit];
 }
 - (void)controlTextDidEndEditing:(NSNotification *)n { if (_field && n.object == _field) { NSInteger mv = [n.userInfo[@"NSTextMovement"] integerValue]; if (mv == NSReturnTextMovement) return; [self cancelField]; } }
 - (BOOL)control:(NSControl *)c textView:(NSTextView *)tv doCommandBySelector:(SEL)sel { if (sel == @selector(cancelOperation:)) { [self cancelField]; return YES; } return NO; }

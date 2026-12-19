@@ -250,7 +250,7 @@ static void rbr_drawMixClip(NSRect t, NSColor *rc, BOOL lit) {
 - (void)applyDB:(double)dB {
     if (!isfinite(dB)) { rb_log(@"roles fader: non-finite dB ignored"); return; }
     if (dB < -99) dB = -100;
-    [RBBusModel faderSetDB:dB currentDB:_levelDB forRole:_uid];
+    if (![[RBBusModel faderSetDB:dB currentDB:_levelDB forRole:_uid] isEqual:@"edit pending"]) return;
     _levelDB = dB; self.needsDisplay = YES; [self showTip];
 }
 - (void)showTip {

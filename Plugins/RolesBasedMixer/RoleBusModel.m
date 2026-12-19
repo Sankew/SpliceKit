@@ -985,14 +985,14 @@ static void rbm_trimSet(NSString *uuid, double ratio) {
     if (i != NSNotFound) gSlots[i].trim = MIN(ratio, 16.0);
     os_unfair_lock_unlock(&gSlotRolesLock);
 }
-static void rbm_trimClear(NSString *uuid) {
-    uuid = rbm_meterKey(rbm_root(), uuid);
+static void rbm_trimClearKey(NSString *uuid) {
     if (!uuid) return;
     os_unfair_lock_lock(&gSlotRolesLock);
     NSUInteger i = gSlotRoles ? [gSlotRoles indexOfObject:uuid] : NSNotFound;
     if (i != NSNotFound) { gSlots[i].trim = 1.0; gSlots[i].trimGen = 0; }
     os_unfair_lock_unlock(&gSlotRolesLock);
 }
+static void rbm_trimClear(NSString *uuid) { rbm_trimClearKey(rbm_meterKey(rbm_root(), uuid)); }
 // called from buildMix for each bus child
 static void rbm_attachMeter(id child, NSString *uuid, unsigned long epoch) {
     if (!uuid) return;
