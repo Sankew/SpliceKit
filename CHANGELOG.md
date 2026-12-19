@@ -2,7 +2,7 @@
 
 Download signed, notarized SpliceKit ZIPs from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases).
 
-## [4.1.0] — Build 3 (unreleased)
+## [4.1.0] — 2026-12-20
 
 - **Before launching the enhanced editor**, move old copies of the 4.0.1 ducking example out of `auto/`. They can run at startup and silence an entire clip. Updates preserve existing scripts. Use the patcher’s **Migration Guide…** to [switch to the versioned example and helper together](README.md#updating-lua-examples). Opening the editor from Finder skips the review.
 - **Installation and recovery.** New installations and rebuilds need internet access and [Apple’s Command Line Tools or Xcode](README.md#apple-command-line-tools) to build a verified setup helper. For missing or incomplete standalone tools, choose **Open Installer…**. If you cancel, choose **Retry** when ready. If the selected Xcode moved or was removed, correct the developer selection before retrying. Update, Repair and Restore work without a compiler. Keep any recovery folder shown after an interrupted replacement. Uninstall moves only the selected enhanced editor to the Trash. [Setup and recovery](README.md#updating-or-removing-splicekit)
