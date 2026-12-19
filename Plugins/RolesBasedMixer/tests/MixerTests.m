@@ -19,6 +19,28 @@ static void test(const char *name, BOOL (^body)(void)) {
 }
 
 static void switchTests(void) {
+    test("two incomplete expanded lane reads cannot capture Show and the arrived child restores exactly", ^BOOL{
+        project(YES); doHideUser();
+        host.expanded = YES; host.focus = 2; host.delayChild = YES;
+        for (int i = 0; i < 2; ++i)
+            if ([doShowUser() hasPrefix:@"shown:"] || countMixes() || host.anchorCalls || host.focus != 2) return NO;
+        host.delayChild = NO;
+        host.childLane = [FixtureProject new]; host.childLane.laneUID = @"alice";
+        host.childLane.allAudioLanes = YES; host.childLane.focus = 1;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5) ||
+            ![file()[@"focus"][@"focusBefore"][@"alice"] isEqual:@1]) return NO;
+        host.childLane.allAudioLanes = NO; host.childLane.focus = 0;
+        doHideUser();
+        return !countMixes() && host.expanded && host.focus == 2 && host.childLane.allAudioLanes &&
+            host.childLane.focus == 1 && !file()[@"focus"][@"restorePending"];
+    });
+    test("a genuinely collapsed Dialogue lane can still Show and Hide with no child rows", ^BOOL{
+        project(YES); doHideUser();
+        host.expanded = NO; host.delayChild = YES;
+        if (![doShowUser() hasPrefix:@"shown:"] || !intact(0.5)) return NO;
+        doHideUser();
+        return !countMixes() && !host.expanded && !file()[@"focus"][@"restorePending"];
+    });
     test("a nested connection sets the full fitted duration and start through extension and shortening", ^BOOL{
         project(YES); host.start = CMTimeMake(3600, 1);
         if (![doHideUser() hasPrefix:@"hidden"]) return NO;

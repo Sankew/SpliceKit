@@ -130,6 +130,14 @@ static void nativeTests(void) {
             copy.throwLaneToggle = NO; copy.missingManager = YES;
             if (rbn2_prepareLanes(copy, root, reload)) return NO;
             copy.missingManager = NO; copy.allAudioLanes = NO;
+            copy.expanded = YES; copy.delayChild = YES;
+            for (int i = 0; i < 2; ++i)
+                if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls) return NO;
+            copy.delayChild = NO;
+            copy.childLane = [FixtureProject new]; copy.childLane.laneUID = @"alice";
+            copy.childLane.allAudioLanes = YES; copy.childLane.focus = 2;
+            if (rbn2_prepareLanes(copy, root, reload) || copy.removeCalls || copy.childLane.focus != 2) return NO;
+            copy.expanded = NO; copy.childLane = nil;
             copy.extraLane = [FixtureProject new]; copy.extraLane.laneUID = @"music";
             copy.extraLane.allAudioLanes = YES;
             if (rbn2_prepareLanes(copy, root, reload) || copy.focus != 2 || copy.removeCalls || !intact(0.5)) return NO;

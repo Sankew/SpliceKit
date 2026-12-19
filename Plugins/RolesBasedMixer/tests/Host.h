@@ -267,6 +267,8 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL ignoreLaneToggle, throwLaneToggle;
 @property NSInteger laneToggles;
 @property FixtureProject *extraLane;
+@property FixtureProject *childLane;
+@property BOOL delayChild;
 @property NSString *laneUID;
 @property BOOL hideDedicatedRole;
 @property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
@@ -363,7 +365,16 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (id)laneManager { return self.missingManager ? nil : self; }
 - (id)storylineLaneFolderAudio { return @"folder"; }
 - (NSArray *)childLanesForOrganizedLane:(id)lane {
-    if (self.delayLanes || lane == self || lane == self.extraLane) return @[];
+    if (self.delayLanes || lane == self.extraLane) return @[];
+    if (lane == self) {
+        if (self.delayChild) return @[];
+        if (!self.childLane && self.expanded) {
+            self.childLane = [FixtureProject new]; self.childLane.laneUID = @"alice";
+            self.childLane.focus = self.focus; self.childLane.expanded = YES;
+            self.childLane.allAudioLanes = self.allAudioLanes;
+        }
+        return self.childLane ? @[self.childLane] : @[];
+    }
     return self.extraLane ? @[self, self.extraLane] : @[self];
 }
 - (NSString *)laneID { return self.laneUID ?: @"dialogue"; }
@@ -372,13 +383,13 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (void)persistLaneStatesToSequence {}
 - (void)_storyPresentationChanged:(id)note {}
 - (BOOL)arrangedStateForOrganizedLane:(id)lane { return [(FixtureProject *)lane allAudioLanes]; }
-- (void)setArrangedState:(BOOL)v forOrganizedLane:(id)lane { self.allAudioLanes = v; }
-- (BOOL)showsComponentsForOrganizedLane:(id)lane { return self.expanded; }
-- (void)setShowsComponents:(BOOL)v forOrganizedLane:(id)lane { if (!self.rejectComponents) self.expanded = v; }
-- (int)focusedStateForOrganizedLane:(id)lane { if (self.readingFocus) self.readingFocus(); return (int)self.focus; }
+- (void)setArrangedState:(BOOL)v forOrganizedLane:(id)lane { [(FixtureProject *)lane setAllAudioLanes:v]; }
+- (BOOL)showsComponentsForOrganizedLane:(id)lane { return [(FixtureProject *)lane expanded]; }
+- (void)setShowsComponents:(BOOL)v forOrganizedLane:(id)lane { if (!self.rejectComponents) [(FixtureProject *)lane setExpanded:v]; }
+- (int)focusedStateForOrganizedLane:(id)lane { if (self.readingFocus) self.readingFocus(); return (int)[(FixtureProject *)lane focus]; }
 - (void)setFocusedState:(int)v forOrganizedLane:(id)lane {
     if (self.throwFocus) [NSException raise:@"Fixture" format:@"lane unavailable"];
-    if (!self.rejectFocus) self.focus = v;
+    if (!self.rejectFocus) [(FixtureProject *)lane setFocus:v];
 }
 - (void)toggleAllAudioLanes:(id)sender {
     self.laneToggles++;
@@ -386,6 +397,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     if (self.ignoreLaneToggle) return;
     self.allAudioLanes = !self.allAudioLanes;
     self.extraLane.allAudioLanes = self.allAudioLanes;
+    self.childLane.allAudioLanes = self.allAudioLanes;
 }
 @end
 

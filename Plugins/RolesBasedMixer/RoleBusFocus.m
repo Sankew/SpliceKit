@@ -80,21 +80,36 @@ static void rbfm_onShow(id root) {
 }
 // An empty tree, a partial enumeration or a duplicate ID is not a
 // successful no-op. Reacquire the lanes after the host transaction.
-static NSDictionary *rbfm_lanes(id mgr) {
+static NSDictionary *rbfm_requiredLanes(id mgr, NSDictionary *used) {
     id folder = rbo_audioFolder();
-    if (!mgr || !folder || mgr != rbl2_laneMgr()) return nil;
+    if (!mgr || !folder || mgr != rbl2_laneMgr() || !used) return nil;
     NSMutableDictionary *lanes = [NSMutableDictionary dictionary];
+    NSMutableDictionary *parents = [NSMutableDictionary dictionary];
+    NSMutableSet *collapsed = [NSMutableSet set];
     for (id top in rbo_childLanes(folder)) {
+        NSString *main = rbo_laneID(top);
+        if (!main.length || ![mgr respondsToSelector:SEL_("showsComponentsForOrganizedLane:")]) return nil;
+        if (!((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("showsComponentsForOrganizedLane:"), top))
+            [collapsed addObject:main];
         id kids = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), top);
         if (![kids isKindOfClass:NSArray.class]) return nil;
         for (id lane in [kids arrayByAddingObject:top]) {
             NSString *uid = rbo_laneID(lane);
             if (!uid.length || lanes[uid]) return nil;
             lanes[uid] = lane;
+            parents[uid] = main;
         }
+    }
+    // Repeated reads of a partially loaded tree can agree. Only a
+    // positively collapsed parent may stand in for a missing child.
+    for (NSString *uid in used) {
+        NSString *main = used[uid];
+        if (![parents[main] isEqual:main]) return nil;
+        if (parents[uid] ? ![parents[uid] isEqual:main] : ![collapsed containsObject:main]) return nil;
     }
     return lanes.count && mgr == rbl2_laneMgr() ? lanes : nil;
 }
+static NSDictionary *rbfm_lanes(id mgr) { return rbfm_requiredLanes(mgr, rb_usage(rbm_root())); }
 // A missing lane can be late. Retire its saved state only when the project,
 // the complete library role table and the direct UID lookup agree it is gone.
 static BOOL rbfm_removedRole(id root, NSString *uid) {
@@ -233,6 +248,12 @@ static BOOL rbfm_beforeShow(void) {
         [d removeObjectsForKeys:@[@"before", @"atHide", @"laneRetry"]];
         d[@"focusBefore"] = rbfm_noMaster(focus);
         d[@"lanesBefore"] = flags; d[@"allLanesBefore"] = @(all);
+        for (NSString *uid in lanes) {
+            id lane = lanes[uid];
+            if ([focus[uid] intValue] != rbfm_mode(mgr, lane) ||
+                [flags[uid] intValue] != 2 * rbln_get(mgr, "arrangedStateForOrganizedLane:", lane) +
+                    rbln_get(mgr, "showsComponentsForOrganizedLane:", lane)) return NO;
+        }
         return [lanes isEqual:rbfm_lanes(mgr)] && all == rbln_allLanes() &&
             [key isEqual:seqKeyOf(root)] && rbfm_write(root, before, d);
     } @catch (id e) { rb_log(@"lanes: could not capture layout %@", e); return NO; }

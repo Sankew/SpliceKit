@@ -1089,6 +1089,7 @@ static id rbn2_copyCandidate(id lib, NSSet *before, id original) {
 // 2026-12-05 (crash 11:15/11:28 in TLKReloadLayoutGraphOperation insertItemComponent: during the compound command): the timeline view still held the plugin's
 // filtered layout (hidden subrole mixes, Hide Clips). With gRBNBusy set every filter passes through; one synchronous full reload makes the view match the model again.
 static NSDictionary *rbfm_lanes(id mgr);
+static NSDictionary *rbfm_requiredLanes(id mgr, NSDictionary *used);
 static int rbfm_mode(id mgr, id lane);
 static int rbln_allLanes(void);
 static BOOL rbn2_fullReload(NSString *why) {
@@ -1117,14 +1118,15 @@ static int rbn2_laneState(id root, BOOL checkFocus) {
     int all = rbln_allLanes();
     if (!lanes.count || all < 0 || root != rbm_root()) return -1;
     for (NSDictionary *role in rbm_roleList(root)) if (!lanes[role[@"uuid"]]) return -1;
-    for (NSString *uid in gRBNPlan[@"used"])
-        if ([uid isEqual:gRBNPlan[@"used"][uid]] && !lanes[uid]) return -1;
+    NSDictionary *required = gRBNPlan[@"used"] ?: rb_usage(root);
+    if (![lanes isEqual:rbfm_requiredLanes(mgr, required)]) return -1;
     BOOL on = all != 0;
     for (id lane in lanes.allValues) {
         if (checkFocus && rbfm_mode(mgr, lane) != 0) return -1;
         if (((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("arrangedStateForOrganizedLane:"), lane)) on = YES;
     }
-    return mgr == rbl2_laneMgr() && root == rbm_root() ? (int)on : -1;
+    return mgr == rbl2_laneMgr() && root == rbm_root() && all == rbln_allLanes() &&
+        [lanes isEqual:rbfm_requiredLanes(mgr, required)] ? (int)on : -1;
 }
 static BOOL rbn2_editableCopy(id seq, id root) {
     @try {
