@@ -19,6 +19,13 @@ static void test(const char *name, BOOL (^body)(void)) {
 }
 
 static void switchTests(void) {
+    test("the installed plug-in identity and logged version match the release manifest", ^BOOL{
+        NSData *data = [NSData dataWithContentsOfFile:@"plugin-release.json"];
+        if (!data) return NO;
+        NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        return [manifest[@"version"] isEqual:kRBPluginVersion] && [manifest[@"id"] isEqual:@"com.innerparakeet.rolebus"] &&
+            [manifest[@"apiVersion"] isEqual:@1] && [manifest[@"entry"][@"native"] isEqual:@"RoleBus.dylib"];
+    });
     test("toolbar/menu off persists every bus before removal and restores without undo", ^BOOL{
         project(YES);
         toggle();
@@ -135,6 +142,71 @@ static void switchTests(void) {
         main.localAudioEffects.gain = 0.7;
         host.rejectAnchor = nil; rb_restoreOnOpen();
         return intact(0.7) && !file()[kOffRecovery];
+    });
+    test("a missing dedicated role defers before tracking and lets confirmed siblings be edited", ^BOOL{
+        project(YES); toggle(); host.hideDedicatedRole = YES; toggle();
+        FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
+        if (!master || rbm_clipFor(rbm_root(), @"dialogue") || !file()[kOffRecovery] ||
+            [file()[kVerifyAnchors] containsObject:kMasterUID] || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return NO;
+        for (FFAnchoredClip *clip in host.primaryObject.anchoredItems) if ([clip.displayName isEqual:kRoleMixName]) return NO;
+        master.localAudioEffects.gain = 0.65;
+        host.hideDedicatedRole = NO; rb_restoreOnOpen(); rb_restoreOnOpen();
+        if (file()[kOffRecovery] || master != rbm_clipFor(rbm_root(), kMasterUID) || countMixes() != 3) return NO;
+        doHideUser();
+        return !countMixes() && stackVolume(unarchive(file()[@"busses"][kMasterUID][@"stackData"])) == 0.65;
+    });
+    test("a journal outage at actionEnd keeps proof of a restored sibling through later edits", ^BOOL{
+        project(YES); toggle();
+        NSString *key = storeFile(), *backup = [key stringByAppendingString:@".offline"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        host.hideDedicatedRole = YES;
+        __block BOOL unavailable = NO;
+        host.afterSave = ^{
+            if (!unavailable) unavailable = [fm moveItemAtPath:key toPath:backup error:nil] &&
+                [fm createDirectoryAtPath:key withIntermediateDirectories:NO attributes:nil error:nil];
+        };
+        toggle(); host.afterSave = nil;
+        FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
+        if (!unavailable || !master || !objc_getAssociatedObject(rbm_root(), &rbConfirmedAnchors) ||
+            objc_getAssociatedObject(rbm_root(), &rbShowBaseline)) return NO;
+        master.localAudioEffects.gain = 0.62;
+        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return NO;
+        host.hideDedicatedRole = NO;
+        rb_restoreOnOpen(); rb_restoreOnOpen();
+        return countMixes() == 3 && rbm_clipFor(rbm_root(), kMasterUID) == master &&
+            master.localAudioEffects.gain == 0.62 && !file()[kOffRecovery] && !rb_flagged(key);
+    });
+    test("refused, incomplete and misdirected Show cannot authorize a dimmed control", ^BOOL{
+        project(YES); doHideUser(); host.rejectSave = YES;
+        if (rbx_ensureShown(@"dialogue", @"mute") || !countMixes() || rbx_setMuted(@"dialogue", YES)) return NO;
+        project(YES); doHideUser(); host.rejectAnchor = kSubMixName;
+        if (rbx_ensureShown(@"dialogue", @"mute") || countMixes() != 2) return NO;
+        FixtureProject *other = project(YES);
+        FixtureProject *source = project(YES); doHideUser();
+        source.afterSave = ^{ host = other; };
+        if (rbx_ensureShown(@"dialogue", @"mute") || host != other || !intact(0.5)) return NO;
+        project(YES); doHideUser();
+        return rbx_ensureShown(@"dialogue", @"mute") && rbx_setMuted(@"dialogue", YES) &&
+            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && !rbx_ensureShown(@"missing", @"mute");
+    });
+    test("controls reject ambiguous roles, marked clips and duplicate UIDs even with a warm lookup", ^BOOL{
+        project(YES); doHideUser(); doShowUser();
+        FFAnchoredClip *mix = rbm_clipFor(rbm_root(), @"dialogue");
+        NSDictionary *saved = file()[@"busses"];
+        if (!mix) return NO;
+        mix.roles = [NSSet setWithObject:host.roleMap[@"alice"]];
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return NO;
+        mix.roles = [NSSet setWithObject:host.roleMap[@"mix"]];
+        mix.markers = @[@"note"];
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return NO;
+        mix.markers = @[];
+        FFAnchoredClip *other = makeClip(kRoleMixName, @"mix", 0.9);
+        [host.primaryObject.anchoredItems addObject:other];
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            ![saved isEqual:file()[@"busses"]] || !clipOn(mix) || !clipOn(other) ||
+            mix.localAudioEffects.gain != 0.5 || other.localAudioEffects.gain != 0.9) return NO;
+        [host.primaryObject.anchoredItems removeObjectIdenticalTo:other];
+        return rbx_setMuted(@"dialogue", YES) && !clipOn(mix);
     });
     test("failed role assignment rolls back only its own new clip", ^BOOL{
         project(YES); toggle(); host.rejectRole = @"mix"; toggle();
@@ -278,6 +350,68 @@ static void switchTests(void) {
         host.rejectFocus = NO; rb_sweepWhileOff();
         return rb_flagged(storeFile()) && host.focus == 2 && host.allAudioLanes && host.expanded;
     });
+    test("lane repair keeps the same edited object even if all re-anchors are refused", ^BOOL{
+        project(YES); host.rejectAnchor = kRoleMixName;
+        FFAnchoredClip *mix = host.primaryObject.anchoredItems[1];
+        mix.actualAnchoredLane = -3; mix.localAudioEffects.gain = 0.81;
+        NSArray *moves = @[@{@"clip":mix, @"key":@"dialogue", @"role":rbFirstRole(mix), @"top":@(-1)}];
+        return rbl_moveInPlace(rbm_root(), moves) == 1 && mix.actualAnchoredLane == -1 &&
+            host.sortCalls == 1 && !host.removeCalls && !host.anchorCalls && !host.openEdits &&
+            host.primaryObject.anchoredItems[1] == mix && intactLevels(0.81, 0.25) && host.undoManager.undoRegistrationEnabled;
+    });
+    test("refused group, failed resolve, role drift and refused save leave the live lane and undo state intact", ^BOOL{
+        project(YES);
+        FFAnchoredClip *mix = host.primaryObject.anchoredItems[1]; mix.actualAnchoredLane = -3;
+        mix.localAudioEffects.gain = 0.91;
+        NSArray *moves = @[@{@"clip":mix, @"key":@"dialogue", @"role":rbFirstRole(mix), @"top":@(-1)}];
+        [host.undoManager disableUndoRegistration];
+        for (NSString *key in @[@"rejectBegin", @"rejectSort", @"throwSort", @"changeRoleOnSort", @"rejectSave"]) {
+            [host setValue:@YES forKey:key];
+            if (rbl_moveInPlace(rbm_root(), moves) || !intactLevels(0.91, 0.25) || host.openEdits ||
+                host.anchorCalls || host.removeCalls || host.undoManager.undoRegistrationEnabled || gOFBusy || gOwnEdit ||
+                mix.actualAnchoredLane != -3 || (host.lastSave && !host.rejectSave)) return NO;
+            [host setValue:@NO forKey:key];
+        }
+        [host.undoManager enableUndoRegistration];
+        host.undoManager = nil;
+        return !rbl_moveInPlace(rbm_root(), moves) && host.sortCalls == 4 && !host.removeCalls;
+    });
+    test("manual Hide retries only refused fields before Show and the second Hide restores every field", ^BOOL{
+        project(NO); host.focus = 2; host.expanded = YES;
+        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        host.focus = 0; host.expanded = NO; host.allAudioLanes = YES; host.rejectComponents = YES;
+        doHideUser();
+        NSDictionary *d = file()[@"focus"];
+        if (countMixes() || host.allAudioLanes || ![d[@"restorePending"] boolValue] ||
+            ![d[@"laneRetry"][@"dialogue"] isEqual:@1] || rb_flagged(storeFile())) return NO;
+        host.allAudioLanes = YES; // a new user choice on a field that already succeeded
+        if (![doShowUser() isEqual:kRBLayoutWaiting] || countMixes() || !host.allAudioLanes) return NO;
+        host.rejectComponents = NO;
+        doShowUser();
+        d = file()[@"focus"];
+        if (!intact(0.5) || d[@"laneRetry"] || d[@"restorePending"] ||
+            ![d[@"lanesBefore"][@"dialogue"] isEqual:@3] || ![d[@"focusBefore"][@"dialogue"] isEqual:@2]) return NO;
+        host.focus = 0; host.expanded = NO; host.allAudioLanes = NO;
+        doHideUser();
+        return !countMixes() && host.focus == 2 && host.expanded && host.allAudioLanes &&
+            !file()[@"focus"][@"lanesBefore"] && !file()[@"focus"][@"restorePending"];
+    });
+    test("a delayed manual Hide survives Option-Show and retries focus without showing clips on reopen", ^BOOL{
+        project(NO); host.focus = 2; host.expanded = YES;
+        rbfm_beforeShow(); rbln_remember(); showFixture(0.5); rbfm_onShow(rbm_root());
+        rb_restoreOnOpen(); // prime the normal no-work cache
+        host.focus = 0; host.expanded = NO; host.delayLanes = YES;
+        doHideUser();
+        if (![doShowSubsOnlyUser() isEqual:kRBLayoutWaiting] || countMixes()) return NO;
+        host.delayLanes = NO; host.rejectFocus = YES;
+        rb_restoreOnOpen();
+        if (!host.expanded || file()[@"focus"][@"lanesBefore"] || !file()[@"focus"][@"focusBefore"]) return NO;
+        host.expanded = NO; host.rejectFocus = NO; rb_restoreOnOpen(); rb_restoreOnOpen();
+        if (host.focus != 2 || host.expanded || countMixes() || file()[@"focus"][@"restorePending"]) return NO;
+        doShowUser(); if (!intact(0.5)) return NO;
+        host.focus = 0; host.expanded = YES; doHideUser();
+        return !countMixes() && host.focus == 2 && !host.expanded;
+    });
     test("same filename and Mix title cannot classify user media as silence", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
@@ -333,6 +467,22 @@ static void switchTests(void) {
         component.actualAnchoredLane = 0; rb_sweepWhileOff();
         return host.removeCalls == 1 && !host.primaryObject.anchoredItems.count && host.sawSnapshot;
     });
+    test("legacy migration waits for an editable clip and a confirmed dedicated role", ^BOOL{
+        project(NO);
+        NSString *name = [kBusPrefix stringByAppendingString:@"Dialogue"];
+        FFAnchoredClip *clip = makeClip(name, @"alice", 0.73);
+        [host.primaryObject.anchoredItems addObject:clip];
+        clip.markers = @[@"keep"];
+        rbrg_heal();
+        if (![clip.displayName isEqual:name] || rbFirstRole(clip) != host.roleMap[@"alice"]) return NO;
+        clip.markers = @[]; host.rejectRole = @"mix";
+        rbrg_heal();
+        if (![clip.displayName isEqual:name] || !rb_busRoleMatchesTitle(clip)) return NO;
+        host.rejectRole = nil;
+        rbrg_heal();
+        return [clip.displayName isEqual:kRoleMixName] && rbFirstRole(clip) == host.roleMap[@"mix"] &&
+            clip.localAudioEffects.gain == 0.73 && !host.removeCalls && !host.editsWithUndo;
+    });
     test("role healing cannot turn an ambiguous edit into a removable bus", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
@@ -378,13 +528,17 @@ static void switchTests(void) {
 
 #include "Native.h"
 #include "Audio.h"
+#include "Media.h"
 
 int main(void) {
     @autoreleasepool {
         if (!getenv("RB_TEST_HOME") || !getenv("ROLEBUS_LOADED_FROM")) return 2;
+        rb_makeSilence();
+        if (!rb_verifiedSilence(YES)) { fprintf(stderr, "Could not verify fixture media\n"); return 2; }
         switchTests();
         nativeTests();
         audioTests();
+        mediaTests();
         printf("%d tests, %d failures\n", total, failures);
         return failures ? 1 : 0;
     }

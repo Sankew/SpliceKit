@@ -8,11 +8,17 @@ static void render(RBMeterSlot *slot, float *samples, UInt32 count, UInt32 chann
     rbm_renderSamples(&ref, &flags, NULL, 0, frames, &list);
 }
 static FixtureStack *dialogue(void) { return rbm_stack(rbm_root(), @"dialogue", NO, NULL); }
+static BOOL fixtureRefuseRoles, fixtureRefuseEffects, fixtureSync, fixtureCopyRoles;
+static unsigned fixtureInnerCalls, fixtureInnerSuccess;
 @interface FixtureGraph : NSObject
-@property (copy) NSSet *playRoles;
-@property id audioEffects;
+@property id anchoredObject;
+@property (nonatomic, copy) NSSet *playRoles;
+@property (nonatomic, strong) id audioEffects;
+@property BOOL isForPlayback;
 @end
 @implementation FixtureGraph
+- (void)setPlayRoles:(NSSet *)value { if (!fixtureRefuseRoles) _playRoles = [value copy]; }
+- (void)setAudioEffects:(id)value { if (!fixtureRefuseEffects) _audioEffects = value; }
 - (void)addStreamAudioFlags:(int)flags {}
 - (void *)graph { return NULL; }
 - (void *)pullNode { return NULL; }
@@ -25,10 +31,36 @@ static void *fixtureStream(id src, SEL sel, void *ctx, id opts) {
     FixtureGraph *graph = [FixtureGraph new];
     rb_adjust(src, sel, graph);
     [fixtureChildren addObject:graph];
+    if (fixtureSync && graph.playRoles && objc_getAssociatedObject(graph.playRoles, &rbRequestTag)) {
+        FixtureGraph *request = [FixtureGraph new];
+        request.playRoles = fixtureCopyRoles ? [[NSSet alloc] initWithArray:graph.playRoles.allObjects] : graph.playRoles;
+        fixtureInnerCalls++;
+        id nested = (__bridge_transfer id)rb_newStream(src, sel, ctx, request);
+        if (nested) fixtureInnerSuccess++;
+        // Deliberately ignore a refused inner build, as a host can.
+    }
     return (__bridge_retained void *)graph;
 }
 static int fixtureConnect(void *g, void *node, void *other, void *otherNode, unsigned index, unsigned element) {
     return (int)index == fixtureFailAt ? -1 : 0;
+}
+static BOOL fixtureCaller(BOOL (^body)(FixtureGraph *, FixtureGraph *)) {
+    __typeof__(gOrigNew) oldNew = gOrigNew;
+    __typeof__(gOrigAdjust) oldAdjust = gOrigAdjust;
+    __typeof__(G_ConnectExt) oldConnect = G_ConnectExt;
+    gOrigNew = fixtureStream; gOrigAdjust = fixtureAdjust; G_ConnectExt = fixtureConnect;
+    fixtureFailAt = -1; fixtureInnerCalls = fixtureInnerSuccess = 0;
+    fixtureChildren = [NSMutableArray array];
+    prefs[@"RBMasterBus"] = @NO;
+    FixtureGraph *src = [FixtureGraph new]; src.anchoredObject = host.primaryObject;
+    @try { return body(src, [FixtureGraph new]); }
+    @finally {
+        fixtureRefuseRoles = fixtureRefuseEffects = fixtureSync = fixtureCopyRoles = NO;
+        fixtureChildren = nil; gOrigNew = oldNew; gOrigAdjust = oldAdjust; G_ConnectExt = oldConnect;
+    }
+}
+static id fixtureRequest(FixtureGraph *src, FixtureGraph *opts) {
+    return (__bridge_transfer id)rb_newStream(src, NULL, NULL, opts);
 }
 static FixtureStack *playDialogue(NSDictionary *plan) {
     for (NSDictionary *bus in plan[@"busses"])
@@ -40,6 +72,7 @@ static void audioTests(void) {
         FixtureProject *src = project(YES);
         rbRefreshLiveMix();
         FixtureProject *copy = project(NO); copy.URL = src.URL;
+        host = src; // an export copy is never the open editor
         NSDictionary *plan = rbPlaybackPlan(copy.primaryObject);
         FixtureStack *stack = playDialogue(plan);
         host = src;
@@ -48,6 +81,33 @@ static void audioTests(void) {
         FixtureProject *other = project(NO); showFixture(0.9); rbRefreshLiveMix();
         return stack.gain == 0.5 && !playDialogue(rbPlaybackPlan(copy.primaryObject)) &&
             playDialogue(rbPlaybackPlan(other.primaryObject)).gain == 0.9;
+    });
+    test("a stale generation cannot win an export even with a stale visible copy", ^BOOL{
+        FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
+        rbRefreshLiveMix(); dialogue().gain = 0.72; gRBGen++;
+        __block NSDictionary *stale = nil;
+        dispatch_group_t group = dispatch_group_create();
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            stale = rbPlanForRequest(copy.primaryObject, YES);
+        });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        if (stale || playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain != 0.72) return NO;
+        if (!rbx_setMuted(@"dialogue", YES)) return NO;
+        dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            stale = rbPlanForRequest(copy.primaryObject, YES);
+        });
+        dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
+        for (NSDictionary *bus in stale[@"busses"]) if ([bus[@"main"] isEqual:@"dialogue"] && !bus[@"sub"])
+            return [bus[@"silent"] boolValue] && clipOn(copy.primaryObject.anchoredItems[1]);
+        return NO;
+    });
+    test("hidden publication suppresses stale export anchors and an invalid refresh cannot reuse a mix", ^BOOL{
+        FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
+        dialogue().gain = 0.64; rbRefreshLiveMix();
+        FFAnchoredClip *mix = src.primaryObject.anchoredItems[1]; mix.throwPlayback = YES;
+        if (rbPlanForRequest(copy.primaryObject, YES)) return NO;
+        mix.throwPlayback = NO; doHideUser();
+        return !countMixes() && playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain == 0.64;
     });
     test("graph builders see private whole saved revisions while the editor commits and undoes", ^BOOL{
         project(YES); doHideUser(); host.undoManager.groupsByEvent = NO;
@@ -188,6 +248,26 @@ static void audioTests(void) {
         }
         return YES;
     });
+    test("simultaneous same-project exports never receive the editor fader trim", ^BOOL{
+        FixtureProject *copy = project(YES), *src = project(YES); copy.URL = src.URL;
+        FixtureGraph *opts = [FixtureGraph new];
+        if (rb_meterForPlayback(src.primaryObject, opts, @"dialogue")) return NO;
+        opts.isForPlayback = YES;
+        uintptr_t playing = rbm_reserveMeter(rb_meterForPlayback(src.primaryObject, opts, @"dialogue"), gStreamEpoch);
+        // Even a mislabelled second playback root is isolated from this edit.
+        uintptr_t exporting = rbm_reserveMeter(rb_meterForPlayback(copy.primaryObject, opts, @"dialogue"), gStreamEpoch);
+        @try {
+            if (!playing || !exporting || !rbm_trimBegin(@"dialogue")) return NO;
+            rbm_trimSet(@"dialogue", 0.5);
+            float a[] = {1,1,1}, b[] = {1,1,1};
+            AudioBufferList list = {.mNumberBuffers=1, .mBuffers={{1,sizeof a,a}}};
+            AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
+            rbm_meterNotify((void *)playing, &flags, NULL, 0, 3, &list);
+            list.mBuffers[0].mData = b;
+            rbm_meterNotify((void *)exporting, &flags, NULL, 0, 3, &list);
+            return a[2] < 1 && b[0] == 1 && b[1] == 1 && b[2] == 1;
+        } @finally { rbm_trimClear(@"dialogue"); rbm_retire(playing); rbm_retire(exporting); }
+    });
     test("a zero-frame render never changes spare buffer capacity", ^BOOL{
         RBMeterSlot slot = {0}; slot.trimGen = 1;
         float data[] = {1, -1};
@@ -246,6 +326,66 @@ static void audioTests(void) {
                 [last[@"mute"] boolValue] != reverse || rbTakeAnswer(src, a, gStreamEpoch)) return NO;
         }
         return YES;
+    });
+    test("a required graph failure never retries the original source with a muted role", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObjects:host.roleMap[@"alice"], host.roleMap[@"dialogue"],
+                                    role(@"music", @"Music", nil), nil];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureFailAt = 1;
+            if (fixtureRequest(src, opts) || fixtureChildren.count != 2) return NO;
+            FixtureGraph *stale = fixtureChildren.firstObject;
+            if (fixtureRequest(src, stale) || fixtureChildren.count != 2) return NO;
+            fixtureFailAt = -1;
+            return fixtureRequest(src, opts) && fixtureChildren.count == 4;
+        });
+    });
+    test("ordinary children must confirm their role filter and effect stack", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureRefuseRoles = YES;
+            if (fixtureRequest(src, opts)) return NO;
+            fixtureRefuseRoles = NO; fixtureRefuseEffects = YES;
+            if (fixtureRequest(src, opts)) return NO;
+            fixtureRefuseEffects = NO;
+            return fixtureRequest(src, opts) && fixtureChildren.count == 3;
+        });
+    });
+    test("a synchronous inner request must use its own ticket and propagate a failed submix", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObjects:host.roleMap[@"alice"], host.roleMap[@"dialogue"], nil];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureSync = fixtureCopyRoles = YES;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return NO;
+            fixtureCopyRoles = NO; fixtureFailAt = 0;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 2 || fixtureInnerSuccess) return NO;
+            fixtureFailAt = -1;
+            if (!fixtureRequest(src, opts) || fixtureInnerCalls != 3 || fixtureInnerSuccess != 1) return NO;
+            FixtureGraph *rest = fixtureChildren.lastObject;
+            return [rest.playRoles isEqual:[NSSet setWithObject:host.roleMap[@"dialogue"]]];
+        });
+    });
+    test("a synchronous master propagates failure and allows an unprocessed input when alone", ^BOOL{
+        project(YES);
+        host.primaryObject.roles = [NSSet setWithObject:host.roleMap[@"dialogue"]];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureSync = YES; prefs[@"RBMasterBus"] = @YES; fixtureFailAt = 0;
+            if (fixtureRequest(src, opts) || fixtureInnerCalls != 1 || fixtureInnerSuccess) return NO;
+            [host.primaryObject.anchoredItems removeObjectsInRange:NSMakeRange(1, 2)]; ++gRBGen;
+            FixtureGraph *result = fixtureRequest(src, opts);
+            return result.audioEffects && fixtureInnerCalls == 2 && fixtureInnerSuccess == 1;
+        });
+    });
+    test("an empty project and an unrelated export stem keep their normal streams", ^BOOL{
+        project(NO);
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureFailAt = 0;
+            if (![fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class]) return NO;
+            showFixture(0.5); ++gRBGen;
+            opts.playRoles = [NSSet setWithObject:role(@"music", @"Music", nil)];
+            return [fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] && fixtureChildren.count == 2;
+        });
     });
     test("connection failure on this or any later child cancels every unused answer", ^BOOL{
         __typeof__(gOrigNew) oldNew = gOrigNew;
@@ -373,6 +513,33 @@ static void audioTests(void) {
         if (dialogue().gain != gain || ![fm moveItemAtPath:moved toPath:library error:nil]) return NO;
         [gStore removeAllObjects]; [gStartRec removeAllObjects];
         return dialogue().gain == gain && !rbsm_busEnabled(rbm_root(), @"dialogue");
+    });
+    test("reopening a same-path library reloads a newer hidden mix before editing or Show", ^BOOL{
+        FixtureProject *old = project(YES); doHideUser();
+        FixtureStack *prior = dialogue();
+        NSMutableDictionary *changed = [file() mutableCopy], *b = [changed[@"busses"] mutableCopy];
+        NSMutableDictionary *entry = [b[@"dialogue"] mutableCopy]; entry[@"enabled"] = @NO;
+        b[@"dialogue"] = entry; changed[@"busses"] = b;
+        if (![changed writeToFile:storeFile() atomically:YES]) return NO;
+        FixtureProject *reopened = project(NO); reopened.URL = old.URL;
+        if (dialogue() == prior || !rbx_setMuted(kMasterUID, YES) || [file()[@"busses"][@"dialogue"][@"enabled"] boolValue]) return NO;
+        doShowUser();
+        return countMixes() == 3 && !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && !clipOn(rbm_clipFor(rbm_root(), kMasterUID));
+    });
+    test("an external save during a grouped edit wins over the old stack and stale view writes", ^BOOL{
+        project(YES); doHideUser();
+        NSMutableDictionary *stale = rb_storeForUpdate(storeFile(), nil);
+        stale[@"ui"] = @{@"hideClips":@YES};
+        rbm_begin(@"Level");
+        NSString *edit = [RBBusModel setLevelDB:-12 forRole:kMasterUID];
+        NSMutableDictionary *newer = [file() mutableCopy], *b = [newer[@"busses"] mutableCopy];
+        NSMutableDictionary *entry = [b[@"dialogue"] mutableCopy]; entry[@"enabled"] = @NO;
+        b[@"dialogue"] = entry; newer[@"busses"] = b;
+        BOOL wrote = [newer writeToFile:storeFile() atomically:YES];
+        NSString *result = rbm_end();
+        return wrote && [edit isEqual:@"edit pending"] && [result hasPrefix:@"ERR"] && !rb_saveUpdate(storeFile(), stale) &&
+            [newer isEqual:file()] && !rbsm_busEnabled(rbm_root(), @"dialogue") &&
+            stackVolume(rbm_stack(rbm_root(), kMasterUID, NO, NULL)) == 0.8;
     });
     test("a delayed fader mutation cannot enter a different project", ^BOOL{
         project(YES); rbm_begin(@"Level"); project(YES);

@@ -62,7 +62,7 @@ static void rbl2_writeLanes(NSString *key, NSSet *lanes) {
     if (!f) return;
     if (arr.count) f[@"lanes"] = arr; else [f removeObjectForKey:@"lanes"];
     [[NSFileManager defaultManager] createDirectoryAtPath:[key stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    BOOL ok = [f writeToFile:key atomically:YES]; rb_log(@"lane state saved %@ ok=%d (%@)", arr, ok, key.lastPathComponent);
+    BOOL ok = rb_saveUpdate(key, f); rb_log(@"lane state saved %@ ok=%d (%@)", arr, ok, key.lastPathComponent);
 }
 static NSMutableSet *rbl2_shownSet(BOOL create) {
     if (!gLShown) gLShown = [NSMutableDictionary dictionary];

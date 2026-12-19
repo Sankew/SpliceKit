@@ -23,15 +23,20 @@ static NSMutableDictionary *prefs;
 @end
 
 #define NSUserDefaults RBDefaults
-#define NSHomeDirectory() ([NSProcessInfo processInfo].environment[@"RB_TEST_HOME"])
+static NSString *fixtureHome;
+#define NSHomeDirectory() (fixtureHome ?: [NSProcessInfo processInfo].environment[@"RB_TEST_HOME"])
+#define RB_SILENCE_CHUNKS 1
+#define RB_GRAPH_FIXTURE 1
 #include "RoleBus.m"
 
 @interface FixtureRole : NSObject
 @property NSString *displayName, *uuid;
 @property FixtureRole *mainRole;
+@property NSString *kind;
+@property BOOL isSystemGeneratedSubRole;
 @end
 @implementation FixtureRole
-- (NSString *)description { return [@">: A: " stringByAppendingString:self.displayName]; }
+- (NSString *)description { return [NSString stringWithFormat:@">: %@: %@", self.kind ?: @"A", self.displayName]; }
 - (BOOL)isSubRole { return self.mainRole != nil; }
 @end
 
@@ -149,20 +154,27 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL badCopy, throwPlayback;
 @property NSString *mediaIdentifier;
 @property NSURL *fileURL;
-@property NSArray *refs, *sources, *anchoredItems, *containedItems;
+@property NSArray *refs, *sources, *anchoredItems, *containedItems, *markers;
+@property (copy) void (^onCopy)(void);
 @property BOOL relinkOnCopy, changeLevelOnCopy;
 @property long actualAnchoredLane;
 @property CMTimeRange clippedRange;
 @end
 @implementation FFAnchoredClip
+- (instancetype)init {
+    if ((self = [super init])) self.markers = @[];
+    return self;
+}
 - (BOOL)isPlaybackEnabled {
     if (self.throwPlayback) [NSException raise:@"Fixture" format:@"playback unavailable"];
     return _isPlaybackEnabled;
 }
+- (void)setAnchoredLane:(long)lane { self.actualAnchoredLane = lane; }
 - (NSArray *)assetRefs { return self.refs ?: (self.mediaIdentifier ? @[self] : @[]); }
 - (NSArray *)assets { return self.sources ?: @[self]; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return self.clippedRange; }
 - (id)copyWithZone:(NSZone *)zone {
+    if (self.onCopy) self.onCopy();
     if (self.relinkOnCopy) self.fileURL = [NSURL fileURLWithPath:@"/Rushes/recording.wav"];
     if (self.changeLevelOnCopy) self.localAudioEffects.gain += 0.25;
     return self.badCopy ? nil : self;
@@ -175,6 +187,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 }
 - (instancetype)initWithCoder:(NSCoder *)coder {
     if ((self = [super init])) {
+        self.markers = @[];
         self.fileURL = [coder decodeObjectForKey:@"url"];
         self.anchoredItems = @[]; self.containedItems = @[];
         self.mediaIdentifier = [coder decodeObjectForKey:@"media"];
@@ -202,6 +215,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property NSSet *roles;
 @end
 @implementation FixtureRoot
+- (BOOL)isPrimaryObjectForSequence { return YES; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1)); }
 @end
 
@@ -220,6 +234,11 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL sawSnapshot;
 @property BOOL rejectSave, rejectToggle, loseLevelOnSave;
 @property BOOL delayLanes, rejectComponents, rejectFocus, throwFocus;
+@property (copy) void (^afterSave)(void);
+@property BOOL hideDedicatedRole;
+@property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
+@property NSInteger sortCalls, anchorCalls;
+@property NSArray *previousRoles, *previousLanes;
 @end
 static FixtureProject *host;
 id SpliceKit_getActiveTimelineModule(void) { return host; }
@@ -235,7 +254,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (NSArray *)orderedSubRoleUIDsForMainRoleUID:(NSString *)uid {
     return [uid isEqual:@"dialogue"] ? @[@"mix", @"alice"] : @[];
 }
-- (id)findRoleWithUID:(NSString *)uid { return self.roleMap[uid]; }
+- (id)findRoleWithUID:(NSString *)uid { return self.hideDedicatedRole && [uid isEqual:@"mix"] ? nil : self.roleMap[uid]; }
 - (void)recordEdit {
     if (!self.undoManager || self.undoManager.undoRegistrationEnabled) self.editsWithUndo++;
 }
@@ -258,15 +277,37 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     }
     return YES;
 }
-- (void)actionBegin:(id)title { self.openEdits++; }
+- (BOOL)actionBegin:(id)title {
+    if (self.rejectBegin) return NO;
+    self.openEdits++;
+    if ([title isEqual:@"Order Role Mixes"]) {
+        self.previousRoles = [self.primaryObject.anchoredItems valueForKey:@"roles"];
+        self.previousLanes = [self.primaryObject.anchoredItems valueForKey:@"actualAnchoredLane"];
+    }
+    return YES;
+}
+- (BOOL)actionResolveLaneConflictsInContainer:(id)parent excludedItems:(NSArray *)clips error:(NSError **)error {
+    self.sortCalls++;
+    if (self.throwSort) [NSException raise:@"Fixture" format:@"sort unavailable"];
+    if (self.changeRoleOnSort) [(FFAnchoredClip *)clips.firstObject setRoles:[NSSet setWithObject:self.roleMap[@"alice"]]];
+    return !self.rejectSort;
+}
 - (BOOL)actionEnd:(id)title save:(BOOL)save error:(NSError **)error {
-    self.openEdits--;
+    self.openEdits--; self.lastSave = save;
+    if ((!save || self.rejectSave) && [title isEqual:@"Order Role Mixes"]) {
+        for (NSUInteger i = 0; i < self.previousLanes.count; i++) {
+            self.primaryObject.anchoredItems[i].roles = self.previousRoles[i];
+            self.primaryObject.anchoredItems[i].actualAnchoredLane = [self.previousLanes[i] longValue];
+        }
+    }
     if (self.loseLevelOnSave) self.primaryObject.anchoredItems.lastObject.localAudioEffects.gain = 0.98;
+    if (self.afterSave) self.afterSave();
     return !self.rejectSave;
 }
 - (BOOL)actionAnchorItem:(FFAnchoredClip *)clip withAnchorInLocalTime:(CMTime)a atTime:(CMTime)b
              inContainer:(id)root inContainerAnchorLane:(long)lane error:(NSError **)err {
     [self recordEdit];
+    self.anchorCalls++;
     if ([self.rejectAnchor isEqual:clip.displayName]) return NO;
     clip.sequence = self; clip.actualAnchoredLane = lane;
     [self.primaryObject.anchoredItems addObject:clip];

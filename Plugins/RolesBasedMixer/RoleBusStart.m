@@ -63,9 +63,8 @@ static BOOL rbs_sync(NSString *key, id seq) {
         CMTime current = rbs_time(msg0(seq, "startTimeDict"));
         if (!CMTIME_IS_NUMERIC(current)) return NO;
         double seconds = CMTimeGetSeconds(current);
-        NSNumber *rec = gStartRec[key];
-        if ([rec isKindOfClass:[NSNumber class]] && fabs(seconds - rec.doubleValue) < 1e-9) return YES;
         NSDictionary *entries = savedBusses(key, nil);
+        NSNumber *rec = gStartRec[key];
         if (!entries && [[NSFileManager defaultManager] fileExistsAtPath:key]) return NO;
         if (!entries.count) { gStartRec[key] = @(seconds); return YES; }
         rec = gStartRec[key];

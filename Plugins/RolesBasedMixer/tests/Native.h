@@ -68,6 +68,34 @@ static FixtureCopyTask *fixtureTask;
 static id fixturePrepare(id cls, SEL sel, id move, id to, id options, BOOL copy, BOOL snap, BOOL ml, id *err) {
     return fixtureTask;
 }
+// Exported project -> outer compound -> inner edit. Exercise the actual
+// document comparison and final result, independent of the host exporter.
+static NSXMLDocument *fixtureNestedExport(void) {
+    NSString *xml = @"<fcpxml version='1.14'><resources>"
+        "<format id='v' frameDuration='1/24s' width='1920' height='1080'/>"
+        "<asset id='a' uid='asset' name='Clip'/>"
+        "<media id='m1' name='Roles'><sequence duration='10s' format='v'><spine>"
+        "<ref-clip ref='m2' offset='0s' duration='10s'/></spine></sequence></media>"
+        "<media id='m2' name='Edit'><sequence duration='10s' format='v'><spine>"
+        "<asset-clip ref='a' name='Clip' offset='0s' duration='10s'><adjust-volume amount='-3dB'/>"
+        "</asset-clip></spine></sequence></media></resources>"
+        "<library><event><project><sequence duration='10s' format='v' audioLayout='stereo' audioRate='48k'>"
+        "<spine><ref-clip ref='m1' offset='0s' duration='10s'/></spine>"
+        "</sequence></project></event></library></fcpxml>";
+    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:xml options:0 error:nil];
+    NSXMLElement *res = rbn_child(doc.rootElement, @"resources");
+    gRBN2OrigSeq = [[[doc nodesForXPath:@"//media[@id='m2']/sequence" error:nil] firstObject] copy];
+    rbn_set(gRBN2OrigSeq, @"audioLayout", @"stereo"); rbn_set(gRBN2OrigSeq, @"audioRate", @"48k");
+    gRBN2OrigSig = rbn_idsig(res); gRBN2Format = rbn2_format(gRBN2OrigSeq, res);
+    return doc;
+}
+static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
+    BOOL verified = !want;
+    NSString *check = rbn2_checkDocument(doc, @"Edit", &verified);
+    NSString *result = rbn2_result(@"Copy", @"Original", @"", check, verified);
+    return verified == want && (want ? [result hasPrefix:@"Created"] :
+        ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
+}
 static void nativeTests(void) {
     test("a finished copy fills only its new mapped project and keeps destination settings", ^BOOL{
         FixtureProject *src = project(YES); toggle();
@@ -97,6 +125,36 @@ static void nativeTests(void) {
         task.isCancelled = NO; rbdup_finishTransfer(ticket, 7);
         return saved.count == 3 && [saved isEqual:file()[@"busses"]] && [file()[@"focus"] isEqual:@"mine"] &&
             [view isEqual:[NSDictionary dictionaryWithContentsOfFile:existingKey]];
+    });
+    test("late Duplicate completion transfers the original mute and automation timebase", ^BOOL{
+        FixtureProject *src = project(YES); doHideUser();
+        NSDictionary *original = file();
+        FixtureProject *dst = project(NO);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = dst.URL; lib.projects = @[];
+        NSMutableDictionary *ticket = [rbdup_capture(src, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        host = src;
+        if (!ticket || !rbx_setMuted(@"dialogue", YES)) return NO;
+        src.start = CMTimeMake(3600, 1);
+        if (!rbs_sync(storeFile(), src) || [original[@"busses"] isEqual:file()[@"busses"]]) return NO;
+        host = dst; task.isFinished = YES; lib.projects = @[dst];
+        [task.oldMediaPersistentIDToNewClipMap setObject:dst forKey:src.persistentID];
+        rbdup_finishTransfer(ticket, 7);
+        return [original[@"busses"] isEqual:file()[@"busses"]] && [original[@"startTime"] isEqual:file()[@"startTime"]] &&
+            [original[@"startTC"] isEqual:file()[@"startTC"]];
+    });
+    test("a mix created after Duplicate cannot populate a previously empty source snapshot", ^BOOL{
+        FixtureProject *src = project(YES), *dst = project(NO);
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = dst.URL; lib.projects = @[];
+        NSMutableDictionary *ticket = [rbdup_capture(src, lib, YES) mutableCopy];
+        FixtureCopyTask *task = [FixtureCopyTask new]; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        host = src; doHideUser(); if (!file() || !ticket) return NO;
+        host = dst; task.isFinished = YES; lib.projects = @[dst];
+        [task.oldMediaPersistentIDToNewClipMap setObject:dst forKey:src.persistentID];
+        rbdup_finishTransfer(ticket, 7);
+        return !file();
     });
     test("a same-ID move requires a new project in the destination and keeps its source", ^BOOL{
         FixtureProject *src = project(YES); toggle();
@@ -134,6 +192,46 @@ static void nativeTests(void) {
         safe = safe && rbn2_copyCandidate(lib, before, orig) == copy;
         gRBNTransfer = nil; gRBN2Orig = nil; fixtureTask = nil;
         return safe && !backup.removeCalls && !copy.removeCalls;
+    });
+    test("nested audio beneath a video or caption role remains in the native mute plan", ^BOOL{
+        project(YES);
+        FixtureRoot *root = host.primaryObject;
+        FixtureRole *picture = role(@"picture", @"Picture", nil), *music = role(@"music", @"Music", nil);
+        FFAnchoredCollection *parent = [FFAnchoredCollection new];
+        parent.roles = [NSSet setWithObject:picture]; parent.anchoredItems = @[];
+        FFAnchoredMediaComponent *audio = [FFAnchoredMediaComponent new];
+        audio.roles = [NSSet setWithObject:host.roleMap[@"alice"]]; audio.containedItems = audio.anchoredItems = @[];
+        parent.containedItems = @[audio];
+        FFAnchoredClip *second = makeClip(@"Score", nil, 1); second.roles = [NSSet setWithObject:music];
+        root.containedItems = @[parent, second];
+        root.roles = [NSSet setWithObjects:host.roleMap[@"alice"], music, picture, host.roleMap[@"master"], nil];
+        for (NSString *kind in @[@"V", @"C"]) {
+            picture.kind = kind;
+            NSString *failure = nil;
+            NSDictionary *plan = rbn2_plan(root, &failure);
+            if (failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] || !plan[@"roles"][@"dialogue"] ||
+                !plan[@"used"][@"music"] || !subRoleMapRaw(root)[@"alice"]) return NO;
+        }
+        parent.containedItems = nil;
+        NSString *failure = nil;
+        return !rbn2_plan(root, &failure) && failure && !host.removeCalls;
+    });
+    test("only a covered internal default may be omitted while connected audio is still visited", ^BOOL{
+        project(YES);
+        FixtureRoot *root = host.primaryObject;
+        FFAnchoredClip *parent = root.containedItems.firstObject;
+        FFAnchoredMediaComponent *child = [FFAnchoredMediaComponent new];
+        FixtureRole *other = role(@"other", @"Dialogue-1", host.roleMap[@"dialogue"]);
+        child.roles = [NSSet setWithObject:other]; child.containedItems = @[];
+        child.anchoredItems = @[makeClip(@"Connected", @"alice", 1)];
+        parent.containedItems = @[child];
+        NSString *failure = nil;
+        if (rbn2_plan(root, &failure) || !failure) return NO;
+        other.isSystemGeneratedSubRole = YES; failure = nil;
+        NSDictionary *plan = rbn2_plan(root, &failure);
+        if (!plan || failure || plan[@"used"][@"other"] || !plan[@"subs"][@"alice"]) return NO;
+        root.roles = [root.roles setByAddingObject:other];
+        return !rbn2_plan(root, &failure) && failure && !host.removeCalls;
     });
     test("native preflight skips a dormant muted subrole and resumes it on reintroduction", ^BOOL{
         project(YES); doHideUser();
@@ -182,6 +280,45 @@ static void nativeTests(void) {
         if (!rbn2_verifyComponents(map, 1, buses)) return NO;
         map.effectStack.gain = 1;
         return !rbn2_verifyComponents(map, 1, buses);
+    });
+    test("Native Mix checks effective layout and rate on the output and both compound sequences", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSArray *sequences = [doc nodesForXPath:@"//sequence" error:nil];
+        if (sequences.count != 3 || !fixtureExportStatus(doc, YES)) return NO;
+        for (NSXMLElement *sequence in sequences) {
+            rbn_set(sequence, @"audioLayout", @"surround");
+            if (!fixtureExportStatus(doc, NO)) return NO;
+            rbn_set(sequence, @"audioLayout", @"stereo");
+            rbn_set(sequence, @"audioRate", @"96k");
+            if (!fixtureExportStatus(doc, NO)) return NO;
+            rbn_set(sequence, @"audioRate", @"48k");
+            if (!fixtureExportStatus(doc, YES)) return NO;
+        }
+        rbn_set(gRBN2OrigSeq, @"audioRate", @"96k");
+        gRBN2Format = rbn2_format(gRBN2OrigSeq, rbn_child(doc.rootElement, @"resources"));
+        if (!fixtureExportStatus(doc, NO)) return NO;
+        for (NSXMLElement *sequence in sequences) rbn_set(sequence, @"audioRate", @"96k");
+        return fixtureExportStatus(doc, YES);
+    });
+    test("ambiguous export resources and changed clip settings cannot get the Created message", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *level = [[doc nodesForXPath:@"//adjust-volume" error:nil] firstObject];
+        rbn_set(level, @"amount", @"-6dB");
+        if (!fixtureExportStatus(doc, NO)) return NO;
+        rbn_set(level, @"amount", @"-3dB");
+        if (!fixtureExportStatus(doc, YES)) return NO;
+        [rbn_child(doc.rootElement, @"resources") addChild:rbn_el(@"media", @{@"id":@"m1"})];
+        return fixtureExportStatus(doc, NO);
+    });
+    test("an unavailable export is unverified and still bypasses the mixer on the native copy", ^BOOL{
+        project(YES);
+        NSString *key = storeFile();
+        NSDictionary *marker = @{@"id":key, @"native":@YES, @"busses":@{}};
+        [NSFileManager.defaultManager createDirectoryAtPath:key.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+            attributes:nil error:nil];
+        if (![marker writeToFile:key atomically:YES] || !fixtureExportStatus(nil, NO)) return NO;
+        NSDictionary *plan = rbPlanForRequest(host.primaryObject, YES);
+        return plan && !plan.count && [file() isEqual:marker];
     });
     test("matching inner edits do not excuse twelve extra outer frames or displaced media", ^BOOL{
         NSXMLElement *res = rbn_el(@"resources", @{});

@@ -43,7 +43,7 @@ static void rbsm_setFlag(id root, NSString *uid, BOOL on) {
     NSMutableDictionary *f = rb_storeForUpdate(k, seqNameOf(root));
     if (!f) return;
     [[NSFileManager defaultManager] createDirectoryAtPath:[k stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
-    if (s.count) f[@"submix"] = s.allObjects; else [f removeObjectForKey:@"submix"]; [f writeToFile:storePath(k) atomically:YES]; rb_log(@"submix flag %@ = %d", uid, on);
+    if (s.count) f[@"submix"] = s.allObjects; else [f removeObjectForKey:@"submix"]; rb_saveUpdate(k, f); rb_log(@"submix flag %@ = %d", uid, on);
 }
 // ---- which subroles get a mix (v280: Dialogue only; v303: those whose Roles-index "Sub mix" button is on): the mixer's subrole groups (>=2 used subroles, a subrole bus, or a non-default subrole), only for expanded roles ----
 // FCP marks its built-in main roles: isBuiltInMainRole + the kind in the description "(dialogue)" (same uid on every library: AzxbPvadwQbKPP4kwdFxLVg)
@@ -70,23 +70,26 @@ static NSDictionary *rbsm_desired(id root) {      // v475: EVERY used Dialogue s
     return d;
 }
 static NSArray *rbsm_present(id root) { NSMutableArray *a = [NSMutableArray array]; for (NSDictionary *c in findBusClips(root)) if (isSubMixClip(c[@"clip"])) [a addObject:c]; return a; }
-static long gReplantLane;      // RoleBusOrderFix.m
 static long gSMLane = -1;
 // v385: the role mix always owns the top lane (-1) of its role group; a subrole mix goes just below it (-2) and pushes its own subrole's clips down
 static long rbsm_subLaneFor(id root, id role) { NSString *mu = mainUUIDOfRole(role); if (mu && rbsm_expanded(mu)) return -1; if (mu && rbm_clipFor(root, mu)) return -2; return gSMLane; }      // v515: expanded = each subrole is its own lane group, the top lane of that group (-1) is where the order checker would put it 1.3 s later anyway (the visible swap Brian saw)      // v509: v507's -1 when expanded put the role mix UNDER its sub mixes (reverted)
 // v305: a freshly anchored subrole mix lands BELOW the clips of its subrole; FCP's own "Move Up" (nudgeUp:) lifts it above them (own edit, undo registration is off in the caller)
-static void rbsm_raise(id clip, NSString *key, BOOL main) { (void)clip; (void)key; (void)main; }      // v360: the Move Up lift never worked without a selection; everything uses rbsm_replant
+static void rbsm_raise(id clip, NSString *key, BOOL main) { (void)clip; (void)key; (void)main; }      // v360: the Move Up lift never worked without a selection; lane repair moves the existing object in place
 static void rbsm_setLane(id s, SEL c, int l) { gSMLane = l; }
 static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {role, name, main}}
     id seq = activeSequence(), root = msg0(seq, "primaryObject"); if (!root || !want.count) return @"";
     NSString *seqID = seqKeyOf(root), *seqName = seqNameOf(root);
     if (!rbs_sync(seqID, seq)) return @"Cannot confirm project start time.";
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (!live || !silencePath()) return @"Cannot verify the existing mixes or generated media.";
+    for (NSString *uid in want) if (live[uid]) return @"A mix already occupies this role.";
     NSDictionary *saved = savedBusses(seqID, seqName);
-    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID])) return @"saved busses unavailable";
+    if (!seqID || (!saved && [[NSFileManager defaultManager] fileExistsAtPath:seqID]) ||
+        !rb_cacheMatches(seqID, [NSDictionary dictionaryWithContentsOfFile:seqID])) return @"saved busses unavailable";
     long lane = 0; NSMutableArray *parents = [NSMutableArray arrayWithObject:root]; id items = msg0(root, "containedItems"); if ([items isKindOfClass:[NSArray class]]) [parents addObjectsFromArray:items];
     for (id p in parents) for (id a in [msg0(p, "anchoredItems") copy]) { SEL ls = SEL_("anchoredLane"); if ([a respondsToSelector:ls]) { long l = ((long(*)(id,SEL))objc_msgSend)(a, ls); if (l < lane) lane = l; } }
     int made = 0, restored = 0, failed = 0; NSString *actName = gSMActName ?: @"Show Subrole Mixes"; BOOL grouped = NO;
-    if (!gSMInGroup) @try { ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), actName); grouped = YES; } @catch (id e) {}      // v512: inside Show's own group no group of its own
+    if (!gSMInGroup) @try { grouped = rb_beginAction(seq, actName); } @catch (id e) {}      // v512: inside Show's own group no group of its own
     if (!grouped && !gSMInGroup) return @"could not start submix edit";
     if (grouped) rb_beginShow(root);
     @try {
@@ -108,7 +111,7 @@ static NSString *rbsm_show(NSDictionary *want) {         // want: {subuid -> {ro
         NSError *err = nil; BOOL ok = NO; lane = rbsm_subLaneFor(root, role);      // v303/v385: anchored below the role mix (or at -1 without one) = above its subrole's clips
         @try { ok = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)(seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, root, lane, &err); } @catch (id e) { rb_log(@"submix anchor exception %@", e); }
         if (ok) ok = rb_finishAnchor(seq, root, clip, role, u, saved[u]);
-        if (ok) { noteMedia(clip); rbsm_replant(seq, root, clip, u, role, NO); }
+        if (ok) noteMedia(clip);
         if (!ok) failed++; else if (wasSaved) restored++; else made++;
     }
     } @finally {
@@ -146,7 +149,8 @@ static NSString *rbrm_pRoles(id s, SEL c);
 static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh subrole mix (one undo step "Add Subrole Mix"); off = remove it and forget its settings (one undo step "Remove Subrole Mix")
     id root = rbm_root(); if (!root || !uid) return; id seq = activeSequence();
     if (rb_restorePending(root) || !rbs_sync(seqKeyOf(root), seq)) return;
-    id clip = rbm_clipFor(root, uid);
+    id clip = nil;
+    if (!rbm_controlTarget(root, uid, &clip)) return;
     if (!clip && !rbsm_busExists(root, uid)) {
         NSDictionary *want = rbsm_desired(root); (void)want; NSDictionary *g = rbx_subGroups(YES); NSDictionary *one = nil;
         for (NSString *mu in g) for (NSDictionary *sb in g[mu]) if ([sb[@"uuid"] isEqual:uid] && !rbIsMixSubrole(sb[@"role"]) && rbsm_subMixMain(sb[@"role"])) one = @{ uid: @{ @"role": sb[@"role"], @"name": sb[@"name"], @"main": mu } };
@@ -158,7 +162,7 @@ static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh sub
     if (clip) {
         BOOL ok = NO;
         @try {
-            ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("actionBegin:"), @"Remove Subrole Mix");
+            if (!rb_beginAction(seq, @"Remove Subrole Mix")) return;
             @try { ok = rb_removeClips(seq, root, @[clip]); }
             @finally {
                 NSError *err = nil;
@@ -211,24 +215,8 @@ static NSString *rbsm_nudgeProbe(id s, SEL c, NSString *name, NSString *sel) { r
     NSString *r = @"not found"; if (clip) { long l0 = rbg_lane(clip); BOOL w = gOwnEdit; gOwnEdit = YES; id tl = activeTimeline(); gFakeSel = @[clip]; ((void(*)(id,SEL,id))objc_msgSend)(tl, NSSelectorFromString(sel), nil); gFakeSel = nil; gOwnEdit = w; r = [NSString stringWithFormat:@"%@ lane %ld -> %ld", name, l0, rbg_lane(clip)]; } r; })); }
 #endif
 
-static NSUInteger roleCountOf(id c) { return [[msg0(c, "roles") allObjects] count]; }
-// v353: a role mix is anchored while it still has the DEFAULT role (Dialogue), so FCP resolves the lane conflict against the wrong role group and the mix lands below its own role's clips; Move Up needs the selection, which must not change. Instead: once the real role is on the clip, take it out and anchor it again at lane -1 -- now FCP resolves the conflict inside its own role group and pushes that role's clips down (as for Dialogue). Returns YES if the mix ended above all clips of its role.
-static BOOL rbsm_mixAbove(id root, id clip, NSString *key, BOOL main) { long lm = rbg_lane(clip);
-    for (NSDictionary *d in rbg_allAnchored(root)) { id x = d[@"item"]; if (x == clip || isBusClip(x)) continue; BOOL same = NO; for (id rr in [msg0(x, "roles") copy]) if (main ? [mainUUIDOfRole(rr) isEqual:key] : [uidOfRole(rr) isEqual:key]) same = YES; if (same && rbg_lane(x) < 0 && rbg_lane(x) >= lm) return NO; }
-    return YES; }
-static BOOL gNoReplant; static NSMutableArray *gReplantBatch;      /* 2026-12-13: set by rbl_repair: replants skip their own lane sort, ONE sort at the end */
+static BOOL gNoReplant;
 static NSString *rbsm_noReplant(id s, SEL c, BOOL on) { gNoReplant = on; return @"ok"; }
-static void rbsm_replant(id seq, id container, id clip, NSString *key, id role, BOOL main) {
-    id root = rbm_root(); if (!root || gNoReplant || (!gReplantLane && rbsm_mixAbove(root, clip, key, main))) return;
-    if (!rb_removeClips(seq, root, @[clip])) { rb_log(@"replant: removal refused"); return; }
-    NSError *err = nil;
-    err = nil; BOOL ok2 = NO;
-    @try { ok2 = ((BOOL(*)(id,SEL,id,CMTime,CMTime,id,long,NSError **))objc_msgSend)(seq, SEL_(kAnchorSel), clip, kCMTimeZero, kCMTimeZero, container, (gReplantLane ? gReplantLane : (!main && key && rbsm_subLaneFor(rbm_root(), role) == -2 ? (long)-2 : (long)-1)), &err); } @catch (id e) { rb_log(@"replant anchor exception %@", e); }
-    BOOL r = NO; if (ok2 && !(roleCountOf(clip))) { @try { r = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionAddRole:toItems:error:"), role, @[clip], &err); } @catch (id e) {} }
-    if (ok2 && gReplantBatch) { [gReplantBatch addObject:clip]; rb_log(@"replant: %@ re-anchored ok=%d roleAdded=%d (lane sort at the end)", str(msg0(clip, "displayName")), ok2, r); return; }
-    if (ok2) { NSError *e3 = nil; BOOL r3 = NO; @try { r3 = ((BOOL(*)(id,SEL,id,id,NSError **))objc_msgSend)(seq, SEL_("actionResolveLaneConflictsInContainer:excludedItems:error:"), container, @[clip], &e3); } @catch (id e) { rb_log(@"replant resolve exception %@", e); } rb_log(@"replant: resolve conflicts excluding the mix ok=%d err=%@", r3, e3); }
-    rb_log(@"replant: %@ re-anchored ok=%d roleAdded=%d lane now %ld above=%d", str(msg0(clip, "displayName")), ok2, r, rbg_lane(clip), rbsm_mixAbove(root, clip, key, main));
-}
 
 static NSString *rbsm_enProbe(id s, SEL c, NSString *name, NSString *act) { return RBM_ON_MAIN(({ id root = rbm_root(), seq = activeSequence(), clip = nil; for (NSDictionary *d in findBusClips(root)) if ([str(msg0(d[@"clip"], "displayName")) isEqual:name]) clip = d[@"clip"];
     NSString *r = @"not found"; if (clip) { r = [NSString stringWithFormat:@"before playback=%d export=%d", bool0(clip, "isPlaybackEnabled"), bool0(clip, "isEnabledExportValue")];
