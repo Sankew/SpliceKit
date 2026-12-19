@@ -17,10 +17,12 @@
 @interface GainTimeline : TestTimeline
 @property NSUInteger begins, ends, saves;
 @property BOOL rejectCommit, noProject;
+@property (strong) id replacementRoot;
 @property (copy) NSSet *soloedObjects, *muted;
 @end
 @implementation GainTimeline
 - (id)sequence { return self.noProject ? nil : self; }
+- (id)primaryObject { return self.replacementRoot ?: self; }
 // Keep master-destination discovery away from NSApplication.
 - (id)context { return self; }
 - (id)audioDest { return self; }
@@ -257,9 +259,26 @@ static void checkGainPreservation(void) {
 @property (copy) NSString *displayName;
 @property NSInteger trim;
 @property (copy) dispatch_block_t duringBegin;
+@property (copy) dispatch_block_t duringActionBegin, duringActionEnd, duringSample;
+@property (strong) GainClip *replacementLevel;
 @end
 @implementation GainLaneClip
 - (SpliceKit_CMTime)trimmedOffset { return (SpliceKit_CMTime){self.trim, 1, 1, 0}; }
+- (id)audioLevelChannel { return self.replacementLevel ?: self; }
+- (void)actionBegin:(NSString *)name animationHint:(id)hint deferUpdates:(BOOL)defer {
+    [super actionBegin:name animationHint:hint deferUpdates:defer];
+    if (self.duringActionBegin) self.duringActionBegin();
+}
+- (BOOL)actionEnd:(NSString *)name save:(BOOL)save error:(NSError **)error {
+    BOOL ended = [super actionEnd:name save:save error:error];
+    if (self.duringActionEnd) self.duringActionEnd();
+    return ended;
+}
+- (double)curveDoubleValueAtTime:(SpliceKit_CMTime)time {
+    double value = [super curveDoubleValueAtTime:time];
+    if (self.operationDepth && self.duringSample) self.duringSample();
+    return value;
+}
 - (void)operationBegin {
     [super operationBegin];
     if (self.duringBegin) self.duringBegin();
@@ -278,7 +297,92 @@ static GainLaneClip *gainLaneClip(NSInteger lane, NSInteger start) {
     return clip;
 }
 
+static void checkConstantInspectorOwnership(void) {
+    NSDictionary *request = @{@"method":@"inspector.set", @"params":@{@"property":@"volume", @"value":@0.5}};
+    for (NSString *fault in @[@"action selection", @"action stack", @"project", @"root", @"detached",
+                              @"selection", @"channel", @"gain", @"new key", @"curve", @"sample", @"refused", @"closed"]) {
+        GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
+        if (![fault isEqual:@"curve"]) [source.points removeAllObjects];
+        GainTimeline *otherProject = gainProject(@[source, other]);
+        GainTimeline *project = gainProject(otherProject.clips);
+        otherProject.selectedItems = project.selectedItems = @[source];
+        SKMixerSession *session = [SKMixerSession new];
+        __weak GainLaneClip *weakSource = source;
+        __weak GainTimeline *weakProject = project;
+        __weak GainTimeline *weakOther = otherProject;
+        if ([fault isEqual:@"action selection"]) source.duringActionBegin = ^{ weakProject.selectedItems = @[other]; };
+        if ([fault isEqual:@"action stack"]) source.replaceStackOnBegin = YES;
+        if ([fault isEqual:@"project"]) source.duringBegin = ^{ timeline = weakOther; };
+        if ([fault isEqual:@"root"]) source.duringBegin = ^{ weakProject.replacementRoot = weakOther; };
+        if ([fault isEqual:@"detached"]) source.duringBegin = ^{ weakProject.clips = @[other]; };
+        if ([fault isEqual:@"selection"]) source.duringBegin = ^{ weakProject.selectedItems = @[other]; };
+        if ([fault isEqual:@"channel"]) source.duringBegin = ^{ weakSource.replacementLevel = other; };
+        if ([fault isEqual:@"gain"]) source.duringBegin = ^{ weakSource.gain = 1.0000001; };
+        if ([fault isEqual:@"new key"]) source.duringBegin = ^{ weakSource.points[@6] = @0.75; };
+        if ([fault isEqual:@"curve"]) source.duringBegin = ^{ weakSource.interpolation = @"linear"; };
+        if ([fault isEqual:@"sample"]) source.duringSample = ^{ weakProject.selectedItems = @[other]; };
+        if ([fault isEqual:@"refused"]) source.refuseBegin = YES;
+        if ([fault isEqual:@"closed"]) source.duringBegin = ^{ SpliceKit_closeMixerSession(session); };
+        NSDictionary *reply = SpliceKit_handleSessionRequest(request, session);
+        CHECK(!reply[@"result"] && [reply[@"error"][@"code"] isEqual:@(-32000)]);
+        CHECK(reply[@"error"][@"data"][@"partial"] == (__bridge id)kCFBooleanFalse);
+        CHECK(source.begins == 1 && source.ends == 1 && !source.saves && !source.operationDepth);
+        CHECK(!source.staticWrites && !source.timedWrites && !source.removals && !source.audio.staticWrites);
+        CHECK(!other.staticWrites && !other.removals && !other.begins && !other.operationDepth);
+        CHECK(source.gain == ([fault isEqual:@"gain"] ? 1.0000001 : 1));
+        if ([fault isEqual:@"new key"]) CHECK([source.points isEqual:@{@6:@0.75}]);
+        else if ([fault isEqual:@"curve"]) CHECK([source.points isEqual:@{@4:@1}] && [source.interpolation isEqual:@"linear"]);
+        else CHECK(!source.points.count);
+        CHECK(timeline == ([fault isEqual:@"project"] ? otherProject : project));
+        if ([fault isEqual:@"root"]) CHECK(project.replacementRoot == otherProject);
+    }
+    puts("PASS constant inspector refuses displaced owners and changed curves without a setter or rollback");
+
+    for (NSString *fault in @[@"commit", @"operation", @"end selection", @"end gain", @"recovery", @"ignored"]) {
+        GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
+        [source.points removeAllObjects];
+        GainTimeline *project = gainProject(@[source, other]);
+        project.selectedItems = @[source];
+        __weak GainLaneClip *weakSource = source;
+        __weak GainTimeline *weakProject = project;
+        source.rejectCommit = [fault isEqual:@"commit"] || [fault isEqual:@"recovery"];
+        source.failingEnds = [fault isEqual:@"operation"];
+        source.ignoreWrite = [fault isEqual:@"ignored"];
+        if ([fault isEqual:@"end selection"]) source.duringActionEnd = ^{ weakProject.selectedItems = @[other]; };
+        if ([fault isEqual:@"end gain"]) source.duringActionEnd = ^{ weakSource.gain = 0.75; };
+        if ([fault isEqual:@"recovery"]) source.duringBegin = ^{
+            if (weakSource.staticWrites) weakSource.points[@6] = @0.75;
+        };
+        NSDictionary *reply = SpliceKit_handleRequest(request);
+        BOOL uncertain = [fault hasPrefix:@"end "] || [fault isEqual:@"recovery"];
+        CHECK(!reply[@"result"] && [reply[@"error"][@"data"][@"partial"] isEqual:@(uncertain)]);
+        CHECK(source.begins == 1 && source.ends == 1 && !source.operationDepth && !source.removals);
+        CHECK(!other.staticWrites && !other.removals && !source.timedWrites);
+        CHECK(source.staticWrites == (source.ignoreWrite ? 0 : uncertain ? 1 : 2));
+        CHECK(source.gain == ([fault isEqual:@"end gain"] ? 0.75 : uncertain ? 0.5 : 1));
+        if ([fault isEqual:@"recovery"]) CHECK([source.points isEqual:@{@6:@0.75}]);
+        else CHECK(!source.points.count);
+    }
+    puts("PASS constant inspector confirms recovery and leaves later editor changes intact on partial failure");
+
+    for (NSNumber *dedicated in @[@NO, @YES]) {
+        GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
+        if (dedicated.boolValue) source.audio = gainLaneClip(-1, 0);
+        GainClip *level = source.audio ?: source;
+        [level.points removeAllObjects];
+        GainTimeline *project = gainProject(@[source, other]);
+        project.selectedItems = @[source, other];
+        NSDictionary *result = SpliceKit_handleRequest(request)[@"result"];
+        CHECK([result[@"status"] isEqual:@"ok"] && [result[@"property"] isEqual:@"volume"] && [result[@"value"] isEqual:@0.5]);
+        CHECK(level.begins == 1 && level.ends == 1 && level.saves == 1 && !level.operationDepth);
+        CHECK(level.staticWrites == 1 && level.gain == 0.5 && !level.removals && !other.staticWrites);
+        if (dedicated.boolValue) CHECK(!source.staticWrites && [source.points isEqual:@{@4:@1}]);
+    }
+    puts("PASS constant inspector preserves ordinary first-item and dedicated audio stack writes");
+}
+
 static void checkInspectorOperationGuard(void) {
+    checkConstantInspectorOwnership();
     GainLaneClip *source = gainLaneClip(-1, 0), *other = gainLaneClip(-2, 0);
     GainTimeline *project = gainProject(@[source, other]);
     project.selectedItems = @[source];

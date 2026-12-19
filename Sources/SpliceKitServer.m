@@ -14413,8 +14413,7 @@ static NSDictionary *SpliceKit_handleMenuList(NSDictionary *params) {
 // (groups) -> sub-channels (individual params like position.x, opacity, etc).
 //
 
-// Get the selected clip's effect stack, creating it if needed
-static id SpliceKit_getSelectedTimelineItem(id timeline) {
+static NSArray *SpliceKit_inspectorSelection(id timeline) {
     if (!timeline) return nil;
 
     // Get selected items
@@ -14428,15 +14427,14 @@ static id SpliceKit_getSelectedTimelineItem(id timeline) {
         id r = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(selectedItems));
         if ([r isKindOfClass:[NSArray class]]) selected = (NSArray *)r;
     }
-    if (!selected || selected.count == 0) return nil;
-
-    return selected[0];
+    return selected;
 }
 
-static id SpliceKit_getSelectedClipEffectStack(id timeline, id *outClip) {
-    if (!timeline) return nil;
+static id SpliceKit_getSelectedTimelineItem(id timeline) {
+    return SpliceKit_inspectorSelection(timeline).firstObject;
+}
 
-    id clip = SpliceKit_getSelectedTimelineItem(timeline);
+static id SpliceKit_inspectorEffectStack(id clip, id *outClip) {
     if (!clip) return nil;
 
     if (outClip) *outClip = clip;
@@ -14460,6 +14458,10 @@ static id SpliceKit_getSelectedClipEffectStack(id timeline, id *outClip) {
         return ((id (*)(id, SEL))objc_msgSend)(clip, @selector(effectStack));
     }
     return nil;
+}
+
+static id SpliceKit_getSelectedClipEffectStack(id timeline, id *outClip) {
+    return SpliceKit_inspectorEffectStack(SpliceKit_getSelectedTimelineItem(timeline), outClip);
 }
 
 static id SpliceKit_getClipAudioEffectStack(id clip) {
@@ -15152,7 +15154,7 @@ static NSDictionary *SpliceKit_handleInspectorGet(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_writeSelectedVolumeAtPlayhead(SKMixerSession *session, id timeline,
                                                               NSDictionary *params, double gain);
-static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double gain);
+static NSDictionary *SpliceKit_writeSelectedConstantVolume(SKMixerSession *session, id timeline, double gain);
 
 static BOOL SpliceKit_readFiniteNumber(id value, double *gain) {
     if ([value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID()) {
@@ -15203,7 +15205,7 @@ static NSDictionary *SpliceKit_inspectorSet(SKMixerSession *session, NSDictionar
                 return;
             }
             if ([property isEqualToString:@"volume"]) {
-                result = SpliceKit_writeSelectedConstantVolume(timeline, gain);
+                result = SpliceKit_writeSelectedConstantVolume(session, timeline, gain);
                 return;
             }
             id clip = nil;
@@ -15741,10 +15743,12 @@ static NSDictionary *SpliceKit_captureGain(id channel) {
     } @catch (NSException *e) { return nil; }
 }
 
-static BOOL SpliceKit_gainMatchesSnapshot(id channel, NSDictionary *before) {
+static BOOL SpliceKit_gainMatchesSnapshotWithPrecision(id channel, NSDictionary *before, BOOL exact) {
     @try {
-        if (!before || !SpliceKit_gainEquals(SpliceKit_checkedGain(channel, SKGainConstantTime),
-                                              [before[@"gain"] doubleValue])) return NO;
+        if (!before) return NO;
+        double actual = SpliceKit_checkedGain(channel, SKGainConstantTime);
+        double original = [before[@"gain"] doubleValue];
+        if (exact ? actual != original : !SpliceKit_gainEquals(actual, original)) return NO;
         NSArray *keys = SpliceKit_gainKeys(channel);
         NSArray *expected = before[@"keys"];
         if (!keys || keys.count != expected.count) return NO;
@@ -15761,19 +15765,28 @@ static BOOL SpliceKit_gainMatchesSnapshot(id channel, NSDictionary *before) {
     } @catch (NSException *e) { return NO; }
 }
 
-static BOOL SpliceKit_restoreGain(id channel, NSDictionary *before) {
-    if (SpliceKit_gainMatchesSnapshot(channel, before)) return YES;
+static BOOL SpliceKit_gainMatchesSnapshot(id channel, NSDictionary *before) {
+    return SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, NO);
+}
+
+static BOOL SpliceKit_restoreGainIfCurrent(id channel, NSDictionary *before, BOOL (^current)(void)) {
+    if (SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, current != nil)) return YES;
     if (!before) return NO;
     // A refused removal may have left keys intact. configureWithChannelState:
     // merges keys, so remove residual *new* keys before restoring a saved curve.
     BOOL finished = SpliceKit_gainOperation(channel, ^BOOL{
+        if (current && !current()) return NO;
         if (!SpliceKit_removeChannelKeyframes(channel)) return NO;
         id state = before[@"state"];
         if (!state) return SpliceKit_setChannelValue(channel, [before[@"gain"] doubleValue]);
         ((void (*)(id, SEL, id))objc_msgSend)(channel, NSSelectorFromString(@"configureWithChannelState:"), state);
         return YES;
     });
-    return finished && SpliceKit_gainMatchesSnapshot(channel, before);
+    return finished && SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, current != nil);
+}
+
+static BOOL SpliceKit_restoreGain(id channel, NSDictionary *before) {
+    return SpliceKit_restoreGainIfCurrent(channel, before, nil);
 }
 
 // A failed insertion can leave both old and new keys. Remove only unexpected
@@ -15885,29 +15898,62 @@ static BOOL SpliceKit_gainClipInProject(id root, id clip) {
 @class SKMixerGesture;
 static SKMixerGesture *sMixerGesture;
 
-static NSDictionary *SpliceKit_writeSelectedConstantVolume(id timeline, double gain) {
+static NSDictionary *SpliceKit_writeSelectedConstantVolume(SKMixerSession *session, id timeline, double gain) {
+    id sequence = SKEditObject(timeline, @"sequence");
+    id root = SKEditObject(sequence, @"primaryObject");
+    NSArray *selection = [SpliceKit_inspectorSelection(timeline) copy];
+    id selected = selection.firstObject;
     id clip = nil;
-    id fallback = SpliceKit_getSelectedClipEffectStack(timeline, &clip);
-    id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
-    id root = ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject));
-    if (sMixerGesture || !SpliceKit_gainClipInProject(root, clip))
-        return @{@"error": @"Finish the mixer drag and select a clip in the active project"};
+    id fallback = SpliceKit_inspectorEffectStack(selected, &clip);
     id stack = SpliceKit_gainStack(clip, fallback);
-    SEL level = NSSelectorFromString(@"audioLevelChannel");
-    id channel = [stack respondsToSelector:level] ? ((id (*)(id, SEL))objc_msgSend)(stack, level) : nil;
+    id channel = SKEditObject(stack, @"audioLevelChannel");
+    // Keep the inspector's first-item and compound-clip resolution. Both the
+    // selected owner and its resolved media/level must survive host callbacks.
+    BOOL (^attached)(void) = ^BOOL{
+        @try {
+            if (session.closed || sMixerGesture || !SKEditActive(timeline, sequence) ||
+                SKEditObject(sequence, @"primaryObject") != root || !SpliceKit_gainClipInProject(root, clip)) return NO;
+            NSArray *liveSelection = SpliceKit_inspectorSelection(timeline);
+            if (liveSelection.firstObject != selected || !SKEditSameItems(selection, liveSelection)) return NO;
+            id liveClip = nil;
+            id liveFallback = SpliceKit_inspectorEffectStack(selected, &liveClip);
+            return liveClip == clip && liveFallback == fallback && SpliceKit_gainStack(liveClip, liveFallback) == stack &&
+                   SKEditObject(stack, @"audioLevelChannel") == channel;
+        } @catch (NSException *e) { return NO; }
+    };
+    if (!selected || !attached())
+        return @{@"error": @"Finish the mixer drag and select a clip in the active project"};
     NSDictionary *before = SpliceKit_captureGain(channel);
-    if (!before || !SpliceKit_beginGainAction(stack))
+    if (!before || !attached() || !SpliceKit_beginGainAction(stack))
         return @{@"error": @"Cannot safely edit the selected clip's gain"};
-    // Keep the inspector's existing constant setter. Only an explicit mixer
-    // replacement clears automation before setting the new value.
-    BOOL wrote = SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO, before, nil);
-    BOOL saved = SpliceKit_endGainAction(stack, wrote);
-    @try {
-        double actual = SpliceKit_checkedGain(channel, SKGainConstantTime);
-        if (wrote && saved && SpliceKit_gainKeyCount(channel) == 0 && SpliceKit_gainEquals(actual, gain))
-            return @{@"status": @"ok", @"property": @"volume", @"value": @(actual)};
-    } @catch (NSException *e) {}
-    BOOL restored = SpliceKit_restoreGain(channel, before);
+    // actionBegin, operationBegin and the first sample can all re-enter the
+    // editor. A refusal before the setter owns no gain change to undo.
+    __block BOOL attempted = NO;
+    BOOL (^current)(void) = ^BOOL{
+        if (!SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, YES) || !attached()) return NO;
+        attempted = YES;
+        return YES;
+    };
+    BOOL wrote = attached() && SpliceKit_writeGain(channel, gain, SKGainConstantTime, NO, NO, before, current);
+    NSDictionary *observed = attempted ? SpliceKit_captureGain(channel) : nil;
+    BOOL requested = observed && SpliceKit_gainEquals([observed[@"gain"] doubleValue], gain);
+    BOOL save = wrote && requested && ![observed[@"keys"] count] && attached();
+    BOOL ended = SpliceKit_endGainAction(stack, save);
+    if (!attempted)
+        return @{@"error": ended ? @"Volume target changed or operation refused. No gain written."
+                                 : @"No gain written. Could not confirm the unused volume action closed.",
+                 @"partial": @(!ended)};
+    BOOL (^stillOurs)(void) = ^BOOL{
+        return requested && SpliceKit_gainMatchesSnapshotWithPrecision(channel, observed, YES) && attached();
+    };
+    if (save && ended && stillOurs())
+        return @{@"status": @"ok", @"property": @"volume", @"value": observed[@"gain"]};
+
+    // Never erase a third party's edits at actionEnd or on opening recovery.
+    // The constant setter can clear keys or leave the previous keys intact.
+    BOOL restored = SpliceKit_gainMatchesSnapshotWithPrecision(channel, before, YES);
+    if (!restored && (![observed[@"keys"] count] || [observed[@"keys"] isEqual:before[@"keys"]]) && stillOurs())
+        restored = SpliceKit_restoreGainIfCurrent(channel, before, stillOurs);
     return @{@"error": restored ? @"Constant gain rejected. Original curve retained."
                                 : @"Constant gain failed and recovery is unconfirmed. Inspect the curve.",
              @"partial": restored ? @NO : @YES};
