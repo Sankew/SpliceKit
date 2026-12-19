@@ -19,6 +19,46 @@ static NSDictionary *existingOutput(NSString *path) {
         @"ctimeNS": @(s.st_ctimespec.tv_sec * 1000000000LL + s.st_ctimespec.tv_nsec)};
 }
 
+static NSDictionary *decodedExport(NSString *path, id expected) {
+    NSDictionary *params = @{@"path": path, @"replaceExisting": @YES, @"expectedDestination": expected};
+    NSDictionary *request = @{@"jsonrpc": @"2.0", @"id": @1, @"method": @"fcpxml.export", @"params": params};
+    NSMutableData *line = [[NSJSONSerialization dataWithJSONObject:request options:0 error:nil] mutableCopy];
+    CHECK(line.length);
+    [line appendBytes:"\n" length:1];
+    FILE *stream = fmemopen(line.mutableBytes, line.length, "r");
+    CHECK(stream);
+    NSDictionary *error = nil;
+    NSDictionary *decoded = SpliceKit_readRequest(stream, &error);
+    fclose(stream);
+    CHECK(!error && [decoded[@"method"] isEqual:@"fcpxml.export"] && [decoded[@"params"][@"path"] isEqual:path]);
+    return decoded;
+}
+
+static void checkDestinationIntegers(NSString *path) {
+    // Adjacent nanoseconds collapse to the same double. Compare the decoded
+    // request to a known stat without asking the test volume to store them.
+    struct stat sample = {0};
+    sample.st_dev = 1;
+    sample.st_ino = 9007199254740993ULL;
+    sample.st_size = 9007199254740995LL;
+    sample.st_mtimespec = (struct timespec){1700000000, 123456789};
+    sample.st_ctimespec = (struct timespec){1700000000, 123456790};
+    NSDictionary *stamp = @{@"device": @1, @"inode": @9007199254740993LL, @"size": @9007199254740995LL,
+                            @"mtimeNS": @1700000000123456789LL, @"ctimeNS": @1700000000123456790LL};
+    NSDictionary *decoded = decodedExport(path, stamp)[@"params"][@"expectedDestination"];
+    CHECK(SpliceKit_fileMatches(&sample, decoded));
+    for (NSString *key in stamp) {
+        CHECK([[decoded[key] stringValue] isEqual:[stamp[key] stringValue]]);
+        NSMutableDictionary *changed = [stamp mutableCopy];
+        changed[key] = @([stamp[key] longLongValue] + 1);
+        CHECK(!SpliceKit_fileMatches(&sample, decodedExport(path, changed)[@"params"][@"expectedDestination"]));
+    }
+    // A JSON boolean would numerically equal the device number.
+    NSMutableDictionary *boolean = [stamp mutableCopy];
+    boolean[@"device"] = @YES;
+    CHECK(!SpliceKit_fileMatches(&sample, decodedExport(path, boolean)[@"params"][@"expectedDestination"]));
+}
+
 static NSString *const projectXML = @"<fcpxml version='1.14'><project name='Edit'><sequence duration='24/24s'>"
                                      "<spine><gap duration='1s'/></spine></sequence></project></fcpxml>";
 
@@ -93,10 +133,23 @@ static void checkXMLExports(void) {
     CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @NO})[@"error"]);
     CHECK(SpliceKit_handleFCPXMLExport(@{@"path": sidecar, @"replaceExisting": @YES})[@"error"]);
     CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @1})[@"error"]);
+    checkDestinationIntegers(info);
+    void (^rejectDestination)(id) = ^(id expected) {
+        NSDictionary *reply = SpliceKit_handleRequest(decodedExport(info, expected));
+        CHECK(!reply[@"result"] && [reply[@"error"][@"code"] isEqual:@(-32000)]);
+        CHECK([reply[@"error"][@"message"] hasPrefix:@"Destination changed before export"]);
+        CHECK(writes == before && [existingOutput(info) isEqual:identity] && [readExport(info) isEqual:previous]);
+        CHECK([readExport(sidecar) isEqual:@"untouched"] && [files contentsOfDirectoryAtPath:package error:nil].count == 2);
+    };
+    rejectDestination(@[]);
     for (NSString *key in identity) {
         NSMutableDictionary *changed = [identity mutableCopy];
-        changed[key] = @([changed[key] longLongValue] + 1);
-        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES, @"expectedDestination": changed})[@"error"]);
+        [changed removeObjectForKey:key];
+        rejectDestination(changed);
+        for (id invalid in @[@([identity[key] longLongValue] + 1), [identity[key] stringValue], @YES, NSNull.null, @1.5]) {
+            changed[key] = invalid;
+            rejectDestination(changed);
+        }
     }
     NSString *linkPath = [folder stringByAppendingPathComponent:@"link.fcpxml"];
     CHECK([files createSymbolicLinkAtPath:linkPath withDestinationPath:info error:nil]);
@@ -115,10 +168,15 @@ static void checkXMLExports(void) {
     editor.projectUID = @"Expected";
     CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"] && [existingOutput(info) isEqual:identity]);
     editor.projectUID = nil;
-    NSDictionary *published = SpliceKit_handleFCPXMLExport(replace);
+    // The positive case uses the actual file's recorded precision, including
+    // whole-second timestamps on a coarse volume.
+    NSUInteger beforePublish = writes;
+    NSDictionary *published = SpliceKit_handleRequest(decodedExport(info, identity))[@"result"];
+    CHECK(writes == beforePublish + 1 && [readExport(sidecar) isEqual:@"untouched"]);
     CHECK([published[@"status"] isEqual:@"ok"] && [published[@"bytes"] unsignedIntegerValue] == projectXML.length);
     CHECK([published[@"projectName"] isEqual:@"Edit"] && [published[@"durationSeconds"] isEqual:@1]);
     CHECK([published[@"path"] isEqual:info] && [readExport(info) isEqual:projectXML]);
+    puts("PASS fcpxml.export decodes exact destination integers and rejects invalid stamps before writing");
     CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"]);
     NSString *plain = [folder stringByAppendingPathComponent:@"Cut.xml"];
     NSDictionary *capture = SpliceKit_handleFCPXMLExport(@{@"path": plain});
