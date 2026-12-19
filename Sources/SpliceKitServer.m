@@ -717,6 +717,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
             @"otioTimelineConversionV3": @YES,
+            @"otioTimelineConversionV4": @YES,
 #else
             @"otioTimelineConversionV2": @NO,
 #endif

@@ -615,7 +615,7 @@ static void checkGain(void) {
     for (NSString *name in @[@"volumeAtPlayhead", @"volumeKeyframeVerified", @"volumeCurveVerified",
                              @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"fcpxmlProjectReceiptVerified",
                              @"flexMusicSafePublication", @"flexMusicVerifiedDuration",
-                             @"fcpxmlVerifiedPublication", @"otioTimelineConversionV3"]) {
+                             @"fcpxmlVerifiedPublication", @"otioTimelineConversionV3", @"otioTimelineConversionV4"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);
     }
     timeline.playhead = (SpliceKit_CMTime){3603, 1, 1, 0};
