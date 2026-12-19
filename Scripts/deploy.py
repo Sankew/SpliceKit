@@ -470,10 +470,12 @@ class Publication:
         self.parent = parent
         self.home = parent.parents[1]
         self.folder = Path(tempfile.mkdtemp(prefix=".SpliceKit-deploy-", dir=parent))
+        self.folder_identity = identity(self.folder)
         self.items = []
         self.originals = {}
         self.created = []
         self.keep = False
+        self.verify_disposal = None
 
     def directory(self, path):
         if not path.is_relative_to(self.home) or ".." in path.parts:
@@ -556,7 +558,9 @@ class Publication:
                     raise RuntimeError(f"Changed script during staging at {source}")
                 write_record(source.parent / ".incoming-script", payload)
             plan.append(record)
-        write_record(self.folder / "plan.json", json.dumps(plan, indent=2).encode())
+        self.journal = json.dumps(plan, indent=2).encode()
+        write_record(self.folder / "plan.json", self.journal)
+        self.journal_identity = identity(self.folder / "plan.json")
         pending = self.parent / PENDING
         verify_lock()
         ready(app, expected)
@@ -576,14 +580,14 @@ class Publication:
             check_pending(self.parent, recovering=True)
             if identity(app) != plan[-1]["incoming"] or managed_identity(app, runnable=True)[0] != expected[0]:
                 raise RuntimeError("Cannot verify the published edition.")
-            retire(self.parent, plan, self.folder, guard, published=True)
+            retire(self.parent, plan, self.folder, guard, published=True, owner=self)
             self.keep = False
         except BusyInstallation as failure:
             raise RuntimeError(f"{failure} Keep {pending}. After the editors and tools close, "
                                "run make -f Scripts/Makefile recover-deploy before retrying.") from failure
         except BaseException as failure:
             try:
-                restore(self.parent, verify_lock, self.folder)
+                restore(self.parent, verify_lock, self.folder, owner=self)
                 self.keep = False
             except BaseException as recovery:
                 raise RuntimeError(f"{failure}. Rollback needs attention. Keep {pending} and run "
@@ -591,10 +595,14 @@ class Publication:
             raise
 
     def cleanup(self):
-        if self.keep or identity(self.parent / PENDING):
+        if self.keep:
             return
-        if identity(self.folder):
-            shutil.rmtree(self.folder)
+        if self.verify_disposal is not None:
+            self.verify_disposal()
+        elif identity(self.parent / PENDING):
+            return
+        verify_item(self.folder, self.folder_identity, None)
+        shutil.rmtree(self.folder)
         for path in reversed(self.created):
             try:
                 path.rmdir()  # Never remove a populated directory.
@@ -614,7 +622,7 @@ def recovery_target(parent, name):
     raise RuntimeError(f"Unexpected recovery target {name}")
 
 
-def retire(parent, plan, archive, guard, *, published):
+def retire(parent, plan, archive, guard, *, published, owner=None):
     """Recheck both sides after all moves and the captured backups at their disposal names."""
     pending = parent / PENDING
     captured = []
@@ -646,26 +654,36 @@ def retire(parent, plan, archive, guard, *, published):
     journal = identity(pending)
     guard()
     move(pending, archive)
-    try:
-        verify_item(archive, journal, None)
-        for relative, saved, digest, target, live, revision in captured:
-            verify_item(target, live, revision)
-            verify_item(archive / relative, saved, digest)
-        guard(retired=archive)
-    except BaseException as failure:
-        # Keep the recovery gate in place on a late edit. Never overwrite a
-        # newly created marker or discard the private directory on failure.
+
+    def verify_archive():
         try:
             verify_item(archive, journal, None)
-            move(archive, pending)
-        except BaseException as conflict:
-            raise RuntimeError(f"Keep {archive} and {pending}. {conflict}") from failure
-        if isinstance(failure, BusyInstallation):
-            raise
-        raise RuntimeError(f"Files changed during retirement. Keep {pending}. {failure}") from failure
+            if owner is not None:
+                verify_item(archive / "plan.json", owner.journal_identity, hashlib.sha256(owner.journal).hexdigest())
+            for relative, saved, digest, target, live, revision in captured:
+                verify_item(target, live, revision)
+                verify_item(archive / relative, saved, digest)
+            guard(retired=archive)
+        except BaseException as failure:
+            # Keep the recovery gate in place on a late edit. Never overwrite a
+            # newly created marker or discard the private directory on failure.
+            try:
+                verify_item(archive, journal, None)
+                move(archive, pending)
+            except BaseException as conflict:
+                raise RuntimeError(f"Keep {archive} and {pending}. {conflict}") from failure
+            raise RuntimeError(f"Cleanup stopped. Keep {pending} and run make -f Scripts/Makefile recover-deploy "
+                               f"after the editors and tools close. {failure}") from failure
+
+    if owner is None:
+        verify_archive()  # Explicit recovery keeps this archive permanently.
+    else:
+        # Final validation belongs at the point of recursive removal, after
+        # either direction of publication. Use the in-memory revisions.
+        owner.verify_disposal = verify_archive
 
 
-def restore(parent, verify_lock, retired=None):
+def restore(parent, verify_lock, retired=None, *, owner=None):
     """Undo the named promotions, leaving conflicting scripts and the journal intact."""
     verify_lock()
     check_pending(parent, recovering=True)
@@ -676,7 +694,10 @@ def restore(parent, verify_lock, retired=None):
     plan_path = pending / "plan.json"
     if not regular(plan_path):
         raise RuntimeError("Unexpected recovery plan. Keep the folder and contact support.")
-    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    contents = plan_path.read_bytes()
+    if owner is not None and contents != owner.journal:
+        raise RuntimeError("The deployment record changed. Keep the saved files and contact support.")
+    plan = json.loads(contents.decode("utf-8"))
     if not isinstance(plan, list) or not plan:
         raise RuntimeError("Incomplete deployment recovery plan")
     scripts = []
@@ -761,7 +782,7 @@ def restore(parent, verify_lock, retired=None):
     # Explicit recovery keeps the incoming files for inspection. Never recursively
     # delete a directory read from a journal.
     archive = retired or parent / (".SpliceKit-deploy-recovered-" + uuid.uuid4().hex)
-    retire(parent, plan, archive, guard, published=False)
+    retire(parent, plan, archive, guard, published=False, owner=owner)
     return archive
 
 

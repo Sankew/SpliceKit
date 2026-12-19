@@ -226,6 +226,7 @@ class DeveloperDeploymentTests(unittest.TestCase):
         nested.parent.mkdir(parents=True)
         nested.write_bytes(b"prior")
         move = self.model_move(fallback)
+        cleanup = deploy.Publication.cleanup
 
         def edit(path):
             before = path.stat()
@@ -244,6 +245,8 @@ class DeveloperDeploymentTests(unittest.TestCase):
                 self.assertEqual(deploy.managed_identity(self.app), self.saved)
 
         def race(source, target, *, swap=False):
+            if phase == "rollback-cleanup" and swap and target == self.app:
+                raise OSError("injected publication failure")
             if phase == "move" and ((not fallback and swap and target == self.app) or
                                     (fallback and source == self.app)):
                 edit(nested)
@@ -252,7 +255,14 @@ class DeveloperDeploymentTests(unittest.TestCase):
                 slot = target / str(len(json.loads((target / "plan.json").read_text())) - 1)
                 edit(slot / ("previous" if fallback else self.app.name) / self.resource)
 
-        with patch.object(deploy, "sign_app", side_effect=sign), patch.object(deploy, "move", side_effect=race):
+        def clean(transaction):
+            if phase in ("cleanup", "rollback-cleanup"):
+                slot = transaction.folder / str(len(transaction.items) - 1)
+                edit(slot / ("previous" if fallback else self.app.name) / self.resource)
+            cleanup(transaction)
+
+        with patch.object(deploy, "sign_app", side_effect=sign), patch.object(deploy, "move", side_effect=race), \
+                patch.object(deploy.Publication, "cleanup", clean):
             if phase == "ordinary":
                 deploy.deploy(self.parent, self.args)
                 self.assertEqual(nested.read_bytes(), b"prior")
@@ -262,7 +272,9 @@ class DeveloperDeploymentTests(unittest.TestCase):
                 return
             with self.assertRaisesRegex(RuntimeError, "changed") as failure:
                 deploy.deploy(self.parent, self.args)
-        retained, = self.parent.glob(".SpliceKit-deploy-*")
+        # An automatic rollback can also keep an independent Lua writer archive.
+        retained, = (p for p in self.parent.glob(".SpliceKit-deploy-*")
+                     if not p.name.startswith(".SpliceKit-deploy-recovered-"))
         self.assertIn(str(retained), str(failure.exception))
         if phase == "prepare":
             self.assert_preserved()
@@ -291,6 +303,26 @@ class DeveloperDeploymentTests(unittest.TestCase):
     def test_nested_atomic_save_after_copy_preserves_signed_and_live_trees(self):
         self.check_app_revision("prepare", atomic=True)
 
+    def test_added_resource_after_copy_survives_clean_retry(self):
+        added = self.app / "Contents/Resources/local"
+
+        def sign(*_):
+            added.parent.mkdir(exist_ok=True)
+            added.write_bytes(b"unrelated")
+
+        with patch.object(deploy, "sign_app", side_effect=sign), self.assertRaisesRegex(RuntimeError, "changed"):
+            deploy.deploy(self.parent, self.args)
+        self.assert_preserved()
+        self.assertFalse(self.pending.exists())
+        self.assertEqual(added.read_bytes(), b"unrelated")
+        retained, = self.parent.glob(".SpliceKit-deploy-*")
+        self.assertFalse((retained / self.app.name / added.relative_to(self.app)).exists())
+        with patch.object(deploy, "sign_app"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(added.read_bytes(), b"unrelated")
+        self.assertEqual(self.tool.read_text(), "new payload")
+        self.assertTrue(retained.is_dir())
+
     def test_swap_checks_displaced_resource_after_in_place_save(self):
         self.check_app_revision("move")
 
@@ -309,6 +341,32 @@ class DeveloperDeploymentTests(unittest.TestCase):
     def test_fallback_retirement_preserves_late_nested_edit_and_journal(self):
         self.check_app_revision("retire", atomic=True, fallback=True)
 
+    def test_nested_edit_at_final_cleanup_retains_both_editor_trees(self):
+        self.check_app_revision("cleanup", fallback=True)
+
+    def test_nested_edit_at_rollback_cleanup_retains_withdrawn_tree(self):
+        self.check_app_revision("rollback-cleanup", atomic=True)
+
+    def test_automatic_rollback_refuses_a_plan_that_lost_its_editor_revisions(self):
+        move = self.model_move(False)
+        plan_path = self.pending / "plan.json"
+
+        def drop_revisions(source, target, *, swap=False):
+            if swap and target == self.app:
+                plan = json.loads(plan_path.read_text())
+                del plan[-1]["original"], plan[-1]["payload"]
+                plan_path.write_text(json.dumps(plan))
+                raise OSError("injected publication failure")
+            move(source, target, swap=swap)
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=drop_revisions), \
+                self.assertRaisesRegex(RuntimeError, "deployment record changed"):
+            deploy.deploy(self.parent, self.args)
+        self.assertEqual(deploy.managed_identity(self.app), self.saved)
+        slot = self.pending / str(len(json.loads(plan_path.read_text())) - 1)
+        self.assertTrue((slot / self.app.name / deploy.BINARY).is_file())
+        self.assertEqual(self.tool.read_text(), "new payload")
+
     def test_unchanged_nested_resource_survives_swap(self):
         self.check_app_revision("ordinary")
 
@@ -319,7 +377,9 @@ class DeveloperDeploymentTests(unittest.TestCase):
         move = self.model_move(True)
 
         def stop(source, target, *, swap=False):
-            if target == self.app:
+            # Let the unsupported swap reach the exclusive fallback. Fail both
+            # the final promotion and its attempted compensation.
+            if not swap and target == self.app:
                 raise OSError("offline")
             move(source, target, swap=swap)
 
