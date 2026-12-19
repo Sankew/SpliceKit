@@ -732,7 +732,7 @@ static NSString *rbn2_busName(id root, NSString *u, BOOL sub) {
 // real edits through collections, including those assigned only picture
 // or captions. An explicit clip assignment may override an internal
 // default audio component, never an independent connected edit.
-static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *audible, NSDictionary *cover, NSHashTable *path) {
+static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *audible, NSDictionary *cover, NSHashTable *path, NSMutableDictionary *leaves) {
     if (!item || depth > 64 || [path containsObject:item]) return NO;
     if (depth && isBusClip(item)) return YES;
     [path addObject:item];
@@ -760,6 +760,7 @@ static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *
             }
             own[main] = main; own[uid] = main;
             roles[main] = main; roles[uid] = main;
+            if (leaves) leaves[uid] = main;
         }
     } else if (depth && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count]) return NO;
     for (NSString *field in @[@"containedItems", @"anchoredItems"]) {
@@ -770,13 +771,13 @@ static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *
             BOOL component = own.count && [field isEqual:@"containedItems"] &&
                 ![item isKindOfClass:objc_getClass("FFAnchoredCollection")] &&
                 [child isKindOfClass:objc_getClass("FFAnchoredMediaComponent")];
-            if (!rbn2_collect(child, depth + 1, roles, audible, component ? own : nil, path)) return NO;
+            if (!rbn2_collect(child, depth + 1, roles, audible, component ? own : nil, path, leaves)) return NO;
         }
     }
     [path removeObject:item];
     return YES;
 }
-static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles) {
+static BOOL rbn2_membership(id root, int depth, NSMutableDictionary *roles, NSMutableDictionary *assigned) {
     id advertised = [msg0(root, "roles") copy];
     if (![advertised conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
     NSMutableSet *audible = [NSMutableSet set];
@@ -787,8 +788,9 @@ static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles) {
         [audible addObject:uid];
     }
     return rbn2_collect(root, depth, roles, audible, nil,
-                         [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality]);
+                         [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality], assigned);
 }
+static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles) { return rbn2_membership(root, depth, roles, nil); }
 static NSDictionary *rbn2_liveState(NSDictionary *live) {
     if (!live) return nil;
     NSMutableDictionary *state = [NSMutableDictionary dictionary];

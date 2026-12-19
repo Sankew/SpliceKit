@@ -13,6 +13,7 @@ static unsigned fixtureInnerCalls, fixtureInnerSuccess;
 @interface FixtureGraph : NSObject
 @property id anchoredObject;
 @property (nonatomic, copy) NSSet *playRoles;
+@property (nonatomic, copy) NSSet *requestedRoles;
 @property (nonatomic, strong) id audioEffects;
 @property BOOL isForPlayback;
 @end
@@ -29,6 +30,7 @@ static int fixtureFailAt;
 static void *fixtureAdjust(id src, SEL sel, id opts) { return (__bridge void *)opts; }
 static void *fixtureStream(id src, SEL sel, void *ctx, id opts) {
     FixtureGraph *graph = [FixtureGraph new];
+    graph.requestedRoles = msg0(opts, "playRoles");
     rb_adjust(src, sel, graph);
     [fixtureChildren addObject:graph];
     if (fixtureSync && graph.playRoles && objc_getAssociatedObject(graph.playRoles, &rbRequestTag)) {
@@ -44,10 +46,14 @@ static void *fixtureStream(id src, SEL sel, void *ctx, id opts) {
 static int fixtureConnect(void *g, void *node, void *other, void *otherNode, unsigned index, unsigned element) {
     return (int)index == fixtureFailAt ? -1 : 0;
 }
+static AudioUnit fixtureNoUnit(void *graph, void *node) { return NULL; }
 static BOOL fixtureCaller(BOOL (^body)(FixtureGraph *, FixtureGraph *)) {
     __typeof__(gOrigNew) oldNew = gOrigNew;
     __typeof__(gOrigAdjust) oldAdjust = gOrigAdjust;
     __typeof__(G_ConnectExt) oldConnect = G_ConnectExt;
+    __typeof__(G_GetAU) oldGetAU = G_GetAU;
+    BOOL oldMeters = gWantMeters, oldForce = gMeterForce;
+    G_GetAU = fixtureNoUnit; gWantMeters = gMeterForce = NO;
     gOrigNew = fixtureStream; gOrigAdjust = fixtureAdjust; G_ConnectExt = fixtureConnect;
     fixtureFailAt = -1; fixtureInnerCalls = fixtureInnerSuccess = 0;
     fixtureChildren = [NSMutableArray array];
@@ -57,6 +63,7 @@ static BOOL fixtureCaller(BOOL (^body)(FixtureGraph *, FixtureGraph *)) {
     @finally {
         fixtureRefuseRoles = fixtureRefuseEffects = fixtureSync = fixtureCopyRoles = NO;
         fixtureChildren = nil; gOrigNew = oldNew; gOrigAdjust = oldAdjust; G_ConnectExt = oldConnect;
+        G_GetAU = oldGetAU; gWantMeters = oldMeters; gMeterForce = oldForce;
     }
 }
 static id fixtureRequest(FixtureGraph *src, FixtureGraph *opts) {
@@ -110,6 +117,79 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
     });
 }
 static void audioTests(void) {
+    test("a full split needs untreated Bob while an explicit Music stem and Bob solo keep their filters", ^BOOL{
+        project(YES); dialogue().gain = 1;
+        host.primaryObject.anchoredItems[0].localAudioEffects.gain = 1;
+        if (![doHideUser() hasPrefix:@"hidden"]) return NO;
+        FixtureRoot *root = host.primaryObject;
+        FixtureRole *alice = host.roleMap[@"alice"], *bob = role(@"bob", @"Bob", host.roleMap[@"dialogue"]);
+        FixtureRole *music = role(@"music", @"Music", nil);
+        FFAnchoredClip *voice = makeClip(@"Bob", nil, 1), *score = makeClip(@"Music", nil, 1);
+        voice.roles = [NSSet setWithObject:bob]; score.roles = [NSSet setWithObject:music];
+        voice.fileURL = [NSURL fileURLWithPath:@"/Rushes/Bob.wav"]; score.fileURL = [NSURL fileURLWithPath:@"/Rushes/Score.wav"];
+        voice.mediaIdentifier = @"voice"; score.mediaIdentifier = @"score";
+        FFAnchoredCollection *group = [FFAnchoredCollection new];
+        group.roles = [NSSet set]; group.containedItems = [root.containedItems arrayByAddingObject:voice]; group.anchoredItems = @[];
+        root.containedItems = @[group, score];
+        NSSet *partial = [NSSet setWithObjects:alice, music, nil], *full = [partial setByAddingObject:bob];
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureSync = YES;
+            for (int master = 0; master < 2; ++master) {
+                if (master && !publishGain(kMasterUID, 0.8)) return NO;
+                prefs[@"RBMasterBus"] = @(master);
+                for (int meters = 0; meters < 2; ++meters) {
+                    gWantMeters = meters;
+                    for (int playback = 0; playback < 2; ++playback) {
+                        [fixtureChildren removeAllObjects]; fixtureInnerCalls = fixtureInnerSuccess = 0;
+                        opts.isForPlayback = playback; opts.playRoles = nil;
+                        root.roles = partial; ++gRBGen;
+                        if (fixtureRequest(src, opts) || fixtureChildren.count || fixtureInnerCalls) return NO;
+                        root.roles = full; ++gRBGen;
+                        if (!fixtureRequest(src, opts) || fixtureInnerCalls != master || fixtureInnerSuccess != master ||
+                            fixtureChildren.count != 2 + master) return NO;
+                        int voices = 0, scores = 0, wrappers = 0;
+                        for (FixtureGraph *child in fixtureChildren) {
+                            if (child.audioEffects) {
+                                if (stackVolume(child.audioEffects) != 0.8 || ![child.playRoles isEqual:full]) return NO;
+                                ++wrappers;
+                            } else if ([child.playRoles isEqual:[NSSet setWithObject:bob]]) ++voices;
+                            else if ([child.playRoles isEqual:[NSSet setWithObject:music]]) ++scores;
+                            else return NO; // including a child that would play Alice
+                        }
+                        if (voices != 1 || scores != 1 || wrappers != master) return NO;
+                        [fixtureChildren removeAllObjects]; fixtureInnerCalls = fixtureInnerSuccess = 0;
+                        NSSet *requested = [NSSet setWithObject:playback ? bob : music];
+                        opts.playRoles = requested;
+                        if (!fixtureRequest(src, opts) || fixtureChildren.count != 1 + (master && playback) ||
+                            fixtureInnerCalls != (master && playback) || fixtureInnerSuccess != fixtureInnerCalls) return NO;
+                        for (FixtureGraph *child in fixtureChildren)
+                            if (![(child.playRoles ?: child.requestedRoles) isEqual:requested]) return NO;
+                    }
+                }
+            }
+            return YES;
+        });
+    });
+    test("a Master alone checks full membership and a meter-only failure leaves the ordinary source intact", ^BOOL{
+        project(YES);
+        [host.primaryObject.anchoredItems removeObjectsInRange:NSMakeRange(1, 2)];
+        FixtureRole *music = role(@"music", @"Music", nil);
+        FFAnchoredClip *clip = makeClip(@"Music", nil, 1);
+        clip.roles = [NSSet setWithObject:music]; clip.fileURL = [NSURL fileURLWithPath:@"/Rushes/Music.wav"];
+        host.primaryObject.containedItems = [host.primaryObject.containedItems arrayByAddingObject:clip];
+        host.primaryObject.roles = [NSSet setWithObject:music]; ++gRBGen;
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            fixtureSync = YES; prefs[@"RBMasterBus"] = @YES;
+            if (fixtureRequest(src, opts) || fixtureChildren.count) return NO;
+            NSSet *partial = host.primaryObject.roles;
+            host.primaryObject.roles = [partial setByAddingObject:host.roleMap[@"alice"]]; ++gRBGen;
+            if (!fixtureRequest(src, opts) || fixtureInnerSuccess != 1) return NO;
+            [host.primaryObject.anchoredItems removeAllObjects]; host.primaryObject.roles = partial; ++gRBGen;
+            [fixtureChildren removeAllObjects]; gWantMeters = YES;
+            FixtureGraph *dry = fixtureRequest(src, opts);
+            return [dry isKindOfClass:FixtureGraph.class] && !dry.playRoles && !dry.requestedRoles && fixtureChildren.count == 1;
+        });
+    });
     test("manual Show preserves a newer saved mute or gain through Share, reopen and a clean retry", ^BOOL{
         for (int mute = 0; mute < 2; ++mute) {
             FixtureProject *share = project(YES), *source = project(YES);
@@ -722,7 +802,7 @@ static void audioTests(void) {
             FixtureStack *stack = [FixtureStack new]; stack.gain = 0.5;
             BOOL required = NO;
             id result = (__bridge_transfer id)buildMix(src, NULL, NULL, opts, root,
-                @[@{@"main":@"music", @"stack":stack}], NO, gStreamEpoch, &required);
+                @{@"busses":@[@{@"main":@"music", @"stack":stack}], @"assigned":@{@"mix":@"dialogue"}}, gStreamEpoch, &required);
             NSMutableSet *unionRoles = [NSMutableSet set];
             for (FixtureGraph *child in fixtureChildren) [unionRoles unionSet:child.playRoles];
             return result && required && fixtureChildren.count == 2 && [unionRoles isEqual:root.roles];

@@ -737,14 +737,16 @@ static NSDictionary *subRoleMap(id root) {     // cached per (root, generation, 
 // Use real assignments to check the advertised role partition. A parent
 // can remain advertised while a connected or nested subrole is missing.
 static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles);
-static NSDictionary *rb_usage(id root) {
+static BOOL rbn2_membership(id root, int depth, NSMutableDictionary *roles, NSMutableDictionary *assigned);
+static NSDictionary *rb_usageWithAssignments(id root, NSMutableDictionary *assigned) {
     long generation = gRBGen;
     NSMutableDictionary *used = [NSMutableDictionary dictionary];
     @try {
-        if (!root || !rbn2_content(root, 0, used) || generation != gRBGen) return nil;
+        if (!root || !rbn2_membership(root, 0, used, assigned) || generation != gRBGen) return nil;
         return [used copy];
     } @catch (id e) { return nil; }
 }
+static NSDictionary *rb_usage(id root) { return rb_usageWithAssignments(root, nil); }
 static NSDictionary *rb_audioParents(id root) {
     id roles = [msg0(root, "roles") copy];
     if (![roles conformsToProtocol:@protocol(NSFastEnumeration)]) return nil;
@@ -926,6 +928,7 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
     NSMutableArray *busses = [NSMutableArray array];
     NSDictionary *parents = uids.count ? rb_audioParents(root) : @{};
     NSDictionary *used = nil;
+    NSMutableDictionary *assigned = [NSMutableDictionary dictionary];
     NSMutableDictionary *plan = [@{@"shown":@(published.count || local.count)} mutableCopy];
     NSSet *verify = disk[kVerifyAnchors] ? [NSSet setWithArray:disk[kVerifyAnchors]] : nil;
     for (NSString *uid in uids) {
@@ -973,7 +976,7 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
             else plan[@"master"] = stack;
             continue;
         }
-        if (!used) used = rb_usage(root);
+        if (!used) used = rb_usageWithAssignments(root, assigned);
         if (!parents || !used || (parents[uid] && used[uid] && ![parents[uid] isEqual:used[uid]])) return nil;
         NSString *current = parents[uid] ?: used[uid];
         BOOL sub = clip ? isSubMixClip(clip) : ([entry[@"subMix"] boolValue] || (current && ![current isEqual:uid]));
@@ -988,6 +991,10 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
         else bus[@"stack"] = stack;
         [busses addObject:[bus copy]];
     }
+    // A Master can wrap a full set without any active role buses.
+    // Do not invent an assignment for each subrole's implicit parent.
+    if (!used && plan[@"master"]) used = rb_usageWithAssignments(root, assigned);
+    if (used) plan[@"assigned"] = [assigned copy];
     plan[@"busses"] = [busses copy];
     if (published && !rb_stillPublished(published)) return nil;
     return [plan copy];
@@ -1276,16 +1283,20 @@ static void *buildSubMix(id src, SEL _cmd, void *ctx, id opts, NSDictionary *rol
     return assembleMix(src, _cmd, ctx, opts, plain, cfgs, @"subMixer", NO, epoch);
 }
 static NSUInteger distinctSubs(NSSet *roles) { NSMutableSet *u = [NSMutableSet set]; for (id r in roles) if (isSubRoleObj(r)) { NSString *x = uidOfRole(r); if (x) [u addObject:x]; } return u.count; }
-static BOOL rb_mixCoverage(NSArray *busses, NSSet *roles, BOOL full) {
+static BOOL rb_mixCoverage(NSDictionary *plan, NSSet *roles, BOOL full) {
     NSMutableDictionary *inputs = [NSMutableDictionary dictionary];
     NSMutableSet *families = [NSMutableSet set];
     for (id role in roles) {
         if (!isAudioRole(role)) continue;
         NSString *uid = uidOfRole(role), *main = mainUUIDOfRole(role);
-        if (!uid.length || !main.length || (inputs[uid] && ![inputs[uid] isEqual:main])) return NO;
+        if (!uid.length || !main.length || inputs[uid] || (isSubRoleObj(role) == [uid isEqual:main])) return NO;
         inputs[uid] = main; [families addObject:main];
     }
-    for (NSDictionary *bus in busses) {
+    NSDictionary *assigned = plan[@"assigned"];
+    if (full && !assigned) return NO;
+    for (NSString *uid in assigned)
+        if ((full || inputs[uid]) && ![inputs[uid] isEqual:assigned[uid]]) return NO;
+    for (NSDictionary *bus in plan[@"busses"]) {
         if (![bus[@"assigned"] boolValue]) continue;
         NSString *main = bus[@"main"], *sub = bus[@"sub"];
         if (full && ![families containsObject:main]) return NO;
@@ -1295,7 +1306,9 @@ static BOOL rb_mixCoverage(NSArray *busses, NSSet *roles, BOOL full) {
     }
     return YES;
 }
-static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray *busses, BOOL masterSilent, unsigned long epoch, BOOL *required) {
+static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSDictionary *plan, unsigned long epoch, BOOL *required) {
+    NSArray *busses = plan[@"busses"];
+    BOOL masterSilent = [plan[@"silent"] boolValue];
     *required = busses.count || masterSilent;
     id plain = (__bridge id)gOrigAdjust(src, SEL_("_adjustAudioStreamOptions:"), opts);
     if (!plain) return NULL;
@@ -1320,7 +1333,14 @@ static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray 
     }
     BOOL fullMix = !incoming.count || bool0(plain, "isForPlayback");
     if (fullMix && masterSilent) { rb_log(@"buildMix '%@': Master Mix disabled -> silent", seqNameOf(rootObj)); return assembleMix(src, _cmd, ctx, opts, plain, @[], @"mixer (master silent)", YES, epoch); }
-    if (!rb_mixCoverage(busses, all, !incoming.count)) return NULL;
+    if (!incoming.count && !plan[@"assigned"] && !*required) {
+        // A meter-only request may use the unmodified source when the
+        // full split is uncertain. Never silently omit part of the edit.
+        NSMutableDictionary *assigned = [NSMutableDictionary dictionary];
+        if (!rb_usageWithAssignments(rootObj, assigned)) return NULL;
+        plan = @{@"assigned":[assigned copy]};
+    }
+    if (!rb_mixCoverage(plan, all, !incoming.count)) return NULL;
     for (NSString *m in mains) {
         NSMutableSet *r = [NSMutableSet set];
         for (id role in all) if (![used containsObject:role] && [mainUUIDOfRole(role) isEqual:m]) [r addObject:role];
@@ -1383,7 +1403,7 @@ static void *rbInnerStream(id src, SEL cmd, void *ctx, id opts, NSSet *incoming,
         @try {
             if (plan) {
                 BOOL required = YES;
-                r = buildMix(src, cmd, ctx, opts, msg0(src, "anchoredObject"), plan[@"busses"], [plan[@"silent"] boolValue], epoch, &required);
+                r = buildMix(src, cmd, ctx, opts, msg0(src, "anchoredObject"), plan, epoch, &required);
                 // A Master with no affected roles needs its original input.
                 if (!r && !required) {
                     tInner++;
@@ -1438,7 +1458,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                             for (id role in [msg0(obj, "roles") copy]) [allRoles addObject:role];
                             masterRoles = allRoles;
                         }
-                        if (master && !rb_mixCoverage(busses, masterRoles, !incoming.count)) return NULL;
+                        if (master && !rb_mixCoverage(plan, masterRoles, !incoming.count)) return NULL;
                     }
                 }
                 if (gLogAll) rb_log(@"root request seq='%@' id=%@ obj=%p playback=%d busses=%lu master=%d fromClips=%d caller=%s", seqNameOf(obj), seqIDOf(obj), obj,
@@ -1469,7 +1489,7 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
                     } else {
                         tBuildDepth++;
                         void *r = NULL;
-                        @try { r = buildMix(self, _cmd, ctx, opts, obj, busses, [plan[@"silent"] boolValue], epoch, &required); }
+                        @try { r = buildMix(self, _cmd, ctx, opts, obj, plan, epoch, &required); }
                         @finally { tBuildDepth--; }
                         if (r || required) return r;
                     }
