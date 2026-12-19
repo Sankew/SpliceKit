@@ -19,6 +19,25 @@ MODELS = ROOT / "Patcher/SpliceKit/Models"
 DEPENDENCY = "@rpath/SpliceKit.framework/Versions/A/SpliceKit"
 
 
+class PatcherSourceBoundaries(unittest.TestCase):
+    """Check code outside the disposable probe without loading an editor or touching cfprefsd."""
+
+    def test_patcher_does_not_target_original_editor_preferences(self):
+        for source in (ROOT / "Patcher/SpliceKit").rglob("*.swift"):
+            with self.subTest(source=source.name):
+                text = source.read_text()
+                self.assertNotIn("CloudContentFirstLaunchCompleted", text)
+                self.assertNotIn("FFCloudContentDisabled", text)
+                self.assertNotRegex(text, r"CFPreferences(?:Set|AppSynchronize)|UserDefaults\(\s*suiteName:")
+
+    def test_runtime_cloud_preferences_are_read_only(self):
+        runtime = (ROOT / "Sources/SpliceKit.m").read_text()
+        for key in ("CloudContentFirstLaunchCompleted", "FFCloudContentDisabled"):
+            for line in runtime.splitlines():
+                if key in line:
+                    self.assertIn(f'boolForKey:@"{key}"', line)
+
+
 @unittest.skipUnless(sys.platform == "darwin", "macOS app setup")
 class PatcherSetupTests(unittest.TestCase):
     @classmethod
@@ -246,11 +265,12 @@ int main(int argc, char **argv) {
         self.change_plist(self.original, CFBundleIdentifier=original_id)
         self.invoke("install", "ok")
         self.assertEqual(self.invoke("selection"), original_id)
+        self.assertEqual(self.invoke("access"), original_id)
         previous = self.destination.stat().st_ino
         for version in ("13.0", "14.0"):
             self.change_plist(self.original, CFBundleIdentifier=other_id, CFBundleShortVersionString=version)
             self.assertEqual(self.invoke("status"), "notInstalled false false false")
-            for action in ("selection", "update", "rebuild"):
+            for action in ("selection", "access", "update", "rebuild"):
                 with self.subTest(version=version, action=action):
                     self.assertIn("different Final Cut Pro edition", self.invoke(action, "ok", success=False))
                     self.assertEqual(self.destination.stat().st_ino, previous)
@@ -258,12 +278,34 @@ int main(int argc, char **argv) {
         (self.payload / "tools/insert_dylib").unlink()
         self.invoke("update", "ok")
         self.assertEqual(self.invoke("selection"), original_id)
+        self.assertEqual(self.invoke("access"), original_id)
 
     def test_creator_original_cannot_replace_or_select_standard_copy(self):
         self.check_edition_collision("com.apple.FinalCut", "com.apple.FinalCutApp")
 
     def test_standard_original_cannot_replace_or_select_creator_copy(self):
         self.check_edition_collision("com.apple.FinalCutApp", "com.apple.FinalCut")
+
+    def test_launch_gate_never_defaults_a_missing_or_wrong_edition_to_standard(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        for app in (self.destination, self.original):
+            plist = app / "Contents/Info.plist"
+            data = plist.read_bytes()
+            for identifier in (None, "other.example", "com.apple.FinalCutApp"):
+                with self.subTest(app=app, identifier=identifier):
+                    info = plistlib.loads(data)
+                    if identifier is None:
+                        del info["CFBundleIdentifier"]
+                    else:
+                        info["CFBundleIdentifier"] = identifier
+                    plist.write_bytes(plistlib.dumps(info))
+                    before = self.snapshot()
+                    self.assertEqual(self.invoke("status"), "notInstalled false false false")
+                    self.invoke("access", success=False)
+                    self.assertEqual(self.snapshot(), before)
+            plist.write_bytes(data)
+            self.assertEqual(self.invoke("access"), "com.apple.FinalCut")
 
     def test_newer_original_leaves_existing_editor_update_available_without_tools(self):
         self.fixture()

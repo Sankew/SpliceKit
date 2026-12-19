@@ -3895,13 +3895,9 @@ static void SpliceKit_handleSubscriptionValidation(void) {
             method_setImplementation(m, (IMP)returnNO_silent);
     }
 
-    // The standard launch path triggers a CloudContent first-launch flow that
-    // requires CloudKit entitlements (lost after re-signing). Mark it as already
-    // completed to prevent the CloudKit crash.
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    [defaults setBool:YES forKey:@"CloudContentFirstLaunchCompleted"];
-    [defaults setBool:YES forKey:@"FFCloudContentDisabled"];
-
+    // Each enhanced copy shares the original editor's defaults domain.
+    // Keep CloudContent crash handling local to this process. Leave the
+    // user's first-launch state and content preferences untouched.
     SpliceKit_log(@"  Subscription validation configured");
     SpliceKit_logCloudContentGuardSummary(@"subscription-validation");
 }
