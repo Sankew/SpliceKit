@@ -20,7 +20,7 @@ if type(u.db_to_gain) ~= "function" then
 end
 
 local duck = require("skducking_4_1")
-if type(duck) ~= "table" or duck.snapshotVerified ~= true then
+if type(duck) ~= "table" or duck.snapshotVerified ~= true or duck.seekVerified ~= true then
     error("Update lib/skducking_4_1.lua together with this example and reopen Final Cut Pro")
 end
 duck(MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)

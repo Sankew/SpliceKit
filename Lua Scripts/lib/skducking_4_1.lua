@@ -26,7 +26,8 @@ end
 
 local function rejected(reply)
     return type(reply) ~= "table" or reply.error or reply.warning or reply.partial or reply.uncertain
-        or reply.ok == false or (reply.status and reply.status ~= "ok")
+        or reply.ok == false or reply.success == false or reply.cancelled or reply.canceled
+        or (reply.status and reply.status ~= "ok")
 end
 
 local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURATION)
@@ -38,6 +39,7 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
     local version = sk.rpc("system.version", {})
     if rejected(version) or type(version.capabilities) ~= "table" or
             version.capabilities.duckingSnapshotVerified ~= true or
+            version.capabilities.duckingSeekVerified ~= true or
             version.capabilities.volumeCurveVerified ~= true or
             version.capabilities.volumeAtPlayhead ~= true or
             version.capabilities.volumeKeyframeVerified ~= true then
@@ -46,6 +48,7 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
 
     local state = sk.rpc("timeline.getDetailedState", {duckingLane = MUSIC_LANE})
     if rejected(state) or type(state.items) ~= "table" or state.itemCount ~= #state.items or
+            type(state.playheadTime) ~= "table" or not finite(state.playheadTime.seconds) or
             type(state.sequenceHandle) ~= "string" or state.sequenceHandle == "" or
             type(state.duckingRevision) ~= "string" or state.duckingRevision == "" then
         error("Cannot read the complete primary storyline")
@@ -94,16 +97,22 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
 
     local normal = db_to_gain(NORMAL_VOLUME)
     local ducked = db_to_gain(NORMAL_VOLUME + DUCK_AMOUNT)
+    local function move(time, restoring)
+        local seek = sk.rpc("playback.seekToTime", {
+            seconds = time, expectedSequenceHandle = state.sequenceHandle, expectedDuckingRevision = state.duckingRevision,
+        })
+        if not matches(seek) or seek.seconds ~= time or
+                seek.verified ~= true or not finite(seek.actualTime) or not seek.time or
+                not finite(seek.time.seconds) or math.abs(seek.time.seconds - seek.actualTime) > 0.000001 or
+                (restoring and math.abs(seek.actualTime - time) > 0.000001) then
+            error(restoring and "Original playhead position unconfirmed" or "Could not seek to the next ducking point")
+        end
+        return seek.actualTime
+    end
     local function point(time, gain)
         if time < first or time >= last then return end
-        local seek = sk.seek(time)
-        if rejected(seek) or seek.status ~= "ok" or seek.seconds ~= time or
-                seek.verified ~= true or not finite(seek.actualTime) or not seek.time or
-                not finite(seek.time.seconds) or math.abs(seek.time.seconds - seek.actualTime) > 0.000001 then
-            error("Could not seek to the next ducking point")
-        end
         -- Use host readback, including any rounding to the sequence timebase.
-        local target = seek.actualTime
+        local target = move(time, false)
         if not (first <= target and target < last) then error("Ducking point is outside the music clip") end
         local result = sk.rpc("inspector.set", {
             property = "volume", value = gain, atPlayhead = true, clipHandle = music.handle,
@@ -133,13 +142,16 @@ local function apply(progress, MUSIC_LANE, DUCK_AMOUNT, NORMAL_VOLUME, FADE_DURA
         if FADE_DURATION > 0 then point(region.finish, ducked) end
         point(region.finish + FADE_DURATION, normal)
     end
+    -- After a failed point the original project or gain may no longer be live.
+    -- Only restore after completing the whole envelope, using the same guard.
+    if progress.written > 0 then move(state.playheadTime.seconds, true) end
     print(string.format("Audio ducking applied %d points over %d regions at %+.1f dB",
                         progress.written, #regions, NORMAL_VOLUME + DUCK_AMOUNT))
 end
 
 -- Remain callable by installed entry points. New entries reject a cached
 -- version of the helper which predates project-bound writes.
-return setmetatable({snapshotVerified = true}, {__call = function(_, ...)
+return setmetatable({snapshotVerified = true, seekVerified = true}, {__call = function(_, ...)
     local progress = {written = 0}
     local ok, reason = pcall(apply, progress, ...)
     if not ok then

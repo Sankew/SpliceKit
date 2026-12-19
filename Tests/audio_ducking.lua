@@ -12,12 +12,23 @@ assert(u.db_to_gain(-144) == 0 and u.db_to_gain(30) == 3.98)
 local function run(fault, clips, example)
     local calls, seeks, writes = {}, {}, {}
     sk = {}
-    function sk.seek(time)
+    function sk.seek() error("Unguarded playhead move") end
+    local function seek_reply(params)
+        assert(params.expectedSequenceHandle == "project-A" and params.expectedDuckingRevision == "rev-1")
+        local time = params.seconds
         seeks[#seeks + 1] = time
+        if fault == "switchedBeforeSeek" then return {error = "project changed"} end
         if fault == "seek" then return {error = "cannot seek"} end
         local seek = {status = "ok", seconds = fault == "stale" and 9 or time,
+                      sequenceHandle = "project-A", duckingRevision = "rev-1",
                       time = {seconds = fault == "edge" and 5 or time}, verified = fault ~= "unverified",
                       actualTime = fault == "edge" and 5 or time}
+        if fault == "seekRevision" and #seeks == 2 then seek.duckingRevision = "rev-2" end
+        if fault == "seekProject" then seek.sequenceHandle = "project-B" end
+        if fault == "restore" and #seeks == 5 then seek.duckingRevision = nil end
+        if fault == "restorePosition" and #seeks == 5 then
+            seek.time.seconds, seek.actualTime = 4, 4
+        end
         if fault == "noReadback" then seek.actualTime = nil end
         if fault == "noTarget" then seek.time = nil end
         return seek
@@ -28,6 +39,7 @@ local function run(fault, clips, example)
             if fault == "old" then return {} end
             return {capabilities = {volumeAtPlayhead = fault == "integer" and 1 or true,
                                     duckingSnapshotVerified = fault ~= "oldSnapshot",
+                                    duckingSeekVerified = fault ~= "oldSeek",
                                     volumeCurveVerified = fault ~= "oldCurve",
                                     volumeKeyframeVerified = fault ~= "unverifiedHost"}}
         elseif method == "timeline.getDetailedState" then
@@ -39,7 +51,10 @@ local function run(fault, clips, example)
                 {lane = -1, start = 1, duration = 8},
             }
             return {items = items, itemCount = #items + (fault == "incomplete" and 1 or 0),
+                    playheadTime = {seconds = 1.5},
                     sequenceHandle = "project-A", duckingRevision = "rev-1"}
+        elseif method == "playback.seekToTime" then
+            return seek_reply(params)
         elseif method == "timeline.selectClipInLane" then
             assert(params.lane == 1)
             assert(params.expectedSequenceHandle == "project-A" and params.expectedDuckingRevision == "rev-1")
@@ -90,11 +105,19 @@ for _, fault in ipairs({"oldSnapshot", "oldCurve", "incomplete", "otherProject",
     local calls, seeks, writes, err = run(fault)
     local expected = ({oldSnapshot = 0, oldCurve = 0, incomplete = 0, otherProject = 0, partial = 2})[fault] or 1
     assert(#writes == expected and #seeks == expected)
-    assert(#calls == ((fault == "oldSnapshot" or fault == "oldCurve") and 1 or fault == "incomplete" and 2 or 3 + expected))
+    assert(#calls == ((fault == "oldSnapshot" or fault == "oldCurve") and 1 or fault == "incomplete" and 2 or 3 + 2 * expected))
     assert(err:find("after " .. (fault == "partial" and 1 or 0) .. " confirmed points"))
     if fault == "partial" then assert(err:find("Inspect rollback")) end
 end
-package.loaded.skducking_4_1 = function() error("Unsafe cached helper invoked") end
+for fault, confirmed in pairs({oldSeek = 0, switchedBeforeSeek = 0, seekProject = 0, seekRevision = 1,
+                               restore = 4, restorePosition = 4}) do
+    local calls, seeks, writes, err = run(fault)
+    assert(#writes == confirmed and #seeks == (fault == "oldSeek" and 0 or confirmed + 1))
+    assert(#calls == (fault == "oldSeek" and 1 or 3 + #seeks + #writes))
+    assert(err:find("after " .. confirmed .. " confirmed points"))
+    if confirmed == 4 then assert(seeks[5] == 1.5 and err:find("Original playhead position")) end
+end
+package.loaded.skducking_4_1 = {snapshotVerified = true}
 local compatible, message = pcall(dofile, "Lua Scripts/examples/audio_ducking_4_1.lua")
 assert(not compatible and message:find("Update lib/skducking_4_1.lua", 1, true))
 package.loaded.skducking_4_1 = nil
@@ -116,13 +139,13 @@ for _, fault in ipairs({"oldLibrary", "old", "integer", "unverifiedHost", "noKey
 end
 
 local _, times, gains = run()
-assert(#gains == 4)
+assert(#gains == 4 and #times == 5 and times[5] == 1.5)
 for i, t in ipairs({1.7, 2, 3, 3.3}) do near(times[i], t) end
 for i, db in ipairs({0, -15, -15, 0}) do near(20 * math.log(gains[i], 10), db) end
 local _, edges, levels = run(nil, {
     {start = 2.1, duration = 5}, {start = 0, duration = 2}, {start = 8, duration = 1},
 })
-assert(#edges == 1 and edges[1] == 1)
+assert(#edges == 2 and edges[1] == 1 and edges[2] == 1.5)
 near(levels[1], 10 ^ (-15 / 20))
 -- Resolve the new helper from the Lua install layout even with a legacy or
 -- customized skutil module already cached in the editor.
@@ -132,7 +155,7 @@ for _, installed in ipairs({{}, {db_to_gain = function() error("custom helper in
     local _, points, levels = run(nil, {
         {startTime = {value = 2, timescale = 1}, duration = {value = 15, timescale = 30}},
     }, "Lua Scripts/examples/audio_ducking_4_1.lua")
-    assert(#points == 4 and #levels == 4)
+    assert(#points == 5 and points[5] == 1.5 and #levels == 4)
     near(points[3], 2.5)
     near(levels[2], 10 ^ (-15 / 20))
     assert(package.loaded.skutil == installed)
