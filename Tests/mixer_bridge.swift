@@ -305,6 +305,54 @@ private struct MixerBridgeTests {
         print("PASS session changes, delayed Begin, reconnect and final data with EOF cannot revive old controls")
     }
 
+    static func checkMixerTargetChanges() async {
+        let f = Fixture()
+        let socket = f.connect()
+        let model = MixerModel(bridge: f.client)
+        await poll(model, socket, state())
+        let old = model.faders[0]
+        let held = model.beginVolumeChange(old)!
+        let begin = await socket.nextSend()
+        precondition(begin.method == "mixer.volumeBegin" && begin.params["lane"] as? Int == -1)
+        socket.confirm(begin)
+        await model.editTask?.value
+        precondition(model.faders[0].isDragging)
+        var moved = strip()
+        moved["lane"] = -2
+        await poll(model, socket, state(strips: [moved]))
+        let updated = model.faders[0]
+        precondition(updated.bindingID != old.bindingID && updated.lane == -2 && !updated.isDragging)
+        let sent = socket.sendCount
+        model.setVolume(held, db: -16)
+        model.endVolumeChange(held)
+        await model.toggleMute(old)
+        precondition(model.beginVolumeChange(old) == nil && socket.sendCount == sent)
+        print("PASS a lane change invalidates the old drag even with the same clip and channel handles")
+
+        var ambiguous = moved
+        ambiguous["targetAmbiguous"] = true
+        ambiguous["playing"] = false
+        ambiguous["volumeAvailable"] = false
+        ambiguous["name"] = ""
+        for field in ["clipHandle", "audioEffectStackHandle", "effectStackHandle", "volumeChannelHandle",
+                      "volumeDB", "volumeLinear"] { ambiguous.removeValue(forKey: field) }
+        await poll(model, socket, state(strips: [ambiguous]))
+        let disabled = model.faders[0]
+        precondition(disabled.targetAmbiguous && !disabled.isActive && !disabled.canSetVolume && model.lastError == nil)
+        precondition(model.beginVolumeChange(updated) == nil && model.beginVolumeChange(disabled) == nil)
+        for field in ["clipHandle", "audioEffectStackHandle", "effectStackHandle", "volumeChannelHandle"] {
+            var conflict = ambiguous
+            conflict[field] = moved[field]
+            await poll(model, socket, state(strips: [conflict]))
+            precondition(!model.faders[0].isActive && model.lastError != nil)
+        }
+        moved["targetAmbiguous"] = false
+        await poll(model, socket, state(strips: [moved]))
+        precondition(model.faders[0].canSetVolume && !model.faders[0].targetAmbiguous)
+        precondition(model.faders[0].bindingID != updated.bindingID && model.beginVolumeChange(updated) == nil)
+        print("PASS an ambiguous skim disables the strip, conflicting handles fail closed and recovery binds fresh controls")
+    }
+
     static func checkDroppedEdits() async {
         for fault in ["refusedBegin", "missingOK", "droppedBegin", "refusedValue", "ignoredValue",
                       "droppedEnd", "failedPoll", "stop"] {
@@ -462,6 +510,7 @@ private struct MixerBridgeTests {
         precondition(!bridge.isConnected && f.deadlines.allSatisfy { $0.cancelled })
         print("PASS final legacy response is delivered before EOF fails outstanding calls")
         await checkMixerModel()
+        await checkMixerTargetChanges()
         await checkDroppedEdits()
     }
 }

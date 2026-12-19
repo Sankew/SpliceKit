@@ -299,6 +299,7 @@ private struct MixerChannelStrip: View {
     }
 
     private var subtitleText: String {
+        if fader.targetAmbiguous { return "No unique clip" }
         guard fader.isActive, !fader.clipName.isEmpty else { return "" }
         return fader.clipName
     }

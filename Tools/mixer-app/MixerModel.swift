@@ -7,12 +7,12 @@ struct MixerTarget: Equatable {
     let connection: UUID
     let sessionID, sequenceHandle, role, clipHandle: String
     let roleUIDs: [String]
-    let index: Int
+    let index, lane: Int
     let stack, channel: String?
 
     var parameters: [String: Any] {
         ["sessionID": sessionID, "sequenceHandle": sequenceHandle, "clipHandle": clipHandle,
-         "index": index, "role": role, "roleUIDs": roleUIDs]
+         "index": index, "lane": lane, "role": role, "roleUIDs": roleUIDs]
     }
 }
 
@@ -24,6 +24,7 @@ struct FaderState: Identifiable {
     var bindingID = UUID()
     var clipName = ""
     var lane = 0
+    var targetAmbiguous = false
     var volumeDB = -Double.infinity
     var volumeLinear = 0.0
     var role: String?
@@ -53,6 +54,7 @@ private struct MixerSnapshot: Decodable {
         let name, roleColor, clipHandle, audioEffectStackHandle, effectStackHandle, volumeChannelHandle: String?
         let volumeLinear, volumeDB, minDB, maxDB, meterPeak: Double?
         let playing, soloed, soloMuted, muted, muteMixed, volumeAvailable: Bool
+        let targetAmbiguous: Bool?
     }
 
     let sessionID, sequenceHandle: String
@@ -79,6 +81,7 @@ private struct MixerSnapshot: Decodable {
             fader.roleColorHex = strip.roleColor
             fader.clipName = strip.name ?? ""
             fader.lane = strip.lane
+            fader.targetAmbiguous = strip.targetAmbiguous ?? false
             fader.meterPeak = strip.meterPeak ?? 0
             fader.isPlaying = strip.playing
             fader.isSoloed = strip.soloed
@@ -91,6 +94,10 @@ private struct MixerSnapshot: Decodable {
                   fader.meterPeak.isFinite, fader.meterPeak >= 0 else { throw invalid }
 
             let stack = strip.audioEffectStackHandle ?? strip.effectStackHandle
+            if fader.targetAmbiguous {
+                guard !strip.playing, !strip.volumeAvailable, strip.volumeChannelHandle == nil,
+                      strip.clipHandle == nil, stack == nil else { throw invalid }
+            }
             if strip.volumeAvailable {
                 guard let channel = strip.volumeChannelHandle, !channel.isEmpty,
                       let stack, !stack.isEmpty, let clip = strip.clipHandle, !clip.isEmpty,
@@ -104,7 +111,7 @@ private struct MixerSnapshot: Decodable {
             // A managed role may have no current clip or volume channel.
             if let clip = strip.clipHandle, !clip.isEmpty {
                 fader.target = MixerTarget(connection: connection, sessionID: sessionID, sequenceHandle: sequenceHandle,
-                                           role: strip.role, clipHandle: clip, roleUIDs: strip.roleUIDs, index: i,
+                                           role: strip.role, clipHandle: clip, roleUIDs: strip.roleUIDs, index: i, lane: strip.lane,
                                            stack: stack, channel: strip.volumeChannelHandle)
             }
             bank[i] = fader
