@@ -4985,6 +4985,8 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
                     or type(result.get("bytes")) is not int or result["bytes"] <= 0
                     or (ext != ".otiod" and staged.lstat().st_size != result["bytes"])):
                 raise BridgeError(f"Invalid OpenTimelineIO export receipt: {_fmt(result)}")
+            if ext == ".otiod":
+                publication["bytes"] = result["bytes"]
         return _fmt({**result, "path": path, **publication})
     except ImportError as exc:
         return f"Error: install opentimelineio and the required format adapters: {exc}"

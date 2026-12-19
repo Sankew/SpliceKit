@@ -1495,6 +1495,87 @@ private func modelExchange(_ staged: URL, _ target: URL) throws -> Int32 {
     }
 }
 
+@Test func convertedBundlesVerifyRootAndRelativeContentsAfterExclusiveRename() async throws {
+    let files = FileManager.default
+    let timeline = Data(#"{"target_url":"media/camera.mov"}"#.utf8)
+    for edit in ["substitute", "empty", "truncate", "rewrite", "refused", "ok"] {
+        let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? files.removeItem(at: folder) }
+        let target = folder.appendingPathComponent("Cut.otiod")
+        let displaced = folder.appendingPathComponent("displaced")
+        let witness = folder.appendingPathComponent("witness")
+        let flow = TimelineExchange(bridge: Bridge(), moveExclusive: { stage, output in
+            let manager = FileManager.default
+            #expect(!manager.fileExists(atPath: witness.path))
+            if edit == "refused" {
+                try manager.createDirectory(at: output, withIntermediateDirectories: false)
+                try manager.moveItem(at: stage, to: displaced)
+            } else {
+                guard renamex_np(stage.path, output.path, UInt32(RENAME_EXCL)) == 0 else { return errno }
+                if edit == "substitute" || edit == "empty" {
+                    if edit == "substitute" {
+                        try manager.moveItem(at: output, to: displaced)
+                        try manager.createDirectory(at: output, withIntermediateDirectories: false)
+                    } else {
+                        try manager.createDirectory(at: displaced, withIntermediateDirectories: false)
+                    }
+                    let from = edit == "empty" ? output : displaced
+                    let to = edit == "empty" ? displaced : output
+                    for name in try manager.contentsOfDirectory(atPath: from.path) {
+                        try manager.moveItem(at: from.appendingPathComponent(name), to: to.appendingPathComponent(name))
+                    }
+                } else if edit == "truncate" {
+                    try Data().write(to: output.appendingPathComponent("content.otio"))
+                } else if edit == "rewrite" {
+                    let media = output.appendingPathComponent("media/camera.mov")
+                    let before = try #require(try TimelineExchange.readFileInfo(media))
+                    let handle = try FileHandle(forWritingTo: media)
+                    try handle.write(contentsOf: Data("modified".utf8))
+                    let code = futimens(handle.fileDescriptor, [before.st_atimespec, before.st_mtimespec])
+                    #expect(code == 0)
+                    try handle.close()
+                }
+            }
+            let info = try #require(try TimelineExchange.readFileInfo(output))
+            try Data(String(info.st_ino).utf8).write(to: witness, options: .withoutOverwriting)
+            try manager.createDirectory(at: stage, withIntermediateDirectories: false)
+            try Data("new occupant".utf8).write(to: stage.appendingPathComponent("keep"))
+            return edit == "refused" ? EEXIST : 0
+        })
+        var stage: URL?
+        do {
+            let result = try await flow.exportConverted(to: target, replace: false, rate: 0, capture: {
+                try Data(exportedXML.utf8).write(to: $0)
+            }, adapter: { request in
+                let root = URL(fileURLWithPath: request["path"].text)
+                stage = root
+                try files.createDirectory(at: root.appendingPathComponent("media"), withIntermediateDirectories: true)
+                try timeline.write(to: root.appendingPathComponent("content.otio"))
+                try Data("original".utf8).write(to: root.appendingPathComponent("media/camera.mov"))
+                return ["status": "ok", "path": request["path"], "bytes": .int(timeline.count + 8)]
+            })
+            #expect(edit == "ok" && result["status"] == "ok")
+            #expect(result["path"].text == target.path && result["bytes"].intValue == timeline.count + 8)
+        } catch let failure as ToolFailure {
+            let result = try Value.string(failure.message).decodedJSON()
+            #expect(edit != "ok" && result["status"] == "error" && result["uncertain"] == true)
+            #expect(result["path"].text == target.path && result["stagingPath"].text == stage?.path)
+        }
+        let info = try #require(try TimelineExchange.readFileInfo(target))
+        #expect(try String(contentsOf: witness, encoding: .utf8) == String(info.st_ino))
+        let keep = try #require(stage).appendingPathComponent("keep")
+        #expect(try Data(contentsOf: keep) == Data("new occupant".utf8))
+        if edit == "refused" || edit == "empty" {
+            #expect(try files.contentsOfDirectory(atPath: target.path).isEmpty)
+        } else {
+            #expect(try Data(contentsOf: target.appendingPathComponent("content.otio")) == (edit == "truncate" ? Data() : timeline))
+            let media = try Data(contentsOf: target.appendingPathComponent("media/camera.mov"))
+            #expect(media == Data((edit == "rewrite" ? "modified" : "original").utf8))
+        }
+    }
+}
+
 @Test func convertedBundlesRefuseLateArchivesAndEvenEmptyDirectories() async throws {
     let files = FileManager.default
     let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)

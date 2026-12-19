@@ -219,13 +219,24 @@ struct TimelineExchange {
         var receipt = result.fields
         retain = false
         if ext == "otiod" {
-            guard let info = try fileInfo(staged), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
-                  try !files.contentsOfDirectory(atPath: staged.path).isEmpty else {
-                throw ToolFailure("Missing OpenTimelineIO bundle.")
-            }
-            let code = try moveExclusive(staged, destination)
-            guard code == 0 else { throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(code)))") }
+            let bundle = try bundleRevision(staged, bytes: bytes)
             retain = true
+            guard let code = try? moveExclusive(staged, destination) else { throw uncertainPublication(staged, destination) }
+            if code != 0 {
+                guard ownsDirectory(), (try? bundleRevision(staged, bytes: bytes)) == bundle else {
+                    throw uncertainPublication(staged, destination)
+                }
+                // Remove only known members of the unchanged, rejected stage.
+                for name in bundle.keys.sorted(by: >) {
+                    let member = name.isEmpty ? staged : staged.appendingPathComponent(name)
+                    if bundle[name]?["size"].intValue != nil { _ = Darwin.unlink(member.path) }
+                    else { _ = Darwin.rmdir(member.path) }
+                }
+                throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(code)))")
+            }
+            guard (try? bundleRevision(destination, bytes: bytes)) == bundle else {
+                throw uncertainPublication(staged, destination)
+            }
         } else {
             guard let candidate = try destinationStamp(staged), candidate["size"].intValue == bytes else {
                 throw ToolFailure("Missing or incomplete OpenTimelineIO export.")
@@ -263,6 +274,38 @@ struct TimelineExchange {
         }
         receipt["path"] = .string(destination.path)
         return .object(receipt)
+    }
+
+    // Match the moved directory and its relative entries without rewriting
+    // any media URLs. A rename can advance the root's ctime.
+    private func bundleRevision(_ root: URL, bytes: Int) throws -> [String: Value] {
+        var entries: [String: Value] = [:]
+        var pending = [""]
+        var remaining = bytes
+        while let name = pending.popLast() {
+            let url = name.isEmpty ? root : root.appendingPathComponent(name)
+            guard entries[name] == nil, let info = try fileInfo(url), let inode = Int(exactly: info.st_ino) else {
+                throw ToolFailure("Missing or ambiguous bundle entry at \(url.path).")
+            }
+            if info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) {
+                entries[name] = ["device": .int(Int(info.st_dev)), "inode": .int(inode)]
+                for child in try FileManager.default.contentsOfDirectory(atPath: url.path) {
+                    pending.append(name.isEmpty ? child : name + "/" + child)
+                }
+            } else {
+                guard var stamp = try destinationStamp(url)?.fields, let size = stamp["size"]?.intValue,
+                      size <= remaining else { throw ToolFailure("Incomplete bundle entry at \(url.path).") }
+                remaining -= size
+                stamp.removeValue(forKey: "ctimeNS")
+                entries[name] = .object(stamp)
+            }
+        }
+        guard remaining == 0, (entries["content.otio"]?["size"].intValue ?? 0) > 0,
+              let current = try fileInfo(root), Int(current.st_dev) == entries[""]?["device"].intValue,
+              Int(exactly: current.st_ino) == entries[""]?["inode"].intValue else {
+            throw ToolFailure("Missing or changed OpenTimelineIO bundle at \(root.path).")
+        }
+        return entries
     }
 
     static func exchangeFiles(_ staged: URL, _ destination: URL) -> Int32 {

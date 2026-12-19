@@ -820,6 +820,87 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertFalse(target.exists())
             publishes.assert_called_once()
 
+    def test_bundle_delivery_verifies_the_root_and_relative_contents_after_rename(self):
+        adapter = self.module.otio_adapter
+        rename = adapter._rename_exclusive
+        timeline = b'{"target_url":"media/camera.mov"}'
+
+        def write_bundle(_, path):
+            stage = Path(path)
+            (stage / "media").mkdir(parents=True)
+            (stage / "content.otio").write_bytes(timeline)
+            (stage / "media/camera.mov").write_bytes(b"original")
+
+        with self.fake_otio() as otio:
+            otio.adapters.read_from_string = Mock(return_value=object())
+            otio.adapters.write_to_file = Mock(side_effect=write_bundle)
+            for route in ("adapter", "client"):
+                for change in ("substitute", "empty", "truncate", "rewrite", "refused", "ok"):
+                    with self.subTest(route=route, change=change), tempfile.TemporaryDirectory() as folder:
+                        root = Path(folder)
+                        target, source = root / "Cut.otiod", root / "Source.fcpxml"
+                        source.write_text(PROJECT)
+                        commits = []
+
+                        def commit(stage, output):
+                            if output != target:
+                                return rename(stage, output)
+                            if change == "refused":
+                                target.mkdir()
+                                stage.rename(root / "displaced")
+                            else:
+                                rename(stage, target)
+                                if change == "substitute":
+                                    # Move the original children back. Only the root inode differs.
+                                    target.rename(root / "displaced")
+                                    target.mkdir()
+                                    for item in list((root / "displaced").iterdir()):
+                                        item.rename(target / item.name)
+                                elif change == "empty":
+                                    for item in list(target.iterdir()):
+                                        item.rename(root / item.name)
+                                elif change == "truncate":
+                                    (target / "content.otio").write_bytes(b"")
+                                elif change == "rewrite":
+                                    media = target / "media/camera.mov"
+                                    stamp = media.lstat()
+                                    media.write_bytes(b"modified")
+                                    os.utime(media, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                            stage.mkdir()
+                            (stage / "keep").write_bytes(b"new occupant")
+                            commits.append((stage, output.lstat()))
+                            if change == "refused":
+                                raise FileExistsError(errno.EEXIST, "occupied")
+
+                        with patch.object(adapter, "_rename_exclusive", side_effect=commit), \
+                                patch.object(self.module, "_native_output", side_effect=lambda p, _: p.write_text(PROJECT)):
+                            if route == "adapter":
+                                try:
+                                    result = adapter.convert_file("export", str(source), str(target))
+                                except adapter.UnconfirmedPublication as exc:
+                                    result = json.loads(str(exc))
+                            else:
+                                text = self.module.export_otio(str(target))
+                                self.assertEqual(text.startswith("Error:"), change != "ok")
+                                result = json.loads(text[text.index("{"):])
+                        (stage, identity), = commits
+                        self.assertTrue(os.path.samestat(target.lstat(), identity))
+                        self.assertEqual((stage / "keep").read_bytes(), b"new occupant")
+                        self.assertEqual(result["path"], str(target))
+                        if change == "ok":
+                            self.assertEqual(result["status"], "ok")
+                            self.assertEqual(result["bytes"], len(timeline) + 8)
+                        else:
+                            self.assertEqual(result["status"], "error")
+                            self.assertIs(result["uncertain"], True)
+                            self.assertEqual(result["stagingPath"], str(stage))
+                        if change in ("empty", "refused"):
+                            self.assertEqual(list(target.iterdir()), [])
+                        else:
+                            self.assertEqual((target / "content.otio").read_bytes(), b"" if change == "truncate" else timeline)
+                            self.assertEqual((target / "media/camera.mov").read_bytes(),
+                                             b"modified" if change == "rewrite" else b"original")
+
     def test_adapter_does_not_replace_a_late_empty_bundle_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "Cut.otiod"

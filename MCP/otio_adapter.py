@@ -402,6 +402,38 @@ def matches_exchanged_file(path, expected, *, links=1):
                                        for key in ("device", "inode", "size", "mtimeNS", "sha256"))
 
 
+def _bundle_revision(root):
+    """Compare relative entries without rewriting the timeline's media URLs."""
+    entries = {}
+    pending = [root]
+    while pending:
+        path = pending.pop()
+        relative = path.relative_to(root)
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            entries[relative] = {"device": info.st_dev, "inode": info.st_ino}
+            pending.extend(path.iterdir())
+        else:
+            stamp = file_identity(path)
+            if not stamp:
+                raise ValueError(f"Missing bundle member: {path}")
+            stamp.pop("ctimeNS")
+            entries[relative] = stamp
+    if not entries.get(Path("content.otio"), {}).get("size"):
+        raise ValueError("The adapter produced no timeline in the bundle")
+    current = root.lstat()
+    if (current.st_dev, current.st_ino) != (entries[Path(".")]["device"], entries[Path(".")]["inode"]):
+        raise ValueError("Timeline bundle changed during verification")
+    return entries
+
+
+def _matches_bundle(root, expected):
+    try:
+        return _bundle_revision(root) == expected
+    except (OSError, ValueError):
+        return False
+
+
 @contextmanager
 def staged_output(path, replace_existing=False, *, source=None, receipt=None):
     """Get consent before conversion. Only the final publication sees the approved name."""
@@ -429,10 +461,29 @@ def staged_output(path, replace_existing=False, *, source=None, receipt=None):
         if not os.path.samestat(parent, target.parent.stat()) or not os.path.samestat(private, folder.lstat()):
             raise ValueError("Destination directory changed during conversion")
         if suffix == ".otiod":
-            if not stat.S_ISDIR(staged.lstat().st_mode) or not any(staged.iterdir()):
-                raise ValueError("The adapter produced no timeline bundle")
-            _rename_exclusive(staged, target)
+            bundle = _bundle_revision(staged)
+            if receipt is not None and "bytes" in receipt:
+                if sum(item.get("size", 0) for item in bundle.values()) != receipt["bytes"]:
+                    raise ValueError("Incomplete timeline bundle")
             retain = True
+            try:
+                _rename_exclusive(staged, target)
+            except OSError as exc:
+                if not _matches_bundle(staged, bundle):
+                    raise UnconfirmedPublication(staged, target) from exc
+                # No recursive cleanup of a possibly reoccupied directory.
+                # Only the unchanged stage and its known members belong to us.
+                if os.path.samestat(private, folder.lstat()):
+                    for relative, entry in reversed(bundle.items()):
+                        with suppress(OSError):
+                            member = staged / relative
+                            if "size" in entry:
+                                member.unlink()
+                            else:
+                                member.rmdir()
+                raise
+            if not _matches_bundle(target, bundle):
+                raise UnconfirmedPublication(staged, target)
             return
         generated = staged.lstat()
         if not stat.S_ISREG(generated.st_mode) or generated.st_nlink != 1 or not generated.st_size:
@@ -520,6 +571,8 @@ def convert(request):
                     if staged.is_dir() else staged.stat().st_size)
             if not size:
                 raise ValueError("The adapter produced an empty timeline")
+            if extension == ".otiod":
+                publication["bytes"] = size
         return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size, **publication}
 
     if request["operation"] != "import":
