@@ -231,21 +231,31 @@ static void checkTranscriptRevisions(void) {
 }
 
 static void checkOccurrenceProjection(void) {
+    NSURL *lastURL = [timelineMedia URLByAppendingPathExtension:@"next"];
+    NSURL *shortURL = [timelineMedia URLByAppendingPathExtension:@"short"];
+    CHECK([@"final source" writeToURL:lastURL atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([@"short source" writeToURL:shortURL atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     for (NSNumber *ui in @[@NO, @YES]) {
-        for (NSString *scenario in @[@"repeat", @"short", @"unknown", @"crossing", @"gap"]) {
-            BOOL shortClip = [scenario isEqual:@"short"] || [scenario isEqual:@"unknown"];
+        for (NSString *scenario in @[@"repeat", @"short", @"rangeOnly", @"unknown", @"crossing", @"gap"]) {
+            BOOL rangeOnly = [scenario isEqual:@"rangeOnly"];
+            BOOL shortClip = rangeOnly || [scenario isEqual:@"short"] || [scenario isEqual:@"unknown"];
             BOOL crossing = [scenario isEqual:@"crossing"], gap = [scenario isEqual:@"gap"];
             double length = shortClip ? 0.4 : 2;
             FixtureTimeline *host = transcriptHost();
             host.clips = @[piece(0, 2, 0), piece(2, length, crossing || gap ? 10 : 0),
                            piece(2 + length, 2, 16)];
-            for (FixtureAnchoredClip *c in host.clips) c.originalMediaURL = timelineMedia;
+            FixtureAnchoredClip *middle = host.clips[1], *last = host.clips.lastObject;
+            last.fileURL = lastURL;
+            if (shortClip) middle.fileURL = shortURL;
+            if (rangeOnly) middle.missingMetadata = @"duration";
+            for (FixtureAnchoredClip *c in host.clips) c.originalMediaURL = c.fileURL;
             host.selectedItems = @[];
             fixturePanel.editSession = [FixtureEdit capture];
             fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
             fixturePanel.silenceThreshold = 0.3;
             NSArray *infos = [fixturePanel collectClipInfosForSequence:host primaryObject:host errorMessage:NULL];
-            CHECK(infos.count == 3);
+            CHECK(infos.count == 3 && [infos[2][@"mediaURL"] isEqual:lastURL]);
+            CHECK([infos[1][@"mediaURL"] isEqual:(shortClip ? shortURL : timelineMedia)]);
             NSMutableArray *unknown = [NSMutableArray array];
             NSArray *clips = SKTranscriptOccurrences([infos arrayByAddingObject:infos[1]], unknown);
             CHECK(clips.count == 3 && !unknown.count);
@@ -267,10 +277,14 @@ static void checkOccurrenceProjection(void) {
             CHECK(unknown.count == ([scenario isEqual:@"unknown"] ? 1 : 0));
             CHECK(fixturePanel.silences.count == (gap ? 1 : 0));
             CHECK([runPauseEdit(ui.boolValue)[@"deletedCount"] isEqual:@(gap ? 1 : 0)]);
-            if (gap) CHECK([host.deletions isEqual:@[@[@2, @2.8]]]);
-            else CHECK(!host.blades && !host.deletions.count && host.clips.count == 3);
+            if (gap) {
+                CHECK(host.deletions.count == 1 && [host.deletions[0][0] isEqual:@2]);
+                CHECK(fabs([host.deletions[0][1] doubleValue] - 2.8) < 1e-6);
+            } else CHECK(!host.blades && !host.deletions.count && host.clips.count == 3);
         }
     }
+    CHECK([NSFileManager.defaultManager removeItemAtURL:shortURL error:nil]);
+    CHECK([NSFileManager.defaultManager removeItemAtURL:lastURL error:nil]);
     // Native transcript timecode and Apple file-relative segments use the same intersection.
     for (NSNumber *offset in @[@0, @100]) {
         double o = offset.doubleValue;

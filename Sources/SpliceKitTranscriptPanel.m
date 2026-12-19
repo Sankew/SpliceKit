@@ -1763,6 +1763,12 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             SpliceKitTranscript_CMTime d = ((SpliceKitTranscript_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
             clipDuration = CMTimeToSeconds(d);
         }
+        if (!(clipDuration > 0) || !isfinite(clipDuration)) {
+            // A primary item can still have a verified visible range without
+            // a usable duration getter. Never leave it out of the transcript.
+            if (![self effectiveRangeForTimelineObject:item primaryObject:primaryObject
+                                                 start:NULL duration:&clipDuration]) clipDuration = 0;
+        }
 
         BOOL isMedia = [className containsString:@"MediaComponent"] || [className containsString:@"MediaRef"];
         BOOL isCollection = [className containsString:@"Collection"] || [className containsString:@"AnchoredClip"];
@@ -1820,7 +1826,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             ((SpliceKitTranscript_CMTimeRange (*)(id, SEL, id))STRET_MSG)(primaryObject, erSel, item);
         double start = CMTimeToSeconds(range.start);
         double duration = CMTimeToSeconds(range.duration);
-        if (duration <= 0) return NO;
+        if (!isfinite(start) || !isfinite(duration) || duration <= 0) return NO;
         if (startOut) *startOut = start;
         if (durationOut) *durationOut = duration;
         return YES;
@@ -1861,16 +1867,16 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         SpliceKitTranscript_CMTime d = ((SpliceKitTranscript_CMTime (*)(id, SEL))STRET_MSG)(item, @selector(duration));
         clipDuration = CMTimeToSeconds(d);
     }
-    if (clipDuration <= 0) return;
-
     double timelineStart = defaultTimelinePos;
     double effectiveDuration = clipDuration;
     if (![self effectiveRangeForTimelineObject:item
                                   primaryObject:primaryObject
                                           start:&timelineStart
                                        duration:&effectiveDuration]) {
+        if (!(clipDuration > 0) || !isfinite(clipDuration)) return;
+        effectiveDuration = clipDuration;
         double anchoredOffset = [self anchoredOffsetForTimelineObject:item];
-        if (anchoredOffset >= 0) timelineStart = anchoredOffset;
+        timelineStart = anchoredOffset >= 0 ? anchoredOffset : defaultTimelinePos;
     }
 
     if (isMedia || isMediaRef) {
