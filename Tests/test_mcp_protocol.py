@@ -66,15 +66,17 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(call.call_args.kwargs["freezeExtend"], False)
                 documents = [{"summary": {"name": "A"}, "xml": "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"},
                              {"summary": {"name": "B"}, "error": "Bad source"}]
+                ready = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
+                                          "fcpxmlImportDestinationVerified": True, "fcpxmlImportDestinationCapture": True}}
                 with patch.object(server.otio_adapter, "convert", return_value=documents), \
                         patch.object(server.bridge, "call", side_effect=[
-                            {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
-                                              "fcpxmlImportDestinationVerified": True}},
+                            ready, {"status": "ok", "destinationToken": "Event-A"}, ready,
                             {"status": "imported", "importOK": True, "importKind": "project", "verifiedProjectCount": 1,
                              "destinationToken": "Event-A"}]) as call:
                     result = await session.call_tool("import_otio", {"path": "example.edl"})
                     self.assertTrue(result.isError)
                     self.assertIn("partial", result.content[0].text)
                     self.assertIn("Bad source", result.content[0].text)
-                    self.assertEqual(call.call_count, 2)
+                    self.assertEqual(call.call_count, 4)
+                    self.assertEqual(call.call_args.kwargs["expectedDestinationToken"], "Event-A")
             connect.assert_not_called()

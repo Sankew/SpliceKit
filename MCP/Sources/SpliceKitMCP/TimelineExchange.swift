@@ -41,7 +41,11 @@ struct TimelineExchange {
         return try JSONDecoder().decode(Value.self, from: data)
     }
 
-    func run(_ name: String, _ a: Arguments) async throws -> String {
+    private static let boundImportFlags = ["fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified",
+                                           "fcpxmlImportDestinationVerified", "fcpxmlImportDestinationCapture"]
+
+    func run(_ name: String, _ a: Arguments,
+             importAdapter: (([String: Value]) async throws -> Value)? = nil) async throws -> String {
         if name == "import_fcpxml" {
             return try await insert(a["xml"].text, internalImport: a["internal"] == true).json()
         }
@@ -100,10 +104,16 @@ struct TimelineExchange {
             return try result.json()
         }
         guard !path.isEmpty || a["otio_json"].truthy else { throw ToolFailure("Provide a path or raw otio_json.") }
+        let capture = try await bridge.guardedCall(BridgeRequest("fcpxml.captureImportDestination"),
+                                                    requiring: Self.boundImportFlags)
+        guard !capture.rejectsEdit, capture["status"] == "ok", let token = capture["destinationToken"].stringValue,
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ToolFailure("Cannot verify the import destination: \(try capture.json())")
+        }
         if nativeXML {
             let data = try Data(contentsOf: xmlURL)
             guard let xml = String(data: data, encoding: .utf8) else { throw ToolFailure("FCPXML must be UTF-8.") }
-            let reply = try await insert(xml)
+            let reply = try await insert(xml, expectedToken: token)
             return try report(reply, data: data, format: ext)
         }
         if ext == "otio" || path.isEmpty {
@@ -114,14 +124,15 @@ struct TimelineExchange {
             if let converted = try? await bridge.guardedCall(request, requiring: ["otioTimelineConversionV4"]),
                !converted.rejectsEdit, converted["status"] == "ok", let xml = converted["fcpxml"].stringValue,
                let prepared = try? prepareProject(xml) {
-                let reply = try await insert(prepared, requireProject: true)
+                let reply = try await insert(prepared, requireProject: true, expectedToken: token)
                 return try report(reply, data: Data(prepared.utf8), format: path.isEmpty ? "otio_json" : ext,
                                   converter: "native")
             }
         }
         try Task.checkCancellation()
-        let documents = try await convert(["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]])
-        return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext)
+        let adapter = importAdapter ?? convert
+        let documents = try await adapter(["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]])
+        return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext, destinationToken: token)
     }
 
     // Older adapters ignore replacement flags. Only the client sees the final
@@ -562,7 +573,7 @@ struct TimelineExchange {
         }
     }
 
-    func importDocuments(_ documents: Value, format: String,
+    func importDocuments(_ documents: Value, format: String, destinationToken: String,
                          checkCancellation: (Int) throws -> Void = { _ in try Task.checkCancellation() }) async throws -> String {
         guard !documents.list.isEmpty else {
             throw ToolFailure(documents["error"].stringValue ?? "OpenTimelineIO adapter returned no timelines.")
@@ -571,7 +582,6 @@ struct TimelineExchange {
         var imported = 0
         var accepted = 0
         var failed: Int?
-        var destinationToken: String?
         for (index, doc) in documents.list.enumerated() {
             var summary = doc["summary"].fields
             if failed != nil {
@@ -589,7 +599,6 @@ struct TimelineExchange {
                     summary["converter"] = summary["converter"] ?? "external_adapter"
                     let reply = try await insert(xml, requireProject: true, collection: documents.list.count > 1,
                                                  expectedToken: destinationToken)
-                    destinationToken = reply["destinationToken"].stringValue
                     summary.merge(reply.fields) { _, new in new }
                     if reply["status"] == "imported" { imported += 1 } else { accepted += 1 }
                 } catch {
@@ -662,11 +671,20 @@ struct TimelineExchange {
         var params: [String: Value] = ["xml": .string(xml), "internal": .bool(internalImport),
                                        "requireProject": .bool(kind == "project")]
         if internalImport && multiple { params["allowFileFallback"] = false }
-        if let expectedToken { params["expectedDestinationToken"] = .string(expectedToken) }
+        if let expectedToken {
+            guard internalImport, !expectedToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ToolFailure("Expected an internal import and a nonempty destination token.")
+            }
+            params["expectedDestinationToken"] = .string(expectedToken)
+            params["allowFileFallback"] = false
+        }
         let request = BridgeRequest("fcpxml.import", params)
         let result: Value
         let verified: Bool
-        if internalImport && kind == "project" {
+        if expectedToken != nil {
+            result = try await bridge.guardedCall(request, requiring: Self.boundImportFlags)
+            verified = true
+        } else if internalImport && kind == "project" {
             (result, verified) = try await bridge.importProject(request, collection: multiple)
         } else {
             result = try await bridge.call(request)

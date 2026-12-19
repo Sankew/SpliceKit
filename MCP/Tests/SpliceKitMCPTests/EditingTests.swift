@@ -709,7 +709,9 @@ private func guardedResult(_ repeats: [Int]) -> Value {
 }
 
 private let importReady: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true, "fcpxmlProjectReceiptVerified": true,
-                                                   "fcpxmlImportDestinationVerified": true]]
+                                                   "fcpxmlImportDestinationVerified": true,
+                                                   "fcpxmlImportDestinationCapture": true]]
+private let capturedEvent: Value = ["status": "ok", "destinationToken": "Event-A"]
 private let importedProject: Value = ["status": "imported", "importOK": true, "importKind": "project", "verifiedProjectCount": 1,
                                       "destinationToken": "Event-A"]
 private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"
@@ -757,7 +759,7 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         let replies = [reply(1, importReady), reply(2, importedProject), reply(3, importReady), reply(4, .object(invalid))]
         let requests = try await recordedRequests(replies: replies) { bridge in
             do {
-                _ = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "aaf")
+                _ = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "aaf", destinationToken: "Event-A")
                 Issue.record("Unexpected import success")
             } catch let failure as ToolFailure {
                 let report = try Value.string(failure.message).decodedJSON()
@@ -787,17 +789,17 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
                            "destinationToken": "Event-A", "imported": false]
     let replies = [reply(1, importReady), reply(2, accepted), reply(3, importReady), reply(4, importedProject)]
     let completed = try await recordedRequests(replies: replies) { bridge in
-        let text = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf")
+        let text = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf", destinationToken: "Event-A")
         let report = try Value.string(text).decodedJSON()
         #expect(report["timelines_imported"] == 1 && report["timelines_accepted"] == 1)
     }
     #expect(completed.count == 4)
-    #expect(completed[1]["params"]["expectedDestinationToken"].isNull)
+    #expect(completed[1]["params"]["expectedDestinationToken"] == "Event-A")
     #expect(completed[3]["params"]["expectedDestinationToken"] == "Event-A")
     #expect(completed[1]["params"]["allowFileFallback"] == false && completed[3]["params"]["allowFileFallback"] == false)
     let cancelled = try await recordedRequests(replies: Array(replies.prefix(2))) { bridge in
         do {
-            _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf") { index in
+            _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf", destinationToken: "Event-A") { index in
                 if index == 1 { throw CancellationError() }
             }
             Issue.record("Cancellation reported success")
@@ -813,7 +815,7 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
                                                              "data": ["parseOK": false, "importOK": false]]]
     let rejected = try await recordedRequests(replies: Array(replies.prefix(3)) + [veto]) { bridge in
         do {
-            _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf")
+            _ = try await TimelineExchange(bridge: bridge).importDocuments(docs, format: "aaf", destinationToken: "Event-A")
             Issue.record("Parse failure reported success")
         } catch let failure as ToolFailure {
             let report = try Value.string(failure.message).decodedJSON()
@@ -826,11 +828,12 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     let old: Value = ["capabilities": ["fcpxmlImportAcknowledgement": true, "fcpxmlProjectReceiptVerified": true]]
     let legacy = try await recordedRequests(replies: [reply(1, old), reply(2, old), reply(3, importedProject)]) { bridge in
         let flow = TimelineExchange(bridge: bridge)
-        await #expect(throws: ToolFailure.self) { try await flow.importDocuments(docs, format: "aaf") }
-        let text = try await flow.importDocuments([["xml": projectXML]], format: "aaf")
+        await #expect(throws: ToolFailure.self) { try await flow.importDocuments(docs, format: "aaf", destinationToken: "Event-A") }
+        let args = try arguments("import_fcpxml", ["xml": projectXML, "internal": true])
+        let text = try await flow.run("import_fcpxml", args)
         let report = try Value.string(text).decodedJSON()
-        #expect(report["timelines_imported"] == 0 && report["timelines_accepted"] == 1)
-        #expect(report["details"].list.first?["verifiedProjectCount"].isNull == true)
+        #expect(report["status"] == "accepted" && report["imported"] == false)
+        #expect(report["verifiedProjectCount"].isNull)
     }
     #expect(legacy.map { $0["method"].text } == ["system.version", "system.version", "fcpxml.import"])
 }
@@ -841,14 +844,14 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         let version: Value = flag.isNull ? [:] : ["capabilities": ["fcpxmlImportAcknowledgement": flag]]
         let requests = try await recordedRequests(replies: [reply(1, version)]) { bridge in
             await #expect(throws: ToolFailure.self) {
-                try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl")
+                try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl", destinationToken: "Event-A")
             }
         }
         #expect(requests.map { $0["method"].text } == ["system.version"])
     }
     let accepted: Value = ["importOK": true, "importKind": "project", "status": "accepted", "destinationToken": "Event-A"]
     let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, accepted)]) { bridge in
-        let result = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl")
+        let result = try await TimelineExchange(bridge: bridge).importDocuments(documents, format: "edl", destinationToken: "Event-A")
         let report = try Value.string(result).decodedJSON()
         #expect(report["timelines_imported"] == 0 && report["timelines_accepted"] == 1)
     }
@@ -856,12 +859,101 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(requests.last?["params"]["requireProject"] == true)
 }
 
+@Test func importBindsTheEventBeforeConversionAndStopsOnEitherSwitch() async throws {
+    let args = try arguments("import_otio", ["path": "Cut.aaf"])
+    let refusal: Value = ["status": "error", "importOK": false, "error": "Event changed before submission"]
+    let documents: Value = [["xml": projectXML], ["xml": projectXML]]
+    for completed in 0...2 {
+        var replies = [reply(1, importReady), reply(2, capturedEvent), reply(3, ["documents": documents]),
+                       reply(4, importReady), reply(5, completed == 0 ? refusal : importedProject)]
+        if completed > 0 {
+            replies += [reply(6, importReady), reply(7, completed == 1 ? refusal : importedProject)]
+        }
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let flow = TimelineExchange(bridge: bridge)
+            let report: Value
+            do {
+                let text = try await flow.run("import_otio", args, importAdapter: { request in
+                    #expect(request["operation"] == "import")
+                    // Record conversion between capture and the first guarded
+                    // submission on this fixture's local socket.
+                    let value = try await bridge.call(BridgeRequest("fixture.convert"))
+                    return value["documents"]
+                })
+                #expect(completed == 2)
+                report = try Value.string(text).decodedJSON()
+            } catch let failure as ToolFailure {
+                #expect(completed < 2)
+                report = try Value.string(failure.message).decodedJSON()
+                #expect(report["failedIndex"] == .int(completed))
+                #expect(report["skippedIndices"] == (completed == 0 ? [1] : []))
+                #expect(failure.message.contains("Event changed"))
+            }
+            #expect(report["timelines_imported"] == .int(completed))
+            #expect(report["status"].text == ["error", "partial", "imported"][completed])
+            if completed > 0 { #expect(report["details"].list.first?["destinationToken"] == "Event-A") }
+        }
+        let methods = requests.map { $0["method"].text }
+        #expect(Array(methods.prefix(3)) == ["system.version", "fcpxml.captureImportDestination", "fixture.convert"])
+        #expect(requests[1]["params"].fields.isEmpty)
+        #expect(requests.count == replies.count)
+        let submissions = requests.filter { $0["method"] == "fcpxml.import" }
+        #expect(submissions.count == min(completed + 1, 2))
+        for call in submissions {
+            #expect(call["params"]["expectedDestinationToken"] == "Event-A")
+            #expect(call["params"]["allowFileFallback"] == false && call["params"]["requireProject"] == true)
+        }
+    }
+}
+
+@Test func importRefusesLegacyOrMissingCaptureAndRetargetedFirstReceipt() async throws {
+    let args = try arguments("import_otio", ["path": "Cut.edl"])
+    for flag: Value in [.null, false, "true", 1] {
+        var caps = importReady["capabilities"].fields
+        caps["fcpxmlImportDestinationCapture"] = flag.isNull ? nil : flag
+        let requests = try await recordedRequests(replies: [reply(1, ["capabilities": .object(caps)])]) { bridge in
+            await #expect(throws: ToolFailure.self) {
+                try await TimelineExchange(bridge: bridge).run("import_otio", args, importAdapter: { _ in
+                    Issue.record("Converted before capture")
+                    return []
+                })
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version"])
+    }
+    for bad: Value in [[:], ["status": "ok"], ["status": "ok", "destinationToken": " "],
+                       ["status": "ok", "uncertain": true, "destinationToken": "Event-A"], ["error": "No event"]] {
+        let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, bad)]) { bridge in
+            await #expect(throws: ToolFailure.self) {
+                try await TimelineExchange(bridge: bridge).run("import_otio", args, importAdapter: { _ in
+                    Issue.record("Converted with a rejected capture")
+                    return []
+                })
+            }
+        }
+        #expect(requests.count == 2)
+    }
+    for status: Value in ["accepted", "imported"] {
+        var other: [String: Value] = ["status": status, "importKind": "project", "importOK": true, "destinationToken": "Event-B"]
+        if status == "imported" { other["verifiedProjectCount"] = 1 }
+        let replies = [reply(1, importReady), reply(2, capturedEvent), reply(3, importReady), reply(4, .object(other))]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            await #expect(throws: ToolFailure.self) {
+                try await TimelineExchange(bridge: bridge).run("import_otio", args, importAdapter: { _ in [["xml": projectXML]] })
+            }
+        }
+        #expect(requests.count == 4)
+        #expect(requests.last?["params"]["expectedDestinationToken"] == "Event-A")
+    }
+}
+
 @Test func nativeConversionRequiresV4AndNeverReplaysAnAmbiguousImport() async throws {
     let flags: Value = ["capabilities": ["otioTimelineConversionV4": true]]
     let converted: Value = ["status": "ok", "fcpxml": projectXML]
     for result: Value in [["status": "accepted", "importOK": true, "importKind": "project", "destinationToken": "Event-A"],
                           ["error": "lost reply"]] {
-        let replies = [reply(1, flags), reply(2, converted), reply(3, importReady), reply(4, result)]
+        let replies = [reply(1, importReady), reply(2, capturedEvent), reply(3, flags), reply(4, converted),
+                       reply(5, importReady), reply(6, result)]
         let requests = try await recordedRequests(replies: replies) { bridge in
             let args = try arguments("import_otio", ["otio_json": "{}"])
             let exchange = TimelineExchange(bridge: bridge)
@@ -873,7 +965,10 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
                 await #expect(throws: ToolFailure.self) { try await exchange.run("import_otio", args) }
             }
         }
-        #expect(requests.map { $0["method"].text } == ["system.version", "otio.toFCPXML", "system.version", "fcpxml.import"])
+        #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.captureImportDestination",
+                                                       "system.version", "otio.toFCPXML", "system.version", "fcpxml.import"])
+        #expect(requests.last?["params"]["expectedDestinationToken"] == "Event-A")
+        #expect(requests.last?["params"]["allowFileFallback"] == false)
     }
 }
 
@@ -892,7 +987,8 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     try Data(xml.utf8).write(to: directory.appendingPathComponent("Info.fcpxml"))
     var receipt = importedProject.fields
     receipt["verifiedProjectCount"] = 2
-    let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, .object(receipt))]) { bridge in
+    let replies = [reply(1, importReady), reply(2, capturedEvent), reply(3, importReady), reply(4, .object(receipt))]
+    let requests = try await recordedRequests(replies: replies) { bridge in
         let args = try arguments("import_otio", ["path": .string(directory.path)])
         let text = try await TimelineExchange(bridge: bridge).run("import_otio", args)
         let imported = try Value.string(text).decodedJSON()
@@ -901,9 +997,22 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
         #expect(imported["details"].list.first?["clips"] == 2)
         #expect(imported["details"].list.first?["tracks"] == 2)
     }
-    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.captureImportDestination",
+                                                   "system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["expectedDestinationToken"] == "Event-A")
     #expect(requests.last?["params"]["requireProject"] == true)
     #expect(requests.last?["params"]["xml"].stringValue == xml)
+    let browserXML = "<fcpxml><event><asset-clip/></event></fcpxml>"
+    try Data(browserXML.utf8).write(to: directory.appendingPathComponent("Info.fcpxml"))
+    let accepted: Value = ["status": "accepted", "importKind": "clips", "importOK": true, "destinationToken": "Event-A"]
+    let browser = try await recordedRequests(replies: Array(replies.prefix(3)) + [reply(4, accepted)]) { bridge in
+        let args = try arguments("import_otio", ["path": .string(directory.path)])
+        let text = try await TimelineExchange(bridge: bridge).run("import_otio", args)
+        #expect(try Value.string(text).decodedJSON()["status"] == "accepted")
+    }
+    #expect(browser.last?["params"]["expectedDestinationToken"] == "Event-A")
+    #expect(browser.last?["params"]["requireProject"] == false)
+    #expect(browser.last?["params"]["allowFileFallback"] == false)
 }
 
 @Test func partialAdapterImportReportsBothProjectsWithoutRetrying() async throws {
@@ -911,12 +1020,12 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
                             ["summary": ["name": "Second"], "error": "Conversion failed"]]
     let requests = try await recordedRequests(replies: [reply(1, importReady), reply(2, importedProject)]) { bridge in
         let exchange = TimelineExchange(bridge: bridge)
-        await #expect(throws: ToolFailure.self) { try await exchange.importDocuments([], format: "otio") }
+        await #expect(throws: ToolFailure.self) { try await exchange.importDocuments([], format: "otio", destinationToken: "Event-A") }
         await #expect(throws: ToolFailure.self) {
-            try await exchange.importDocuments([["xml": "<fcpxml><clip/></fcpxml>"]], format: "edl")
+            try await exchange.importDocuments([["xml": "<fcpxml><clip/></fcpxml>"]], format: "edl", destinationToken: "Event-A")
         }
         do {
-            _ = try await exchange.importDocuments(documents, format: "otio")
+            _ = try await exchange.importDocuments(documents, format: "otio", destinationToken: "Event-A")
             Issue.record("A partial import was reported as successful")
         } catch let failure as ToolFailure {
             let report = try Value.string(failure.message).decodedJSON()
@@ -1212,7 +1321,8 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     #expect(replaced["path"].text == output.path)
     #expect(replaced["fileExchangeVerified"] == true)
     #expect(replaced["clips"].intValue == 3)
-    let replies = [reply(1, importReady), reply(2, importReady), reply(3, importedProject)]
+    let replies = [reply(1, importReady), reply(2, capturedEvent), reply(3, importReady), reply(4, importReady),
+                   reply(5, importedProject)]
     let requests = try await recordedRequests(replies: replies) { bridge in
         let args = try arguments("import_otio", ["path": .string(output.path)])
         let result = try await TimelineExchange(bridge: bridge).run("import_otio", args)
@@ -1221,7 +1331,9 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
         #expect(summary["details"].list.first?["clips"] == 3)
         #expect(summary["details"].list.first?["converter"] == "python_adapter")
     }
-    #expect(requests.map { $0["method"].text } == ["system.version", "system.version", "fcpxml.import"])
+    #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.captureImportDestination",
+                                                   "system.version", "system.version", "fcpxml.import"])
+    #expect(requests.last?["params"]["expectedDestinationToken"] == "Event-A")
     #expect(requests.last?["params"]["requireProject"] == true)
     let xml = try #require(requests.last?["params"]["xml"].stringValue)
     let document = try XMLDocument(xmlString: xml, options: [.nodeLoadExternalEntitiesNever])

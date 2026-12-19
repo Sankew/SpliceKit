@@ -21,7 +21,8 @@ else:
 
 PROJECT = '<fcpxml><event><project name="京都"><sequence duration="0s"><spine/></sequence></project></event></fcpxml>'
 READY = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
-                          "fcpxmlImportDestinationVerified": True, "otioTimelineConversionV4": True,
+                          "fcpxmlImportDestinationVerified": True, "fcpxmlImportDestinationCapture": True,
+                          "otioTimelineConversionV4": True,
                           "otioTimelineConversionV3": True, "otioTimelineConversionV2": True,
                           "fcpxmlVerifiedPublication": True, "fcpxmlStructureVerified": True, "fileRevisionVerified": True,
                           "fileExchangeVerified": True}}
@@ -31,6 +32,7 @@ MUSIC_READY = {"capabilities": {"flexMusicSafePublication": True, "flexMusicVeri
 IMPORTED = {"importOK": True, "importKind": "project", "status": "imported", "verifiedProjectCount": 1,
             "destinationToken": "Event-A"}
 ACCEPTED = {"importOK": True, "importKind": "project", "status": "accepted", "destinationToken": "Event-A"}
+CAPTURE = {"status": "ok", "destinationToken": "Event-A"}
 
 
 def model_exchange(staged, target):
@@ -163,6 +165,9 @@ class OTIOCompatTests(unittest.TestCase):
             def call(method, **params):
                 if method == "system.version":
                     return READY
+                if method == "fcpxml.captureImportDestination":
+                    self.assertEqual(params, {})
+                    return CAPTURE
                 if method == "fcpxml.export":
                     Path(params["path"]).parent.mkdir(exist_ok=True)
                     Path(params["path"]).write_text(xml, encoding="utf-8")
@@ -170,23 +175,34 @@ class OTIOCompatTests(unittest.TestCase):
                             "fileIdentity": self.module._destination_stamp(Path(params["path"]))}
                 else:
                     self.assertEqual(method, "fcpxml.import")
-                    self.assertEqual(params, {"xml": xml, "internal": True, "requireProject": True})
+                    self.assertEqual(params, {"xml": xml, "internal": True, "requireProject": True,
+                                              "expectedDestinationToken": "Event-A", "allowFileFallback": False})
                 return IMPORTED
 
             with patch.object(self.module.bridge, "call", call):
                 result = json.loads(self.module.export_otio(str(path)))
                 self.assertEqual(result["bytes"], len(xml.encode()))
                 self.assertEqual(json.loads(self.module.import_otio(str(path)))["status"], "imported")
+            browser = "<fcpxml><event><asset-clip/></event></fcpxml>"
+            (path / "Info.fcpxml").write_text(browser)
+            with patch.object(self.module.bridge, "call",
+                              side_effect=[READY, CAPTURE, READY, dict(ACCEPTED, importKind="clips")]) as calls:
+                self.assertEqual(json.loads(self.module.import_otio(str(path)))["status"], "accepted")
+                self.assertEqual(calls.call_args.kwargs, {"xml": browser, "internal": True, "requireProject": False,
+                                                          "expectedDestinationToken": "Event-A", "allowFileFallback": False})
 
     def test_native_import_is_never_retried_as_an_adapter_import(self):
-        responses = [READY, {"status": "ok", "fcpxml": PROJECT}, READY, {"error": "connection lost"}]
+        responses = [READY, CAPTURE, READY, {"status": "ok", "fcpxml": PROJECT}, READY, {"error": "connection lost"}]
         with patch.object(self.module.bridge, "call", side_effect=responses) as bridge, \
                 patch.object(self.module.otio_adapter, "convert") as adapter:
             report = self.module.import_otio(otio_json="{}")
             self.assertIsInstance(report, self.module.FailedResult)
             self.assertIn("connection lost", report)
             self.assertEqual([c.args[0] for c in bridge.call_args_list],
-                             ["system.version", "otio.toFCPXML", "system.version", "fcpxml.import"])
+                             ["system.version", "fcpxml.captureImportDestination", "system.version",
+                              "otio.toFCPXML", "system.version", "fcpxml.import"])
+            self.assertEqual(bridge.call_args.kwargs["expectedDestinationToken"], "Event-A")
+            self.assertIs(bridge.call_args.kwargs["allowFileFallback"], False)
             adapter.assert_not_called()
 
     def test_import_probes_and_requires_an_exact_receipt_without_replay(self):
@@ -220,14 +236,14 @@ class OTIOCompatTests(unittest.TestCase):
                     dict(IMPORTED, verifiedProjectCount=True), dict(IMPORTED, verifiedProjectCount=2),
                     dict(IMPORTED, uncertain=True), {"error": "lost reply"}):
             with self.subTest(bad=bad), patch.object(self.module.otio_adapter, "convert", return_value=docs), \
-                    patch.object(self.module.bridge, "call", side_effect=[READY, IMPORTED, READY, bad]) as call:
+                    patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE, READY, IMPORTED, READY, bad]) as call:
                 result = self.module.import_otio(path="collection.aaf")
                 self.assertIsInstance(result, self.module.FailedResult)
                 report = json.loads(result)
                 self.assertEqual((report["status"], report["timelines_imported"], report["timelines_accepted"]),
                                  ("partial", 1, 0))
                 self.assertEqual(report["skippedIndices"], [2])
-                self.assertEqual(call.call_count, 4)
+                self.assertEqual(call.call_count, 6)
                 self.assertEqual(call.call_args.kwargs["expectedDestinationToken"], "Event-A")
                 self.assertEqual(report["details"][0]["destinationToken"], "Event-A")
                 if isinstance(bad.get("error"), dict):
@@ -244,14 +260,88 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(json.loads(self.module.import_fcpxml(PROJECT, internal=False)), ACCEPTED)
             self.assertEqual(call.call_count, 2)
 
+    def test_destination_switch_during_conversion_or_after_one_document_never_retargets(self):
+        for switch in ("conversion", "after first", "stable"):
+            destination = "Event-A"
+            imported = []
+            requests = []
+
+            def adapter(request):
+                nonlocal destination
+                self.assertEqual(requests, ["system.version", "fcpxml.captureImportDestination"])
+                if switch == "conversion":
+                    destination = "Event-B"
+                return [{"xml": PROJECT}, {"xml": PROJECT}]
+
+            def call(method, **params):
+                nonlocal destination
+                requests.append(method)
+                if method == "system.version":
+                    return READY
+                if method == "fcpxml.captureImportDestination":
+                    self.assertEqual(params, {})
+                    return dict(CAPTURE, destinationToken=destination)
+                self.assertEqual(method, "fcpxml.import")
+                self.assertIs(params["allowFileFallback"], False)
+                self.assertIs(params["requireProject"], True)
+                self.assertEqual(params["expectedDestinationToken"], "Event-A")
+                if params["expectedDestinationToken"] != destination:
+                    return {"error": {"message": "Event changed before submission", "data": {"importOK": False}}}
+                imported.append(destination)
+                if switch == "after first":
+                    destination = "Event-B"
+                return IMPORTED
+
+            with self.subTest(switch=switch), patch.object(self.module.otio_adapter, "convert", side_effect=adapter) as convert, \
+                    patch.object(self.module.bridge, "call", side_effect=call):
+                result = self.module.import_otio(path="Cut.aaf")
+                report = json.loads(result)
+                count = {"conversion": 0, "after first": 1, "stable": 2}[switch]
+                self.assertEqual(imported, ["Event-A"] * count)
+                self.assertEqual(report["timelines_imported"], count)
+                self.assertEqual(report["status"], ("error", "partial", "imported")[count])
+                self.assertEqual(requests.count("fcpxml.captureImportDestination"), 1)
+                self.assertEqual(requests.count("fcpxml.import"), min(count + 1, 2))
+                convert.assert_called_once()
+                if count < 2:
+                    self.assertIsInstance(result, self.module.FailedResult)
+                    self.assertEqual(report["failedIndex"], count)
+                    self.assertEqual(report["skippedIndices"], [] if count else [1])
+                    self.assertIn("Event changed", report["details"][count]["error"])
+
+    def test_import_refuses_missing_capture_or_a_different_first_receipt(self):
+        for flag in (None, False, "true", 1):
+            caps = dict(READY["capabilities"])
+            if flag is None:
+                del caps["fcpxmlImportDestinationCapture"]
+            else:
+                caps["fcpxmlImportDestinationCapture"] = flag
+            with self.subTest(flag=flag), patch.object(self.module.otio_adapter, "convert") as adapter, \
+                    patch.object(self.module.bridge, "call", return_value={"capabilities": caps}) as call:
+                self.assertIsInstance(self.module.import_otio("Cut.aaf"), self.module.FailedResult)
+                call.assert_called_once_with("system.version")
+                adapter.assert_not_called()
+        for bad in ({}, {"status": "ok"}, dict(CAPTURE, destinationToken=" "), dict(CAPTURE, uncertain=True),
+                    dict(CAPTURE, status="cancelled"), {"error": "no event"}):
+            with self.subTest(bad=bad), patch.object(self.module.otio_adapter, "convert") as adapter, \
+                    patch.object(self.module.bridge, "call", side_effect=[READY, bad]) as call:
+                self.assertIsInstance(self.module.import_otio("Cut.otio"), self.module.FailedResult)
+                self.assertEqual(call.call_count, 2)
+                adapter.assert_not_called()
+        for receipt in (dict(ACCEPTED, destinationToken="Event-B"), dict(IMPORTED, destinationToken="Event-B")):
+            with patch.object(self.module.otio_adapter, "convert", return_value=[{"xml": PROJECT}]), \
+                    patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE, READY, receipt]) as call:
+                self.assertIsInstance(self.module.import_otio("Cut.edl"), self.module.FailedResult)
+                self.assertEqual(call.call_count, 4)
+
     def test_collection_uses_first_destination_and_legacy_allows_only_a_single_handoff(self):
         docs = [{"xml": PROJECT}, {"xml": PROJECT}]
         with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
-                patch.object(self.module.bridge, "call", side_effect=[READY, ACCEPTED, READY, IMPORTED]) as call:
+                patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE, READY, ACCEPTED, READY, IMPORTED]) as call:
             report = json.loads(self.module.import_otio(path="collection.aaf"))
             self.assertEqual((report["timelines_accepted"], report["timelines_imported"]), (1, 1))
             first, second = [c.kwargs for c in call.call_args_list if c.args[0] == "fcpxml.import"]
-            self.assertNotIn("expectedDestinationToken", first)
+            self.assertEqual(first["expectedDestinationToken"], "Event-A")
             self.assertEqual(second["expectedDestinationToken"], "Event-A")
             self.assertIs(first["allowFileFallback"], False)
             self.assertIs(second["allowFileFallback"], False)
@@ -266,7 +356,7 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "system.version", "fcpxml.import"])
 
     def test_adapter_refuses_container_marks_before_any_import(self):
-        with self.fake_otio() as otio, patch.object(self.module.bridge, "call") as call:
+        with self.fake_otio() as otio, patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE] * 3) as call:
             for index in range(3):
                 track = FakeTrack()
                 nested = FakeTrack([track])
@@ -274,50 +364,51 @@ class OTIOCompatTests(unittest.TestCase):
                 (stack, nested, track)[index].markers = ["Keep this note"]
                 otio.adapters.read_from_file = Mock(return_value=FakeTimeline(stack))
                 self.assertIn("Track and Stack markers", self.module.import_otio(path="collection.aaf"))
-            call.assert_not_called()
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "fcpxml.captureImportDestination"] * 3)
 
     def test_adapter_only_host_accepts_without_claiming_completion(self):
         timeline = '<asset-clip duration="300/30s"><audio lane="-1" ref="music" duration="240/24s"/></asset-clip>'
         xml = PROJECT.replace("<spine/>", "<spine>" + timeline + "</spine>")
-        probe = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
-                                  "otioTimelineConversionV3": True, "otioTimelineConversionV4": 1}}
+        probe = {"capabilities": dict(READY["capabilities"], otioTimelineConversionV4=1)}
         docs = [{"summary": {"name": "Mixed"}, "xml": xml}]
         with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
-                patch.object(self.module.bridge, "call", side_effect=[probe, probe, ACCEPTED]) as call:
+                patch.object(self.module.bridge, "call", side_effect=[probe, CAPTURE, probe, probe, ACCEPTED]) as call:
             report = json.loads(self.module.import_otio(path="京都.otio"))
         self.assertEqual(report["status"], "accepted")
         self.assertEqual((report["timelines_imported"], report["timelines_accepted"]), (0, 1))
-        self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "system.version", "fcpxml.import"])
+        self.assertEqual([c.args[0] for c in call.call_args_list],
+                         ["system.version", "fcpxml.captureImportDestination", "system.version", "system.version", "fcpxml.import"])
         self.assertIn(timeline, call.call_args.kwargs["xml"])
         self.assertIs(call.call_args.kwargs["requireProject"], True)
         with patch.object(self.module.otio_adapter, "convert", return_value=[{"xml": "<fcpxml><clip/></fcpxml>"}]), \
-                patch.object(self.module.bridge, "call") as call:
+                patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE]) as call:
             self.assertIsInstance(self.module.import_otio(path="clips.edl"), self.module.FailedResult)
-            call.assert_not_called()
+            self.assertEqual(call.call_count, 2)
 
     def test_adapter_output_reprobes_import_capability_after_pure_conversion(self):
         docs = [{"xml": PROJECT}]
         for flag in (None, False, 1, "true"):
             legacy = {"capabilities": {} if flag is None else {"fcpxmlImportAcknowledgement": flag}}
             with self.subTest(flag=flag), patch.object(self.module.otio_adapter, "convert", return_value=docs), \
-                    patch.object(self.module.bridge, "call", side_effect=[{}, legacy]) as call:
+                    patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE, {}, legacy]) as call:
                 result = self.module.import_otio(otio_json="{}")
                 self.assertIsInstance(result, self.module.FailedResult)
                 self.assertIn("Update", result)
-                self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "system.version"])
+                self.assertEqual([c.args[0] for c in call.call_args_list],
+                                 ["system.version", "fcpxml.captureImportDestination", "system.version", "system.version"])
 
     def test_partial_collection_import_identifies_the_failed_project(self):
         docs = [{"summary": {"name": "One"}, "xml": PROJECT},
                 {"summary": {"name": "Two"}, "error": "conversion failed"},
                 {"summary": {"name": "Three"}, "xml": PROJECT}]
         with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
-                patch.object(self.module.bridge, "call", side_effect=[READY, IMPORTED]) as bridge:
+                patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE, READY, IMPORTED]) as bridge:
             result = json.loads(self.module.import_otio(path="collection.aaf"))
             self.assertEqual(result["status"], "partial")
             self.assertEqual(result["timelines_imported"], 1)
             self.assertEqual(result["details"][1]["name"], "Two")
             self.assertEqual(result["skippedIndices"], [2])
-            self.assertEqual(bridge.call_count, 2)
+            self.assertEqual(bridge.call_count, 4)
 
     def test_adapter_requires_explicit_boolean_consent_before_converting(self):
         with self.fake_otio() as otio, tempfile.TemporaryDirectory() as folder:

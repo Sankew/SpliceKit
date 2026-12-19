@@ -1616,6 +1616,10 @@ def _xml_kind(xml):
     raise ValueError("FCPXML has no project or browser items")
 
 
+_BOUND_IMPORT_FLAGS = ("fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified",
+                       "fcpxmlImportDestinationVerified", "fcpxmlImportDestinationCapture")
+
+
 def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallback=None,
                 collection=False, expected_token=None):
     if type(internal) is not bool or (allow_file_fallback is not None and type(allow_file_fallback) is not bool):
@@ -1630,10 +1634,13 @@ def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallbac
     collection = collection or project_count > 1 or expected_token is not None
     verified = False
     if expected_token is not None:
-        if not (internal and kind == "project" and isinstance(expected_token, str) and expected_token.strip()):
-            raise ValueError("Expected an internal project and a nonempty destination token")
+        if not (internal and isinstance(expected_token, str) and expected_token.strip()):
+            raise ValueError("Expected an internal import and a nonempty destination token")
         params["expectedDestinationToken"] = expected_token
-    if internal and kind == "project":
+        params["allowFileFallback"] = False
+        r = bridge.guarded_call("fcpxml.import", _BOUND_IMPORT_FLAGS, **params)
+        verified = True
+    elif internal and kind == "project":
         if collection:
             params["allowFileFallback"] = False
         with bridge._lock:
@@ -4962,6 +4969,13 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     ext = Path(path).suffix.lower()
     xml = None
     summary = {"format": ext[1:] if path else "otio_json"}
+    # Bind the user's event before reading or converting anything. A later
+    # successful receipt cannot tell us which event was active at entry.
+    capture = bridge.guarded_call("fcpxml.captureImportDestination", _BOUND_IMPORT_FLAGS)
+    if (_unconfirmed(capture) or capture.get("status") != "ok"
+            or not isinstance(capture.get("destinationToken"), str) or not capture["destinationToken"].strip()):
+        return FailedResult(f"Cannot verify the import destination: {_fmt(capture)}")
+    destination_token = capture["destinationToken"]
     if ext in (".fcpxml", ".xml", ".fcpxmld"):
         try:
             xml = otio_adapter._otio_read_fcpx_document(path)
@@ -4983,7 +4997,8 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
 
     if xml is not None:
         try:
-            reply = _insert_xml(xml, require_project=summary.get("converter") == "native")
+            reply = _insert_xml(xml, require_project=summary.get("converter") == "native",
+                                expected_token=destination_token)
         except (BridgeError, ValueError, OSError) as exc:
             return FailedResult(_fmt({**summary, "status": "error", "error": str(exc)}))
         try:
@@ -5009,7 +5024,6 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     imported = accepted = 0
     entries = []
     failed = None
-    destination_token = None
     for index, document in enumerate(documents):
         document = document if isinstance(document, dict) else {}
         entry = dict(document.get("summary") or {})
@@ -5026,7 +5040,6 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
                     raise ValueError("Expected one project per converted timeline")
                 reply = _insert_xml(xml, require_project=True, collection=len(documents) > 1,
                                     expected_token=destination_token)
-                destination_token = reply.get("destinationToken")
                 entry.update(reply)
                 imported += reply["status"] == "imported"
                 accepted += reply["status"] == "accepted"
