@@ -970,10 +970,10 @@ typedef NS_ENUM(NSInteger, SpliceKitPalettePresentationState) {
 @property (nonatomic, strong) NSString *aiCompletedQuery; // query that already has results
 @property (nonatomic, strong) NSArray<NSDictionary *> *aiResults;
 @property (nonatomic, copy) NSString *aiPlanToken;
-@property (atomic, copy) NSString *activeAgentToken;
 @property (nonatomic, strong) NSString *aiError;
 @property (nonatomic, assign) BOOL inBrowseMode;
-@property (nonatomic, strong) NSTimer *aiDebounceTimer;
+@property (nonatomic, copy) NSString *paletteRun;
+@property (nonatomic, copy) NSString *paletteAgentToken;
 
 @property (nonatomic, strong) id localEventMonitor;
 
@@ -1874,6 +1874,8 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
         // Check if this is a Gemma summary result
         if (self.aiResults.count == 1 && [self.aiResults[0][@"type"] isEqualToString:@"gemma_summary"]) {
             text = self.aiResults[0][@"summary"] ?: @"Done.";
+        } else if ([self.aiResults.firstObject[@"type"] isEqual:@"run"]) {
+            text = @"Return runs this request and may edit the timeline. Esc cancels.";
         } else {
             text = [NSString stringWithFormat:@"AI suggested %lu action%@ | Return to execute",
                     (unsigned long)self.aiResults.count, self.aiResults.count == 1 ? @"" : @"s"];
@@ -2163,6 +2165,9 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
             NSString *badge = [self aiEngineDisplayName];
             if (self.aiResults.count == 1 && [self.aiResults[0][@"type"] isEqualToString:@"gemma_summary"]) {
                 subtitle = self.aiResults[0][@"summary"] ?: @"Done.";
+            } else if ([self.aiResults.firstObject[@"type"] isEqual:@"run"]) {
+                title = self.aiResults.firstObject[@"name"];
+                subtitle = @"Press Return to run this request. It may edit the current project.";
             } else if (self.aiResults.count > 0) {
                 title = [NSString stringWithFormat:@"%lu action%@ ready",
                          (unsigned long)self.aiResults.count, self.aiResults.count == 1 ? @"" : @"s"];
@@ -2329,7 +2334,16 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 
 #pragma mark - Show / Hide
 
+- (void)cancelPaletteRun {
+    if (self.paletteAgentToken.length) SpliceKit_endAgentActions(self.paletteAgentToken);
+    self.paletteAgentToken = nil;
+    self.paletteRun = nil;
+    self.aiPlanToken = nil;
+    self.aiLoading = NO;
+}
+
 - (void)showPalette {
+    [self cancelPaletteRun];
     [self buildPanelIfNeeded];
     self.searchField.stringValue = @"";
     self.searchField.placeholderAttributedString = [[NSAttributedString alloc] initWithString:@"Ask SpliceKit or type a command"
@@ -2388,8 +2402,8 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
                     if (weakSelf.aiLoading && (weakSelf.aiEngine == SpliceKitAIEngineGemma4 ||
                                                 weakSelf.aiEngine == SpliceKitAIEngineAppleAgentic)) {
                         weakSelf.gemmaCancelled = YES;
-                        NSString *token = weakSelf.activeAgentToken;
-                        if (token) SpliceKit_endAgentActions(token);
+                        [weakSelf cancelPaletteRun];
+                        [weakSelf.tableView reloadData];
                         return nil;
                     }
                     if (weakSelf.dictationActive) {
@@ -2403,7 +2417,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
                 }
                 // Return -> execute
                 if (event.keyCode == 36) {
-                    [weakSelf executeSelectedCommand:nil];
+                    if (!event.isARepeat) [weakSelf executeSelectedCommand:nil];
                     return nil;
                 }
                 // Up/Down arrow -> navigate table (skip separator rows)
@@ -2429,7 +2443,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
                     return nil;
                 }
                 // Tab -> trigger AI on current query
-                if (event.keyCode == 48) {
+                if (event.keyCode == 48 && !event.isARepeat) {
                     NSString *query = weakSelf.searchField.stringValue;
                     if (query.length > 0) {
                         [weakSelf triggerAI:query];
@@ -2442,6 +2456,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 }
 
 - (void)hidePalette {
+    [self cancelPaletteRun];
     [[NSUserDefaults standardUserDefaults] setObject:[self.panel stringWithSavedFrame]
                                               forKey:@"SpliceKitCommandPaletteFrame"];
     self.presentationGeneration += 1;
@@ -2471,6 +2486,7 @@ static NSString * const kSeparatorRowID = @"FCPSeparatorRow";
 #pragma mark - NSWindowDelegate
 
 - (void)windowWillClose:(NSNotification *)notification {
+    [self cancelPaletteRun];
     [[NSUserDefaults standardUserDefaults] setObject:[self.panel stringWithSavedFrame]
                                               forKey:@"SpliceKitCommandPaletteFrame"];
     [self stopDictation];
@@ -2614,13 +2630,12 @@ static NSString *FCPStripStopWords(NSString *query) {
         self.filteredCommands = [self searchCommands:query];
     }
     // Only clear AI state if the query actually changed from what AI answered
-    BOOL queryChanged = ![query isEqualToString:self.aiCompletedQuery ?: @""];
+    BOOL queryChanged = ![query isEqualToString:(self.aiLoading ? self.aiQuery : self.aiCompletedQuery) ?: @""];
     if (queryChanged) {
         self.aiResults = nil;
         self.aiError = nil;
         self.aiCompletedQuery = nil;
-        [self.aiDebounceTimer invalidate];
-        self.aiDebounceTimer = nil;
+        [self cancelPaletteRun];
     }
 
     [self.tableView reloadData];
@@ -2634,27 +2649,11 @@ static NSString *FCPStripStopWords(NSString *query) {
                     byExtendingSelection:NO];
     }
 
-    // Debounced AI auto-trigger: only after 0.8s pause, no matches, and not already answered
-    [self.aiDebounceTimer invalidate];
-        if (query.length > 10 && [query containsString:@" "] &&
-        self.filteredCommands.count == 0 && !self.aiLoading &&
-        !self.dictationActive &&
-        ![query isEqualToString:self.aiCompletedQuery]) {
-        self.aiDebounceTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
-            target:self selector:@selector(aiDebounceTimerFired:)
-            userInfo:query repeats:NO];
-    }
+    // Search stays read-only. Tab previews and Return confirms.
 }
 
 - (void)controlTextDidChange:(NSNotification *)notification {
     [self refreshSearchResultsForCurrentQuery];
-}
-
-- (void)aiDebounceTimerFired:(NSTimer *)timer {
-    NSString *query = timer.userInfo;
-    if ([query isEqualToString:self.searchField.stringValue] && !self.aiLoading) {
-        [self triggerAI:query];
-    }
 }
 
 #pragma mark - Voice Dictation
@@ -2954,6 +2953,16 @@ static NSString *FCPStripStopWords(NSString *query) {
     if ((self.aiLoading || self.aiResults.count > 0) && row == 0) {
         if (self.aiResults.count > 0) {
             NSArray *actions = self.aiResults;
+            NSDictionary *preview = actions.firstObject;
+            if ([preview[@"type"] isEqual:@"run"]) {
+                self.aiResults = nil;
+                self.aiCompletedQuery = nil;
+                if (self.panel.isVisible && [preview[@"name"] isEqual:self.searchField.stringValue] &&
+                    [preview[@"engine"] integerValue] == self.aiEngine)
+                    [self startPaletteAI:preview[@"name"]];
+                else [self refreshSearchResultsForCurrentQuery];
+                return;
+            }
             NSString *token = self.aiPlanToken;
             [self hidePalette];
             if (![actions.firstObject[@"type"] isEqual:@"gemma_summary"])
@@ -2967,8 +2976,11 @@ static NSString *FCPStripStopWords(NSString *query) {
     if ([cmd.type isEqual:@"plannedEffect"] || [cmd.type isEqual:@"plannedTransition"]) {
         NSString *token = objc_getAssociatedObject(cmd, @selector(showMatchingEffects:type:));
         NSString *type = [cmd.type isEqual:@"plannedEffect"] ? @"effect" : @"transition";
+        NSMutableDictionary *step = [@{@"type":type, @"effectID":cmd.action} mutableCopy];
+        NSNumber *freeze = objc_getAssociatedObject(cmd, @selector(aiPlanToken));
+        if (freeze) step[@"freezeExtend"] = freeze;
         [self hidePalette];
-        [self executeAIResults:@[@{@"type":type, @"effectID":cmd.action}] plan:token];
+        [self executeAIResults:@[step] plan:token];
         return;
     }
 
@@ -4488,6 +4500,8 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
 - (void)showMatchingEffects:(NSString *)keyword type:(NSString *)effectType {
     NSString *plan = self.aiPlanToken;
+    NSNumber *freeze = self.aiResults.firstObject[@"freezeExtend"];
+    NSString *run = self.paletteRun;
     // Search installed effects/transitions matching the keyword and show as selectable rows
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
@@ -4506,6 +4520,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             NSArray *items = r[@"effects"] ?: r[@"transitions"] ?: @[];
 
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (![run isEqual:self.paletteRun] || !self.panel.isVisible) return;
                 if (items.count == 0) {
                     // No matches — show the AI result as-is
                     self.statusLabel.stringValue = [NSString stringWithFormat:
@@ -4521,6 +4536,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                     cmd.action = item[@"effectID"] ?: @"";
                     cmd.type = applyType;
                     objc_setAssociatedObject(cmd, @selector(showMatchingEffects:type:), plan, OBJC_ASSOCIATION_COPY);
+                    objc_setAssociatedObject(cmd, @selector(aiPlanToken), freeze, OBJC_ASSOCIATION_COPY);
                     cmd.category = SpliceKitCommandCategoryEffects;
                     cmd.categoryName = item[@"category"] ?: effectType;
                     cmd.shortcut = @"";
@@ -4554,10 +4570,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDictionary *result = SpliceKit_executePalettePlan(token, actions);
         if (![result[@"status"] isEqual:@"ok"]) {
-            NSString *reason = result[@"lastError"] ?: result[@"error"] ?: @"An action was not confirmed";
-            [self showSimpleAlertWithTitle:@"Action List Stopped" message:[NSString stringWithFormat:
-                @"%@. %lu complete action(s). Inspect the timeline before continuing.", reason,
-                (unsigned long)[result[@"executed"] unsignedIntegerValue]]];
+            [self showSimpleAlertWithTitle:@"Action List Stopped" message:SKActionFailureSummary(result)];
         }
     });
 }
@@ -4568,14 +4581,35 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 // Apple Intelligence (via FoundationModels framework) to figure out which
 // commands to run. The LLM gets timeline context (clips, playhead, duration)
 // and returns a JSON action list that we execute sequentially.
-// Falls back to keyword matching when AI isn't available.
+// Exact playback or navigation requests can work when inference is unavailable.
 //
 
 - (void)triggerAI:(NSString *)query {
-    if (self.aiLoading) return;
+    if (self.aiLoading || !self.panel.isVisible || ![query isEqual:self.searchField.stringValue]) return;
     // Don't re-trigger if we already have results for this exact query
     if ([query isEqualToString:self.aiCompletedQuery] && self.aiResults.count > 0) return;
 
+    BOOL agent = self.aiEngine == SpliceKitAIEngineAppleAgentic || self.aiEngine == SpliceKitAIEngineGemma4;
+    NSDictionary *preview = SKPalettePreview(query, agent, self.aiEngine);
+    if (preview) {
+        self.aiError = preview[@"error"];
+        self.aiResults = self.aiError ? nil : @[preview];
+        self.aiCompletedQuery = query;
+        [self.tableView reloadData];
+        [self updateStatusLabel];
+        [self updateHeroStageAnimated:YES];
+        if (self.aiResults.count) FCPSelectSingleTableRow(self.tableView, 0);
+        return;
+    }
+    [self startPaletteAI:query];
+}
+
+- (void)startPaletteAI:(NSString *)query {
+    NSString *run = NSUUID.UUID.UUIDString;
+    self.paletteRun = run;
+    BOOL (^current)(void) = ^BOOL{
+        return [run isEqual:self.paletteRun] && self.panel.isVisible && [query isEqual:self.searchField.stringValue];
+    };
     self.aiLoading = YES;
     self.aiQuery = query;
     self.aiResults = nil;
@@ -4585,7 +4619,8 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     [self updateHeroStageAnimated:YES];
 
     // Intercept repetitive patterns (all engines) — models can't reliably loop 40+ times
-    if ([self handleRepeatPatternIfNeeded:query completion:^(NSString *summary, NSString *error) {
+    if ([self handleRepeatPatternIfNeeded:query current:current completion:^(NSString *summary, NSString *error) {
+        if (!current()) return;
         self.aiLoading = NO;
         if (error) {
             self.aiError = error;
@@ -4600,7 +4635,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
     // Dispatch to Gemma 4 if selected
     if (self.aiEngine == SpliceKitAIEngineGemma4) {
-        [self executeNaturalLanguageGemma:query completion:^(NSString *summary, NSString *error) {
+        [self executeNaturalLanguageGemma:query paletteRun:run completion:^(NSString *summary, NSString *error) {
+            if (!current()) return;
+            self.paletteAgentToken = nil;
             self.aiLoading = NO;
 
             if (error) {
@@ -4628,7 +4665,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
     // Dispatch to Apple Intelligence+ (agentic with tools)
     if (self.aiEngine == SpliceKitAIEngineAppleAgentic) {
-        [self executeNaturalLanguageAppleAgentic:query completion:^(NSString *summary, NSString *error) {
+        [self executeNaturalLanguageAppleAgentic:query paletteRun:run completion:^(NSString *summary, NSString *error) {
+            if (!current()) return;
+            self.paletteAgentToken = nil;
             self.aiLoading = NO;
 
             if (error) {
@@ -4675,6 +4714,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 
     NSString *planToken = SpliceKit_capturePalettePlan();
     [self executeNaturalLanguage:query completion:^(NSArray<NSDictionary *> *actions, NSString *error) {
+        if (!current()) return;
         self.aiPlanToken = planToken;
         self.aiLoading = NO;
 
@@ -4688,7 +4728,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                 NSDictionary *act = actions[0];
                 NSString *actType = act[@"type"];
                 NSString *actName = act[@"name"];
-                if (actName && ([actType isEqualToString:@"effect"] || [actType isEqualToString:@"transition"])) {
+                if (actName && [act[@"repeat"] unsignedIntegerValue] <= 1 &&
+                    ([actType isEqualToString:@"effect"] || [actType isEqualToString:@"transition"])) {
+                    self.aiResults = actions;
                     self.aiCompletedQuery = query;
                     self.aiLoading = NO;
                     NSString *filterType = [actType isEqualToString:@"transition"] ? @"transition" : @"filter";
@@ -4716,8 +4758,12 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     // Fetch timeline state to give the LLM context about duration, fps, clip count
     extern NSDictionary *SpliceKit_handleTimelineGetDetailedState(NSDictionary *params);
     __block NSDictionary *state = nil;
+    __block double origin = 0, end = 0;
     SpliceKit_executeOnMainThread(^{
         @try {
+            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+            origin = edit.origin;
+            end = [edit.rows.lastObject[@"end"] doubleValue];
             state = SpliceKit_handleTimelineGetDetailedState(@{@"limit": @(5)});
         } @catch (NSException *e) {
             SpliceKit_log(@"Failed to get timeline context: %@", e.reason);
@@ -4731,6 +4777,9 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     if (dur[@"seconds"] && [dur[@"seconds"] doubleValue] > 0) {
         ctx[@"durationSeconds"] = dur[@"seconds"];
     }
+    if (end > origin) ctx[@"durationSeconds"] = @(end - origin);
+    ctx[@"startSeconds"] = @(origin);
+    ctx[@"endSeconds"] = @(end);
     if (playhead[@"seconds"]) ctx[@"playheadSeconds"] = playhead[@"seconds"];
     if (state[@"itemCount"]) ctx[@"clipCount"] = state[@"itemCount"];
     if (state[@"sequenceName"]) ctx[@"sequenceName"] = state[@"sequenceName"];
@@ -4766,7 +4815,6 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 - (void)executeNaturalLanguage:(NSString *)query
                     completion:(void(^)(NSArray<NSDictionary *> *actions, NSString *error))completion {
 
-    NSDate *totalStart = [NSDate date];
     SpliceKit_log(@"[AppleAI] ═══ Starting query: \"%@\" ═══", query);
 
     // Fetch timeline context (duration, fps, clip count) for the LLM
@@ -4796,447 +4844,18 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
             return;
         }
         NSTimeInterval swiftElapsed = -[swiftStart timeIntervalSinceNow];
-        NSString *output = [[NSString alloc] initWithData:outputData encoding:NSUTF8StringEncoding] ?: @"";
         NSString *errorOutput = [[NSString alloc] initWithData:errorData encoding:NSUTF8StringEncoding] ?: @"";
 
         SpliceKit_log(@"[AppleAI] Swift process exited: status=%d, elapsed=%.1fs, output=%lu bytes, stderr=%lu bytes",
                       task.terminationStatus, swiftElapsed,
                       (unsigned long)outputData.length, (unsigned long)errorData.length);
 
-        if (task.terminationStatus != 0) {
-            // If FoundationModels isn't available, fall back to keyword matching
+        if (task.terminationStatus != 0)
             SpliceKit_log(@"[AppleAI] Script failed (status %d): %@", task.terminationStatus, errorOutput);
-            NSArray *fallback = [self keywordFallback:query];
-            NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
-            SpliceKit_log(@"[AppleAI] ═══ Done: %.1fs total | fallback=%lu actions | FAILED ═══",
-                          totalElapsed, (unsigned long)fallback.count);
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (fallback.count > 0) {
-                    completion(fallback, nil);
-                } else {
-                    completion(nil, @"Apple Intelligence not available. Try a more specific command name.");
-                }
-            });
-            return;
-        }
-
-        // Parse JSON output
-        NSDate *parseStart = [NSDate date];
-        output = [output stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-
-        // Extract JSON from output (may have extra text around it)
-        NSRange jsonStart = [output rangeOfString:@"["];
-        NSRange jsonEnd = [output rangeOfString:@"]" options:NSBackwardsSearch];
-        if (jsonStart.location != NSNotFound && jsonEnd.location != NSNotFound && jsonEnd.location > jsonStart.location) {
-            NSRange jsonRange = NSMakeRange(jsonStart.location,
-                                            jsonEnd.location - jsonStart.location + 1);
-            output = [output substringWithRange:jsonRange];
-        }
-
-        NSError *jsonError = nil;
-        id parsed = [NSJSONSerialization JSONObjectWithData:[output dataUsingEncoding:NSUTF8StringEncoding]
-                                                    options:0 error:&jsonError];
-        NSTimeInterval parseElapsed = -[parseStart timeIntervalSinceNow];
-
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NSTimeInterval totalElapsed = -[totalStart timeIntervalSinceNow];
-            if (jsonError || ![parsed isKindOfClass:[NSArray class]]) {
-                // Try keyword fallback
-                SpliceKit_log(@"[AppleAI] JSON parse failed (%.3fs): %@", parseElapsed, jsonError ?: @"not an array");
-                NSArray *fallback = [self keywordFallback:query];
-                SpliceKit_log(@"[AppleAI] ═══ Done: %.1fs total (swift=%.1fs parse=%.3fs) | fallback=%lu actions ═══",
-                              totalElapsed, swiftElapsed, parseElapsed, (unsigned long)fallback.count);
-                if (fallback.count > 0) {
-                    completion(fallback, nil);
-                } else if ([parsed isKindOfClass:[NSDictionary class]] && parsed[@"error"]) {
-                    completion(nil, parsed[@"error"]);
-                } else {
-                    completion(nil, [NSString stringWithFormat:@"Could not parse AI response: %@",
-                                    output.length > 100 ? [output substringToIndex:100] : output]);
-                }
-                return;
-            }
-            NSArray *corrected = [self postProcessActions:parsed query:query];
-            SpliceKit_log(@"[AppleAI] ═══ Done: %.1fs total (swift=%.1fs parse=%.3fs) | %lu action(s) ═══",
-                          totalElapsed, swiftElapsed, parseElapsed, (unsigned long)corrected.count);
-            completion(corrected, nil);
-        });
+        NSString *failure = nil;
+        NSArray *plan = SKParseStandardPlan(task.terminationStatus == 0 ? outputData : nil, query, &failure);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(plan, failure); });
     });
-}
-
-#pragma mark - Post-Process AI Output
-
-- (NSArray<NSDictionary *> *)postProcessActions:(NSArray *)actions query:(NSString *)query {
-    // Known effect names — if the LLM puts these as timeline actions, fix them
-    static NSSet *effectNames = nil;
-    static NSSet *transitionNames = nil;
-    static NSSet *validTimelineActions = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        effectNames = [NSSet setWithArray:@[
-            @"Gaussian Blur", @"Zoom Blur", @"Radial Blur", @"Prism Blur", @"Channel Blur", @"Soft Focus",
-            @"Sharpen", @"Unsharp Mask", @"Keyer", @"Luma Keyer", @"Chroma Keyer",
-            @"Black & White", @"Sepia", @"Tint", @"Negative", @"Color Monochrome",
-            @"Vignette", @"Bloom", @"Glow", @"Gloom", @"Aged Film", @"Bad TV", @"Vintage", @"Film Grain",
-            @"Underwater", @"Earthquake", @"Fisheye", @"Mirror", @"Kaleidoscope", @"Pixellate",
-            @"Light Rays", @"Lens Flare", @"Light Wrap",
-            @"Noise Reduction", @"Stabilization", @"Rolling Shutter", @"Broadcast Safe",
-            @"Draw Mask", @"Shape Mask", @"Vignette Mask", @"Image Mask",
-            @"Drop Shadow", @"Letterbox", @"Flipped", @"Invert", @"Posterize", @"Tilt-Shift",
-            @"Custom LUT", @"Bump Map", @"Color Correction", @"Night Vision", @"X-Ray", @"Prism",
-        ]];
-        transitionNames = [NSSet setWithArray:@[
-            @"Cross Dissolve", @"Flow", @"Fade To Color", @"Wipe", @"Push",
-            @"Slide", @"Spin", @"Doorway", @"Page Curl", @"Star", @"Band", @"Zoom",
-            @"Bloom", @"Mosaic",
-        ]];
-        validTimelineActions = [NSSet setWithArray:@[
-            // Editing basics
-            @"blade", @"bladeAll", @"delete", @"cut", @"copy", @"paste", @"undo", @"redo",
-            @"selectAll", @"deselectAll", @"selectClipAtPlayhead", @"selectToPlayhead",
-            @"pasteAsConnected", @"copyTimecode", @"insertGap", @"insertPlaceholder",
-            // Trim
-            @"trimToPlayhead", @"extendEditToPlayhead", @"trimStart", @"trimEnd",
-            @"joinClips", @"replaceWithGap",
-            @"nudgeLeft", @"nudgeRight", @"nudgeLeftBig", @"nudgeRightBig",
-            @"nudgeUp", @"nudgeDown",
-            @"rollEditLeft", @"rollEditRight", @"slipLeft", @"slipRight",
-            @"rippleTrimStartToPlayhead", @"rippleTrimEndToPlayhead",
-            // Range / In-Out
-            @"setRangeStart", @"setRangeEnd", @"clearRange", @"setClipRange",
-            // Navigation
-            @"nextEdit", @"previousEdit",
-            @"timelineHistoryBack", @"timelineHistoryForward",
-            // Markers
-            @"addMarker", @"addTodoMarker", @"addChapterMarker", @"deleteMarker",
-            @"deleteMarkersInSelection", @"nextMarker", @"previousMarker",
-            // Transitions
-            @"addTransition",
-            // Color
-            @"addColorBoard", @"addColorWheels", @"addColorCurves", @"addColorAdjustment",
-            @"addHueSaturation", @"addEnhanceLightAndColor", @"balanceColor", @"matchColor",
-            @"showColorInspector", @"nextColorEffect", @"previousColorEffect",
-            @"resetColorBoard", @"toggleAllColorOff",
-            @"addMagneticMask", @"smartConform",
-            // Audio
-            @"adjustVolumeUp", @"adjustVolumeDown", @"detachAudio",
-            @"addChannelEQ", @"enhanceAudio", @"matchAudio",
-            @"addAudioFadeIn", @"addAudioFadeOut", @"applyAudioFades",
-            @"volumeMute", @"addDefaultAudioEffect",
-            @"expandAudio", @"expandAudioComponents",
-            // Titles
-            @"addBasicTitle", @"addBasicLowerThird",
-            // Speed / Retime
-            @"retimeNormal", @"retimeFast2x", @"retimeFast4x", @"retimeFast8x", @"retimeFast20x",
-            @"retimeSlow50", @"retimeSlow25", @"retimeSlow10", @"retimeReverse", @"retimeHold",
-            @"freezeFrame", @"retimeBladeSpeed", @"retimeSpeedRampToZero", @"retimeSpeedRampFromZero",
-            @"retimeCustomSpeed", @"retimeInstantReplayHalf", @"retimeInstantReplayQuarter",
-            @"retimeReset", @"retimeOpticalFlow", @"retimeFrameBlending", @"retimeFloorFrame",
-            // Keyframes
-            @"addKeyframe", @"deleteKeyframes", @"removeAllKeyframesFromClip",
-            @"nextKeyframe", @"previousKeyframe",
-            // Clip operations
-            @"solo", @"disable", @"enableDisable", @"createCompoundClip",
-            @"breakApartClipItems", @"addAdjustmentClip",
-            @"liftFromPrimaryStoryline", @"overwriteToPrimaryStoryline",
-            @"connectClipToPrimaryStoryline", @"createStoryline",
-            @"collapseToConnectedStoryline", @"collapseToClip",
-            @"synchronizeClips", @"makeClipsUnique", @"renameClip",
-            @"addToSoloedClips", @"openInTimeline", @"backToParent",
-            // Auditions
-            @"createAudition", @"finalizeAudition", @"nextAuditionPick", @"previousAuditionPick",
-            // Multicam
-            @"createMulticamClip",
-            @"switchAngle01", @"switchAngle02", @"switchAngle03", @"switchAngle04",
-            @"cutAndSwitchAngle01", @"cutAndSwitchAngle02", @"cutAndSwitchAngle03", @"cutAndSwitchAngle04",
-            // Captions
-            @"addCaption", @"splitCaption", @"resolveOverlaps", @"duplicateCaption", @"importCaptions",
-            // Effects
-            @"removeEffects", @"pasteEffects", @"pasteAttributes", @"removeAttributes", @"copyAttributes",
-            @"resetAllParameters", @"toggleSelectedEffectsOff", @"addDefaultVideoEffect",
-            @"autoReframe", @"addVideoGenerator",
-            // Transform
-            @"showTransformControls", @"showCropControls", @"showDistortControls",
-            // Rating
-            @"favorite", @"reject", @"unrate",
-            @"rateAsFavorite", @"rateAsReject", @"removeRating", @"removeAllRatings",
-            @"hideClip",
-            // View / UI
-            @"zoomToFit", @"zoomIn", @"zoomOut", @"verticalZoomToFit", @"zoomToSamples",
-            @"toggleSnapping", @"toggleSkimming", @"toggleClipSkimming", @"toggleAudioSkimming",
-            @"toggleInspector", @"toggleTimeline", @"toggleTimelineIndex", @"toggleInspectorHeight",
-            @"toggleEventViewer",
-            @"showVideoAnimation", @"showAudioAnimation", @"soloAnimation",
-            @"showTrackingEditor", @"showCinematicEditor", @"showMagneticMaskEditor",
-            @"enableBeatDetection", @"togglePrecisionEditor",
-            @"showAudioLanes", @"expandSubroles", @"showDuplicateRanges", @"showKeywordEditor",
-            @"beatDetectionGrid", @"timelineScrolling", @"enterFullScreen",
-            @"toggleDuplicateDetection",
-            @"increaseClipHeight", @"decreaseClipHeight",
-            @"showClipNames", @"toggleClipAppearanceAudioWaveformsAction",
-            // Render / Export
-            @"renderSelection", @"renderAll", @"deleteRenderFiles",
-            @"analyzeAndFix", @"exportXML", @"shareSelection",
-            // Project / Library
-            @"duplicateProject", @"snapshotProject", @"projectProperties", @"libraryProperties",
-            @"closeLibrary", @"mergeEvents", @"deleteGeneratedFiles",
-            @"newProject", @"newEvent", @"importMedia", @"showProjectProperties",
-            @"consolidateMedia", @"transcodeMedia",
-            // Find
-            @"find", @"findAndReplaceTitle",
-            // Reveal
-            @"revealInBrowser", @"revealProjectInBrowser", @"revealInFinder", @"moveToTrash",
-            // Keywords
-            @"addKeywordGroup1", @"addKeywordGroup2", @"addKeywordGroup3", @"addKeywordGroup4",
-            @"addKeywordGroup5", @"addKeywordGroup6", @"addKeywordGroup7",
-            @"removeAllKeywords", @"removeAnalysisKeywords",
-            // Roles
-            @"showRoleEditor", @"editRoles",
-            @"assignDefaultVideoRole", @"assignDefaultAudioRole",
-            // Window / App
-            @"recordVoiceover", @"backgroundTasks", @"showPreferences",
-            // Edit modes
-            @"connectEditAudio", @"connectEditVideo",
-            @"insertEditAudio", @"insertEditVideo",
-            @"appendEditAudio", @"appendEditVideo",
-            @"overwriteEditAudio", @"overwriteEditVideo",
-            @"avEditModeAudio", @"avEditModeVideo", @"avEditModeBoth",
-            @"replaceFromStart", @"replaceFromEnd", @"replaceWhole",
-            // Navigation go-to
-            @"goToInspector", @"goToTimeline", @"goToViewer", @"goToColorBoard",
-        ]];
-    });
-
-    // Map hallucinated timeline action names to correct effect/transition
-    static NSDictionary *hallToEffect = nil;
-    static NSDictionary *hallToTransition = nil;
-    static dispatch_once_t onceToken2;
-    dispatch_once(&onceToken2, ^{
-        hallToEffect = @{
-            // Blur family
-            @"addGaussianBlur": @"Gaussian Blur", @"addBlur": @"Gaussian Blur",
-            @"blur": @"Gaussian Blur", @"gaussianBlur": @"Gaussian Blur",
-            @"applyBlur": @"Gaussian Blur", @"addSoftFocus": @"Soft Focus",
-            @"softFocus": @"Soft Focus", @"addZoomBlur": @"Zoom Blur",
-            @"addRadialBlur": @"Radial Blur", @"addPrismBlur": @"Prism Blur",
-            @"addChannelBlur": @"Channel Blur",
-            // Keyers
-            @"addKeyer": @"Keyer", @"addLumaKeyer": @"Luma Keyer",
-            @"addChromaKeyer": @"Chroma Keyer", @"chromaKey": @"Chroma Keyer",
-            @"greenScreen": @"Keyer", @"removeBackground": @"Keyer",
-            // Color looks
-            @"addVignette": @"Vignette", @"addSharpen": @"Sharpen",
-            @"sharpenVideo": @"Sharpen", @"addUnsharpMask": @"Unsharp Mask",
-            @"addSepia": @"Sepia", @"sepiaFilter": @"Sepia", @"sepiaTone": @"Sepia",
-            @"addBlackAndWhite": @"Black & White", @"blackAndWhite": @"Black & White",
-            @"bw": @"Black & White", @"desaturate": @"Black & White", @"grayscale": @"Black & White",
-            @"addTint": @"Tint", @"tint": @"Tint",
-            @"addNegative": @"Negative", @"negative": @"Negative",
-            @"addColorMonochrome": @"Color Monochrome",
-            @"addVintage": @"Vintage", @"vintage": @"Vintage", @"retro": @"Vintage",
-            // Stylize
-            @"addFilmGrain": @"Film Grain", @"filmGrain": @"Film Grain", @"grain": @"Film Grain",
-            @"addAgedFilm": @"Aged Film", @"agedFilm": @"Aged Film", @"oldFilm": @"Aged Film",
-            @"addBadTV": @"Bad TV", @"badTV": @"Bad TV", @"staticEffect": @"Bad TV",
-            @"addBloom": @"Bloom", @"bloom": @"Bloom",
-            @"addGlow": @"Glow", @"glow": @"Glow",
-            @"addGloom": @"Gloom", @"gloom": @"Gloom",
-            // Distortion
-            @"addUnderwater": @"Underwater", @"underwater": @"Underwater",
-            @"addEarthquake": @"Earthquake", @"earthquake": @"Earthquake", @"shake": @"Earthquake",
-            @"addFisheye": @"Fisheye", @"fisheye": @"Fisheye",
-            @"addMirror": @"Mirror", @"mirror": @"Mirror",
-            @"addKaleidoscope": @"Kaleidoscope", @"kaleidoscope": @"Kaleidoscope",
-            // Pixelate / Mosaic
-            @"addPixellate": @"Pixellate", @"pixelate": @"Pixellate", @"mosaic": @"Pixellate",
-            @"addPosterize": @"Posterize", @"posterize": @"Posterize",
-            // Light
-            @"addLightRays": @"Light Rays", @"lightRays": @"Light Rays", @"godRays": @"Light Rays",
-            @"addLensFlare": @"Lens Flare", @"lensFlare": @"Lens Flare",
-            @"addLightWrap": @"Light Wrap", @"lightWrap": @"Light Wrap",
-            // Correction / Fix
-            @"stabilize": @"Stabilization", @"addStabilization": @"Stabilization",
-            @"stabilizeVideo": @"Stabilization", @"reduceShake": @"Stabilization",
-            @"addNoiseReduction": @"Noise Reduction", @"noiseReduction": @"Noise Reduction",
-            @"reduceNoise": @"Noise Reduction", @"denoise": @"Noise Reduction",
-            @"addRollingShutter": @"Rolling Shutter", @"fixRollingShutter": @"Rolling Shutter",
-            @"addBroadcastSafe": @"Broadcast Safe",
-            // Masks
-            @"addDrawMask": @"Draw Mask", @"drawMask": @"Draw Mask",
-            @"addShapeMask": @"Shape Mask", @"shapeMask": @"Shape Mask",
-            @"addImageMask": @"Image Mask",
-            // Other
-            @"addLetterbox": @"Letterbox", @"letterbox": @"Letterbox", @"cinemaScope": @"Letterbox",
-            @"addDropShadow": @"Drop Shadow", @"dropShadow": @"Drop Shadow", @"shadow": @"Drop Shadow",
-            @"addFlipped": @"Flipped", @"flip": @"Flipped", @"flipHorizontal": @"Flipped",
-            @"flipVertical": @"Flipped", @"mirrorHorizontal": @"Flipped",
-            @"addInvert": @"Invert", @"invertColors": @"Invert", @"invert": @"Invert",
-            @"addTiltShift": @"Tilt-Shift", @"tiltShift": @"Tilt-Shift", @"miniature": @"Tilt-Shift",
-            @"addCustomLUT": @"Custom LUT", @"lut": @"Custom LUT", @"applyLUT": @"Custom LUT",
-            @"addBumpMap": @"Bump Map",
-            @"addColorCorrection": @"Color Correction",
-            @"addNightVision": @"Night Vision", @"nightVision": @"Night Vision",
-            @"addXRay": @"X-Ray", @"xray": @"X-Ray",
-            @"addPrism": @"Prism", @"prism": @"Prism",
-            @"blendVideo": @"Flipped",
-        };
-        hallToTransition = @{
-            @"crossDissolve": @"Cross Dissolve", @"addCrossDissolve": @"Cross Dissolve",
-            @"dissolve": @"Cross Dissolve",
-            @"flow": @"Flow", @"addFlow": @"Flow",
-            @"fadeToColor": @"Fade To Color", @"fadeToBlack": @"Fade To Color",
-            @"fade": @"Fade To Color", @"addFade": @"Fade To Color",
-            @"wipe": @"Wipe", @"addWipe": @"Wipe",
-            @"push": @"Push", @"addPush": @"Push",
-            @"slide": @"Slide", @"addSlide": @"Slide",
-            @"spin": @"Spin", @"addSpin": @"Spin",
-            @"pageCurl": @"Page Curl", @"addPageCurl": @"Page Curl",
-            @"star": @"Star", @"addStar": @"Star",
-            @"zoom": @"Zoom", @"addZoom": @"Zoom",
-            @"band": @"Band", @"addBand": @"Band",
-            @"doorway": @"Doorway", @"addDoorway": @"Doorway",
-            @"addMosaic": @"Mosaic",
-        };
-    });
-
-    NSMutableArray *result = [NSMutableArray array];
-
-    for (NSDictionary *act in actions) {
-        if (![act isKindOfClass:[NSDictionary class]]) continue;
-
-        NSMutableDictionary *fixed = [act mutableCopy];
-        NSString *type = fixed[@"type"];
-        NSString *action = fixed[@"action"];
-        NSString *name = fixed[@"name"];
-
-        // Fix 1: timeline action with "name" field that matches a transition name
-        if ([type isEqualToString:@"timeline"] && [action isEqualToString:@"addTransition"] && name) {
-            if ([transitionNames containsObject:name]) {
-                fixed = [@{@"type": @"transition", @"name": name} mutableCopy];
-                SpliceKit_log(@"[AppleAI-fix] timeline.addTransition(%@) -> transition(%@)", name, name);
-            }
-        }
-        // Fix 2: timeline action with "name" field that matches an effect name
-        else if ([type isEqualToString:@"timeline"] && name) {
-            if ([effectNames containsObject:name]) {
-                fixed = [@{@"type": @"effect", @"name": name} mutableCopy];
-                SpliceKit_log(@"[AppleAI-fix] timeline.%@(name=%@) -> effect(%@)", action, name, name);
-            }
-        }
-        // Fix 3: timeline action whose action name IS an effect name
-        else if ([type isEqualToString:@"timeline"] && action && [effectNames containsObject:action]) {
-            fixed = [@{@"type": @"effect", @"name": action} mutableCopy];
-            SpliceKit_log(@"[AppleAI-fix] timeline.action(%@) -> effect(%@)", action, action);
-        }
-        // Fix 4: hallucinated timeline action name maps to an effect
-        else if ([type isEqualToString:@"timeline"] && action && hallToEffect[action]) {
-            NSString *effectName = hallToEffect[action];
-            fixed = [@{@"type": @"effect", @"name": effectName} mutableCopy];
-            SpliceKit_log(@"[AppleAI-fix] timeline.%@ -> effect(%@)", action, effectName);
-        }
-        // Fix 5: hallucinated timeline action name maps to a transition
-        else if ([type isEqualToString:@"timeline"] && action && hallToTransition[action]) {
-            NSString *transName = hallToTransition[action];
-            fixed = [@{@"type": @"transition", @"name": transName} mutableCopy];
-            SpliceKit_log(@"[AppleAI-fix] timeline.%@ -> transition(%@)", action, transName);
-        }
-        // Fix 6: invalid action type (e.g. "audio" instead of "timeline")
-        else if (type && ![type isEqualToString:@"timeline"] && ![type isEqualToString:@"playback"]
-                 && ![type isEqualToString:@"seek"] && ![type isEqualToString:@"effect"]
-                 && ![type isEqualToString:@"transition"] && ![type isEqualToString:@"repeat_pattern"]
-                 && ![type isEqualToString:@"scene_detect"] && ![type isEqualToString:@"scene_markers"]) {
-            // Try to map the action to a valid timeline action
-            if (action && [validTimelineActions containsObject:action]) {
-                fixed[@"type"] = @"timeline";
-                SpliceKit_log(@"[AppleAI-fix] %@.%@ -> timeline.%@", type, action, action);
-            } else if (action && hallToEffect[action]) {
-                fixed = [@{@"type": @"effect", @"name": hallToEffect[action]} mutableCopy];
-            }
-        }
-        // Fix 7: playback action that should be timeline (e.g. detachAudio in playback)
-        else if ([type isEqualToString:@"playback"] && action && [validTimelineActions containsObject:action]) {
-            if (![@[@"playPause", @"goToStart", @"goToEnd", @"nextFrame", @"prevFrame", @"nextFrame10", @"prevFrame10", @"playAroundCurrent"] containsObject:action]) {
-                fixed[@"type"] = @"timeline";
-                SpliceKit_log(@"[AppleAI-fix] playback.%@ -> timeline.%@", action, action);
-            }
-        }
-        // Fix 7b: "pause" or "play" as playback action -> playPause
-        else if ([type isEqualToString:@"playback"] && ([action isEqualToString:@"pause"] || [action isEqualToString:@"play"])) {
-            fixed[@"action"] = @"playPause";
-            SpliceKit_log(@"[AppleAI-fix] playback.%@ -> playback.playPause", action);
-        }
-
-        // Fix 8: drop invalid timeline actions (not in known set and not a hallucination we mapped)
-        if ([fixed[@"type"] isEqualToString:@"timeline"] && fixed[@"action"]
-            && ![validTimelineActions containsObject:fixed[@"action"]]) {
-            SpliceKit_log(@"[AppleAI-fix] dropping invalid timeline.%@", fixed[@"action"]);
-            continue; // skip this action entirely
-        }
-
-        [result addObject:fixed];
-    }
-
-    // Fix 9: limit to 10 actions max to prevent over-generation
-    if (result.count > 10) {
-        SpliceKit_log(@"[AppleAI-fix] trimming %lu actions to 10", (unsigned long)result.count);
-        result = [[result subarrayWithRange:NSMakeRange(0, 10)] mutableCopy];
-    }
-
-    // Fix 10: deduplicate consecutive identical actions (except seek)
-    NSMutableArray *deduped = [NSMutableArray array];
-    NSDictionary *prev = nil;
-    for (NSDictionary *act in result) {
-        if (prev && [act isEqualToDictionary:prev] && ![act[@"type"] isEqualToString:@"seek"]) {
-            SpliceKit_log(@"[AppleAI-fix] dedup: skipping duplicate %@.%@", act[@"type"], act[@"action"] ?: act[@"name"]);
-            continue;
-        }
-        [deduped addObject:act];
-        prev = act;
-    }
-
-    // Fix 11: if AI returned garbage but we have good keyword fallback, prefer it
-    if (deduped.count == 0) {
-        NSArray *fallback = [self keywordFallback:query];
-        if (fallback.count > 0) {
-            SpliceKit_log(@"[AppleAI-fix] all actions filtered, using keyword fallback (%lu)", (unsigned long)fallback.count);
-            return fallback;
-        }
-    }
-
-    // Fix 12: if query clearly matches an effect/transition keyword but AI returned none,
-    // supplement with keyword fallback. This catches cases where the model returns valid
-    // but wrong actions (e.g. addColorBoard for "add vignette").
-    if (deduped.count > 0) {
-        NSArray *fallback = [self keywordFallback:query];
-        if (fallback.count > 0) {
-            BOOL hasEffect = NO, hasTransition = NO;
-            for (NSDictionary *a in deduped) {
-                if ([a[@"type"] isEqualToString:@"effect"]) hasEffect = YES;
-                if ([a[@"type"] isEqualToString:@"transition"]) hasTransition = YES;
-            }
-            BOOL fallbackHasEffectOrTransition = NO;
-            for (NSDictionary *a in fallback) {
-                if ([a[@"type"] isEqualToString:@"effect"] || [a[@"type"] isEqualToString:@"transition"]) {
-                    fallbackHasEffectOrTransition = YES;
-                    break;
-                }
-            }
-            if (!hasEffect && !hasTransition && fallbackHasEffectOrTransition) {
-                SpliceKit_log(@"[AppleAI-fix] AI missed effect/transition, using keyword fallback instead");
-                return fallback;
-            }
-            // Fix 12b: if AI returned 3+ unrelated actions (hallucination) but keyword fallback
-            // gives a clean 1-2 action answer, prefer the fallback. The on-device model often
-            // hallucinates multi-action sequences for simple commands.
-            if (deduped.count >= 3 && fallback.count <= 2) {
-                SpliceKit_log(@"[AppleAI-fix] AI hallucinated %lu actions, keyword fallback has %lu — preferring fallback",
-                              (unsigned long)deduped.count, (unsigned long)fallback.count);
-                return fallback;
-            }
-        }
-    }
-
-    return deduped;
 }
 
 - (NSString *)buildSwiftScript:(NSString *)query timelineContext:(NSDictionary *)ctx {
@@ -5248,13 +4867,14 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
     NSString *timelineInfo = @"No timeline info available.";
     if (ctx) {
         double duration = [ctx[@"durationSeconds"] doubleValue];
-        double playhead = [ctx[@"playheadSeconds"] doubleValue];
+        double origin = [ctx[@"startSeconds"] doubleValue];
+        double playhead = [ctx[@"playheadSeconds"] doubleValue] - origin;
         int fps = [ctx[@"fps"] intValue] ?: 24;
         int clips = [ctx[@"clipCount"] intValue];
         int totalFrames = (int)(duration * fps);
         timelineInfo = [NSString stringWithFormat:
-            @"Current timeline: duration=%.2fs (%d frames), fps=%d, playhead=%.2fs, clips=%d",
-            duration, totalFrames, fps, playhead, clips];
+            @"Current timeline: duration=%.2fs (%d frames), fps=%d, playhead offset=%.2fs, clips=%d, project start=%.2fs",
+            duration, totalFrames, fps, playhead, clips, origin];
     }
     NSString *escapedCtx = [[timelineInfo stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"]
                              stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
@@ -5296,7 +4916,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         "2. Playback: {\"type\":\"playback\",\"action\":\"NAME\"}\n"
         "   playPause, goToStart, goToEnd, nextFrame, prevFrame, nextFrame10, prevFrame10\n"
         "\n"
-        "3. Seek: {\"type\":\"seek\",\"seconds\":N} — jump to exact timestamp\n"
+        "3. Seek: {\"type\":\"seek\",\"seconds\":N} — seconds from project start. Zero means the first frame. Never add timecode.\n"
         "\n"
         "4. Effect: {\"type\":\"effect\",\"name\":\"NAME\"} — apply a video effect\n"
         "   Gaussian Blur, Sharpen, Keyer, Luma Keyer, Vignette, Noise Reduction,\n"
@@ -5373,536 +4993,6 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
         "\n"
         "dispatchMain()\n",
         escaped, escapedCtx];
-}
-
-#pragma mark - Keyword Fallback (when AI unavailable)
-
-- (NSArray<NSDictionary *> *)keywordFallback:(NSString *)query {
-    NSString *q = [query lowercaseString];
-    NSMutableArray *actions = [NSMutableArray array];
-
-    // ── Undo / Redo ──
-    if ([q containsString:@"undo"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"undo"}];
-    } else if ([q containsString:@"redo"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"redo"}];
-    }
-    // ── Playback ──
-    else if ([q containsString:@"play"] || [q containsString:@"pause"] || [q containsString:@"stop"]) {
-        [actions addObject:@{@"type": @"playback", @"action": @"playPause"}];
-    } else if ([q containsString:@"beginning"] || [q containsString:@"start"] || [q containsString:@"rewind"]) {
-        [actions addObject:@{@"type": @"playback", @"action": @"goToStart"}];
-    } else if ([q containsString:@"go to the end"] || [q containsString:@"go to end"] || [q containsString:@"jump to end"]) {
-        [actions addObject:@{@"type": @"playback", @"action": @"goToEnd"}];
-    } else if ([q containsString:@"next frame"] || [q containsString:@"advance one frame"] || [q containsString:@"forward one frame"]) {
-        [actions addObject:@{@"type": @"playback", @"action": @"nextFrame"}];
-    } else if ([q containsString:@"previous frame"] || [q containsString:@"prev frame"] || [q containsString:@"back one frame"]) {
-        [actions addObject:@{@"type": @"playback", @"action": @"prevFrame"}];
-    } else if ([q containsString:@"10 frame"] || [q containsString:@"ten frame"]) {
-        if ([q containsString:@"back"] || [q containsString:@"prev"]) {
-            [actions addObject:@{@"type": @"playback", @"action": @"prevFrame10"}];
-        } else {
-            [actions addObject:@{@"type": @"playback", @"action": @"nextFrame10"}];
-        }
-    }
-    // ── Blade / Cut ──
-    else if ([q containsString:@"blade all"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"bladeAll"}];
-    } else if ([q containsString:@"cut"] || [q containsString:@"split"] || [q containsString:@"blade"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"blade"}];
-    }
-    // ── Delete ──
-    else if ([q containsString:@"replace"] && [q containsString:@"gap"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"replaceWithGap"}];
-    } else if ([q containsString:@"join"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"joinClips"}];
-    } else if ([q containsString:@"trim to playhead"] || [q containsString:@"trim to the playhead"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"trimToPlayhead"}];
-    } else if ([q containsString:@"trim"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"trimToPlayhead"}];
-    } else if ([q containsString:@"delete render"] || [q containsString:@"clear render"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"deleteRenderFiles"}];
-    } else if ([q containsString:@"delete generated"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"deleteGeneratedFiles"}];
-    } else if ([q containsString:@"delete"] || [q containsString:@"remove"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"delete"}];
-    }
-    // ── Transitions (by specific name) ──
-    else if ([q containsString:@"cross dissolve"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Cross Dissolve"}];
-    } else if ([q containsString:@"flow transition"] || [q containsString:@"add flow"] || [q containsString:@"apply flow"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Flow"}];
-    } else if ([q containsString:@"wipe"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Wipe"}];
-    } else if ([q containsString:@"push transition"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Push"}];
-    } else if ([q containsString:@"spin transition"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Spin"}];
-    } else if ([q containsString:@"page curl"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Page Curl"}];
-    } else if ([q containsString:@"slide transition"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Slide"}];
-    } else if ([q containsString:@"zoom transition"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Zoom"}];
-    } else if ([q containsString:@"star transition"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Star"}];
-    } else if ([q containsString:@"fade to"] || [q containsString:@"fade out"]) {
-        [actions addObject:@{@"type": @"transition", @"name": @"Fade To Color"}];
-    } else if ([q containsString:@"transition"] || [q containsString:@"dissolve"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"addTransition"}];
-    }
-    // ── Markers ──
-    else if ([q containsString:@"marker"]) {
-        if ([q containsString:@"remove all"] || [q containsString:@"delete all"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"selectAll"}];
-            [actions addObject:@{@"type": @"timeline", @"action": @"deleteMarkersInSelection"}];
-        } else if ([q containsString:@"chapter"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"addChapterMarker"}];
-        } else if ([q containsString:@"todo"] || [q containsString:@"to-do"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"addTodoMarker"}];
-        } else if ([q containsString:@"delete"] || [q containsString:@"remove"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"deleteMarker"}];
-        } else if ([q containsString:@"next"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"nextMarker"}];
-        } else if ([q containsString:@"previous"] || [q containsString:@"prev"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"previousMarker"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"addMarker"}];
-        }
-    }
-    // ── Color correction ──
-    else if ([q containsString:@"color wheel"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addColorWheels"}];
-    } else if ([q containsString:@"color curve"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addColorCurves"}];
-    } else if ([q containsString:@"hue"] && [q containsString:@"sat"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addHueSaturation"}];
-    } else if ([q containsString:@"enhance"] && ([q containsString:@"light"] || [q containsString:@"color"])) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addEnhanceLightAndColor"}];
-    } else if ([q containsString:@"balance"] && [q containsString:@"color"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"balanceColor"}];
-    } else if ([q containsString:@"color"] || [q containsString:@"grade"] || [q containsString:@"correct"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addColorBoard"}];
-    }
-    // ── Speed ──
-    else if ([q containsString:@"slow"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        if ([q containsString:@"10"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeSlow10"}];
-        } else if ([q containsString:@"25"] || [q containsString:@"quarter"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeSlow25"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeSlow50"}];
-        }
-    } else if ([q containsString:@"fast"] || [q containsString:@"speed up"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        if ([q containsString:@"20"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeFast20x"}];
-        } else if ([q containsString:@"8"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeFast8x"}];
-        } else if ([q containsString:@"4"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeFast4x"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeFast2x"}];
-        }
-    } else if ([q containsString:@"reverse"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"retimeReverse"}];
-    } else if ([q containsString:@"freeze"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"freezeFrame"}];
-    } else if ([q containsString:@"hold"] && [q containsString:@"frame"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"retimeHold"}];
-    } else if ([q containsString:@"normal speed"] || [q containsString:@"reset speed"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"retimeNormal"}];
-    } else if ([q containsString:@"blade speed"] || [q containsString:@"speed segment"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"retimeBladeSpeed"}];
-    }
-    // ── Titles ──
-    else if ([q containsString:@"lower third"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"addBasicLowerThird"}];
-    } else if ([q containsString:@"title"] || [q containsString:@"text overlay"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"addBasicTitle"}];
-    }
-    // ── Audio ──
-    else if ([q containsString:@"volume up"] || [q containsString:@"louder"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"adjustVolumeUp"}];
-    } else if ([q containsString:@"volume down"] || [q containsString:@"quieter"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"adjustVolumeDown"}];
-    } else if ([q containsString:@"detach audio"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"detachAudio"}];
-    }
-    // ── Selection & Organization ──
-    else if ([q containsString:@"select all"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectAll"}];
-    } else if ([q containsString:@"deselect"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"deselectAll"}];
-    } else if ([q containsString:@"select"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-    } else if ([q containsString:@"compound"] || [q containsString:@"nest"] || [q containsString:@"group"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"createCompoundClip"}];
-    } else if ([q containsString:@"solo"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"solo"}];
-    } else if ([q containsString:@"disable"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"disable"}];
-    }
-    // ── View ──
-    else if ([q containsString:@"zoom to fit"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"zoomToFit"}];
-    } else if ([q containsString:@"zoom in"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"zoomIn"}];
-    } else if ([q containsString:@"zoom out"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"zoomOut"}];
-    } else if ([q containsString:@"snapping"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"toggleSnapping"}];
-    } else if ([q containsString:@"render"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"renderAll"}];
-    } else if ([q containsString:@"export"] || [q containsString:@"xml"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"exportXML"}];
-    } else if ([q containsString:@"analyze"] || [q containsString:@"fix"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"analyzeAndFix"}];
-    } else if ([q containsString:@"adjustment layer"] || [q containsString:@"adjustment clip"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"addAdjustmentClip"}];
-    }
-    // ── App ──
-    else if ([q containsString:@"preference"] || [q containsString:@"settings"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"showPreferences"}];
-    }
-    // ── Trim ──
-    else if ([q containsString:@"nudge"] || [q containsString:@"shift clip"]) {
-        if ([q containsString:@"up"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"nudgeUp"}];
-        } else if ([q containsString:@"down"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"nudgeDown"}];
-        } else if ([q containsString:@"left"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"nudgeLeft"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"nudgeRight"}];
-        }
-    } else if ([q containsString:@"trim start"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"trimStart"}];
-    } else if ([q containsString:@"trim end"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"trimEnd"}];
-    } else if ([q containsString:@"extend edit"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"extendEditToPlayhead"}];
-    } else if ([q containsString:@"roll edit"]) {
-        if ([q containsString:@"left"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"rollEditLeft"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"rollEditRight"}];
-        }
-    } else if ([q containsString:@"slip"]) {
-        if ([q containsString:@"left"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"slipLeft"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"slipRight"}];
-        }
-    }
-    // ── Range / In-Out ──
-    else if ([q containsString:@"mark in"] || [q containsString:@"in point"] || [q containsString:@"range start"] || [q containsString:@"set in"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"setRangeStart"}];
-    } else if ([q containsString:@"mark out"] || [q containsString:@"out point"] || [q containsString:@"range end"] || [q containsString:@"set out"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"setRangeEnd"}];
-    } else if ([q containsString:@"clear range"] || [q containsString:@"clear in"] || [q containsString:@"remove range"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"clearRange"}];
-    }
-    // ── Audio extras ──
-    else if ([q containsString:@"mute"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"volumeMute"}];
-    } else if ([q containsString:@"fade in"] && [q containsString:@"audio"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addAudioFadeIn"}];
-    } else if ([q containsString:@"fade out"] && [q containsString:@"audio"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addAudioFadeOut"}];
-    } else if ([q containsString:@"channel eq"] || [q containsString:@"equaliz"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addChannelEQ"}];
-    } else if ([q containsString:@"enhance audio"] || [q containsString:@"audio enhance"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"enhanceAudio"}];
-    } else if ([q containsString:@"match audio"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"matchAudio"}];
-    } else if ([q containsString:@"expand audio"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"expandAudioComponents"}];
-    }
-    // ── Multicam ──
-    else if ([q containsString:@"multicam"] || [q containsString:@"multi-cam"] || [q containsString:@"multi cam"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"createMulticamClip"}];
-    } else if ([q containsString:@"switch"] && [q containsString:@"angle"]) {
-        if ([q containsString:@"4"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle04"}];
-        } else if ([q containsString:@"3"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle03"}];
-        } else if ([q containsString:@"2"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle02"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle01"}];
-        }
-    } else if ([q containsString:@"camera"] && ([q containsString:@"switch"] || [q containsString:@"cam"])) {
-        if ([q containsString:@"4"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle04"}];
-        } else if ([q containsString:@"3"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle03"}];
-        } else if ([q containsString:@"2"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle02"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"switchAngle01"}];
-        }
-    }
-    // ── Rating ──
-    else if ([q containsString:@"favorite"] || [q containsString:@"favourite"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"favorite"}];
-    } else if ([q containsString:@"reject"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"reject"}];
-    } else if ([q containsString:@"unrate"] || [q containsString:@"remove rating"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"unrate"}];
-    }
-    // ── Captions ──
-    else if ([q containsString:@"caption"] || [q containsString:@"subtitle"]) {
-        if ([q containsString:@"split"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"splitCaption"}];
-        } else if ([q containsString:@"overlap"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"resolveOverlaps"}];
-        } else if ([q containsString:@"import"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"importCaptions"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"addCaption"}];
-        }
-    }
-    // ── Project / Library ──
-    else if ([q containsString:@"duplicate project"] || [q containsString:@"copy project"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"duplicateProject"}];
-    } else if ([q containsString:@"snapshot"] || [q containsString:@"backup project"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"snapshotProject"}];
-    } else if ([q containsString:@"project properties"] || [q containsString:@"project settings"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"projectProperties"}];
-    } else if ([q containsString:@"library properties"] || [q containsString:@"library info"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"libraryProperties"}];
-    } else if ([q containsString:@"close library"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"closeLibrary"}];
-    } else if ([q containsString:@"merge event"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"mergeEvents"}];
-    } else if ([q containsString:@"delete generated"] || [q containsString:@"free space"] || [q containsString:@"free up"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"deleteGeneratedFiles"}];
-    } else if ([q containsString:@"delete render"] || [q containsString:@"clear cache"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"deleteRenderFiles"}];
-    } else if ([q containsString:@"import media"] || [q containsString:@"import file"] || [q containsString:@"add files"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"importMedia"}];
-    } else if ([q containsString:@"new project"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"newProject"}];
-    } else if ([q containsString:@"new event"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"newEvent"}];
-    } else if ([q containsString:@"consolidate"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"consolidateMedia"}];
-    } else if ([q containsString:@"transcode"] || [q containsString:@"proxy"] || [q containsString:@"optimiz"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"transcodeMedia"}];
-    }
-    // ── Reveal / Find ──
-    else if ([q containsString:@"reveal"] && [q containsString:@"finder"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"revealInFinder"}];
-    } else if ([q containsString:@"show in finder"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"revealInFinder"}];
-    } else if ([q containsString:@"find and replace"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"findAndReplaceTitle"}];
-    } else if ([q containsString:@"search"] || [q containsString:@"find text"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"find"}];
-    }
-    // ── Clip operations ──
-    else if ([q containsString:@"lift"] && [q containsString:@"storyline"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"liftFromPrimaryStoryline"}];
-    } else if ([q containsString:@"overwrite"] && [q containsString:@"primary"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"overwriteToPrimaryStoryline"}];
-    } else if ([q containsString:@"break apart"] || [q containsString:@"ungroup"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"breakApartClipItems"}];
-    } else if ([q containsString:@"sync"] && [q containsString:@"clip"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"synchronizeClips"}];
-    } else if ([q containsString:@"make unique"] || [q containsString:@"independent cop"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"makeClipsUnique"}];
-    } else if ([q containsString:@"rename clip"] || [q containsString:@"rename the clip"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"renameClip"}];
-    } else if ([q containsString:@"open in timeline"] || [q containsString:@"dive in"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"openInTimeline"}];
-    } else if ([q containsString:@"back to parent"] || [q containsString:@"exit compound"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"backToParent"}];
-    }
-    // ── View toggles ──
-    else if ([q containsString:@"inspector"]) {
-        if ([q containsString:@"toggle"] || [q containsString:@"show"] || [q containsString:@"hide"] || [q containsString:@"open"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"toggleInspector"}];
-        }
-    } else if ([q containsString:@"timeline index"] || [q containsString:@"sidebar"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"toggleTimelineIndex"}];
-    } else if ([q containsString:@"full screen"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"enterFullScreen"}];
-    } else if ([q containsString:@"precision editor"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"togglePrecisionEditor"}];
-    } else if ([q containsString:@"audio lane"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"showAudioLanes"}];
-    } else if ([q containsString:@"video animation"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"showVideoAnimation"}];
-    } else if ([q containsString:@"audio animation"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"showAudioAnimation"}];
-    } else if ([q containsString:@"clip height"] || [q containsString:@"clip taller"] || [q containsString:@"clip bigger"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"increaseClipHeight"}];
-    } else if ([q containsString:@"clip shorter"] || [q containsString:@"clip smaller"] || [q containsString:@"compact"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"decreaseClipHeight"}];
-    } else if ([q containsString:@"waveform"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"toggleClipAppearanceAudioWaveformsAction"}];
-    }
-    // ── Speed extras ──
-    else if ([q containsString:@"speed ramp"] || [q containsString:@"ramp"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        if ([q containsString:@"from zero"] || [q containsString:@"from freeze"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeSpeedRampFromZero"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"retimeSpeedRampToZero"}];
-        }
-    } else if ([q containsString:@"optical flow"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"retimeOpticalFlow"}];
-    } else if ([q containsString:@"frame blending"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"retimeFrameBlending"}];
-    } else if ([q containsString:@"instant replay"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"retimeInstantReplayHalf"}];
-    }
-    // ── Transform / Spatial ──
-    else if ([q containsString:@"transform"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"showTransformControls"}];
-    } else if ([q containsString:@"crop"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"showCropControls"}];
-    } else if ([q containsString:@"distort"] || [q containsString:@"corner pin"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"showDistortControls"}];
-    }
-    // ── Magnetic mask ──
-    else if ([q containsString:@"magnetic mask"] || [q containsString:@"object mask"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"addMagneticMask"}];
-    } else if ([q containsString:@"smart conform"] || [q containsString:@"auto reframe"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"selectClipAtPlayhead"}];
-        [actions addObject:@{@"type": @"timeline", @"action": @"autoReframe"}];
-    }
-    // ── Keywords ──
-    else if ([q containsString:@"keyword"]) {
-        if ([q containsString:@"remove all"] || [q containsString:@"clear"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"removeAllKeywords"}];
-        } else if ([q containsString:@"editor"] || [q containsString:@"show"] || [q containsString:@"open"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"showKeywordEditor"}];
-        }
-    }
-    // ── Voiceover ──
-    else if ([q containsString:@"voiceover"] || [q containsString:@"voice over"] || [q containsString:@"narrat"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"recordVoiceover"}];
-    }
-    // ── Background tasks ──
-    else if ([q containsString:@"background task"]) {
-        [actions addObject:@{@"type": @"timeline", @"action": @"backgroundTasks"}];
-    }
-    // ── Roles ──
-    else if ([q containsString:@"role"]) {
-        if ([q containsString:@"edit"] || [q containsString:@"manage"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"editRoles"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"showRoleEditor"}];
-        }
-    }
-    // ── Auditions ──
-    else if ([q containsString:@"audition"]) {
-        if ([q containsString:@"finalize"] || [q containsString:@"commit"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"finalizeAudition"}];
-        } else if ([q containsString:@"next"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"nextAuditionPick"}];
-        } else if ([q containsString:@"prev"]) {
-            [actions addObject:@{@"type": @"timeline", @"action": @"previousAuditionPick"}];
-        } else {
-            [actions addObject:@{@"type": @"timeline", @"action": @"createAudition"}];
-        }
-    }
-    // ── Effects (by keyword) ──
-    else if ([q containsString:@"luma keyer"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Luma Keyer"}];
-    } else if ([q containsString:@"chroma keyer"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Chroma Keyer"}];
-    } else if ([q containsString:@"keyer"] || [q containsString:@"green screen"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Keyer"}];
-    } else if ([q containsString:@"blur"] || [q containsString:@"gaussian"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Gaussian Blur"}];
-    } else if ([q containsString:@"vignette"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Vignette"}];
-    } else if ([q containsString:@"sharpen"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Sharpen"}];
-    } else if ([q containsString:@"stabiliz"] || [q containsString:@"camera shake"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Stabilization"}];
-    } else if ([q containsString:@"rolling shutter"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Rolling Shutter"}];
-    } else if ([q containsString:@"noise reduction"] || [q containsString:@"denoise"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Noise Reduction"}];
-    } else if ([q containsString:@"black and white"] || [q containsString:@"b&w"] || [q containsString:@"monochrome"] || [q containsString:@"grayscale"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Black & White"}];
-    } else if ([q containsString:@"sepia"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Sepia"}];
-    } else if ([q containsString:@"aged film"] || [q containsString:@"old film"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Aged Film"}];
-    } else if ([q containsString:@"film grain"] || [q containsString:@"grain"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Film Grain"}];
-    } else if ([q containsString:@"bloom"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Bloom"}];
-    } else if ([q containsString:@"glow"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Glow"}];
-    } else if ([q containsString:@"letterbox"] || [q containsString:@"cinema bar"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Letterbox"}];
-    } else if ([q containsString:@"drop shadow"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Drop Shadow"}];
-    } else if ([q containsString:@"lens flare"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Lens Flare"}];
-    } else if ([q containsString:@"light ray"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Light Rays"}];
-    } else if ([q containsString:@"tilt"] && [q containsString:@"shift"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Tilt-Shift"}];
-    } else if ([q containsString:@"flip"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Flipped"}];
-    } else if ([q containsString:@"invert"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Invert"}];
-    } else if ([q containsString:@"posterize"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Posterize"}];
-    } else if ([q containsString:@"pixelat"] || [q containsString:@"pixellat"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Pixellate"}];
-    } else if ([q containsString:@"underwater"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Underwater"}];
-    } else if ([q containsString:@"night vision"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Night Vision"}];
-    } else if ([q containsString:@"x-ray"] || [q containsString:@"xray"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"X-Ray"}];
-    } else if ([q containsString:@"bad tv"] || [q containsString:@"static"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Bad TV"}];
-    } else if ([q containsString:@"earthquake"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Earthquake"}];
-    } else if ([q containsString:@"fisheye"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Fisheye"}];
-    } else if ([q containsString:@"kaleidoscope"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Kaleidoscope"}];
-    } else if ([q containsString:@"vintage"] || [q containsString:@"retro look"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Vintage"}];
-    } else if ([q containsString:@"broadcast safe"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Broadcast Safe"}];
-    } else if ([q containsString:@"custom lut"] || [q containsString:@"apply lut"]) {
-        [actions addObject:@{@"type": @"effect", @"name": @"Custom LUT"}];
-    }
-
-    return actions;
 }
 
 #pragma mark - Gemma 4 (MLX) AI Engine
@@ -6114,7 +5204,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
           @"properties": @{
               @"name": @{@"type": @"string", @"description": @"Transition name (e.g. Cross Dissolve, Flow, Wipe)"},
               @"effectID": @{@"type": @"string", @"description": @"Effect ID (alternative to name)"},
-              @"freeze_extend": @{@"type": @"boolean", @"description": @"Auto freeze-extend if not enough media handles"}
+              @"freeze_extend": @{@"type": @"boolean", @"description": @"Request freeze handles when supported. The editor decides trim prompts. Inspect any partial result."}
           }});
 
     addTool(@"list_transitions",
@@ -6558,12 +5648,17 @@ static NSString * const kGemmaSystemPrompt =
 
 - (void)executeNaturalLanguageGemma:(NSString *)query
                          completion:(void(^)(NSString *summary, NSString *error))completion {
+    [self executeNaturalLanguageGemma:query paletteRun:nil completion:completion];
+}
+
+- (void)executeNaturalLanguageGemma:(NSString *)query paletteRun:(NSString *)run
+                         completion:(void(^)(NSString *summary, NSString *error))completion {
 
     // Check for repeat pattern first (faster than multi-turn LLM loop)
-    if ([self handleRepeatPatternIfNeeded:query completion:completion]) return;
+    if ([self handleRepeatPatternIfNeeded:query current:nil completion:completion]) return;
 
     NSString *agentToken = SpliceKit_beginAgentActions();
-    self.activeAgentToken = agentToken;
+    if (run && [run isEqual:self.paletteRun]) self.paletteAgentToken = agentToken;
     self.gemmaCancelled = NO;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *totalStart = [NSDate date];
@@ -6958,30 +6053,16 @@ static NSString * const kGemmaSystemPrompt =
 
 // Shared repeat pattern handler — returns YES if the pattern was detected and handled
 - (BOOL)handleRepeatPatternIfNeeded:(NSString *)query
+                            current:(BOOL (^)(void))current
                          completion:(void(^)(NSString *summary, NSString *error))completion {
-    NSString *lq = [query lowercaseString];
-    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:
-        @"(?:cut|blade|split|mark|marker)s?.*ever(?:y)?\\s+(\\d+\\.?\\d*)\\s*(?:sec|s\\b)"
-        options:NSRegularExpressionCaseInsensitive error:nil];
-    NSTextCheckingResult *match = [regex firstMatchInString:lq options:0 range:NSMakeRange(0, lq.length)];
-    if (!match) return NO;
-
-    NSString *intervalStr = [lq substringWithRange:[match rangeAtIndex:1]];
-    double interval = [intervalStr doubleValue];
-    BOOL isMarker = [lq containsString:@"mark"];
-    NSString *action = isMarker ? @"addMarker" : @"blade";
-    if ([lq containsString:@"chapter"]) action = @"addChapterMarker";
-    else if ([lq containsString:@"todo"]) action = @"addTodoMarker";
-
-    SpliceKit_log(@"[AI] Intercepted repeat pattern: %@ every %.1fs", action, interval);
-    __block SpliceKitEditSession *edit;
-    NSTimeInterval deadline = NSProcessInfo.processInfo.systemUptime + 19.5;
-    SpliceKit_executeOnMainThread(^{
-        edit = [SpliceKitEditSession capture];
-        edit.mayEdit = ^BOOL{ return NSProcessInfo.processInfo.systemUptime < deadline; };
-    });
+    NSDictionary *intervalRequest = SKIntervalRequest(query);
+    if (!intervalRequest) return NO;
+    NSString *action = intervalRequest[@"action"];
+    double interval = [intervalRequest[@"interval"] doubleValue];
+    NSString *token = intervalRequest[@"error"] ? nil : SpliceKit_capturePalettePlan();
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSDictionary *result = SpliceKit_repeatOnTimeline(edit, action, interval);
+        NSDictionary *result = intervalRequest[@"error"] ? intervalRequest :
+            SKConfirmedInterval(token, intervalRequest, current);
         if (![result[@"status"] isEqual:@"ok"]) {
             completion(nil, result[@"error"] ?: result[@"lastError"] ?: @"Interval edits unconfirmed");
             return;
@@ -6994,12 +6075,17 @@ static NSString * const kGemmaSystemPrompt =
 
 - (void)executeNaturalLanguageAppleAgentic:(NSString *)query
                                 completion:(void(^)(NSString *summary, NSString *error))completion {
+    [self executeNaturalLanguageAppleAgentic:query paletteRun:nil completion:completion];
+}
+
+- (void)executeNaturalLanguageAppleAgentic:(NSString *)query paletteRun:(NSString *)run
+                                completion:(void(^)(NSString *summary, NSString *error))completion {
 
     // Check for repeat pattern first (model can't reliably loop)
-    if ([self handleRepeatPatternIfNeeded:query completion:completion]) return;
+    if ([self handleRepeatPatternIfNeeded:query current:nil completion:completion]) return;
 
     NSString *agentToken = SpliceKit_beginAgentActions();
-    self.activeAgentToken = agentToken;
+    if (run && [run isEqual:self.paletteRun]) self.paletteAgentToken = agentToken;
     NSDate *totalStart = [NSDate date];
     SpliceKit_log(@"[AppleAI+] ═══ Starting query: \"%@\" ═══", query);
 

@@ -6,6 +6,10 @@
 @property (strong) SpliceKitEditSession *edit;
 @property (copy) NSArray *items;
 @property CMTime playhead;
+// A verified seek preserves the old selection. It cannot authorize a later
+// selected-item command, including a command on a subsequent agent socket.
+@property BOOL needsSelection, projectOffsets;
+@property (copy) NSDictionary *transitionReceipt;
 @property NSTimeInterval expires;
 + (instancetype)capture;
 - (BOOL)matches;
@@ -62,6 +66,7 @@ static NSString *SKIssuePlan(SKTimelineTarget *target) {
     }
     if (plans.count >= 32) return nil;
     NSString *token = NSUUID.UUID.UUIDString;
+    target.projectOffsets = YES;
     target.expires = now + 90;
     plans[token] = target;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -79,6 +84,12 @@ static SKTimelineTarget *SKConsumePlan(id token) {
 
 static NSDictionary *SpliceKit_applyBoundEffect(NSDictionary *, SKTimelineTarget *, SKTimelineRequest *);
 static NSDictionary *SpliceKit_applyBoundTransition(NSDictionary *, SKTimelineTarget *, SKTimelineRequest *);
+static NSDictionary *SKInsertTransition(SKTimelineTarget *, SKTimelineRequest *, BOOL, BOOL);
+
+static BOOL SKFreezeOption(id value) {
+    return !value || ([value isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID());
+}
 
 static BOOL SKColorAction(NSString *name) {
     return name && [@[@"addColorBoard", @"addColorWheels", @"addColorCurves", @"addColorAdjustment",
@@ -99,6 +110,8 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
         if (![step isKindOfClass:NSDictionary.class]) return @"Expected action objects";
         NSString *type = step[@"type"] ?: @"timeline", *action = step[@"action"];
         NSNumber *repeat = step[@"repeat"] ?: @1;
+        if (!SKFreezeOption(step[@"freezeExtend"]) || step[@"freeze_extend"])
+            return @"freezeExtend must be a Boolean";
         if (!SpliceKit_validSeconds(repeat) || repeat.doubleValue != repeat.integerValue ||
             repeat.integerValue < 1 || repeat.integerValue > 10000 || (total += repeat.integerValue) > 10000)
             return @"Use positive integer repeats, at most 10000 in total";
@@ -128,11 +141,25 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
 
 // Immutable snapshots also serve as timeout receipts. The caller can observe
 // a dispatched repetition even if Final Cut never returns from its selector.
-static NSDictionary *SKActionResult(NSArray *results, NSArray *receipts, NSUInteger count,
+static NSDictionary *SKStepReceipt(NSDictionary *receipt, NSArray *transitions) {
+    if (!transitions.count) return receipt;
+    NSMutableDictionary *step = [receipt mutableCopy];
+    step[@"transitions"] = [transitions copy];
+    NSDictionary *last = transitions.lastObject;
+    for (NSString *key in @[@"durationBefore", @"durationAfter", @"timingChanged", @"rippleTrimmed",
+                             @"freezeExtended", @"freezeExtendRequested", @"transitionsAdded",
+                             @"totalTransitions", @"promptObserved", @"transition", @"effectID"])
+        if (last[key]) step[key] = last[key];
+    return [step copy];
+}
+
+static NSDictionary *SKActionResult(NSArray *results, NSArray *receipts, NSArray *transitions, NSUInteger count,
                                     NSUInteger attempted, NSUInteger completed, BOOL uncertain, NSString *failure) {
     NSMutableArray *done = [NSMutableArray array], *skipped = [NSMutableArray array];
     for (NSUInteger i = 0; i < results.count; ++i) [done addObject:@(i)];
+    NSArray *started = failure && attempted ? [done arrayByAddingObject:@(results.count)] : done;
     NSMutableDictionary *result = [@{@"guarded":@YES, @"executed":@(results.count), @"count":@(count),
+        @"attemptedIndices":started, @"uncertainIndices":failure && uncertain ? @[@(results.count)] : @[],
         @"results":[results copy], @"completedIndices":done, @"skippedIndices":skipped,
         @"receipts":[receipts copy], @"status":@"ok"} mutableCopy];
     if (failure) {
@@ -141,11 +168,29 @@ static NSDictionary *SKActionResult(NSArray *results, NSArray *receipts, NSUInte
         result[@"failedIndex"] = @(index);
         result[@"failedRepetition"] = @(completed);
         result[@"lastError"] = failure;
-        result[@"receipts"] = [receipts arrayByAddingObject:@{@"index":@(index), @"attempted":@(attempted),
-            @"completed":@(completed), @"confirmed":@NO, @"uncertain":@(uncertain), @"error":failure}];
+        NSDictionary *step = @{@"index":@(index), @"attempted":@(attempted),
+            @"completed":@(completed), @"confirmed":@NO, @"uncertain":@(uncertain), @"error":failure};
+        result[@"receipts"] = [receipts arrayByAddingObject:SKStepReceipt(step, transitions)];
         for (NSUInteger i = index + 1; i < count; ++i) [skipped addObject:@(i)];
     }
     return [result copy];
+}
+
+NSString *SKActionFailureSummary(NSDictionary *result) {
+    NSString *reason = result[@"lastError"] ?: result[@"error"] ?: @"An action was not confirmed";
+    NSDictionary *receipt = [result[@"receipts"] lastObject];
+    NSMutableString *detail = [NSMutableString stringWithFormat:@"%@. %lu complete action(s).", reason,
+        (unsigned long)[result[@"executed"] unsignedIntegerValue]];
+    if (receipt && result[@"failedIndex"]) {
+        [detail appendFormat:@" Step %lu stopped at repetition %lu. %lu repetition(s) confirmed, %lu attempted.",
+            (unsigned long)[result[@"failedIndex"] unsignedIntegerValue] + 1,
+            (unsigned long)[result[@"failedRepetition"] unsignedIntegerValue] + 1,
+            (unsigned long)[receipt[@"completed"] unsignedIntegerValue],
+            (unsigned long)[receipt[@"attempted"] unsignedIntegerValue]];
+        if ([receipt[@"uncertain"] boolValue]) [detail appendString:@" The last attempt may have changed the project."];
+    }
+    [detail appendString:@" Inspect the timeline before continuing."];
+    return detail;
 }
 
 static NSInteger SKFrameStep(NSString *name) {
@@ -196,7 +241,7 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
     if ([type isEqual:@"seek"] || navigate || delta ||
         (playback && [@[@"goToStart", @"goToEnd"] containsObject:name])) {
         double start = edit.origin, end = [edit.rows.lastObject[@"end"] doubleValue];
-        double seconds = [step[@"seconds"] doubleValue];
+        double seconds = [step[@"seconds"] doubleValue] + (target.projectOffsets ? start : 0);
         if (delta) seconds = MIN(end, MAX(start, position + delta * CMTimeGetSeconds(edit.frame)));
         else if (navigate) {
             BOOL next = [name isEqual:@"nextEdit"];
@@ -212,6 +257,7 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
             ![edit seek:[edit align:seconds direction:0]] || ![edit selectionIsItems:target.items] || ![edit matches])
             return @"Cannot verify seek on the original timeline";
         target.playhead = SKEditTime(host, @"playheadTime");
+        target.needsSelection = YES;
         return nil;
     }
     if (playback) {
@@ -232,16 +278,33 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         target.items = @[row[@"item"]];
         target.playhead = SKEditTime(host, @"playheadTime");
         if (![target matches]) return @"Selection was lost before the dependent action";
+        target.needsSelection = NO;
         if ([name isEqual:@"selectClipAtPlayhead"] && !clip && [type isEqual:@"timeline"]) return nil;
     }
+    if ([type isEqual:@"transition"] && target.needsSelection && target.items.count)
+        return @"Deselect the old clip or select the intended edit after navigation";
     if ([type isEqual:@"effect"] || [type isEqual:@"transition"]) {
         *uncertain = YES;
         NSDictionary *result = [type isEqual:@"effect"] ? SpliceKit_applyBoundEffect(step, target, request)
                                                        : SpliceKit_applyBoundTransition(step, target, request);
-        if (![result[@"status"] isEqual:@"ok"]) return result[@"error"] ?: @"Effect or transition unconfirmed";
+        if ([type isEqual:@"transition"]) {
+            target.transitionReceipt = result;
+            *uncertain = [result[@"uncertain"] boolValue] || [result[@"status"] isEqual:@"ok"];
+        }
+        if (![result[@"status"] isEqual:@"ok"])
+            return result[@"lastError"] ?: result[@"error"] ?: @"Effect or transition unconfirmed";
         if ([type isEqual:@"effect"] && ![target matches]) return @"Effect target changed";
         return nil;
     }
+    BOOL navigation = [@[@"nextMarker", @"previousMarker", @"nextKeyframe", @"previousKeyframe"] containsObject:name];
+    BOOL independent = navigation || [name hasPrefix:@"zoom"] || [name hasPrefix:@"show"] || [name hasPrefix:@"toggle"] ||
+        [@[@"selectAll", @"deselectAll", @"addTransitionToAll", @"undo", @"redo", @"blade",
+           @"addMarker", @"addTodoMarker", @"addChapterMarker", @"setRangeStart", @"setRangeEnd",
+           @"clearRange", @"insertGap", @"insertPlaceholder", @"paste", @"pasteAsConnected",
+           @"addBasicTitle", @"addBasicLowerThird"] containsObject:name] ||
+        ([name isEqual:@"addTransition"] && !target.items.count);
+    if (target.needsSelection && !independent)
+        return @"Select the intended clip after moving the playhead";
     if (SKColorAction(name)) return SKApplyCorrection(target, name, uncertain);
     if ([name isEqual:@"delete"]) {
         NSString *failure = [edit deleteItems:target.items attempted:uncertain];
@@ -256,6 +319,7 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         *uncertain = [[edit mutationFailure:failure][@"uncertain"] boolValue] || edit.selectionWarning;
         if (failure || edit.selectionWarning) return edit.selectionWarning ?: failure;
         target.items = SKEditSelection(host);
+        target.needsSelection = YES;
         return nil;
     }
     if ([@[@"addMarker", @"addTodoMarker", @"addChapterMarker"] containsObject:name]) {
@@ -264,7 +328,14 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         NSDictionary *receipt = SpliceKit_addMarkers(edit, @[@{@"time":@(position - edit.origin), @"kind":kind}]);
         return [receipt[@"status"] isEqual:@"ok"] ? nil : receipt[@"lastError"] ?: @"Marker unconfirmed";
     }
-    if ([@[@"selectAll", @"deselectAll", @"addTransitionToAll"] containsObject:name]) {
+    if ([name isEqual:@"addTransition"] || [name isEqual:@"addTransitionToAll"]) {
+        NSDictionary *r = SKInsertTransition(target, request, [step[@"freezeExtend"] boolValue],
+                                              [name isEqual:@"addTransitionToAll"]);
+        target.transitionReceipt = r;
+        *uncertain = [r[@"uncertain"] boolValue] || [r[@"status"] isEqual:@"ok"];
+        return [r[@"status"] isEqual:@"ok"] ? nil : r[@"lastError"] ?: r[@"error"] ?: @"Transition unconfirmed";
+    }
+    if ([@[@"selectAll", @"deselectAll"] containsObject:name]) {
         BOOL clear = [name isEqual:@"deselectAll"];
         NSArray *items = clear ? @[] : [edit.rows valueForKey:@"item"];
         SEL select = clear ? @selector(deselectAll:) : @selector(selectAll:);
@@ -275,8 +346,8 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
             return edit.selectionWarning ?: @"Cannot confirm selection";
         }
         target.items = items;
-        if (![name isEqual:@"addTransitionToAll"]) return nil;
-        name = @"addTransition";
+        target.needsSelection = clear;
+        return nil;
     }
     if ([name isEqual:@"undo"] || [name isEqual:@"redo"]) {
         id manager = SKEditObject(SKEditObject(edit.library, @"libraryDocument"), @"undoManager");
@@ -307,14 +378,15 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
     if (returnsBool) {
         BOOL ok = noArgs ? ((BOOL (*)(id, SEL))objc_msgSend)(host, selector)
                          : ((BOOL (*)(id, SEL, id))objc_msgSend)(host, selector, nil);
-        return ok ? nil : @"Timeline action was refused";
-    }
-    if (noArgs) ((void (*)(id, SEL))objc_msgSend)(host, selector);
+        if (!ok) return @"Timeline action was refused";
+        if (!navigation) return nil;
+    } else if (noArgs) ((void (*)(id, SEL))objc_msgSend)(host, selector);
     else ((void (*)(id, SEL, id))objc_msgSend)(host, selector, nil);
     if (![edit active]) return @"Original project lost during action";
     if ([name isEqual:@"selectToPlayhead"]) return @"Range selection unconfirmed. Inspect before continuing";
     if (![edit matches]) return nil; // A structural edit is observable in the captured spine.
-    if ([@[@"nextMarker", @"previousMarker", @"nextKeyframe", @"previousKeyframe"] containsObject:name]) {
+    if (navigation) {
+        target.needsSelection = YES;
         CMTime live = SKEditTime(host, @"playheadTime");
         if (!CMTIME_IS_NUMERIC(live) || !CMTimeCompare(target.playhead, live)) return @"Navigation was ignored";
         target.playhead = live;
@@ -394,11 +466,13 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
         NSUInteger repeat = [step[@"repeat"] unsignedIntegerValue] ?: 1;
         NSInteger frame = [type isEqual:@"playback"] ? SKFrameStep(name) : 0;
         NSUInteger stride = frame ? repeat : 1;
+        NSMutableArray *transitions = [NSMutableArray array];
         for (NSUInteger j = 0; j < repeat; j += stride) {
             BOOL uncertain = NO;
             BOOL eligible = request.active && [original active] && [target matches];
-            if (!eligible) return SKActionResult(results, receipts, count, j, j, NO, @"Target changed or request expired");
-            request.progress = SKActionResult(results, receipts, count, j + stride, j, YES,
+            if (!eligible) return SKActionResult(results, receipts, transitions, count, j, j, NO, @"Target changed or request expired");
+            target.transitionReceipt = nil;
+            request.progress = SKActionResult(results, receipts, transitions, count, j + stride, j, YES,
                                                @"Action timed out. Inspect before retrying");
             @try {
                 failure = SKPerformAction(step, target, request, frame * (NSInteger)stride,
@@ -414,6 +488,7 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
                     } else {
                         target.edit = after.edit;
                         target.edit.mayEdit = active;
+                        if (CMTimeCompare(target.playhead, after.playhead)) target.needsSelection = YES;
                         target.playhead = after.playhead;
                         target.items = after.items;
                     }
@@ -422,16 +497,17 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
                 failure = exception.reason ?: @"Action raised an exception";
                 uncertain = YES;
             }
-            if (failure) return SKActionResult(results, receipts, count, j + stride, j, uncertain, failure);
+            if (target.transitionReceipt) [transitions addObject:target.transitionReceipt];
+            if (failure) return SKActionResult(results, receipts, transitions, count, j + stride, j, uncertain, failure);
         }
-        [receipts addObject:@{@"index":@(i), @"attempted":@(repeat), @"completed":@(repeat),
-                              @"confirmed":@YES, @"uncertain":@NO}];
+        [receipts addObject:SKStepReceipt(@{@"index":@(i), @"attempted":@(repeat), @"completed":@(repeat),
+                              @"confirmed":@YES, @"uncertain":@NO}, transitions)];
         NSString *description = ([type isEqual:@"seek"] || [type isEqual:@"wait"]) ?
             [NSString stringWithFormat:@"%@ %.2fs", type, [(step[@"seconds"] ?: @0.5) doubleValue]] :
             [NSString stringWithFormat:@"%@.%@", type, name ?: step[@"name"] ?: step[@"effectID"]];
         [results addObject:repeat > 1 ? [description stringByAppendingFormat:@" x%lu", (unsigned long)repeat] : description];
     }
-    return SKActionResult(results, receipts, count, 0, 0, NO, nil);
+    return SKActionResult(results, receipts, nil, count, 0, 0, NO, nil);
 }
 
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {

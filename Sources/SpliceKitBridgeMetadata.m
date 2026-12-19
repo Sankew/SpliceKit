@@ -63,6 +63,7 @@ static void SpliceKit_initBuiltinMetadata(void) {
             @"timeline.getDetailedState": meta(@"safe", @"Snapshot clips, handles, selection."),
             @"timeline.setRange": meta(@"state_dependent", @"Set in/out range selection."),
             @"timeline.addMarkers": meta(@"destructive", @"Batch-add markers at times."),
+            @"timeline.captureBladeTarget": meta(@"safe", @"Capture a one-use project and layout revision before beat detection."),
             @"timeline.bladeAtTimes": meta(@"destructive", @"Batch-blade at multiple times."),
             @"timeline.trimClipsToBeats": meta(@"destructive", @"Trim clips to a beat grid."),
             @"timeline.assembleRandomClipsToBeats": meta(@"destructive", @"Build beat-synced cut from browser pool."),

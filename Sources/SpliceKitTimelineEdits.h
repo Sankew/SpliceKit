@@ -31,9 +31,11 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 - (double)align:(double)seconds direction:(NSInteger)direction;
 - (NSDictionary *)rowAt:(double)time;
 - (NSString *)bladeAt:(double)time;
+- (NSString *)bladeAt:(double)time willDispatch:(void (^)(NSDictionary *change))progress;
 - (NSString *)selectAt:(double)time;
 - (NSString *)deleteItems:(NSArray *)selected attempted:(BOOL *)attempted;
 - (NSArray *)sourceRevision;
+- (NSString *)analysisIssue;
 - (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
 - (BOOL)hasSingleAudioSource:(NSDictionary *)row;
 - (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
@@ -49,6 +51,12 @@ NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges);
 
 // Shared entry points for native command palette batches and the bridge.
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params);
+NSString *SKActionFailureSummary(NSDictionary *result);
+NSArray *SKParseStandardPlan(NSData *output, NSString *query, NSString **failure);
+NSString *SKValidateStandardPlan(NSArray *actions);
+NSDictionary *SKIntervalRequest(NSString *query);
+NSDictionary *SKPalettePreview(NSString *query, BOOL agent, NSInteger engine);
+NSDictionary *SKConfirmedInterval(NSString *token, NSDictionary *interval, BOOL (^current)(void));
 NSString *SpliceKit_beginAgentActions(void);
 NSString *SpliceKit_endAgentActions(NSString *token);
 NSString *SpliceKit_capturePalettePlan(void);

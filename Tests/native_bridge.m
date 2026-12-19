@@ -83,11 +83,16 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 @implementation SpliceKitCaptionPanel @end
 @implementation SpliceKitCaptionStyle @end
 static dispatch_block_t fixtureInference;
+static NSData *fixtureModelOutput;
 @implementation SpliceKitCommandPalette
 + (instancetype)sharedPalette { return [self new]; }
 - (void)executeNaturalLanguage:(NSString *)query completion:(void(^)(NSArray<NSDictionary *> *, NSString *))completion {
     if (fixtureInference) fixtureInference();
-    completion(@[@{@"type":@"effect", @"name":@"Fixture"}], nil);
+    if (fixtureModelOutput) {
+        NSString *failure = nil;
+        NSArray *plan = SKParseStandardPlan(fixtureModelOutput, query, &failure);
+        completion(plan, failure);
+    } else completion(@[@{@"type":@"effect", @"name":@"Fixture"}], nil);
 }
 @end
 @implementation SpliceKitLogPanel @end

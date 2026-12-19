@@ -3110,8 +3110,7 @@ static void SpliceKit_appDidLaunch(void) {
         [[SpliceKitMenuController shared] updateLiveCamToolbarButtonState:visible];
     }];
 
-    // Install transition freeze-extend swizzle (adds "Use Freeze Frames" button
-    // to the "not enough extra media" dialog)
+    // Observe native transition prompts without answering them.
     SpliceKit_installTransitionFreezeExtendSwizzle();
 
     // Install effect-drag-as-adjustment-clip swizzle (allows dragging effects

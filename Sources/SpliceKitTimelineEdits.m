@@ -6,6 +6,7 @@
 #include <math.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 
 #if defined(__x86_64__)
 #define SK_EDIT_STRET objc_msgSend_stret
@@ -98,11 +99,15 @@ BOOL SKEditSeek(id timeline, id sequence, CMTime target, CMTime *actual) {
 NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *successStatus) {
     NSMutableIndexSet *pending = [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, count)];
     NSMutableArray *done = [NSMutableArray array], *skipped = [NSMutableArray array];
+    NSMutableArray *attempted = [NSMutableArray array], *uncertain = [NSMutableArray array];
     NSDictionary *failure = nil;
     BOOL changed = NO;
     for (NSDictionary *entry in entries) {
         NSNumber *index = entry[@"index"];
         [pending removeIndex:index.unsignedIntegerValue];
+        if ([entry[@"success"] boolValue] || [entry[@"attempted"] boolValue] || [entry[@"uncertain"] boolValue])
+            [attempted addObject:index];
+        if ([entry[@"uncertain"] boolValue]) [uncertain addObject:index];
         if ([entry[@"success"] boolValue] || [entry[@"uncertain"] boolValue]) changed = YES;
         if (entry[@"warning"] || entry[@"error"] || ![entry[@"success"] boolValue]) {
             if (!failure) failure = entry;
@@ -110,9 +115,12 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
     }
     [pending enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) { [skipped addObject:@(idx)]; }];
     NSMutableDictionary *summary = [@{@"completedIndices":done, @"skippedIndices":skipped,
+        @"attemptedIndices":attempted, @"uncertainIndices":uncertain,
         @"status": done.count == count ? successStatus : (changed ? @"partial" : @"error")} mutableCopy];
     if (failure || skipped.count) {
         summary[@"failedIndex"] = failure[@"index"] ?: skipped.firstObject;
+        if (failure[@"attemptedChange"]) summary[@"attemptedChange"] = failure[@"attemptedChange"];
+        if (uncertain.count) summary[@"uncertain"] = @YES;
         summary[@"lastError"] = failure[@"error"] ?: failure[@"warning"] ?: @"Batch stopped";
     }
     return summary;
@@ -199,7 +207,14 @@ static NSArray *SKEditStatStamp(struct stat st) {
 static NSArray *SKEditFileStamp(NSURL *url) {
     struct stat st;
     if (!url.isFileURL || stat(url.fileSystemRepresentation, &st) || !S_ISREG(st.st_mode)) return nil;
-    return SKEditStatStamp(st);
+    // An equal-size rewrite within one clock tick can preserve every field
+    // on a coarse or cached volume. Only trust local APFS with observable
+    // subsecond change time for destructive analysis. Never hash video on
+    // the main thread during repeated layout and selection checks.
+    struct statfs mount;
+    BOOL precise = st.st_ctimespec.tv_nsec != 0 && !statfs(url.fileSystemRepresentation, &mount) &&
+                   (mount.f_flags & MNT_LOCAL) && !strcmp(mount.f_fstypename, "apfs");
+    return [SKEditStatStamp(st) arrayByAddingObject:@(precise)];
 }
 
 static NSArray *SKEditLibraryIdentity(id library) {
@@ -393,6 +408,15 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return found;
 }
 
+- (NSString *)analysisIssue {
+    for (NSDictionary *row in _rows) {
+        NSArray *stamp = row[@"source"][@"file"];
+        if (stamp && (stamp.count != 8 || ![stamp[6] longLongValue] || ![stamp[7] boolValue]))
+            return @"Cannot verify changes to media on this volume. Use original media on local APFS and analyze again";
+    }
+    return nil;
+}
+
 - (NSArray *)sourceRevision {
     NSMutableArray *revision = [NSMutableArray array];
     for (NSDictionary *row in _rows) {
@@ -529,6 +553,10 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 // must never redirect blade:. Confirm both new boundaries and the rest of the
 // spine before accepting the new revision for subsequent work.
 - (NSString *)bladeAt:(double)time {
+    return [self bladeAt:time willDispatch:nil];
+}
+
+- (NSString *)bladeAt:(double)time willDispatch:(void (^)(NSDictionary *change))progress {
     NSDictionary *row = [self rowAt:time];
     SEL blade = @selector(blade:);
     if (!row || row[@"source"][@"unavailable"] || time <= [row[@"start"] doubleValue] + SKEditEpsilon ||
@@ -542,6 +570,11 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         NSArray *target = @[row[@"item"]];
         if (![self setItems:target] || ![self at:time selected:target]) return @"Blade target was not confirmed";
         [self beginChange:@"split" start:time end:time];
+        if (progress) progress(_pendingChange);
+        if (![self active]) {
+            _pendingChange = nil;
+            return @"Request expired before split";
+        }
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, blade, nil);
         NSArray *after = [self readRows];
         NSUInteger index = [_rows indexOfObjectIdenticalTo:row];
@@ -561,6 +594,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 }
 
 - (NSString *)checkFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    NSString *issue = self.analysisIssue;
+    if (issue) return issue;
     NSDictionary *row = [self rowAt:start];
     if (!row || !isfinite(start) || !isfinite(end) || end <= start || end > [row[@"end"] doubleValue] + SKEditEpsilon ||
         !SKEditClose(start, [self align:start direction:0]) || !SKEditClose(end, [self align:end direction:0]))
@@ -701,6 +736,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         @"skippedCount":@(skipped), @"deletedCount":@0, @"status":@"error"} mutableCopy];
     if (skipped || !inventory.count || analyzed != inventory.count) {
         report[@"lastError"] = @"Incomplete audio coverage. Resolve skipped items and scan again. No cuts made";
+    } else if (self.analysisIssue) {
+        report[@"lastError"] = self.analysisIssue;
     } else if (_rows != inventory || ![self matches] || ![revision isEqual:self.sourceRevision]) {
         report[@"lastError"] = @"Project or source changed during the scan. No cuts made";
     } else {

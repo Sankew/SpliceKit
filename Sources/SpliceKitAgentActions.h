@@ -8,7 +8,7 @@
 @property (strong) NSMutableArray *confirmed;
 @property (copy) NSDictionary *failure;
 @property NSTimeInterval deadline;
-@property BOOL busy, positioned, dependent;
+@property BOOL busy, dependent;
 @property (strong) SKTimelineRequest *inFlight;
 @end
 @implementation SKAgentState @end
@@ -56,6 +56,8 @@ static NSDictionary *SKAgentFailure(SKAgentState *state, NSString *reason, NSDic
         prior.count ? [NSString stringWithFormat:@" (%@)", [prior componentsJoinedByString:@", "]] : @""];
     NSMutableDictionary *data = [@{@"confirmedActions":prior, @"confirmedCount":@(prior.count)} mutableCopy];
     if (receipt) data[@"receipt"] = receipt;
+    if (receipt[@"receipts"] && receipt[@"failedIndex"])
+        message = [message stringByAppendingFormat:@" %@", SKActionFailureSummary(receipt)];
     NSDictionary *failure = @{@"error":@{@"code":@(-32000), @"message":message, @"data":data}};
     state.failure = failure;
     state.inFlight.cancelled = YES;
@@ -73,33 +75,14 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
     SKTimelineTarget *target = state.target;
     SpliceKitEditSession *edit = target.edit;
     if (![target matches] || !operation.active) return @{@"error":@"Original project, selection or playhead lost"};
-    if ([method isEqual:@"timeline.batchActions"]) {
-        NSDictionary *batch = SKRunActions(params, target, operation);
-        if ([batch[@"status"] isEqual:@"ok"]) {
-            NSDictionary *last = [params[@"actions"] lastObject];
-            state.positioned = !([last[@"action"] isEqual:@"selectClipAtPlayhead"] ||
-                [last[@"type"] isEqual:@"effect"] || params[@"clipCount"]);
-        }
-        return batch;
-    }
+    if ([method isEqual:@"timeline.batchActions"]) return SKRunActions(params, target, operation);
     if ([method isEqual:@"timeline.action"] || [method isEqual:@"playback.action"] ||
         [method isEqual:@"playback.seekToTime"] || [method isEqual:@"transitions.apply"]) {
         NSMutableDictionary *step = [params mutableCopy];
         step[@"type"] = [method isEqual:@"timeline.action"] ? @"timeline" :
             [method isEqual:@"playback.action"] ? @"playback" :
             [method isEqual:@"playback.seekToTime"] ? @"seek" : @"transition";
-        NSString *action = step[@"action"];
-        if (state.positioned && ([action isEqual:@"delete"] || [action isEqual:@"cut"] ||
-            SKColorAction(action) || [action hasPrefix:@"retime"]))
-            return @{@"error":@"Select the intended clip after moving the playhead"};
-        NSDictionary *r = SKRunActions(@{@"actions":@[step]}, target, operation);
-        if ([r[@"status"] isEqual:@"ok"]) {
-            if ([action isEqual:@"selectClipAtPlayhead"]) state.positioned = NO;
-            if ([step[@"type"] isEqual:@"seek"] || [step[@"type"] isEqual:@"playback"] ||
-                [@[@"nextEdit", @"previousEdit", @"nextMarker", @"previousMarker"] containsObject:action])
-                state.positioned = YES;
-        }
-        return r;
+        return SKRunActions(@{@"actions":@[step]}, target, operation);
     }
     if ([method isEqual:@"timeline.selectClipInLane"]) {
         NSDictionary *selection = SpliceKit_handleSelectClipAtPlayheadLane(params);
@@ -109,11 +92,11 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
             CMTimeCompare(target.playhead, SKEditTime(edit.timeline, @"playheadTime")))
             return @{@"error":@"Lane selection was not confirmed"};
         target.items = @[item];
-        state.positioned = NO;
+        target.needsSelection = NO;
         return selection;
     }
     if ([method isEqual:@"effects.apply"] || [method isEqual:@"inspector.set"]) {
-        if (state.positioned || target.items.count != 1 ||
+        if (target.needsSelection || target.items.count != 1 ||
             SpliceKit_getSelectedTimelineItem(edit.timeline) != target.items.firstObject || ![target matches])
             return @{@"error":@"Select one verified timeline clip before editing"};
         if ([method isEqual:@"effects.apply"]) return SpliceKit_applyBoundEffect(params, target, operation);
@@ -121,11 +104,11 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
     }
     if ([method isEqual:@"timeline.bladeAtTimes"] || [method isEqual:@"timeline.addMarkers"]) {
         BOOL blade = [method isEqual:@"timeline.bladeAtTimes"];
-        NSDictionary *r = blade ? SKBladeForEdit(params, edit) : SKAddMarkersForEdit(params, edit);
+        NSDictionary *r = blade ? SKBladeForEdit(params, edit, operation) : SKAddMarkersForEdit(params, edit);
         if (blade && [r[@"status"] isEqual:@"ok"]) {
             target.playhead = SKEditTime(edit.timeline, @"playheadTime");
             target.items = SKEditSelection(edit.timeline);
-            state.positioned = YES;
+            target.needsSelection = YES;
         }
         return r;
     }
@@ -250,7 +233,141 @@ static BOOL SKExpandPaletteActions(NSArray *actions, NSMutableArray *flat, NSUIn
     return YES;
 }
 
+// Plans are indivisible. A misspelled selection, invalid repeat, or a
+// truncated prefix must never authorize a surviving destructive suffix.
+static BOOL SKPlanShape(NSArray *actions, NSUInteger depth) {
+    if (![actions isKindOfClass:NSArray.class] || depth > 8 || !actions.count || actions.count > 10) return NO;
+    for (NSDictionary *step in actions) {
+        if (![step isKindOfClass:NSDictionary.class]) return NO;
+        NSString *type = step[@"type"] ?: @"timeline";
+        if (!SKActionName(type)) return NO;
+        NSArray *keys;
+        if ([type isEqual:@"repeat_pattern"]) {
+            keys = @[@"type", @"count", @"actions"];
+            if (!SKPlanShape(step[@"actions"], depth + 1)) return NO;
+        } else if ([type isEqual:@"timeline"] || [type isEqual:@"playback"]) {
+            keys = @[@"type", @"repeat", @"action"];
+        } else if ([type isEqual:@"seek"] || [type isEqual:@"wait"]) {
+            keys = @[@"type", @"repeat", @"seconds"];
+            if (!step[@"seconds"]) return NO;
+        } else if ([type isEqual:@"effect"] || [type isEqual:@"transition"]) {
+            keys = [type isEqual:@"transition"] ? @[@"type", @"repeat", @"name", @"effectID", @"freezeExtend"] :
+                @[@"type", @"repeat", @"name", @"effectID"];
+            if (!!step[@"name"] == !!step[@"effectID"]) return NO;
+        } else if ([type isEqual:@"menu"] || [@[@"scene_detect", @"scene_markers"] containsObject:type]) {
+            if (depth || actions.count != 1 || (step[@"repeat"] &&
+                (!SpliceKit_validSeconds(step[@"repeat"]) || ![step[@"repeat"] isEqual:@1]))) return NO;
+            keys = @[@"type", @"repeat"];
+            if ([type isEqual:@"menu"]) {
+                if (!SKIndependentMenu(step[@"path"])) return NO;
+                for (id part in step[@"path"]) if (!SKActionName(part)) return NO;
+                keys = [keys arrayByAddingObject:@"path"];
+            }
+        } else return NO;
+        for (NSString *key in step) if (![keys containsObject:key]) return NO;
+    }
+    return YES;
+}
+
+NSString *SKValidateStandardPlan(NSArray *actions) {
+    if (!SKPlanShape(actions, 0)) return @"Incomplete or ambiguous AI action list. No actions submitted";
+    NSMutableArray *flat = [NSMutableArray array];
+    if (!SKExpandPaletteActions(actions, flat, 0)) return @"Invalid or oversized AI action pattern";
+    NSString *type = flat.firstObject[@"type"] ?: @"timeline";
+    if ([@[@"menu", @"scene_detect", @"scene_markers"] containsObject:type]) return nil;
+    return SKValidateActions(flat, nil);
+}
+
+// Foundation collapses duplicate object keys. In this schema only action
+// objects have members. Count the separators outside JSON strings as a
+// check that parsing did not silently replace a prerequisite or option.
+static NSUInteger SKPlanMemberCount(id node) {
+    NSUInteger count = 0;
+    if ([node isKindOfClass:NSDictionary.class]) {
+        count = [node count];
+        for (id value in [node allValues]) count += SKPlanMemberCount(value);
+    } else if ([node isKindOfClass:NSArray.class]) {
+        for (id value in node) count += SKPlanMemberCount(value);
+    }
+    return count;
+}
+
+static BOOL SKPlanMembersPreserved(NSData *output, NSArray *actions) {
+    const uint8_t *bytes = output.bytes;
+    BOOL quoted = NO;
+    NSUInteger members = 0;
+    for (NSUInteger i = 0; i < output.length; ++i) {
+        if (quoted && bytes[i] == '\\') ++i;
+        else if (bytes[i] == '"') quoted = !quoted;
+        else if (!quoted && bytes[i] == ':') ++members;
+    }
+    return !quoted && members == SKPlanMemberCount(actions);
+}
+
+NSArray *SKParseStandardPlan(NSData *output, NSString *query, NSString **failure) {
+    NSArray *actions = nil;
+    if (output) {
+        // Parse the entire reply, never a bracketed substring or a prefix.
+        actions = [NSJSONSerialization JSONObjectWithData:output options:0 error:nil];
+        if (actions && !SKPlanMembersPreserved(output, actions)) actions = nil;
+    } else {
+        // Only exact navigation requests have a fallback when inference is
+        // unavailable. A failed or invalid plan never enters this branch.
+        NSString *phrase = [query.lowercaseString stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *playback = (@{@"go to start":@"goToStart", @"go to the beginning":@"goToStart",
+            @"go to end":@"goToEnd", @"go to the end":@"goToEnd", @"next frame":@"nextFrame",
+            @"previous frame":@"prevFrame", @"play":@"playPause", @"pause":@"playPause"})[phrase];
+        NSString *view = (@{@"zoom in":@"zoomIn", @"zoom out":@"zoomOut", @"zoom to fit":@"zoomToFit",
+            @"next edit":@"nextEdit", @"previous edit":@"previousEdit"})[phrase];
+        if (playback || view) actions = @[@{@"type":playback ? @"playback" : @"timeline", @"action":playback ?: view}];
+    }
+    NSString *error = SKValidateStandardPlan(actions);
+    if (failure) *failure = error;
+    return error ? nil : actions;
+}
+
+// A repeat command must be the entire imperative. Requests mentioning an
+// interval in a question or negation must not fall through to a tool loop.
+NSDictionary *SKIntervalRequest(NSString *query) {
+    NSString *q = [query.lowercaseString stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSRegularExpression *syntax = [NSRegularExpression regularExpressionWithPattern:
+        @"^(?:please\\s+)?(?:(cut|blade|split)(?:\\s+(?:the\\s+)?(?:timeline|clip))?|(?:add\\s+)?(?:(chapter|to-?do)\\s+)?mark(?:ers?)?)\\s+every\\s+([0-9]+(?:\\.[0-9]+)?)\\s*(?:s|secs?|seconds?)\\.?$"
+        options:0 error:nil];
+    NSTextCheckingResult *match = [syntax firstMatchInString:q options:0 range:NSMakeRange(0, q.length)];
+    if (!match) {
+        if ([q rangeOfString:@"\\bevery\\b" options:NSRegularExpressionSearch].location != NSNotFound &&
+            [q rangeOfString:@"\\b(cut|blade|split|mark|marker)s?\\b" options:NSRegularExpressionSearch].location != NSNotFound)
+            return @{@"error":@"Use a direct interval command such as “Cut every 2 seconds” to apply edits"};
+        return nil;
+    }
+    NSString *action = [match rangeAtIndex:1].location != NSNotFound ? @"blade" :
+        [match rangeAtIndex:2].location == NSNotFound ? @"addMarker" :
+        [q containsString:@"chapter"] ? @"addChapterMarker" : @"addTodoMarker";
+    return @{@"action":action, @"interval":@([[q substringWithRange:[match rangeAtIndex:3]] doubleValue])};
+}
+
+NSDictionary *SKPalettePreview(NSString *query, BOOL agent, NSInteger engine) {
+    NSDictionary *interval = SKIntervalRequest(query);
+    if (interval[@"error"]) return interval;
+    if (!interval && !agent) return nil;
+    return @{@"type":@"run", @"name":query, @"engine":@(engine)};
+}
+
+NSDictionary *SKConfirmedInterval(NSString *token, NSDictionary *interval, BOOL (^current)(void)) {
+    SKTimelineTarget *target = SKConsumePlan(token);
+    if ((current && !current()) || !target || !interval[@"action"] || interval[@"error"])
+        return @{@"error":@"Interval request dismissed, changed or expired. No edits made"};
+    NSTimeInterval deadline = MIN(target.expires, NSProcessInfo.processInfo.systemUptime + 19.5);
+    target.edit.mayEdit = ^BOOL{
+        return NSProcessInfo.processInfo.systemUptime < deadline && (!current || current());
+    };
+    return SpliceKit_repeatOnTimeline(target.edit, interval[@"action"], [interval[@"interval"] doubleValue]);
+}
+
 NSDictionary *SpliceKit_executePalettePlan(NSString *token, NSArray *actions) {
+    NSString *failure = SKValidateStandardPlan(actions);
+    if (failure) return @{@"error":failure};
     NSMutableArray *flat = [NSMutableArray array];
     if (!SKExpandPaletteActions(actions, flat, 0)) return @{@"error":@"Invalid or oversized action pattern"};
     NSDictionary *first = flat.firstObject;

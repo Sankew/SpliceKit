@@ -111,7 +111,18 @@ static id fixtureDestination;
     CHECK(CMTimeGetSeconds(panel.source.inPoint.CMTimeValue) == (queueCalls == 0 ? 0 : 12));
     CHECK(CMTimeGetSeconds(panel.source.outPoint.CMTimeValue) == (queueCalls == 0 ? 12 : 15));
     queueCalls++;
-    if ([shareMode isEqual:@"expireAfterFirst"]) requestDuringShare.deadline = 0;
+    if (([shareMode isEqual:@"expireAfterFirst"] && queueCalls == 1) ||
+        ([shareMode isEqual:@"expireAfterSecond"] && queueCalls == 2)) {
+        NSDictionary *pending = requestDuringShare.progress;
+        NSNumber *index = @(queueCalls - 1);
+        CHECK([pending[@"attemptedIndices"] isEqual:(queueCalls == 1 ? @[@0] : @[@0,@1])]);
+        CHECK([pending[@"skippedIndices"] isEqual:(queueCalls == 1 ? @[@1] : @[])]);
+        CHECK([pending[@"completedIndices"] isEqual:(queueCalls == 1 ? @[] : @[@0])]);
+        CHECK([pending[@"uncertainIndices"] isEqual:@[index]] && [pending[@"failedIndex"] isEqual:index]);
+        CHECK([pending[@"attemptedChange"][@"index"] isEqual:index] && [pending[@"exported"] isEqual:index]);
+        CHECK([pending[@"clips"][queueCalls - 1][@"uncertain"] boolValue]);
+        requestDuringShare.deadline = 0;
+    }
     if ([shareMode isEqual:@"lostReceipt"]) [NSException raise:@"fixture" format:@"receipt lost"];
 }
 @end
@@ -206,21 +217,27 @@ static void checkExportCleanup(void) {
         CHECK(!sBatchShare && [destination.action isEqual:@"original"] && [host.shareHelper methodForSelector:panel] == original);
         CHECK(host.marked == range && host.selectedItems.firstObject == host.clips.lastObject && !host.seeks);
     }
-    for (NSString *mode in @[@"cancel", @"late", @"expiredPanel", @"expireAfterFirst", @"lostReceipt", @"ok"]) {
+    for (NSString *mode in @[@"cancel", @"late", @"expiredPanel", @"expireAfterFirst", @"expireAfterSecond", @"lostReceipt", @"ok"]) {
         shareMode = mode;
         queueCalls = 0;
         FixtureShareRequest *request = [FixtureShareRequest new];
         request.chosen = [NSURL fileURLWithPath:folder isDirectory:YES];
         requestDuringShare = request;
         NSDictionary *report = SpliceKit_batchShare([FixtureEdit capture], @"all", nil, request);
-        if ([mode isEqual:@"expireAfterFirst"]) {
-            CHECK(queueCalls == 1 && [report[@"status"] isEqual:@"partial"]);
-            CHECK([report[@"exported"] isEqual:@1] && [report[@"failedIndex"] isEqual:@1]);
+        if ([mode hasPrefix:@"expireAfter"]) {
+            NSUInteger expected = [mode isEqual:@"expireAfterFirst"] ? 1 : 2;
+            CHECK(queueCalls == expected && [report[@"status"] isEqual:@"partial"]);
+            CHECK([report[@"exported"] isEqual:@(expected)] && [report[@"failedIndex"] isEqual:@(expected - 1)]);
+            CHECK([report[@"uncertainIndices"] isEqual:@[@(expected - 1)]]);
+            CHECK([report[@"skippedIndices"] isEqual:(expected == 1 ? @[@1] : @[])]);
         } else if ([mode isEqual:@"lostReceipt"]) {
             CHECK(queueCalls == 1 && [report[@"status"] isEqual:@"partial"] && [report[@"clips"][0][@"uncertain"] boolValue]);
         } else if ([mode isEqual:@"ok"]) CHECK(queueCalls == 2 && [report[@"status"] isEqual:@"queued"]);
         else CHECK(!queueCalls && (report[@"error"] || [report[@"status"] isEqual:@"cancelled"] ||
                                    [report[@"status"] isEqual:@"error"]));
+        if ([mode isEqual:@"expiredPanel"]) CHECK(![report[@"attemptedIndices"] count]);
+        if ([mode isEqual:@"ok"]) CHECK([report[@"attemptedIndices"] isEqual:@[@0,@1]] &&
+            ![report[@"uncertainIndices"] count] && ![report[@"skippedIndices"] count]);
         requestDuringShare = nil;
     }
     queueCalls = 0;

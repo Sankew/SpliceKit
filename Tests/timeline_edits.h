@@ -41,7 +41,8 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 
 @interface FixtureTimeline : TestTimeline
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
-@property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall;
+@property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall, mismatchSplit, expireSplit;
+@property (strong) SKTimelineRequest *bladeRequest;
 @property int32_t fps;
 @property NSInteger changeCount;
 @property BOOL ignoreCopy, ignorePaste, ignoreRestore, replaceOnSelect;
@@ -118,6 +119,17 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     c.length = t - c.left;
     self.clips = clips;
     [self.splits addObject:@(t)];
+    if (self.mismatchSplit == self.blades || self.expireSplit == self.blades) {
+        NSDictionary *pending = self.bladeRequest.progress;
+        CHECK([pending[@"uncertainIndices"] isEqual:@[@(self.blades - 1)]]);
+        CHECK([pending[@"verifiedChanges"] count] == self.blades - 1);
+        CHECK([pending[@"attemptedChange"][@"stage"] isEqual:@"split"]);
+        if (self.expireSplit) self.bladeRequest.deadline = 0;
+        else {
+            FixtureAnchoredClip *sibling = self.clips.lastObject;
+            sibling.trim += 1;
+        }
+    }
 }
 - (void)selectClipAtPlayhead:(id)sender {
     if (self.ignoreSelection) return;
@@ -304,6 +316,26 @@ static void checkSceneEdits(void) {
     edit = [FixtureEdit capture];
     CHECK([SpliceKit_applyScenes(edit, edit.sourceRevision, edit.rows.firstObject, @[@{@"time":@2, @"score":@1}],
                                 @"blade")[@"applied"] isEqual:@1] && [host.splits isEqual:@[@3602]]);
+    for (NSString *event in @[@"project", @"layout", @"rate", @"expired", @"ok"]) {
+        for (NSNumber *time in @[@2, @2.5]) {
+            host = editFixture();
+            host.clips = @[piece(3600, 6, 0)];
+            host.selectedItems = @[];
+            NSDictionary *capture = SpliceKit_handleRequest(@{@"method":@"timeline.captureBladeTarget"})[@"result"];
+            CHECK([capture[@"startSeconds"] isEqual:@3600] && [capture[@"endSeconds"] isEqual:@3606]);
+            CHECK([capture[@"frameRate"] isEqual:@24] && [capture[@"status"] isEqual:@"ok"]);
+            NSDictionary *params = @{@"times":@[time], @"expectedSequenceHandle":capture[@"sequenceHandle"],
+                @"expectedFrameRate":capture[@"frameRate"], @"expectedRevision":capture[@"revision"]};
+            if ([event isEqual:@"project"]) host.otherSequence = [NSObject new];
+            if ([event isEqual:@"layout"]) host.clips = @[piece(3600, 6, 1)];
+            if ([event isEqual:@"rate"]) host.fps = 25;
+            if ([event isEqual:@"expired"]) [SKBladeTargets() removeObjectForKey:capture[@"revision"]];
+            BOOL ok = [event isEqual:@"ok"];
+            CHECK([SpliceKit_handleBladeAtTimes(params)[@"status"] isEqual:@"ok"] == ok);
+            CHECK(SpliceKit_handleBladeAtTimes(params)[@"error"] && host.blades == (ok ? 1 : 0));
+            if (ok) CHECK([host.splits isEqual:@[@(3600 + time.doubleValue)]]);
+        }
+    }
     puts("PASS source, trim, threshold zero, excluded scenes, nonzero origin and guarded offsets");
 }
 
@@ -351,14 +383,36 @@ static void checkTimedEdits(void) {
         NSDictionary *cut = SpliceKit_handleBladeAtTimes(@{@"times":@[@8, @2]});
         CHECK([cut[@"applied"] isEqual:@0] && cut[@"cuts"][0][@"error"]);
         CHECK([cut[@"failedIndex"] isEqual:@1] && [cut[@"skippedIndices"] isEqual:@[@0]]);
-        CHECK([cut[@"status"] isEqual:@"error"] && host.clips.count == 2);
+        CHECK([cut[@"status"] isEqual:(host.ignoreBlade ? @"partial" : @"error")] && host.clips.count == 2);
+        CHECK([cut[@"attemptedIndices"] isEqual:(host.ignoreBlade ? @[@1] : @[])]);
         CHECK(host.blades == (host.ignoreBlade ? 1 : 0));
         host = editFixture();
         [host setValue:@YES forKey:mode];
         NSDictionary *stopped = SpliceKit_handleBatchActions(@{@"actions":batch});
         CHECK(stopped[@"lastError"] && !stopped[@"error"] && ![stopped[@"status"] isEqual:@"ok"] && host.clips.count == 2);
     }
+    for (NSString *failure in @[@"mismatchSplit", @"expireSplit"]) {
+        for (NSUInteger split = 1; split <= 2; ++split) {
+            host = editFixture();
+            [host setValue:@(split) forKey:failure];
+            host.bladeRequest = [SKTimelineRequest new];
+            NSDictionary *report = SKBladeForEdit(@{@"times":@[@2,@4,@6]}, nil, host.bladeRequest);
+            CHECK([report[@"status"] isEqual:@"partial"] && host.blades == split && host.clips.count == 2 + split);
+            CHECK([report[@"applied"] isEqual:@(split - 1)] && [report[@"verifiedChanges"] count] == split - 1);
+            CHECK([report[@"attemptedChange"][@"stage"] isEqual:@"split"] && [report[@"uncertain"] boolValue]);
+            CHECK([report[@"completedIndices"] isEqual:(split == 1 ? @[] : @[@0])]);
+            CHECK([report[@"attemptedIndices"] isEqual:(split == 1 ? @[@0] : @[@0,@1])]);
+            CHECK([report[@"uncertainIndices"] isEqual:@[@(split - 1)]] && [report[@"failedIndex"] isEqual:@(split - 1)]);
+            CHECK([report[@"skippedIndices"] isEqual:(split == 1 ? @[@1,@2] : @[@2])]);
+        }
+    }
     host = editFixture();
+    timeoutMain = YES;
+    CHECK(SpliceKit_handleBladeAtTimes(@{@"times":@[@2]})[@"error"]);
+    timeoutMain = NO;
+    deferredMain();
+    deferredMain = nil;
+    CHECK(!host.blades);
     CHECK([SpliceKit_handleBatchActions(@{@"actions":batch})[@"executed"] isEqual:@2]);
     CHECK(host.blades == 1 && host.playhead.value == 48 && host.clips.count == 3);
     CHECK(host.selectedItems.firstObject == host.clips.lastObject);
