@@ -103,12 +103,25 @@ enum CompanionTools {
 struct AudioWorkflows {
     let bridge: Bridge
 
-    func run(_ name: String, _ a: Arguments) async throws -> String {
+    func run(_ name: String, _ a: Arguments, analyze: (String, [String]) async throws -> Data = { helper, arguments in
+        try await CompanionTools.run(CompanionTools.audio(helper), arguments: arguments)
+    }) async throws -> String {
         let detector = name == "detect_beats"
-        let executable = try CompanionTools.audio(detector ? "beat-detector" : "structure-analyzer")
+        var target: [String: Value] = [:]
+        if name == "beat_sync_blade" && !a["dry_run"].truthy {
+            let snapshot = try await bridge.call(BridgeRequest("timeline.captureBladeTarget"))
+            guard !snapshot.rejectsEdit, snapshot["status"] == "ok",
+                  ["sequenceHandle", "revision"].allSatisfy({ snapshot[$0].stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }),
+                  ["frameRate", "startSeconds", "endSeconds"].allSatisfy({ snapshot[$0].isFiniteNumber }),
+                  snapshot["frameRate"].number > 0, snapshot["endSeconds"].number > snapshot["startSeconds"].number else {
+                throw ToolFailure("Cannot verify the original project before beat analysis. \(try snapshot.json())")
+            }
+            target = ["expectedSequenceHandle": snapshot["sequenceHandle"], "expectedFrameRate": snapshot["frameRate"],
+                      "expectedRevision": snapshot["revision"]]
+        }
         let file = a["file_path"].text
-        let data = try await CompanionTools.run(executable, arguments: [file, a["sensitivity"].description,
-                                                                          a["min_bpm"].description, a["max_bpm"].description])
+        let data = try await analyze(detector ? "beat-detector" : "structure-analyzer",
+                                     [file, a["sensitivity"].description, a["min_bpm"].description, a["max_bpm"].description])
         let result = try JSONDecoder().decode(Value.self, from: data)
         if let error = result["error"].stringValue { throw ToolFailure(error) }
         if detector { return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -122,7 +135,7 @@ struct AudioWorkflows {
             lines.append("Beat interval: \(result["beatInterval"])s")
             return lines.joined(separator: "\n")
         }
-        if name == "beat_sync_blade" { return try await blade(a, result, song) }
+        if name == "beat_sync_blade" { return try await blade(a, result, song, target) }
         guard !sections.isEmpty else { throw ToolFailure("No song structure detected.") }
         let blocks = name == "song_structure_blocks"
         let reply = try await bridge.call(BridgeRequest(blocks ? "structure.generateCaptions" : "sections.show",
@@ -133,7 +146,7 @@ struct AudioWorkflows {
         return lines.joined(separator: "\n")
     }
 
-    func blade(_ a: Arguments, _ analysis: Value, _ song: String) async throws -> String {
+    private func blade(_ a: Arguments, _ analysis: Value, _ song: String, _ target: [String: Value]) async throws -> String {
         let level = a["cut_on"].text
         var beats: [Value]
         switch level {
@@ -146,21 +159,19 @@ struct AudioWorkflows {
         }
         guard !beats.isEmpty else { throw ToolFailure("No \(level) timestamps found in audio analysis.") }
         var offset = 0.0
-        var params: [String: Value] = [:]
+        var params = target
         if a["offset_frames"].number != 0 {
-            let position = try await bridge.call(BridgeRequest("playback.getPosition"))
-            let fps = position["frameRate"].number
-            guard position["frameRate"].isFiniteNumber, fps > 0 else {
+            let rate: Value
+            if a["dry_run"].truthy {
+                let position = try await bridge.call(BridgeRequest("playback.getPosition"))
+                rate = position["frameRate"]
+            } else {
+                rate = target["expectedFrameRate"] ?? .null
+            }
+            guard rate.isFiniteNumber, rate.number > 0 else {
                 throw ToolFailure("Cannot shift cuts without the timeline's frame rate.")
             }
-            if !a["dry_run"].truthy {
-                guard position["sequenceHandle"].stringValue?.isEmpty == false else {
-                    throw ToolFailure("Cannot shift cuts without a verified project handle.")
-                }
-                params["expectedFrameRate"] = position["frameRate"]
-                params["expectedSequenceHandle"] = position["sequenceHandle"]
-            }
-            offset = a["offset_frames"].number / fps
+            offset = a["offset_frames"].number / rate.number
         }
         var times: [Double] = []
         for beat in beats.map(\.number) {

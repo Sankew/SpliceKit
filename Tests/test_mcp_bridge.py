@@ -525,14 +525,44 @@ class BridgeTests(unittest.TestCase):
             self.assertEqual(call.call_args.kwargs["expectedPlanToken"], "scene")
             self.assertEqual(call.call_args_list[0].kwargs["threshold"], 0)
 
+    blade_target = {"status": "ok", "sequenceHandle": "P", "revision": "layout", "frameRate": 50,
+                    "startSeconds": 3600, "endSeconds": 3610}
+
     def test_beat_cuts_use_project_fps_and_respect_range_after_shift(self):
         with patch.object(self.server, "_run_structure_analyzer", return_value={"bars": [1, 2]}), \
-                patch.object(self.bridge, "call", side_effect=[{"frameRate": 50, "sequenceHandle": "P"}, self.timeline_ready, {
+                patch.object(self.bridge, "call", side_effect=[self.timeline_ready, self.blade_target, self.timeline_ready, {
                     "status": "ok", "applied": 1, "count": 1, "cuts": [{"success": True, "timelineTime": 3601.1}],
                     "completedIndices": [0], "skippedIndices": []}]) as call:
             self.assertIn("Applied 1/1", self.server.beat_sync_blade("音楽.wav", offset_frames=5, range_end=2))
-        self.assertEqual(call.call_args_list[0].args, ("playback.getPosition",))
-        call.assert_called_with("timeline.bladeAtTimes", times=[1.1], expectedSequenceHandle="P", expectedFrameRate=50)
+        self.assertEqual(call.call_args_list[1].args, ("timeline.captureBladeTarget",))
+        call.assert_called_with("timeline.bladeAtTimes", times=[1.1], expectedSequenceHandle="P",
+                                expectedFrameRate=50, expectedRevision="layout")
+
+    def test_live_beats_bind_before_analysis_even_at_zero_shift_and_never_retarget(self):
+        def analyze(*args):
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "timeline.captureBladeTarget"])
+            return {"bars": [1]}
+
+        for shift in (0, 5):
+            with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, self.blade_target, self.timeline_ready,
+                                                               {"error": "layout switched"}]) as call, \
+                    patch.object(self.server, "_run_structure_analyzer", side_effect=analyze):
+                result = self.server.beat_sync_blade("song.wav", offset_frames=shift)
+                self.assertIsInstance(result, self.server.FailedResult)
+                self.assertIn("layout switched", result)
+                call.assert_called_with("timeline.bladeAtTimes", times=[1 + shift / 50], expectedSequenceHandle="P",
+                                        expectedFrameRate=50, expectedRevision="layout")
+                self.assertEqual(call.call_count, 4)
+        for replies in ([{"capabilities": {"guardedTimelineActions": True}}],
+                        [self.timeline_ready, dict(self.blade_target, revision="")]):
+            with patch.object(self.bridge, "call", side_effect=replies), \
+                    patch.object(self.server, "_run_structure_analyzer") as helper:
+                self.assertIsInstance(self.server.beat_sync_blade("song.wav"), self.server.FailedResult)
+                helper.assert_not_called()
+        with patch.object(self.bridge, "call") as call, \
+                patch.object(self.server, "_run_structure_analyzer", return_value={"bars": [1]}):
+            self.assertIn("DRY RUN", self.server.beat_sync_blade("song.wav", dry_run=True))
+            call.assert_not_called()
 
     def test_audio_failures_report_helper_json_stderr_or_exit_status(self):
         for stdout, stderr, detail in [('{"error":"No audio tracks"}', "", "No audio tracks"),

@@ -5492,6 +5492,18 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
     Returns summary of cuts applied (or planned if dry_run).
     """
     import os
+    # Bind the original project before the analyzer runs, including at zero shift.
+    guards = {}
+    if not dry_run:
+        target = _guarded_timeline("timeline.captureBladeTarget")
+        if (_unconfirmed(target) or target.get("status") != "ok"
+                or any(not isinstance(target.get(k), str) or not target[k].strip() for k in ("sequenceHandle", "revision"))
+                or not all(_finite(target.get(k)) for k in ("frameRate", "startSeconds", "endSeconds"))
+                or target["frameRate"] <= 0 or target["endSeconds"] <= target["startSeconds"]):
+            return _edit_failure(target)
+        guards = {"expectedFrameRate": target["frameRate"], "expectedSequenceHandle": target["sequenceHandle"],
+                  "expectedRevision": target["revision"]}
+
     # Run structure analysis (includes beats, bars, structure, drops)
     data = _run_structure_analyzer(file_path, sensitivity, min_bpm, max_bpm)
     if "error" in data:
@@ -5527,18 +5539,16 @@ def beat_sync_blade(file_path: str, cut_on: str = "bar",
         return f"Error: no {level_desc} timestamps found in audio analysis"
 
     # Apply the range to the actual edit positions after shifting by frames.
-    guards = {}
     if offset_frames:
-        position = bridge.call("playback.getPosition")
-        if _err(position):
-            return f"Error: {position['error']}"
-        rate = position.get("frameRate", 0)
+        if dry_run:
+            position = bridge.call("playback.getPosition")
+            if _unconfirmed(position):
+                return f"Error: {_fmt(position)}"
+            rate = position.get("frameRate")
+        else:
+            rate = guards["expectedFrameRate"]
         if not _finite(rate) or rate <= 0:
             return "Error: cannot shift cuts without the timeline's frame rate"
-        handle = position.get("sequenceHandle")
-        if not dry_run and (not isinstance(handle, str) or not handle.strip()):
-            return "Error: cannot shift cuts without a verified project handle"
-        guards.update(expectedFrameRate=rate, expectedSequenceHandle=handle)
         times = [t + offset_frames / rate for t in times]
     times = [t for t in times if t > 0.05 and (range_start < 0 or t >= range_start)
              and (range_end < 0 or t <= range_end)]

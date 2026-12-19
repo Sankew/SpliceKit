@@ -1384,17 +1384,67 @@ private func destinationOnWire(_ data: Data) throws -> WireDestination {
     #expect(requests[1]["params"]["actions"] == actions)
 }
 
+private let bladeTarget: Value = ["status": "ok", "frameRate": 50, "sequenceHandle": "P", "revision": "layout",
+                                  "startSeconds": 3600, "endSeconds": 3610]
+
 @Test func shiftedBeatsRespectProjectRateAndRequestedRange() async throws {
-    let requests = try await recordedRequests(replies: [reply(1, ["frameRate": 50, "sequenceHandle": "P"]), reply(2, timelineReady),
-        reply(3, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [],
+    let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, bladeTarget), reply(3, timelineReady),
+        reply(4, ["status": "ok", "applied": 1, "count": 1, "completedIndices": [0], "skippedIndices": [],
                   "cuts": [["success": true, "timelineTime": 3601.1]]])]) { bridge in
         let args = try arguments("beat_sync_blade", ["file_path": "音楽.wav", "offset_frames": 5, "range_end": 2])
-        _ = try await AudioWorkflows(bridge: bridge).blade(args, ["bars": [1, 2]], "音楽")
+        let text = try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { _, _ in Data(#"{"bars":[1,2]}"#.utf8) }
+        #expect(text.contains("Applied 1/1"))
     }
-    #expect(requests.map { $0["method"].text } == ["playback.getPosition", "system.version", "timeline.bladeAtTimes"])
+    #expect(requests.map { $0["method"].text } == ["system.version", "timeline.captureBladeTarget", "system.version", "timeline.bladeAtTimes"])
     #expect(requests.last?["params"]["expectedSequenceHandle"] == "P")
     #expect(requests.last?["params"]["expectedFrameRate"] == 50)
+    #expect(requests.last?["params"]["expectedRevision"] == "layout")
     #expect(requests.last?["params"]["times"] == [1.1])
+}
+
+@Test func beatAnalysisCannotSwitchTargetsAtZeroOrNonzeroShift() async throws {
+    for shift in [0, 5] {
+        let replies = [reply(1, timelineReady), reply(2, bladeTarget), reply(3, ["analyzing": true]),
+                       reply(4, timelineReady), reply(5, ["error": "layout switched"])]
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let args = try arguments("beat_sync_blade", ["file_path": "song.wav", "offset_frames": .int(shift)])
+            do {
+                _ = try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { helper, _ in
+                    #expect(helper == "structure-analyzer")
+                    let barrier = try await bridge.call(BridgeRequest("fixture.analysis"))
+                    #expect(barrier["analyzing"] == true)
+                    return Data(#"{"bars":[1]}"#.utf8)
+                }
+                Issue.record("A changed beat target was accepted")
+            } catch let failure as ToolFailure {
+                #expect(failure.message.contains("layout switched"))
+            }
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "timeline.captureBladeTarget", "fixture.analysis",
+                                                       "system.version", "timeline.bladeAtTimes"])
+        #expect(requests.last?["params"]["expectedSequenceHandle"] == "P")
+        #expect(requests.last?["params"]["expectedRevision"] == "layout")
+        #expect(requests.last?["params"]["times"].list.first?.number == 1 + Double(shift) / 50)
+    }
+    let old: Value = ["capabilities": ["guardedTimelineActions": true]]
+    for replies in [[reply(1, old)], [reply(1, timelineReady), reply(2, ["status": "ok", "frameRate": 50])]] {
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            let args = try arguments("beat_sync_blade", ["file_path": "song.wav"])
+            await #expect(throws: ToolFailure.self) {
+                try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { _, _ in
+                    Issue.record("Analyzer ran before binding a project")
+                    return Data()
+                }
+            }
+        }
+        #expect(requests.count == replies.count)
+    }
+    let offline = try await recordedRequests(replies: []) { bridge in
+        let args = try arguments("beat_sync_blade", ["file_path": "song.wav", "dry_run": true])
+        let text = try await AudioWorkflows(bridge: bridge).run("beat_sync_blade", args) { _, _ in Data(#"{"bars":[1]}"#.utf8) }
+        #expect(text.contains("Planned cuts"))
+    }
+    #expect(offline.isEmpty)
 }
 
 @Test func subprocessFailuresPreserveDiagnosticsAndStatus() async throws {
