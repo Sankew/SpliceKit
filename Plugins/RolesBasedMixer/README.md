@@ -23,6 +23,8 @@ Use `tools/install.sh --check-tools` to check readiness without installing. Look
 
 On first launch the plugin creates `~/Library/Application Support/RoleBus/BusSilence.m4a`, a two-hour silent audio file of about 3 MB, for the mix clips. The mixer verifies the audio and keeps a `BusSilence.m4a.identity` file beside it. Leave both files together. Only one copy of the plugin runs at a time. If it is installed twice, the second copy stays off.
 
+**Show Role Mixes** needs the project’s audio lanes to finish loading and a duration of at most two hours. Reserve subrole names such as **Dialogue Mix** for the mixer. If a user clip already uses that name, give its subrole a distinct name before trying Show again.
+
 ## Where things are
 - Manual: `manual/index.html` in this folder, or **Splices > Roles Based Mixer > Roles Based Mixer Help**.
 - Menu: **Splices > Roles Based Mixer** > Show/Hide Role Mixes (ctrl-opt-B), Show/Hide Role Mixer (cmd-8), Roles Based Mixer Enabled. The toolbar button (sliders icon) is the same on/off switch.
@@ -37,6 +39,8 @@ When you open a project with the switch off, the plugin saves verified mix compo
 
 While the mixer is on, a marker on a recognized mix keeps the live gain and mute in effect. The mixer protects that clip from edits through the mixer controls, removal and Native Mix conversion. Move any markers you want to keep to your edit before trying Hide again. If two clips claim the same bus, check their roles and settings before continuing.
 
+If a bus or its timing changes elsewhere, the mixer can refuse Undo or Redo to protect the newer edit. Check the volume and pan curves before continuing. If you change the order of effects while they are bypassed, check their switches in the Inspector before restoring the mix.
+
 Automatic cleanup and restore run without adding an undo step. The plugin retries incomplete work as Final Cut loads the project and its audio lanes. It keeps the pre-Show layout and focus settings until Final Cut confirms them. If you used Hide manually, the mixer retries the layout without bringing the clips back. Show waits until the previous restore finishes. Leave remaining clips in place, check library write access and reopen the project if a save was refused. Read `~/Library/Logs/RolesBasedMixer/rb.log` if a change still won’t save.
 
 Switch on to bring back the mixes in each affected project as you open it. Existing components keep your edits. Projects where you already used **Hide Role Mixes** stay hidden. With the switch on, **Hide Role Mixes** keeps the saved mix active during playback and export.
@@ -49,11 +53,13 @@ Duplicate, Snapshot and cross-library transfers can carry the hidden settings sa
 
 Finish any fader or effect adjustments before sharing. If the mixer cannot confirm a current mix or build a required audio stream, the request can fail. Check playback, then try the export again. A detached export that lacks library identity can only use the mix clips it carries. It may lack hidden buses or recent changes. Audition the exported file, including role stems, and check automation after changing the project’s start timecode. If a curve cannot be moved and verified completely, the mixer keeps the previous saved timebase.
 
+Playback or Share can stop if the mixer loses access to a known saved mix, cannot read its effects or detects an unfinished timecode change. Restore access to the original library and its `__RoleBus` folder. For an interrupted shift, restore the previous start timecode. Reopen the project, check the rides and listen for any muted roles before trying Share again.
+
 ## Convert to Native Mix
 
-Open the source project and choose **Splices > Roles Based Mixer > Convert to Native Mix…**. The plugin works on a duplicate, putting subrole busses on the inner compound’s subrole components and role busses on the outer compound’s role components. The Master bus goes on the outer clip. Unused buses stay saved in the original. Final Cut must identify the specific Duplicate task and the new project. If it cannot, the plugin stops before editing. A copy may still appear in the browser.
+Open the source project and choose **Splices > Roles Based Mixer > Convert to Native Mix…**. The plugin works on a duplicate, putting subrole busses on the inner compound’s subrole components and role busses on the outer compound’s role components. The Master bus goes on the outer clip. Unused buses stay saved in the original. Final Cut must identify the specific Duplicate task and the new project. Keep the duplicate open until conversion finishes. The plugin checks that Audio Lanes and Focus are off on that copy before removing mix clips or creating compounds. If the copy or its layout cannot be confirmed, conversion stops. A copy may still appear in the browser.
 
-The plugin checks the saved role components, mutes and effects. It compares the exported edit, clip settings, duration, start, video format and compound placement, including the audio layout and sample rate of each sequence. Keep the original. If the result says **UNVERIFIED**, do not deliver the copy. A converted copy retains its Native Mix marker even when the comparison fails, so the mixer bypasses the compound effects already in the project. Audition the copy before sharing it. The comparison cannot verify how the mix sounds.
+The plugin checks the saved role components, mutes, audio enablement, nested sources and effect order. It compares the exported edit, clip settings, duration, start, video format and compound placement, including the audio layout and sample rate of each sequence. Keep the original. If the result says **UNVERIFIED**, do not deliver the copy. A converted copy retains its Native Mix marker even when the comparison fails, so the mixer bypasses the compound effects already in the project. Audition the copy before sharing it. The comparison cannot verify how the mix sounds.
 
 ## Test the mixer locally
 

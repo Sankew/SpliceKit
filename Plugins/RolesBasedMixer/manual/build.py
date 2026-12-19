@@ -139,6 +139,7 @@ BODY = f"""
 
 <h2 id="mixes">Role mixes in the timeline</h2>
 <p>Click <b>Show Role Mixes</b> at the bottom of the Roles list (or press Control-Option-B). Final Cut turns on Audio Lanes and each role gets its mix component above its own clips.</p>
+<p>Show needs a project of up to two hours and a complete view of the audio lanes. If the lanes are still loading, wait for Final Cut to finish and try Show again. If a clip already uses a subrole named for a mix, such as <b>Dialogue Mix</b>, the mixer leaves that audio in the project. Give the user subrole a distinct name before retrying Show.</p>
 {F['timeline']}
 {legend((1, '<b>Master Mix</b>: effects and volume here act on the whole mix.'),
         (2, '<b>Mix</b> for Dialogue: effects and volume here act on all Dialogue clips together.'),
@@ -155,7 +156,7 @@ BODY = f"""
 <li>The mix component's <b>waveform</b> is the role's real sound after the bus effects, so a compressor or a level change shows in the picture.</li>
 </ul>
 <h3>Mix components are protected</h3>
-<p>Mix components always start at the beginning of the project and end at its end, and grow or shrink with it. They cannot be moved, trimmed, bladed, deleted or given another role: those commands simply leave the mix components alone and act on the other clips you selected. A clip you add to a role lands below that role's mix.</p>
+<p>Mix components cover the project from start to finish. If you extend the project past two hours, the silent source cannot cover it. Check the component length before continuing. Commands to move, trim, blade, delete or reassign clips skip the mix components and act on the other clips you selected. A clip you add to a role lands below that role's mix.</p>
 <h3>Hiding the mixes</h3>
 <p><b>Hide Role Mixes</b> saves verified buses and takes their components out of the timeline. Audio Lanes and Focus return to their pre-Show settings as Final Cut makes the lanes available. Hidden buses remain active while the mixer is enabled. If a lane takes longer to load, the mixer keeps trying to restore it while the clips stay hidden. Wait for the previous layout to return before you use Show again.</p>
 
@@ -170,6 +171,7 @@ BODY = f"""
         (3, "Final Cut's own lane buttons (Show/collapse lane, Focus). They work as always."),
         (4, '<b>Show / Hide Role Mixes</b>. With Option held it says what Option-click does (Show Subrole Mixes or Show Role Mixes).'),
         (5, '<b>Hide / Show Clips</b>: leave only the mixes in view.'))}
+<p>Turning effects back on restores the switches saved when you bypassed them. If you added, removed or reordered effects in the meantime, check the switches in the Inspector. The mixer can refuse to restore a list that no longer matches.</p>
 
 <h2 id="subroles">Subrole mixes</h2>
 <p>A subrole (for example each speaker under Dialogue) can have its own <b>Subrole Mix</b> component. Its effects and volume act on that subrole; it then feeds the role's mix, which feeds the Master Mix.</p>
@@ -220,8 +222,8 @@ BODY = f"""
 <h2 id="auto">Writing level automation</h2>
 <ol>
 <li>Click the <b>record</b> button on a strip (it turns red).</li>
-<li>Play, and move that strip's fader. Volume keyframes are written on the mix component as you go and appear on its volume line live.</li>
-<li>Stop, and click record again to disarm. Undo removes a whole ride in one step.</li>
+<li>Play, and move that strip's fader. Volume keyframes are written on the mix component at the playhead. A second move at the same time replaces that point. Points on adjacent frames stay separate.</li>
+<li>Stop, and click record again to disarm. Undo removes a ride in one step. If the bus, its clip or its timing has changed elsewhere, the mixer can refuse Undo or Redo to protect newer work. Check the current curve before continuing.</li>
 </ol>
 <p>When a strip is not armed (or playback is stopped), moving the fader changes the level of the whole bus: if the mix has keyframes, the whole curve moves up or down together.</p>
 
@@ -253,15 +255,15 @@ BODY = f"""
 <li><b>Share</b> uses the Master bus for a full mix. Each role stem uses its own buses. Finish fader and effect adjustments before sharing. If the mixer cannot confirm a current mix or build the requested audio, check playback and retry the export. If Final Cut supplies an export copy without a library identity, only mix clips present on that copy are available. Listen for missing effects, mutes and automation in the exported file.</li>
 <li>Tip for role stems: in Share &gt; Roles, if you remove a role, also remove the empty file row it leaves, or Final Cut's export never finishes.</li>
 <li>The mixer captures saved settings when you start <b>Duplicate Project</b>, <b>Snapshot Project</b> or a cross-library transfer. It applies them to the copy when Final Cut confirms completion and identifies the exact new project. If that information is unavailable, hidden settings can stay behind. Check the destination before removing the original.</li>
-<li>When you change project start timecode, the mixer moves saved level and pan keys together. If it cannot verify the whole change, it keeps the previous saved timing. Check the rides after the change.</li>
-<li>Bus settings are saved inside the library, in a folder called <code>__RoleBus</code>. Move or copy the library and they go with it.</li>
+<li>When you change project start timecode, the mixer moves saved level and pan keys together. If it cannot verify the whole change, it keeps the previous saved timing. If playback or Share fails, restore the previous start timecode and check the rides before retrying.</li>
+<li>Bus settings are saved inside the library, in a folder called <code>__RoleBus</code>. Keep this folder with the library. If the mixer loses access to a saved mix, playback or Share can stop. Restore access to the original library and its settings, reopen the project and check that muted roles stay silent before sharing.</li>
 <li>Without the plugin, mix components are just silent clips in the timeline and the busses do nothing. Use Convert to Native Mix to hand a project to someone who does not have the plugin.</li>
 </ul>
 
 <h2 id="native">Convert to Native Mix</h2>
 <p>Open the source project and choose <b>Splices &gt; Roles Based Mixer &gt; Convert to Native Mix…</b>. The plugin duplicates the project as "<i>name</i> Native Mix" and works on that copy. It puts subrole busses on the inner compound’s subrole components, role busses on the outer compound’s role components and the Master bus on the outer clip.</p>
-<p>Final Cut must identify the exact Duplicate task and its result. If the plugin stops because it cannot verify that link, check the browser for a copy. Unused role settings remain saved in the original. If a bus is unreadable, check its effects and the library, reopen the project and retry.</p>
-<p>Read the report for the saved components, mutes and effects. It also checks the outer project’s duration, start, video format, compound placement, cuts and clip settings. It compares the audio layout and sample rate of the project and each compound with the original. If the result says <b>UNVERIFIED</b>, do not deliver that copy. The Native Mix marker stays in the converted project to prevent the mixer from applying the effects twice. Keep the original and audition the copy, especially at cuts and around automation. An edit comparison cannot verify the sound.</p>
+<p>Final Cut must identify the exact Duplicate task and its result. Keep the duplicate open while the mixer turns off Audio Lanes and clears Focus on that project. If the plugin cannot confirm the copy or lane state, check the browser for an unfinished duplicate before trying again from the original. Unused role settings remain saved in the original. If a bus is unreadable, check its effects and the library, reopen the project and retry.</p>
+<p>Read the report for the saved components, mutes and effects. It also checks the outer project’s duration, start, video format, compound placement, cuts, nested sources, audio enablement and effect order. It compares the audio layout and sample rate of the project and each compound with the original. If the result says <b>UNVERIFIED</b>, do not deliver that copy. The Native Mix marker stays in the converted project to prevent the mixer from applying the effects twice. Keep the original and audition the copy, especially at cuts and around automation. An edit comparison cannot verify the sound.</p>
 
 <h2 id="off">Switching it off</h2>
 <ul>
@@ -293,7 +295,7 @@ BODY = f"""
 <li>Showing mixes is one undo step. A hidden bus mute is saved directly. If a library write fails, check the mix and library access before trying again.</li>
 <li>Meters and live fader trim support up to 128 distinct project and role combinations and 2,048 simultaneous stream registrations. If those slots are occupied, new streams can play without metering or live trim until older streams close.</li>
 <li>The first time you show role mixes in a library, a role called <b>Master Mix</b> is added to it. It is protected and can't be deleted or renamed.</li>
-<li>Each role also gets a hidden "<i>Role</i> Mix" subrole for its mix component; it never shows up in the mixer.</li>
+<li>The mixer uses a hidden "<i>Role</i> Mix" subrole for each role's mix component. Reserve those names for the mixer.</li>
 <li>Waveforms of mix components are drawn once and cached; the first view of a long project can take a moment.</li>
 </ul>
 <footer>Roles Based Mixer · Inner Parakeet</footer>
