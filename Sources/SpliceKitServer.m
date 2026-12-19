@@ -714,6 +714,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"flexMusicSafePublication": @YES,
             @"flexMusicVerifiedDuration": @YES,
             @"fcpxmlVerifiedPublication": @YES,
+            @"fcpxmlStructureVerified": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
             @"otioTimelineConversionV3": @YES,
@@ -1977,6 +1978,54 @@ static BOOL SpliceKit_interchangeOnMain(dispatch_block_t work) {
     return dispatch_semaphore_wait(finished, DISPATCH_TIME_NOW) == 0;
 }
 
+CMTime SpliceKit_FCPXMLTime(NSString *value);
+
+static BOOL SpliceKit_XMLTimesValid(NSXMLElement *node, NSSet<NSString *> *timeAttributes) {
+    BOOL point = [node.name isEqual:@"timept"];
+    if (([node.name isEqual:@"gap"] || [node.name isEqual:@"transition"]) &&
+        ![node attributeForName:@"duration"]) return NO;
+    if ((point || [node.name isEqual:@"keyframe"]) && ![node attributeForName:@"time"]) return NO;
+    if (point && ![node attributeForName:@"value"]) return NO;
+    for (NSXMLNode *attribute in node.attributes) {
+        NSString *key = attribute.name;
+        // A keyframe's value can be a gain, a position or another parameter.
+        if (![timeAttributes containsObject:key] && !(point && [key isEqual:@"value"]) &&
+            !([key isEqual:@"time"] && (point || [node.name isEqual:@"keyframe"]))) continue;
+        CMTime time = SpliceKit_FCPXMLTime(attribute.stringValue);
+        if (!CMTIME_IS_NUMERIC(time)) return NO;
+        if ([key isEqual:@"frameDuration"] && time.value <= 0) return NO;
+        if (([key isEqual:@"duration"] || [key isEqual:@"audioDuration"] || [key isEqual:@"srcDuration"]) &&
+            time.value < 0) return NO;
+    }
+    return YES;
+}
+
+// Consume the local edge lists in depth-first order. Only an edge back
+// onto the current path is a cycle. Completed compounds can be reused on
+// any lane, and long flat lists of resources need no recursion.
+static BOOL SpliceKit_XMLMediaFinite(NSDictionary<NSString *, NSMutableArray<NSString *> *> *edges) {
+    NSMutableArray<NSString *> *path = [NSMutableArray arrayWithObject:@""];
+    NSMutableSet *active = [NSMutableSet setWithObject:@""], *complete = [NSMutableSet set];
+    while (path.count) {
+        NSString *owner = path.lastObject;
+        NSMutableArray *children = edges[owner];
+        NSString *child = children.lastObject;
+        if (!child) {
+            [active removeObject:owner];
+            [complete addObject:owner];
+            [path removeLastObject];
+            continue;
+        }
+        [children removeLastObject];
+        if ([active containsObject:child]) return NO;
+        if (![complete containsObject:child]) {
+            [active addObject:child];
+            [path addObject:child];
+        }
+    }
+    return YES;
+}
+
 // Used by the converter, importer and staged exporter. A source document's
 // resource IDs have no meaning in another document, even if both use "r1".
 BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
@@ -1985,7 +2034,8 @@ BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
     NSMutableDictionary<NSString *, NSString *> *types = [NSMutableDictionary dictionary];
     for (NSXMLElement *resource in [document nodesForXPath:@"/fcpxml/resources/* | //text-style-def" error:nil]) {
         NSString *key = [resource attributeForName:@"id"].stringValue;
-        if (!key.length || types[key]) return NO;
+        if (![key stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length || types[key])
+            return NO;
         types[key] = resource.name;
     }
     NSDictionary *expected = @{
@@ -1994,18 +2044,35 @@ BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
         @"title": @[@"effect"], @"filter-audio": @[@"effect"], @"filter-video": @[@"effect"],
         @"filter-video-mask": @[@"effect"], @"text-style": @[@"text-style-def"]
     };
-    for (NSXMLElement *node in [document nodesForXPath:
-            @"//*[@ref or @format or self::asset-clip or self::ref-clip or self::mc-clip or "
-             "self::video or self::audio or self::title or self::filter-video or self::filter-audio]" error:nil]) {
+    NSSet *timeAttributes = [NSSet setWithArray:@[@"start", @"offset", @"duration", @"audioStart", @"audioDuration",
+        @"tcStart", @"posterOffset", @"frameDuration", @"srcStart", @"srcDuration", @"startOffset", @"endOffset"]];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *edges = [NSMutableDictionary dictionary];
+    NSArray *nodes = [document nodesForXPath:@"//*" error:nil];
+    if (!nodes.count) return NO;
+    for (NSXMLElement *node in nodes) {
+        if (!SpliceKit_XMLTimesValid(node, timeAttributes)) return NO;
         NSString *format = [node attributeForName:@"format"].stringValue;
         if (format && ![types[format] isEqual:@"format"]) return NO;
         NSString *ref = [node attributeForName:@"ref"].stringValue;
         NSArray *allowed = expected[node.name];
-        if (!ref && !allowed) continue;
+        if (!ref && (!allowed || [node.name isEqual:@"text-style"] || [node.name isEqual:@"filter-video-mask"])) continue;
         NSString *type = ref.length ? types[ref] : nil;
         if (!type || (allowed && ![allowed containsObject:type])) return NO;
+        if ([type isEqual:@"media"]) {
+            // The empty key is the document's project and browser roots.
+            NSString *owner = @"";
+            for (NSXMLNode *parent = node.parent; parent && parent != document.rootElement; parent = parent.parent) {
+                if ([parent.name isEqual:@"media"] && [parent.parent.name isEqual:@"resources"]) {
+                    owner = [(NSXMLElement *)parent attributeForName:@"id"].stringValue;
+                    if (!owner.length) return NO;
+                    break;
+                }
+            }
+            if (!edges[owner]) edges[owner] = [NSMutableArray array];
+            [edges[owner] addObject:ref];
+        }
     }
-    return YES;
+    return SpliceKit_XMLMediaFinite(edges);
 }
 
 // FCPXML times are signed rational seconds. Do not let a permissive numeric
@@ -20647,7 +20714,7 @@ static NSString *SpliceKit_validateProjectXML(NSString *stage, NSString *path, N
     NSString *xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
     NSArray *requests = nil;
     if (![SpliceKit_FCPXMLKind(xml, &requests) isEqual:@"project"] || requests.count != 1)
-        return @"Expected one complete FCPXML project with valid resource references";
+        return @"Expected one complete FCPXML project with valid times and non-circular resource references";
     NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml options:NSXMLNodeLoadExternalEntitiesNever error:nil];
     NSXMLElement *project = [[document nodesForXPath:@"//project" error:nil] firstObject];
     NSXMLElement *sequence = [project elementsForName:@"sequence"].firstObject;

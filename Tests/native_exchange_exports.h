@@ -69,6 +69,74 @@ static NSString *const projectXML = @"<fcpxml version='1.14'><project name='Edit
 @end
 @implementation TestExportTimeline @end
 
+static NSString *fixtureProject(NSString *resources, NSString *spine) {
+    return [NSString stringWithFormat:@"<fcpxml version='1.14'><resources>%@</resources>"
+        "<project name='Edit'><sequence duration='1s'><spine>%@</spine></sequence></project></fcpxml>", resources, spine];
+}
+
+static void checkXMLStructure(NSString *info, NSString *sidecar) {
+    NSString *root = @"<ref-clip ref='m' duration='1s'/>";
+    NSString *selfReference = @"<media id='m'><sequence duration='1s'><spine><ref-clip ref='m' duration='1s'/>"
+                               "</spine></sequence></media>";
+    NSString *cycle = @"<media id='m'><sequence duration='1s'><spine><ref-clip ref='n' duration='1s'/>"
+                       "</spine></sequence></media><media id='n'><sequence duration='1s'><spine>"
+                       "<ref-clip ref='m' duration='1s'/></spine></sequence></media>";
+    NSString *finite = [cycle stringByReplacingOccurrencesOfString:root withString:@"<gap duration='1s'/>"];
+    NSString *previous = readExport(info);
+    NSDictionary *identity = existingOutput(info);
+    NSUInteger projects = imports, clips = clipImports;
+    __block NSUInteger writes = 0;
+    NSArray *invalid = @[
+        fixtureProject(@"", @"<gap offset='0s' duration='1/0s'/>"),
+        fixtureProject(@"", @"<gap duration='-1s'/>"),
+        fixtureProject(@"", @"<gap offset='0s'/>"),
+        fixtureProject(@"", @"<gap duration='1s' offset='1s...'/>"),
+        fixtureProject(@"", @"<gap duration='1s'><marker start='1/2147483648s'/></gap>"),
+        fixtureProject(@"", @"<gap duration='1s'><clip audioDuration='-1/24s' duration='1s'/></gap>"),
+        fixtureProject(@"", @"<transition offset='0s'/>"),
+        fixtureProject(@"", @"<clip duration='1s'><timeMap><timept time='0s' value='2/0s'/></timeMap></clip>"),
+        fixtureProject(@"", @"<clip duration='1s'><timeMap><timept time='0s'/></timeMap></clip>"),
+        fixtureProject(@"", @"<clip duration='1s'><adjust-volume><param><keyframeAnimation>"
+                            "<keyframe time='1/0s' value='1dB'/></keyframeAnimation></param></adjust-volume></clip>"),
+        fixtureProject(@"<format id='fmt' frameDuration='0s'/>", @"<gap duration='1s'/>"),
+        fixtureProject(selfReference, root), fixtureProject(cycle, root),
+        fixtureProject([finite stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>"
+                                                        withString:@"<gap duration='1/0s'/>"], root)
+    ];
+    for (NSString *payload in invalid) {
+        xmlWriter = ^BOOL(NSURL *url) {
+            writes++;
+            return [payload writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        };
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES,
+                                              @"expectedDestination": identity})[@"error"]);
+        CHECK([existingOutput(info) isEqual:identity] && [readExport(info) isEqual:previous]);
+        CHECK([readExport(sidecar) isEqual:@"untouched"]);
+        CHECK(SpliceKit_handleFCPXMLImport(@{@"xml": payload, @"internal": @YES, @"requireProject": @YES,
+                                              @"allowFileFallback": @YES})[@"error"]);
+        CHECK(imports == projects && clipImports == clips && !lastImportURL);
+    }
+    CHECK(writes == invalid.count);
+    puts("PASS invalid child times and reachable self or mutual compound cycles preserve the package and skip import");
+
+    NSString *siblings = @"<ref-clip ref='m' duration='1/2s'/><ref-clip ref='m' offset='1/2s' duration='1/2s'/>";
+    NSString *overlap = @"<gap offset='0s' duration='1s'><asset-clip ref='a' lane='1' offset='0s' duration='1s'/>"
+                         "<asset-clip ref='a' lane='2' offset='1/4s' duration='1/2s'/></gap>";
+    for (NSString *payload in @[projectXML, fixtureProject(finite, siblings),
+            fixtureProject(@"<asset id='a' start='-1/24s' duration='2s'/>", overlap)]) {
+        xmlWriter = ^BOOL(NSURL *url) {
+            return [payload writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        };
+        NSDictionary *result = SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES,
+                                                                @"expectedDestination": existingOutput(info)});
+        CHECK([result[@"status"] isEqual:@"ok"] && [readExport(info) isEqual:payload]);
+        CHECK([readExport(sidecar) isEqual:@"untouched"]);
+    }
+    xmlWriter = nil;
+    CHECK([previous writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    puts("PASS gap-only, reused finite compounds and overlapping connected clips publish in a package");
+}
+
 static void checkXMLExports(void) {
     TestTimeline *previousTimeline = timeline;
     TestExportTimeline *editor = [TestExportTimeline new];
@@ -84,6 +152,7 @@ static void checkXMLExports(void) {
     CHECK([files createDirectoryAtPath:package withIntermediateDirectories:NO attributes:nil error:nil]);
     CHECK([previous writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     CHECK([@"untouched" writeToFile:sidecar atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    checkXMLStructure(info, sidecar);
     NSDictionary *identity = existingOutput(info);
     NSDictionary *replace = @{@"path": info, @"replaceExisting": @YES, @"expectedDestination": identity};
     NSString *dangling = [projectXML stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>"
