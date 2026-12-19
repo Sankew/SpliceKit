@@ -1,10 +1,12 @@
 """Optional OpenTimelineIO conversion for SpliceKit. Reads and writes JSON on standard I/O."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import sys
 import tempfile
@@ -24,33 +26,61 @@ def _otio_prepare_for_fcp(timeline):
     # The FCPXML writer cannot represent notes on containers. Refuse the
     # conversion before handing a silently changed timeline to the editor.
     containers = [timeline.tracks]
+    gaps = []
     while containers:
         container = containers.pop()
         if getattr(container, "markers", None):
             raise ValueError("Track and Stack markers cannot be preserved in FCPXML")
-        containers.extend(child for child in container
-                          if isinstance(child, (otio.schema.Track, otio.schema.Stack)))
-    for track in timeline.tracks:
-        for i, item in enumerate(list(track)):
-            if (isinstance(item, otio.schema.Clip) and
-                    isinstance(item.media_reference, otio.schema.GeneratorReference)):
-                if not _otio_is_title_generator_reference(item.media_reference):
-                    track[i] = otio.schema.Gap(source_range=item.source_range)
+        for i, item in enumerate(container):
+            if isinstance(item, (otio.schema.Track, otio.schema.Stack)):
+                containers.append(item)
+            elif (isinstance(item, otio.schema.Clip)
+                  and isinstance(item.media_reference, otio.schema.GeneratorReference)
+                  and not _otio_is_title_generator_reference(item.media_reference)):
+                if getattr(item, "markers", None):
+                    raise ValueError(_GENERATOR_MARKER_ERROR)
+                gaps.append((container, i, item.source_range))
+    # Validate the entire timeline before changing even an earlier clip.
+    for container, i, source_range in gaps:
+        container[i] = otio.schema.Gap(source_range=source_range)
     return timeline
+
+
+_GENERATOR_MARKER_ERROR = "Cannot preserve a marker on a non-title generator. Move the marker before importing."
 
 
 def _otio_is_title_generator_reference(media_reference):
     """Detect title-like GeneratorReference metadata across adapter variants."""
-    title_generator_kinds = {"Title", "title", "fcpx.title"}
-    gen_kind = getattr(media_reference, "generator_kind", "")
-    if gen_kind in title_generator_kinds:
+    if isinstance(media_reference, dict):
+        kind, parameters = media_reference.get("generator_kind"), media_reference.get("parameters")
+    else:
+        kind, parameters = media_reference.generator_kind, media_reference.parameters
+    if kind in ("Title", "title", "fcpx.title"):
         return True
 
-    parameters = getattr(media_reference, "parameters", {}) or {}
-    # Real OTIO objects expose an AnyDictionary, not a built-in dict.
+    # The OTIO bindings use AnyDictionary and AnyVector for these fields.
     if not hasattr(parameters, "get"):
         return False
-    return bool(parameters.get("text_xml") or parameters.get("text_style_def_xml"))
+    return any(value and hasattr(value, "__getitem__") and not hasattr(value, "keys")
+               for value in (parameters.get("text_xml"), parameters.get("text_style_def_xml")))
+
+
+def check_generator_markers(node):
+    """Check the same active references as the native reader before adapter fallback."""
+    if not isinstance(node, dict):
+        return
+    if str(node.get("OTIO_SCHEMA", "")).startswith("Clip.") and node.get("markers") not in (None, []):
+        refs = node.get("media_references") or {}
+        key = node.get("active_media_reference_key")
+        ref = (refs.get(key if key is not None else "DEFAULT_MEDIA")
+               if refs or key is not None else node.get("media_reference"))
+        if (isinstance(ref, dict) and str(ref.get("OTIO_SCHEMA", "")).startswith("GeneratorReference.")
+                and not _otio_is_title_generator_reference(ref)):
+            raise ValueError(_GENERATOR_MARKER_ERROR)
+    if "tracks" in node:
+        check_generator_markers(node["tracks"])
+    for child in node.get("children") or []:
+        check_generator_markers(child)
 
 
 def _otio_fcpx_adapter_candidates():
@@ -276,26 +306,73 @@ def file_identity(path):
             "mtimeNS": info.st_mtime_ns, "ctimeNS": info.st_ctime_ns, "sha256": digest.hexdigest()}
 
 
-def _publish_directory(staged, target):
-    """A plain POSIX rename can silently replace a late empty directory."""
+def _rename_exclusive(staged, target):
+    """A plain POSIX rename could replace a late file or empty directory."""
     import ctypes
 
     libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
         result = libc.renamex_np(os.fsencode(staged), os.fsencode(target), 4)  # RENAME_EXCL
     elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
         result = libc.renameat2(-100, os.fsencode(staged), -100, os.fsencode(target), 1)  # RENAME_NOREPLACE
     elif os.name == "nt":
         return staged.rename(target)  # Windows rename refuses existing destinations.
     else:
-        raise OSError("This volume needs exclusive directory rename for bundle export")
+        raise OSError(errno.ENOTSUP, "Exclusive rename unavailable", str(target))
     if result:
         code = ctypes.get_errno()
         raise OSError(code, os.strerror(code), str(target))
 
 
+def publish_new_file(staged, target):
+    """Never retry an occupied name or fall back to overwriting it."""
+    original = staged.lstat()
+    unsupported = (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EINVAL)
+    try:
+        os.link(staged, target, follow_symlinks=False)
+    except OSError as exc:
+        if exc.errno not in unsupported:
+            raise
+        try:
+            _rename_exclusive(staged, target)
+        except OSError as move:
+            if move.errno not in unsupported:
+                raise
+            raise OSError(move.errno, "Exclusive publication unavailable. Choose another volume", str(target)) from move
+    else:
+        if os.path.samestat(original, staged.lstat()):
+            staged.unlink()
+    if not os.path.samestat(original, target.lstat()):
+        raise ValueError(f"Published file changed. Inspect {target} before continuing")
+
+
+def _exchange_files(staged, target):
+    """Return zero or errno. Never emulate a swap with ordinary replacement."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(os.fsencode(staged), os.fsencode(target), 2)  # RENAME_SWAP
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, os.fsencode(staged), -100, os.fsencode(target), 2)  # RENAME_EXCHANGE
+    else:
+        return errno.ENOTSUP
+    return (ctypes.get_errno() or errno.EIO) if result else 0
+
+
+def matches_exchanged_file(path, expected):
+    # Renaming can advance ctime. Compare all six fields before the swap,
+    # then identify each exchanged entry by its inode, bytes and mtime.
+    try:
+        current = file_identity(path)
+    except (OSError, ValueError):
+        return False
+    return current is not None and all(current[key] == expected[key]
+                                       for key in ("device", "inode", "size", "mtimeNS", "sha256"))
+
+
 @contextmanager
-def staged_output(path, replace_existing=False, *, source=None):
+def staged_output(path, replace_existing=False, *, source=None, receipt=None):
     """Get consent before conversion. Only the final publication sees the approved name."""
     if type(replace_existing) is not bool:
         raise ValueError("replaceExisting must be a Boolean")
@@ -312,25 +389,67 @@ def staged_output(path, replace_existing=False, *, source=None):
             raise ValueError("Cannot replace the conversion source")
     if source is not None and Path(source).resolve() in target.resolve().parents:
         raise ValueError("Cannot write inside the conversion source")
-    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".splicekit-") as folder:
-        staged = Path(folder) / target.with_suffix(suffix).name
+    folder = Path(tempfile.mkdtemp(dir=target.parent, prefix=".splicekit-recovery-" if before else ".splicekit-"))
+    private = folder.lstat()
+    retain = False
+    try:
+        staged = folder / target.with_suffix(suffix).name
         yield staged
-        if not os.path.samestat(parent, target.parent.stat()):
+        if not os.path.samestat(parent, target.parent.stat()) or not os.path.samestat(private, folder.lstat()):
             raise ValueError("Destination directory changed during conversion")
         if suffix == ".otiod":
             if not stat.S_ISDIR(staged.lstat().st_mode) or not any(staged.iterdir()):
                 raise ValueError("The adapter produced no timeline bundle")
-            _publish_directory(staged, target)
+            _rename_exclusive(staged, target)
+            retain = True
             return
         generated = staged.lstat()
         if not stat.S_ISREG(generated.st_mode) or generated.st_nlink != 1 or not generated.st_size:
             raise ValueError("The adapter produced an empty timeline")
+        candidate = file_identity(staged)
+        if not candidate or candidate["size"] != generated.st_size:
+            raise ValueError("Staged file changed during conversion")
+
+        def discard_candidate():
+            # After a publication attempt the folder may now contain other
+            # entries. Only the unchanged, privately staged output is ours.
+            with suppress(OSError, ValueError):
+                if os.path.samestat(private, folder.lstat()) and file_identity(staged) == candidate:
+                    staged.unlink()
+                    return True
+            return False
+
         if before is None:
-            os.link(staged, target, follow_symlinks=False)
-        elif file_identity(target) == before:
-            staged.replace(target)
-        else:
+            retain = True
+            try:
+                publish_new_file(staged, target)
+            except OSError:
+                discard_candidate()
+                raise
+            return
+        if file_identity(target) != before:
             raise ValueError("Destination changed during conversion")
+        # The syscall can displace a different save than the one just checked.
+        # Leave that actual entry reachable, even on success for open writers.
+        retain = True
+        code = _exchange_files(staged, target)
+        if code and discard_candidate():
+            raise OSError(code, "Cannot safely exchange files. Choose a fresh filename", str(target))
+        recovery = str(staged.absolute())
+        if code or not matches_exchanged_file(staged, before) or not matches_exchanged_file(target, candidate):
+            raise ValueError(json.dumps({"status": "error", "uncertain": True, "fileExchangeVerified": False,
+                                         "path": str(target), "recoveryPath": recovery,
+                                         "error": "Save conflict. Inspect both files before continuing."}))
+        if receipt is not None:
+            receipt.update(fileExchangeVerified=True, recoveryPath=recovery)
+    finally:
+        with suppress(OSError):
+            if os.path.samestat(private, folder.lstat()):
+                if retain:
+                    # Never clean up a displaced file or reuse its old name.
+                    folder.rmdir()
+                else:
+                    shutil.rmtree(folder)
 
 
 def _read_timeline(path, rate=0):
@@ -355,7 +474,8 @@ def convert(request):
     extension = Path(path).suffix.lower()
     if request["operation"] == "export":
         source = request["source"]
-        with staged_output(path, request.get("replaceExisting", False), source=source) as staged:
+        publication = {}
+        with staged_output(path, request.get("replaceExisting", False), source=source, receipt=publication) as staged:
             timeline = _otio_first_timeline(_otio_read_fcpx_string(_otio_read_fcpx_document(source)))
             options = {"rate": _otio_normalize_rate(rate) if rate > 0 else _otio_detect_rate(timeline)} if extension == ".edl" else {}
             summary = _otio_timeline_summary(timeline)
@@ -364,7 +484,7 @@ def convert(request):
                     if staged.is_dir() else staged.stat().st_size)
             if not size:
                 raise ValueError("The adapter produced an empty timeline")
-        return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size}
+        return {**summary, "status": "ok", "format": extension.lstrip("."), "path": path, "bytes": size, **publication}
 
     if request["operation"] != "import":
         raise ValueError("Unknown adapter operation")
@@ -398,8 +518,10 @@ def convert_file(operation, source, destination, replace_existing=False):
                         "replaceExisting": replace_existing})
     if operation != "import":
         raise ValueError("Unknown adapter operation")
-    with staged_output(destination, replace_existing, source=source) as staged:
+    publication = {}
+    with staged_output(destination, replace_existing, source=source, receipt=publication) as staged:
         staged.write_text(_single_xml(source), encoding="utf-8")
+    return {"status": "ok", "path": str(destination), **publication}
 
 
 if __name__ == "__main__":
@@ -409,7 +531,9 @@ if __name__ == "__main__":
         elif len(sys.argv) == 4 and sys.argv[1] == "import" and os.environ.get("SPLICEKIT_OTIO_MENU_XML") == "1":
             json.dump({"fcpxml": _single_xml(sys.argv[2])}, sys.stdout)
         elif len(sys.argv) == 4 or (len(sys.argv) == 5 and sys.argv[4] == "--replace-existing"):
-            convert_file(*sys.argv[1:4], replace_existing=len(sys.argv) == 5)
+            result = convert_file(*sys.argv[1:4], replace_existing=len(sys.argv) == 5)
+            if result.get("recoveryPath"):
+                json.dump(result, sys.stdout)
         else:
             raise ValueError("Expected JSON on stdin or import/export <source> <destination> [--replace-existing]")
     except Exception as exc:

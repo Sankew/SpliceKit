@@ -1616,6 +1616,10 @@ def _xml_kind(xml):
     raise ValueError("FCPXML has no project or browser items")
 
 
+_BOUND_IMPORT_FLAGS = ("fcpxmlImportAcknowledgement", "fcpxmlProjectReceiptVerified",
+                       "fcpxmlImportDestinationVerified", "fcpxmlImportDestinationCapture")
+
+
 def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallback=None,
                 collection=False, expected_token=None):
     if type(internal) is not bool or (allow_file_fallback is not None and type(allow_file_fallback) is not bool):
@@ -1630,10 +1634,13 @@ def _insert_xml(xml, internal=True, *, require_project=False, allow_file_fallbac
     collection = collection or project_count > 1 or expected_token is not None
     verified = False
     if expected_token is not None:
-        if not (internal and kind == "project" and isinstance(expected_token, str) and expected_token.strip()):
-            raise ValueError("Expected an internal project and a nonempty destination token")
+        if not (internal and isinstance(expected_token, str) and expected_token.strip()):
+            raise ValueError("Expected an internal import and a nonempty destination token")
         params["expectedDestinationToken"] = expected_token
-    if internal and kind == "project":
+        params["allowFileFallback"] = False
+        r = bridge.guarded_call("fcpxml.import", _BOUND_IMPORT_FLAGS, **params)
+        verified = True
+    elif internal and kind == "project":
         if collection:
             params["allowFileFallback"] = False
         with bridge._lock:
@@ -2023,6 +2030,41 @@ def _batch_result(r, key, expected=None):
     return _fmt(r)
 
 
+def _unique_members(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate batch field")
+    return result
+
+
+def _action_fields(entry, *, patterns=True):
+    """Reject scope, target or timing fields that this step cannot honor."""
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid action")
+    kind = entry.get("type", "timeline")
+    if kind in ("timeline", "playback"):
+        allowed = {"type", "action", "repeat"}
+        if kind == "timeline" and entry.get("action") in _DEFAULT_TRANSITIONS:
+            allowed.add("freezeExtend")
+    elif kind in ("wait", "seek"):
+        allowed = {"type", "seconds", "repeat"}
+    elif kind in ("effect", "transition"):
+        if ("name" in entry) == ("effectID" in entry):
+            raise ValueError("Provide exactly one effect name or effectID")
+        allowed = {"type", "repeat", "name", "effectID"}
+        if kind == "transition":
+            allowed.add("freezeExtend")
+    elif kind == "repeat_pattern" and patterns:
+        allowed = {"type", "count", "actions"}
+    else:
+        raise ValueError("Unsupported action type")
+    if set(entry) - allowed:
+        raise ValueError(f"Unexpected field in {kind} action")
+    if "freezeExtend" in entry and type(entry["freezeExtend"]) is not bool:
+        raise ValueError("Use the Boolean freezeExtend field on transition steps")
+    return kind
+
+
 def _planned_actions(entries):
     """Preflight the entire plan before submitting one native request."""
     actions = []
@@ -2034,11 +2076,7 @@ def _planned_actions(entries):
         if not isinstance(items, list) or not items or len(items) > 1000 or depth > 12:
             raise ValueError("Expected a nonempty bounded array of actions")
         for entry in items:
-            if not isinstance(entry, dict):
-                raise ValueError("Invalid action")
-            kind = entry.get("type", "timeline")
-            if "freeze_extend" in entry or ("freezeExtend" in entry and type(entry["freezeExtend"]) is not bool):
-                raise ValueError("Use the Boolean freezeExtend field on transition steps")
+            kind = _action_fields(entry)
             repeat = entry.get("repeat", 1)
             if type(repeat) is not int or repeat < 1 or repeat > 10000:
                 raise ValueError("Invalid action repeat")
@@ -2069,10 +2107,11 @@ def _planned_actions(entries):
                         raise ValueError("Waits cannot exceed ten seconds")
                 actions.append({"type": kind, "seconds": seconds, **({"repeat": repeat} if repeat > 1 else {})})
             elif kind in ("effect", "transition") and repeat == 1:
-                name = entry.get("name")
+                key = "name" if "name" in entry else "effectID"
+                name = entry[key]
                 if not isinstance(name, str) or not name.strip():
-                    raise ValueError("Missing effect or transition name")
-                step = {"type": kind, "name": name}
+                    raise ValueError("Missing effect or transition name or ID")
+                step = {"type": kind, key: name}
                 if kind == "transition" and "freezeExtend" in entry:
                     step["freezeExtend"] = entry["freezeExtend"]
                 actions.append(step)
@@ -2133,6 +2172,8 @@ def batch_timeline_actions(actions: str) -> str:
     Check completed and uncertain repetitions before continuing after a partial result.
     Use guardedTimelineActionsV2 for dependent edits after navigation. Select the intended clip again.
     Set freezeExtend to a Boolean for a transition and inspect any trim or timing changes.
+    Delete acts on the selection. Unsupported fields such as start and end, or duplicate
+    keys anywhere in the batch, reject the whole request. Use exactly one name or effectID.
 
     actions: JSON array of action objects. Each action:
       {"type": "timeline", "action": "blade"}
@@ -2143,13 +2184,11 @@ def batch_timeline_actions(actions: str) -> str:
     add_markers_at_times() for timed markers.
     """
     try:
-        action_list = json.loads(actions)
-    except json.JSONDecodeError as e:
-        return f"Invalid JSON: {e}"
-
-    try:
+        action_list = json.loads(actions, object_pairs_hook=_unique_members)
         plan = _planned_actions(action_list)
-    except (ValueError, OverflowError) as exc:
+    except json.JSONDecodeError as exc:
+        return f"Invalid JSON: {exc}"
+    except (ValueError, OverflowError, RecursionError) as exc:
         return f"Error: {exc}"
     return _guarded_actions(plan)
 
@@ -2937,8 +2976,8 @@ def call_method(class_name: str, selector: str, class_method: bool = True) -> st
 def raw_call(method: str, params: str = "{}") -> str:
     """Send a raw JSON-RPC call to SpliceKit. Last resort when no other tool fits."""
     try:
-        p = json.loads(params)
-    except json.JSONDecodeError as e:
+        p = json.loads(params, object_pairs_hook=_unique_members if method == "timeline.batchActions" else None)
+    except (ValueError, RecursionError) as e:
         return f"Invalid JSON params: {e}"
     if not isinstance(p, dict):
         return "Error: params must be a JSON object"
@@ -2996,8 +3035,14 @@ def raw_call(method: str, params: str = "{}") -> str:
         return _batch_result(bridge.call(method, **p), "clips")
     if method == "timeline.batchActions":
         actions = p.get("actions")
-        if not isinstance(actions, list) or not actions or any(not isinstance(a, dict) for a in actions):
-            return "Error: Expected a nonempty array of actions"
+        if (not isinstance(actions, list) or not actions or set(p) - {"actions", "clipCount", "expectedPlanToken"}
+                or ("clipCount" in p and "expectedPlanToken" in p)):
+            return "Error: Expected actions with an optional clipCount or expectedPlanToken"
+        try:
+            for step in actions:
+                _action_fields(step, patterns=False)
+        except ValueError as exc:
+            return f"Error: {exc}"
         r = _guarded_timeline(method, **p)
         return _action_report(r, actions, p.get("clipCount"), raw=True)
     if method in ("timeline.bladeAtTimes", "timeline.addMarkers"):
@@ -3557,7 +3602,8 @@ def ai_command(query: str) -> str:
     if not isinstance(token, str) or not token.strip() or r.get("seekTimebase") != "project":
         return "Error: Missing guarded AI plan token or project timebase. No actions submitted."
     if len(actions) == 1 and isinstance(actions[0], dict) and actions[0].get("type") in ("scene_detect", "scene_markers"):
-        if type(actions[0].get("repeat", 1)) is not int or actions[0].get("repeat", 1) != 1:
+        if (set(actions[0]) - {"type", "repeat"} or type(actions[0].get("repeat", 1)) is not int
+                or actions[0].get("repeat", 1) != 1):
             return "Error: Scene plans require one action."
         action = "detect" if actions[0]["type"] == "scene_detect" else "markers"
         try:
@@ -4663,10 +4709,16 @@ def _legacy_audio_seconds(path, fmt):
         raise BridgeError("Cannot decode staged audio") from exc
 
 
-def _validate_output(reply, actual, params, *, legacy=False, project=None):
+def _validate_output(reply, actual, params, *, legacy=False, project=None, approved=None):
     audio = "format" in params
     if _unconfirmed(reply) or reply.get("status") != "ok" or reply.get("path") != str(actual):
         raise BridgeError(f"Unconfirmed export to {actual}: {_fmt(reply)}")
+    if approved is not None:
+        recovery = reply.get("recoveryPath")
+        if (reply.get("fileExchangeVerified") is not True or not isinstance(recovery, str)
+                or not Path(recovery).is_absolute() or Path(recovery) == actual
+                or not otio_adapter.matches_exchanged_file(Path(recovery), approved)):
+            raise BridgeError(f"Unconfirmed replacement. Inspect both paths before continuing: {_fmt(reply)}")
     stamp = _destination_stamp(actual)
     size = reply.get("fileSizeBytes" if audio else "bytes")
     if type(size) is not int or size <= 0 or not stamp or stamp["size"] != size:
@@ -4723,6 +4775,8 @@ def _native_output(destination, replace, *, expected=None, **params):
         raise ValueError("Only an existing FCPXML project can be replaced")
     required = (("flexMusicSafePublication", "flexMusicVerifiedDuration", "fileRevisionVerified") if audio else
                 ("fcpxmlVerifiedPublication", "fcpxmlStructureVerified", "fileRevisionVerified"))
+    if before:
+        required += ("fileExchangeVerified",)
     method = "flexmusic.renderToFile" if audio else "fcpxml.export"
     key = "outputPath" if audio else "path"
     with bridge._lock:
@@ -4737,11 +4791,19 @@ def _native_output(destination, replace, *, expected=None, **params):
             if before:
                 publish["expectedDestination"] = before
             reply = bridge.call(method, **publish, **params)
-            result = _validate_output(reply, destination, params)
-            if (_output_parent(destination, xml=not audio) != parent or before == reply["fileIdentity"]
-                    or not _same_revision(reply["fileIdentity"], _destination_stamp(destination))):
-                raise BridgeError("Unconfirmed publication. Inspect the destination before retrying.")
-            return result
+            try:
+                result = _validate_output(reply, destination, params, approved=before)
+                if (_output_parent(destination, xml=not audio) != parent or before == reply["fileIdentity"]
+                        or not _same_revision(reply["fileIdentity"], _destination_stamp(destination))):
+                    raise BridgeError("Unconfirmed publication. Inspect the destination before retrying.")
+                return result
+            except (BridgeError, OSError, ValueError) as exc:
+                # Even a positive bridge reply can be overtaken by another save.
+                if not before or not isinstance(reply, dict) or reply.get("status") != "ok":
+                    raise
+                raise BridgeError(_fmt({"status": "error", "uncertain": True, "fileExchangeVerified": False,
+                                        "path": str(destination), "recoveryPath": reply.get("recoveryPath"),
+                                        "error": str(exc)})) from exc
 
     if before:
         raise BridgeError("Update the SpliceKit bridge for safe replacement or choose a new filename")
@@ -4762,16 +4824,26 @@ def _native_output(destination, replace, *, expected=None, **params):
     directory = destination.parent.resolve(strict=True)
     if directory.suffix.lower() == ".fcpxmld":
         directory = directory.parent
-    with tempfile.TemporaryDirectory(prefix=".splicekit-", dir=directory) as folder:
-        staged = Path(folder) / destination.name
+    folder = Path(tempfile.mkdtemp(prefix=".splicekit-", dir=directory))
+    private = folder.lstat()
+    staged = folder / destination.name
+    try:
         reply = bridge.call(method, **{key: str(staged)}, replaceExisting=False, **params)
         result = _validate_output(reply, staged, params, legacy=True, project=project)
         if _output_parent(destination, xml=not audio) != parent:
             raise BridgeError("Destination directory changed during export")
         # Exclusive creation also protects an absent Info.fcpxml inside an existing package.
-        os.link(staged, destination, follow_symlinks=False)
+        otio_adapter.publish_new_file(staged, destination)
         result.pop("fileIdentity", None)  # A private stamp predates the link and its ctime change.
         return {**result, "path": str(destination)}
+    finally:
+        # An unverified legacy file or a new occupant at the old stage name
+        # cannot safely be removed by the client.
+        try:
+            if os.path.samestat(private, folder.lstat()):
+                folder.rmdir()
+        except OSError:
+            pass
 
 
 def _export_project(destination, replace):
@@ -4808,7 +4880,9 @@ def export_xml(path: str = "", replace_existing: StrictBool = False) -> str:
         path: Output file path for the FCPXML.
               Omit for a unique temporary file.
         replace_existing: Set true only to replace an existing FCPXML project.
-            Requires fcpxmlVerifiedPublication, fcpxmlStructureVerified and fileRevisionVerified.
+            Requires fcpxmlVerifiedPublication, fcpxmlStructureVerified, fileRevisionVerified
+            and fileExchangeVerified. The previous version remains at recoveryPath.
+            Inspect both paths on uncertainty. Use a fresh name if exchange is unavailable.
 
     The exported FCPXML contains the full project structure including clips,
     effects, titles, markers, and timing. Useful for:
@@ -4859,7 +4933,9 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
         path: Output file path. Extension determines format.
               Omit for a unique temporary .otio file.
         replace_existing: Allow replacement of an existing .otio, .edl or .aaf file,
-            or an existing XML project on a verified bridge. Bundles need a new name.
+            or an existing XML project on a bridge with fileExchangeVerified. Bundles need a new name.
+            The previous version remains at recoveryPath. Inspect both paths on uncertainty.
+            Choose a fresh name if the volume lacks atomic exchange.
         rate: Frame rate for EDL export (e.g. 23.98, 24, 29.97, 30).
               A value of 0 uses the timeline's frame rate.
 
@@ -4884,7 +4960,8 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
         _output_parent(Path(path), xml=False)
         # Capture approval before the bridge call. Even an older converter that
         # ignores replaceExisting only receives a private, unused output name.
-        with otio_adapter.staged_output(path, replace_existing if named else False) as staged:
+        publication = {}
+        with otio_adapter.staged_output(path, replace_existing if named else False, receipt=publication) as staged:
             source = staged.parent / "timeline.fcpxml"
             _native_output(source, False)
             result = otio_adapter.convert({"operation": "export", "source": str(source), "path": str(staged),
@@ -4893,7 +4970,8 @@ def export_otio(path: str = "", rate: float = 0, replace_existing: StrictBool = 
                     or type(result.get("bytes")) is not int or result["bytes"] <= 0
                     or (ext != ".otiod" and staged.lstat().st_size != result["bytes"])):
                 raise BridgeError(f"Invalid OpenTimelineIO export receipt: {_fmt(result)}")
-        return _fmt({**result, "path": path})
+            source.unlink()  # Keep only the displaced edit in a recovery directory.
+        return _fmt({**result, "path": path, **publication})
     except ImportError as exc:
         return f"Error: install opentimelineio and the required format adapters: {exc}"
     except Exception as exc:
@@ -4913,9 +4991,12 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     Enables importing timelines from DaVinci Resolve, Premiere Pro, Avid Media
     Composer, and any NLE that exports OTIO or FCPXML.
 
-    Native conversion requires otioTimelineConversionV4. Collections require
-    fcpxmlImportDestinationVerified and keep one destination. Check details for
-    completed or accepted projects after a failure. Never replay the collection.
+    Requires fcpxmlImportAcknowledgement, fcpxmlProjectReceiptVerified,
+    fcpxmlImportDestinationVerified and fcpxmlImportDestinationCapture. The library
+    and event are captured before conversion for every document, including the first.
+    Native conversion requires otioTimelineConversionV4. Move markers off non-title
+    generators before import. Check details for completed or accepted projects
+    after a failure. Never replay the collection.
 
     Supported input formats (determined by file extension):
       .otio   — OpenTimelineIO native JSON (DaVinci Resolve, universal)
@@ -4942,6 +5023,13 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     ext = Path(path).suffix.lower()
     xml = None
     summary = {"format": ext[1:] if path else "otio_json"}
+    # Bind the user's event before reading or converting anything. A later
+    # successful receipt cannot tell us which event was active at entry.
+    capture = bridge.guarded_call("fcpxml.captureImportDestination", _BOUND_IMPORT_FLAGS)
+    if (_unconfirmed(capture) or capture.get("status") != "ok"
+            or not isinstance(capture.get("destinationToken"), str) or not capture["destinationToken"].strip()):
+        return FailedResult(f"Cannot verify the import destination: {_fmt(capture)}")
+    destination_token = capture["destinationToken"]
     if ext in (".fcpxml", ".xml", ".fcpxmld"):
         try:
             xml = otio_adapter._otio_read_fcpx_document(path)
@@ -4963,7 +5051,8 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
 
     if xml is not None:
         try:
-            reply = _insert_xml(xml, require_project=summary.get("converter") == "native")
+            reply = _insert_xml(xml, require_project=summary.get("converter") == "native",
+                                expected_token=destination_token)
         except (BridgeError, ValueError, OSError) as exc:
             return FailedResult(_fmt({**summary, "status": "error", "error": str(exc)}))
         try:
@@ -4976,6 +5065,16 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
                      "timelines_imported": total if reply["status"] == "imported" else 0,
                      "timelines_accepted": total if reply["status"] == "accepted" else 0})
 
+    if ext == ".otio" or not path:
+        try:
+            # An older converter could silently replace a marked generator
+            # with a gap. Give it only the exact JSON we checked.
+            if path:
+                otio_json = Path(path).read_text(encoding="utf-8-sig")
+                path = ""
+            otio_adapter.check_generator_markers(json.loads(otio_json))
+        except (ValueError, OSError, TypeError, AttributeError) as exc:
+            return FailedResult(_fmt({**summary, "status": "error", "error": str(exc)}))
     try:
         documents = otio_adapter.convert({"operation": "import", "path": path, "otio_json": otio_json, "rate": rate})
     except ImportError as exc:
@@ -4989,7 +5088,6 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
     imported = accepted = 0
     entries = []
     failed = None
-    destination_token = None
     for index, document in enumerate(documents):
         document = document if isinstance(document, dict) else {}
         entry = dict(document.get("summary") or {})
@@ -5006,7 +5104,6 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
                     raise ValueError("Expected one project per converted timeline")
                 reply = _insert_xml(xml, require_project=True, collection=len(documents) > 1,
                                     expected_token=destination_token)
-                destination_token = reply.get("destinationToken")
                 entry.update(reply)
                 imported += reply["status"] == "imported"
                 accepted += reply["status"] == "accepted"
@@ -5917,8 +6014,9 @@ def flexmusic_render_to_file(song_uid: str, duration_seconds: float, output_path
         output_path: Where to save the rendered audio file.
         format: Audio format - "m4a" (AAC, default) or "wav".
         replace_existing: Set true to replace an existing regular file after successful rendering.
-            Requires flexMusicSafePublication, flexMusicVerifiedDuration and fileRevisionVerified.
-            Older bridges can create new files only.
+            Requires flexMusicSafePublication, flexMusicVerifiedDuration, fileRevisionVerified
+            and fileExchangeVerified. The previous version remains at recoveryPath.
+            Inspect both paths on uncertainty. Use a fresh name if exchange is unavailable.
     """
     if not output_path or format not in ("m4a", "wav") or not _finite(duration_seconds) or duration_seconds <= 0:
         return "Error: provide an output file, m4a or wav format and a positive duration"
@@ -7973,8 +8071,8 @@ def batch_apply_effect(name: str = "", effectID: str = "", clip_count: int = 0) 
 
     Select the starting clip first, or position the playhead at the first clip.
     """
-    if not name and not effectID:
-        return "Error: provide either name or effectID"
+    if bool(name) == bool(effectID):
+        return "Error: provide exactly one of name or effectID"
     return _batch_effects(clip_count, {k: v for k, v in {"name": name, "effectID": effectID}.items() if v})
 
 

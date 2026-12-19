@@ -339,6 +339,44 @@ class BridgeTests(unittest.TestCase):
                 self.assertIn("Error:", self.server.batch_timeline_actions(json.dumps([{"action": "blade"}, tail])))
                 call.assert_not_called()
 
+    def test_batch_json_rejects_ranged_deletes_and_duplicate_or_conflicting_members_before_dispatch(self):
+        invalid = [
+            '{"type":"timeline","action":"delete","start":2,"end":4}',
+            '{"action":"delete","freezeExtend":false}',
+            '{"type":"playback","action":"nextFrame","seconds":3}',
+            '{"type":"wait","seconds":1,"action":"delete"}',
+            '{"type":"seek","seconds":1,"offset":2}',
+            '{"type":"effect","name":"Blur","effectID":"other"}',
+            '{"type":"effect","name":"Blur","freezeExtend":true}',
+            '{"type":"transition","name":"Flow","freezeExtend":false,"freezeExtend":true}',
+            '{"type":"repeat_pattern","repeat":1,"actions":[{"action":"delete"}]}',
+            '{"type":"repeat_pattern","count":1,"actions":[{"action":"delete","end":4}]}',
+            '{"type":"repeat_pattern","actions":[{"action":"delete","repeat":1,"repeat":2}]}',
+            '{"action":"copy","action":"delete"}',
+            r'{"action":"copy","\u0061ction":"delete"}',
+        ]
+        with patch.object(self.bridge, "call") as call:
+            for tail in invalid:
+                with self.subTest(tail=tail):
+                    source = '[{"action":"blade"},' + tail + ']'
+                    self.assertTrue(self.server.batch_timeline_actions(source).startswith("Error:"))
+                    raw = self.server.raw_call("timeline.batchActions", '{"actions":' + source + '}')
+                    self.assertTrue(raw.startswith(("Error:", "Invalid JSON params:")))
+            for params in ('{"actions":[],"actions":[{"action":"delete"}]}',
+                           '{"actions":[{"action":"delete"}],"start":2}'):
+                self.assertTrue(self.server.raw_call("timeline.batchActions", params).startswith(("Error:", "Invalid JSON params:")))
+            self.assertIn("Error:", self.server.batch_apply_effect(name="Blur", effectID="other"))
+            call.assert_not_called()
+        select = {"type": "timeline", "action": "selectClipAtPlayhead", "repeat": 1}
+        delete = {"type": "timeline", "action": "delete", "repeat": 1}
+        effect = {"type": "effect", "effectID": 'id:"quoted"\\:end'}
+        for steps, expected in (([{"action": "selectClipAtPlayhead"}, {"action": "delete"}], [select, delete]),
+                                ([{"type": "repeat_pattern", "count": 2, "actions": [effect]}], [effect, effect])):
+            with patch.object(self.bridge, "call", side_effect=[self.timeline_ready, self.guarded_result(1, 1)]) as call:
+                self.assertIn("Executed 2 actions", self.server.batch_timeline_actions(json.dumps(steps)))
+                call.assert_called_with("timeline.batchActions", actions=expected)
+                self.assertEqual(call.call_count, 2)
+
     def test_unconfirmed_prerequisite_never_dispatches_independent_delete(self):
         plan = '[{"action":"selectClipAtPlayhead"},{"action":"delete"}]'
         good = self.guarded_result(1, 1)

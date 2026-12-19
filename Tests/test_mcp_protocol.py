@@ -53,6 +53,11 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                         result = await session.call_tool(name, args)
                         self.assertTrue(result.isError, name)
                         self.assertIn("Lost reply", result.content[0].text)
+                with patch.object(server.bridge, "call") as call:
+                    for tail in ('{"action":"delete","start":2,"end":4}', '{"action":"copy","action":"delete"}'):
+                        result = await session.call_tool("batch_timeline_actions", {"actions": '[{"action":"blade"},' + tail + ']'})
+                        self.assertIs(result.isError, True)
+                    call.assert_not_called()
                 ready = {"capabilities": {"guardedTimelineActions": True, "guardedTimelineActionsV2": True}}
                 trim = {"status": "partial", "freezeExtendRequested": False, "freezeExtended": False, "rippleTrimmed": True,
                         "timingChanged": True, "durationBefore": 10, "durationAfter": 9, "lastError": "Trim prompt"}
@@ -66,15 +71,17 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(call.call_args.kwargs["freezeExtend"], False)
                 documents = [{"summary": {"name": "A"}, "xml": "<fcpxml><project><sequence><spine/></sequence></project></fcpxml>"},
                              {"summary": {"name": "B"}, "error": "Bad source"}]
+                ready = {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
+                                          "fcpxmlImportDestinationVerified": True, "fcpxmlImportDestinationCapture": True}}
                 with patch.object(server.otio_adapter, "convert", return_value=documents), \
                         patch.object(server.bridge, "call", side_effect=[
-                            {"capabilities": {"fcpxmlImportAcknowledgement": True, "fcpxmlProjectReceiptVerified": True,
-                                              "fcpxmlImportDestinationVerified": True}},
+                            ready, {"status": "ok", "destinationToken": "Event-A"}, ready,
                             {"status": "imported", "importOK": True, "importKind": "project", "verifiedProjectCount": 1,
                              "destinationToken": "Event-A"}]) as call:
                     result = await session.call_tool("import_otio", {"path": "example.edl"})
                     self.assertTrue(result.isError)
                     self.assertIn("partial", result.content[0].text)
                     self.assertIn("Bad source", result.content[0].text)
-                    self.assertEqual(call.call_count, 2)
+                    self.assertEqual(call.call_count, 4)
+                    self.assertEqual(call.call_args.kwargs["expectedDestinationToken"], "Event-A")
             connect.assert_not_called()
