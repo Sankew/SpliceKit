@@ -9650,7 +9650,9 @@ static NSDictionary *SKInsertTransition(SKTimelineTarget *target, SKTimelineRequ
         receipt[@"lastError"] = e.reason ?: receipt[@"lastError"];
     } @finally {
         sTransitionObservation = nil;
-        if (selecting && [edit active] && [edit selectionIsItems:selection]) {
+        // A partial selectAll can fail setup after changing the selection.
+        // Once insertion starts, preserve any new selection made during a prompt.
+        if (selecting && [edit active] && (sent ? [edit selectionIsItems:selection] : [edit matches])) {
             [edit restoreItems:target.items affected:nil];
             if (edit.selectionWarning) {
                 receipt[@"status"] = @"partial";

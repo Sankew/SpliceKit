@@ -29,7 +29,10 @@ static char fixtureMediaAlert(id self, SEL cmd, char *result) {
 @implementation FixtureTimeline (Transitions)
 - (void)undo { ++repairCalls; }
 - (void)retimeHold:(id)sender { ++repairCalls; }
-- (void)selectAll:(id)sender { if (!self.ignoreSelection) self.selectedItems = self.clips; }
+- (void)selectAll:(id)sender {
+    if (!self.ignoreSelection) self.selectedItems = [transitionMode isEqual:@"subset"] ?
+        @[self.clips.firstObject] : self.clips;
+}
 - (void)addTransition:(id)sender {
     ++transitionCalls;
     if ([@[@"short", @"switch", @"expired"] containsObject:transitionMode]) {
@@ -113,6 +116,11 @@ static void checkTransitionDecisions(void) {
     host.ignoreSelection = YES;
     CHECK(![SpliceKit_handleTimelineAction(@{@"action":@"addTransitionToAll"})[@"status"] isEqual:@"ok"]);
     CHECK(transitionCalls == 0);
+    host = transitionHost(@"subset");
+    NSArray *previous = @[host.clips.lastObject];
+    host.selectedItems = previous;
+    CHECK(![SpliceKit_handleTimelineAction(@{@"action":@"addTransitionToAll"})[@"status"] isEqual:@"ok"]);
+    CHECK(!transitionCalls && [host.selectedItems isEqual:previous]);
     host = transitionHost(@"ok");
     timeoutMain = YES;
     CHECK(SpliceKit_handleTransitionsApply(@{@"name":@"Fixture Transition"})[@"error"]);
