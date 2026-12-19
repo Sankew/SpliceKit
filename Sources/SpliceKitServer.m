@@ -7429,6 +7429,7 @@ static NSDictionary *SpliceKit_sceneTarget(SpliceKitEditSession *edit, NSString 
 
 static NSDictionary *SpliceKit_applyScenes(SpliceKitEditSession *edit, NSArray *revision,
                                             NSDictionary *row, NSArray *changes, NSString *action) {
+    if (edit.analysisIssue) return @{@"error":edit.analysisIssue};
     if (![edit matches] || ![revision isEqual:edit.sourceRevision] ||
         [edit.rows indexOfObjectIdenticalTo:row] == NSNotFound || ![row[@"source"][@"linear"] boolValue])
         return @{@"error":@"Project, clip, media or timing changed. No scenes applied"};
@@ -7476,6 +7477,7 @@ static NSDictionary *SKDetectScenes(NSDictionary *params, SpliceKitEditSession *
     NSString *file = target[@"source"][@"path"] ?: path;
     if (!file) return @{@"error":@"No media found. Supply a file for detection only"};
     NSURL *mediaURL = [NSURL fileURLWithPath:file];
+    if (shouldEdit && edit.analysisIssue) return @{@"error":edit.analysisIssue};
     NSArray *revision = shouldEdit ? edit.sourceRevision : nil;
     if (shouldEdit && !revision) return @{@"error":@"Cannot identify all original media for scene edits"};
 

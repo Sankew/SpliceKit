@@ -54,7 +54,39 @@ static NSDictionary *runPauseEdit(BOOL selected) {
 @end
 @implementation FixtureLibraryIdentity @end
 
+// Simulate a volume returning identical whole-second fields for two writes.
+// Keep all normal clip, selection and revision checks in the production path.
+@interface FixtureCoarseEdit : FixtureEdit @end
+@implementation FixtureCoarseEdit
+- (NSArray *)readRows {
+    NSMutableArray *rows = [NSMutableArray array];
+    for (NSDictionary *row in [super readRows]) {
+        NSMutableDictionary *copy = [row mutableCopy], *source = [row[@"source"] mutableCopy];
+        source[@"file"] = @[@1, @2, @6, @12345, @0, @12345, @0, @NO];
+        copy[@"source"] = source;
+        [rows addObject:copy];
+    }
+    return rows;
+}
+@end
+
 static void checkOriginalMedia(void) {
+    FixtureTimeline *coarseHost = transcriptHost();
+    CHECK([@"quiet!" writeToURL:timelineMedia atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    FixtureCoarseEdit *coarse = [FixtureCoarseEdit capture];
+    fixturePanel.editSession = coarse;
+    fixturePanel.editRevision = coarse.sourceRevision;
+    addSpokenWord(0, 2);
+    addSpokenWord(3, 1);
+    [fixturePanel detectSilences];
+    CHECK([@"speech" writeToURL:timelineMedia atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([coarse matches] && [coarse.sourceRevision isEqual:fixturePanel.editRevision]);
+    CHECK(runPauseEdit(NO)[@"error"] && runPauseEdit(YES)[@"error"]);
+    CHECK([coarse applySilenceScan:@[@{@"start":@2, @"end":@3}] inventory:coarse.rows
+        revision:coarse.sourceRevision analyzed:2 skipped:0][@"lastError"]);
+    CHECK(SpliceKit_applyScenes(coarse, coarse.sourceRevision, coarse.rows.firstObject,
+        @[@{@"time":@2, @"score":@1}], @"blade")[@"error"]);
+    CHECK(!coarseHost.blades && !coarseHost.deletions.count && ![FixtureEdit capture].analysisIssue);
     struct stat original = {0};
     original.st_size = 7;
     original.st_mtimespec.tv_sec = 12345;

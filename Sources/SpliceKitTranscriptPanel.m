@@ -4598,7 +4598,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     if (self.status != SpliceKitTranscriptStatusReady || !self.mutableWords.count ||
         ![self.editSession matches] || ![self.editRevision isEqual:self.editSession.sourceRevision])
         return @"Timeline or media changed, or transcript is unbound. Refresh the timeline transcript first";
-    return nil;
+    return self.editSession.analysisIssue;
 }
 
 - (BOOL)wordMatchesSource:(SpliceKitTranscriptWord *)word {

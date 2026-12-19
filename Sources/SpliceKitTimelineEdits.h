@@ -34,6 +34,7 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 - (NSString *)selectAt:(double)time;
 - (NSString *)deleteItems:(NSArray *)selected attempted:(BOOL *)attempted;
 - (NSArray *)sourceRevision;
+- (NSString *)analysisIssue;
 - (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
 - (BOOL)hasSingleAudioSource:(NSDictionary *)row;
 - (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
