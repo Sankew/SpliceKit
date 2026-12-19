@@ -166,7 +166,9 @@ static void rb_restoreIfFlagged(id root) {
     // Check every currently applicable role and subrole, even on a partial retry.
     NSMutableSet *expected = [NSMutableSet setWithObject:kMasterUID];
     for (NSDictionary *role in rbm_roleList(root)) [expected addObject:role[@"uuid"]];
-    [expected addObjectsFromArray:subRoleMap(root).allKeys];
+    NSDictionary *subs = subRoleMap(root);
+    if (!subs) return;
+    [expected addObjectsFromArray:subs.allKeys];
     if (![msg0(root, "roles") count]) return;
     gSwitchBusy = YES;
     @try {

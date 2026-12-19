@@ -71,10 +71,18 @@ static BOOL rbs_sync(NSString *key, id seq) {
         NSDictionary *file = [NSDictionary dictionaryWithContentsOfFile:key];
         if (!file || !rb_cacheMatches(key, file) || (file[@"startTC"] && ![file[@"startTC"] isKindOfClass:[NSNumber class]])) return NO;
         CMTime previous = current; // legacy stores used absolute keys at the current start
+        if (file[@"startTime"] && ![rec isKindOfClass:NSNumber.class]) {
+            previous = rbs_time(file[@"startTime"]);
+            if (!CMTIME_IS_NUMERIC(previous)) return NO;
+            rec = @(CMTimeGetSeconds(previous));
+        }
         if ([rec isKindOfClass:[NSNumber class]]) {
             if (!isfinite(rec.doubleValue)) return NO;
-            if (fabs(seconds - rec.doubleValue) < 1e-9)
-                return !file[@"startTime"] || !CMTimeCompare(current, rbs_time(file[@"startTime"]));
+            if (fabs(seconds - rec.doubleValue) < 1e-9) {
+                if (file[@"startTime"] && CMTimeCompare(current, rbs_time(file[@"startTime"]))) return NO;
+                gStartRec[key] = @(seconds);
+                return YES;
+            }
             if (file[@"startTime"]) previous = rbs_time(file[@"startTime"]);
             else {
                 previous = CMTimeMakeWithSeconds(rec.doubleValue, current.timescale);

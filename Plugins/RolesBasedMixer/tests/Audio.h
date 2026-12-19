@@ -77,6 +77,27 @@ static BOOL publishGain(NSString *uid, double gain) {
     return [out writeToFile:storeFile() atomically:YES];
 }
 static void audioTests(void) {
+    test("pending Off recovery is evidence of a missing mix even before the first file read", ^BOOL{
+        project(NO);
+        NSString *key = storeFile();
+        rb_flagShown(key, YES);
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            if (rb_expectedStore(key, NO) || fixtureRequest(src, opts) || fixtureChildren.count ||
+                rb_storeForUpdate(key, nil)) return NO;
+            rb_flagShown(key, NO);
+            return [fixtureRequest(src, opts) isKindOfClass:FixtureGraph.class] && fixtureChildren.count == 1;
+        });
+    });
+    test("a rational-only saved timebase still migrates the hidden ride", ^BOOL{
+        project(YES); [dialogue().points addObject:@[@1,@24,@1]];
+        doHideUser();
+        NSMutableDictionary *saved = [file() mutableCopy]; [saved removeObjectForKey:@"startTC"];
+        if (!saved[@"startTime"] || ![saved writeToFile:storeFile() atomically:YES]) return NO;
+        host.start = CMTimeMake(3600, 1);
+        if (rbPlaybackPlan(rbm_root()) || !rbs_sync(storeFile(), host)) return NO;
+        NSArray *points = rbm_points(playDialogue(rbPlaybackPlan(rbm_root())));
+        return points.count == 1 && !CMTimeCompare(rbm_pointTime(points[0]), CMTimeMake(86401, 24));
+    });
     test("a newer UI revision wins and restores only effects that were on", ^BOOL{
         project(YES); NSString *k = storeFile();
         FixtureEffect *eq = [FixtureEffect new], *limit = [FixtureEffect new];

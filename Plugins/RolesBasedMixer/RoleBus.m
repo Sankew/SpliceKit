@@ -413,6 +413,8 @@ static NSMutableDictionary *loadStoreFile(NSString *path) {
     return rb_decodeStore(path, [NSDictionary dictionaryWithContentsOfFile:path]);
 }
 static NSArray *rb_fileStamp(NSString *key);
+static BOOL rb_validStore(NSDictionary *file);
+static BOOL rb_flagged(NSString *key);
 // 2026-12-05: a project made by Convert to Native Mix carries its mix in compound clips. Its store file says native=YES:
 // no saved busses, no Show, no bus engine there (with the plugin installed it would otherwise play the mix twice).
 static NSMutableDictionary *gNativeCache;
@@ -424,7 +426,7 @@ static BOOL rbIsNative(NSString *key) {
         NSArray *stamp = rb_fileStamp(key) ?: @[];
         if (c && now - [c[1] doubleValue] < 2.0 && [stamp isEqual:c[2]]) return [c[0] boolValue];
         id d = [NSDictionary dictionaryWithContentsOfFile:key];
-        BOOL n = [d isKindOfClass:[NSDictionary class]] && [d[@"native"] boolValue];
+        BOOL n = rb_validStore(d) && [d[@"native"] boolValue];
         gNativeCache[key] = @[@(n), @(now), stamp];
         return n;
     }
@@ -488,7 +490,7 @@ static BOOL rb_expectedStore(NSString *key, BOOL remember) {
 static BOOL rb_verifiedAbsent(NSString *key) {
     struct stat s;
     if (!key.length || !lstat(key.fileSystemRepresentation, &s) || errno != ENOENT ||
-        rb_expectedStore(key, NO)) return NO;
+        rb_expectedStore(key, NO) || rb_flagged(key)) return NO;
     NSString *dir = key.stringByDeletingLastPathComponent;
     if (lstat(dir.fileSystemRepresentation, &s)) {
         if (errno != ENOENT || lstat(dir.stringByDeletingLastPathComponent.fileSystemRepresentation, &s)) return NO;
@@ -505,6 +507,7 @@ static BOOL rb_validStore(NSDictionary *file) {
         NSDictionary *e = file[@"busses"][uid];
         if (![uid isKindOfClass:NSString.class] || !uid.length || ![e isKindOfClass:NSDictionary.class] ||
             !rb_optionalFlag(e[@"enabled"]) || !rb_optionalFlag(e[@"subMix"]) ||
+            (e[@"main"] && (![e[@"main"] isKindOfClass:NSString.class] || ![e[@"main"] length])) ||
             ![e[@"stackData"] isKindOfClass:NSData.class] || ![e[@"stackData"] length]) return NO;
     }
     return YES;
@@ -523,6 +526,7 @@ static void rb_rememberStore(NSString *key, NSDictionary *file, NSArray *owner, 
     rb_revisions()[key] = @{@"image":rb_mixImage(file), @"owner":owner ?: @[], @"stamp":stamp ?: @[]};
 }
 static BOOL rb_cacheMatches(NSString *key, NSDictionary *file) {
+    if (file && !rb_validStore(file)) return NO;
     NSDictionary *record = key ? rb_revisions()[key] : nil;
     NSArray *owner = key ? rb_storeOwner(key) : nil;
     if (!record) return !file || ![file[@"busses"] count];
@@ -744,9 +748,10 @@ static NSDictionary *rb_audioParents(id root) {
 }
 static NSDictionary *subRoleMapRaw(id root) {
     NSDictionary *used = rb_usage(root);
-    if (!used) return nil;
+    id advertised = [msg0(root, "roles") copy];
+    if (!used || ![advertised conformsToProtocol:@protocol(NSFastEnumeration)]) return nil;
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
-    for (id r in [msg0(root, "roles") copy]) {
+    for (id r in advertised) {
         if (!isSubRoleObj(r) || !isAudioRole(r) || rbIsMixSubrole(r) || !rbsm_subMixMain(r)) continue;
         NSString *u = uidOfRole(r), *mu = mainUUIDOfRole(r);
         if (!u || !mu || [u isEqual:mu] || (used[u] && ![used[u] isEqual:mu])) return nil;
