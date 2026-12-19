@@ -1702,7 +1702,7 @@ NSString *SpliceKit_otioToFCPXML(NSString *path) {
 static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
     NSString *(^adapter)(NSString *source, NSString *destination, NSString **convertedXML)) {
     NSString *ext = path.pathExtension.lowercaseString;
-    BOOL direct = [ext isEqual:@"fcpxml"] || [ext isEqual:@"fcpxmld"];
+    BOOL direct = [@[@"fcpxml", @"fcpxmld", @"xml"] containsObject:ext];
     BOOL otio = [ext isEqual:@"otio"];
     NSString *xml = nil;
     if (direct) {
@@ -1879,6 +1879,7 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
                 [UTType typeWithFilenameExtension:@"otiod"],
                 [UTType typeWithFilenameExtension:@"fcpxml"],
                 [UTType typeWithFilenameExtension:@"fcpxmld"],
+                [UTType typeWithFilenameExtension:@"xml"],
                 [UTType typeWithFilenameExtension:@"edl"],
                 [UTType typeWithFilenameExtension:@"aaf"],
             ];
@@ -1932,6 +1933,7 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
         [UTType typeWithFilenameExtension:@"aaf"],
         [UTType typeWithFilenameExtension:@"fcpxml"],
         [UTType typeWithFilenameExtension:@"fcpxmld"],
+        [UTType typeWithFilenameExtension:@"xml"],
     ];
     panel.allowsOtherFileTypes = YES;
     panel.allowsMultipleSelection = NO;

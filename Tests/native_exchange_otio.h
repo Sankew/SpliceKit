@@ -411,6 +411,35 @@ static void checkNativeOTIO(void) {
     CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
     puts("PASS unsupported conversions fail without mutation and fallback is available only before import");
 
+    TestTimeline *original = timeline;
+    TestExportTimeline *editor = [TestExportTimeline new];
+    editor.displayName = @"Edit";
+    editor.duration = (SpliceKit_CMTime){1, 1, 1, 0};
+    timeline = editor;
+    xmlWriter = ^BOOL(NSURL *url) {
+        return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSString *xmlFolder = testExportFolder();
+    NSUInteger submittedXML = imports;
+    for (NSString *name in @[@"Edit.xml", @"Edit.fcpxml", @"Edit.fcpxmld"]) {
+        NSString *path = [xmlFolder stringByAppendingPathComponent:name];
+        NSDictionary *exported = SpliceKit_handleFCPXMLExport(@{@"path": path});
+        CHECK(!exported[@"error"] && [readExport(exported[@"path"]) isEqual:projectXML]);
+        NSDictionary *opened = SpliceKit_importTimelineFile(path, adapter);
+        CHECK([opened[@"status"] isEqual:@"accepted"] && [opened[@"importKind"] isEqual:@"project"]);
+        CHECK(imports == ++submittedXML && [importedXML isEqual:projectXML]);
+    }
+    NSString *other = [xmlFolder stringByAppendingPathComponent:@"Other.XML"];
+    for (NSString *body in @[@"<other/>", @"<project/>", @"<fcpxml>", @"<fcpxml><unknown/></fcpxml>"]) {
+        CHECK([body writeToFile:other atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        CHECK(SpliceKit_importTimelineFile(other, adapter)[@"error"]);
+        CHECK(imports == submittedXML && clipImports == beforeClips && !lastImportURL && fallback == 1);
+    }
+    xmlWriter = nil;
+    timeline = original;
+    CHECK([NSFileManager.defaultManager removeItemAtPath:xmlFolder error:nil]);
+    puts("PASS menu opens exported xml, fcpxml and packages once and refuses unrelated XML before submission");
+
     NSString *saveFolder = testExportFolder();
     NSString *captured = [saveFolder stringByAppendingPathComponent:@"Source.fcpxml"];
     NSString *output = [saveFolder stringByAppendingPathComponent:@"Edit.otio"];
