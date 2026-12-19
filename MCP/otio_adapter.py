@@ -376,6 +376,13 @@ def convert(request):
     return documents
 
 
+def _single_xml(source):
+    timelines = _otio_all_timelines(_read_timeline(source), collection_fallback=False)
+    if len(timelines) != 1:
+        raise ValueError("This menu needs a single timeline. Use import_otio for collections.")
+    return _otio_write_fcpx_string(_otio_prepare_for_fcp(timelines[0]))
+
+
 def convert_file(operation, source, destination, replace_existing=False):
     if operation == "export":
         return convert({"operation": "export", "source": source, "path": destination,
@@ -383,17 +390,15 @@ def convert_file(operation, source, destination, replace_existing=False):
     if operation != "import":
         raise ValueError("Unknown adapter operation")
     with staged_output(destination, replace_existing, source=source) as staged:
-        timelines = _otio_all_timelines(_read_timeline(source), collection_fallback=False)
-        if len(timelines) != 1:
-            raise ValueError("This menu needs a single timeline. Use import_otio for collections.")
-        xml = _otio_write_fcpx_string(_otio_prepare_for_fcp(timelines[0]))
-        staged.write_text(xml, encoding="utf-8")
+        staged.write_text(_single_xml(source), encoding="utf-8")
 
 
 if __name__ == "__main__":
     try:
         if len(sys.argv) == 1:
             json.dump(convert(json.load(sys.stdin)), sys.stdout)
+        elif len(sys.argv) == 4 and sys.argv[1] == "import" and os.environ.get("SPLICEKIT_OTIO_MENU_XML") == "1":
+            json.dump({"fcpxml": _single_xml(sys.argv[2])}, sys.stdout)
         elif len(sys.argv) == 4 or (len(sys.argv) == 5 and sys.argv[4] == "--replace-existing"):
             convert_file(*sys.argv[1:4], replace_existing=len(sys.argv) == 5)
         else:

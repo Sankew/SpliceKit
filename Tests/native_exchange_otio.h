@@ -305,10 +305,10 @@ static void checkNativeOTIO(void) {
     NSString *folder = testExportFolder();
     NSString *input = [folder stringByAppendingPathComponent:@"cut.otio"];
     __block NSUInteger fallback = 0;
-    NSString *(^adapter)(NSString *, NSString *) = ^NSString *(NSString *source, NSString *dest) {
+    NSString *(^adapter)(NSString *, NSString *, NSString **) = ^NSString *(NSString *source, NSString *dest, NSString **xml) {
         CHECK(imports == before && clipImports == beforeClips && [source isEqual:input]);
         fallback++;
-        CHECK([projectXML writeToFile:dest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        *xml = projectXML;
         return nil;
     };
     CHECK([unsupported writeToFile:input atomically:YES encoding:NSUTF8StringEncoding error:nil]);
@@ -354,4 +354,39 @@ static void checkNativeOTIO(void) {
     CHECK([NSFileManager.defaultManager contentsOfDirectoryAtPath:saveFolder error:nil].count == 2);
     CHECK([NSFileManager.defaultManager removeItemAtPath:saveFolder error:nil]);
     puts("PASS adapter save panel protects competing edits and publishes fresh and approved files");
+
+    NSString *importFolder = testExportFolder();
+    NSString *adapterInput = [importFolder stringByAppendingPathComponent:@"unsupported.otio"];
+    CHECK([unsupported writeToFile:adapterInput atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    for (NSNumber *success in @[@NO, @YES]) {
+        __block NSString *late = nil;
+        __block NSDictionary *identity = nil;
+        NSUInteger submitted = imports;
+        NSDictionary *response = SpliceKit_importTimelineFile(adapterInput,
+            ^NSString *(NSString *source, NSString *destination, NSString **converted) {
+                late = destination;
+                if (success.boolValue) CHECK([projectXML writeToFile:late atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+                CHECK([@"independent edit" writeToFile:late atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+                identity = SpliceKit_XMLApprovedDestination(late);
+                if (!success.boolValue) return @"conversion refused";
+                *converted = projectXML;
+                return nil;
+            });
+        CHECK([response[@"status"] isEqual:@"accepted"] == success.boolValue && imports == submitted + success.boolValue);
+        CHECK(success.boolValue ? [importedXML isEqual:projectXML] : response[@"error"] != nil);
+        CHECK([identity isEqual:SpliceKit_XMLApprovedDestination(late)] && [readExport(late) isEqual:@"independent edit"]);
+        CHECK([NSFileManager.defaultManager removeItemAtPath:late.stringByDeletingLastPathComponent error:nil]);
+    }
+    __block NSString *legacyPath = nil;
+    NSDictionary *legacyReply = SpliceKit_importTimelineFile(adapterInput,
+        ^NSString *(NSString *source, NSString *destination, NSString **converted) {
+            legacyPath = destination;
+            CHECK([projectXML writeToFile:destination atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+            return nil;
+        });
+    CHECK([legacyReply[@"status"] isEqual:@"accepted"] && [importedXML isEqual:projectXML]);
+    CHECK([readExport(legacyPath) isEqual:projectXML] && [readExport(adapterInput) isEqual:unsupported]);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:legacyPath.stringByDeletingLastPathComponent error:nil]);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:importFolder error:nil]);
+    puts("PASS adapter import never removes an unowned output on failure or success");
 }

@@ -361,6 +361,8 @@ class OTIOCompatTests(unittest.TestCase):
                         alias.symlink_to(source)
                     if kind == "hardlink":
                         os.link(source, alias)
+                    with self.subTest(operation=operation, kind=kind), self.assertRaises((FileExistsError, ValueError)):
+                        adapter.convert_file(operation, str(source), str(source if kind == "same" else alias))
                     with self.subTest(operation=operation, kind=kind), self.assertRaises(ValueError):
                         adapter.convert_file(operation, str(source), str(source if kind == "same" else alias), True)
                     self.assertEqual(source.read_text(), PROJECT)

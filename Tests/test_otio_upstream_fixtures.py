@@ -119,11 +119,18 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             saved = edit.read_bytes()
             for operation, source in (("export", xml), ("import", edit)):
                 before = source.read_bytes()
+                invoke(operation, source, source)
+                self.assertEqual(source.read_bytes(), before)
                 invoke(operation, source, source, "--replace-existing")
                 self.assertEqual(source.read_bytes(), before)
             xml.write_bytes(b"another edit")
             invoke("import", edit, xml)
             self.assertEqual(xml.read_bytes(), b"another edit")
+            env["SPLICEKIT_OTIO_MENU_XML"] = "1"
+            captured = invoke("import", edit, xml, success=True)
+            self.assertEqual(len(ET.fromstring(json.loads(captured.stdout)["fcpxml"]).findall(".//transition")), 2)
+            self.assertEqual(xml.read_bytes(), b"another edit")
+            del env["SPLICEKIT_OTIO_MENU_XML"]
             invoke("import", edit, xml, "--replace-existing", success=True)
             self.assertEqual(len(ET.parse(xml).findall(".//transition")), 2)
             self.assertEqual(edit.read_bytes(), saved)

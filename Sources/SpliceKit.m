@@ -1657,7 +1657,7 @@ NSString *SpliceKit_otioToFCPXML(NSString *path) {
 // Resolve all conversion choices before the single import call. In particular
 // a missing acknowledgment is never a reason to launch another converter.
 static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
-    NSString *(^adapter)(NSString *source, NSString *destination)) {
+    NSString *(^adapter)(NSString *source, NSString *destination, NSString **convertedXML)) {
     NSString *ext = path.pathExtension.lowercaseString;
     BOOL direct = [ext isEqual:@"fcpxml"] || [ext isEqual:@"fcpxmld"];
     BOOL otio = [ext isEqual:@"otio"];
@@ -1674,16 +1674,22 @@ static NSDictionary *SpliceKit_importTimelineFile(NSString *path,
             return @{@"error": @"Unsupported timeline format"};
         if (!xml) {
             NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-            if (mkdir(folder.fileSystemRepresentation, 0700)) return @{@"error": @"Cannot stage the import"};
+            struct stat original;
+            if (mkdir(folder.fileSystemRepresentation, 0700) || lstat(folder.fileSystemRepresentation, &original))
+                return @{@"error": @"Cannot stage the import"};
             NSString *stage = [folder stringByAppendingPathComponent:@"timeline.fcpxml"];
             @try {
-                NSString *failure = adapter(path, stage);
+                NSString *failure = adapter(path, stage, &xml);
                 if (failure) return @{@"error": reason ? [NSString stringWithFormat:@"%@. %@", reason, failure] : failure};
-                xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
+                if (!xml) xml = [NSString stringWithContentsOfFile:stage encoding:NSUTF8StringEncoding error:nil];
                 if (!xml.length) return @{@"error": @"The adapter produced no FCPXML"};
             } @finally {
-                unlink(stage.fileSystemRepresentation);
-                rmdir(folder.fileSystemRepresentation);
+                // Current adapters return XML on stdout. A legacy file has no
+                // ownership receipt, even after a successful exit. Leave it intact.
+                struct stat current;
+                if (!lstat(folder.fileSystemRepresentation, &current) &&
+                    current.st_dev == original.st_dev && current.st_ino == original.st_ino)
+                    rmdir(folder.fileSystemRepresentation);
             }
         }
     }
@@ -1749,7 +1755,8 @@ static NSString *SpliceKit_publishAdapterExport(NSDictionary *capture, NSString 
 #pragma mark - OpenTimelineIO Import / Export
 
 // The optional adapter takes file paths as separate arguments and reports failures on stderr.
-static NSString *SpliceKit_convertTimelineFile(NSString *operation, NSString *source, NSString *destination) {
+static NSString *SpliceKit_convertTimelineFile(NSString *operation, NSString *source, NSString *destination,
+                                              NSString **convertedXML) {
     NSString *adapter = NSProcessInfo.processInfo.environment[@"SPLICEKIT_OTIO_ADAPTER"];
     if (!adapter.length) adapter = [NSHomeDirectory() stringByAppendingPathComponent:@".local/bin/splicekit-otio-adapter"];
     if (!adapter.isAbsolutePath || ![NSFileManager.defaultManager isExecutableFileAtPath:adapter]) {
@@ -1759,14 +1766,33 @@ static NSString *SpliceKit_convertTimelineFile(NSString *operation, NSString *so
     task.executableURL = [NSURL fileURLWithPath:adapter];
     task.arguments = @[operation, source, destination];
     task.standardInput = NSFileHandle.fileHandleWithNullDevice;
-    task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
     NSPipe *errors = [NSPipe pipe];
     task.standardError = errors;
+    NSPipe *output = nil;
+    if (convertedXML) {
+        NSMutableDictionary *environment = [NSProcessInfo.processInfo.environment mutableCopy];
+        environment[@"SPLICEKIT_OTIO_MENU_XML"] = @"1";
+        task.environment = environment;
+        task.standardOutput = output = [NSPipe pipe];
+    } else task.standardOutput = NSFileHandle.fileHandleWithNullDevice;
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) return error.localizedDescription ?: @"Could not start the external OpenTimelineIO adapter.";
+    __block NSData *converted = nil;
+    dispatch_group_t readers = dispatch_group_create();
+    if (output) dispatch_group_async(readers, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        converted = [output.fileHandleForReading readDataToEndOfFile];
+    });
     NSData *details = [errors.fileHandleForReading readDataToEndOfFile];
     [task waitUntilExit];
-    if (task.terminationStatus == 0) return nil;
+    dispatch_group_wait(readers, DISPATCH_TIME_FOREVER);
+    if (task.terminationStatus == 0) {
+        if (convertedXML && converted.length) {
+            id result = [NSJSONSerialization JSONObjectWithData:converted options:0 error:nil];
+            if ([result isKindOfClass:NSDictionary.class] && [result[@"fcpxml"] isKindOfClass:NSString.class])
+                *convertedXML = result[@"fcpxml"];
+        }
+        return nil;
+    }
     NSString *message = [[NSString alloc] initWithData:details encoding:NSUTF8StringEncoding];
     return message.length ? message : @"The external OpenTimelineIO adapter failed.";
 }
@@ -1839,7 +1865,7 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
 
                 NSString *error = SpliceKit_publishAdapterExport(exportResult, outPath, approval,
                     ^NSString *(NSString *source, NSString *stage) {
-                        return SpliceKit_convertTimelineFile(@"export", source, stage);
+                        return SpliceKit_convertTimelineFile(@"export", source, stage, NULL);
                     });
                 SpliceKit_removeXMLCapture(exportResult);
                 if (error) {
@@ -1871,8 +1897,8 @@ static void SpliceKit_showTimelineConversionError(NSString *title, NSString *mes
 
     NSString *inPath = panel.URL.path;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *reply = SpliceKit_importTimelineFile(inPath, ^NSString *(NSString *source, NSString *destination) {
-            return SpliceKit_convertTimelineFile(@"import", source, destination);
+        NSDictionary *reply = SpliceKit_importTimelineFile(inPath, ^NSString *(NSString *source, NSString *destination, NSString **xml) {
+            return SpliceKit_convertTimelineFile(@"import", source, destination, xml);
         });
         if (![reply[@"importOK"] boolValue]) {
             SpliceKit_showTimelineConversionError(@"Import Failed", reply[@"error"] ?: @"No import acknowledgement");
