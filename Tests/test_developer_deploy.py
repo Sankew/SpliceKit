@@ -231,6 +231,52 @@ class DeveloperDeploymentTests(unittest.TestCase):
     def test_edit_during_reverse_move_remains_recoverable(self):
         self.check_script_conflict("during-rollback")
 
+    def check_companion_race(self, fallback, rollback):
+        original = deploy.move
+        displaced = self.home / "displaced"
+        changed = b"unrelated user tool"
+        def race(source, target, *, swap=False):
+            if rollback and target == self.app:
+                raise OSError("app move failed")
+            if swap and fallback:
+                raise OSError(errno.ENOTSUP, "No swap")
+            if (swap and target == self.tool) or (fallback and source == self.tool):
+                reversing = source.name == self.tool.name and (target.name == self.tool.name if fallback
+                                                               else source.read_text() == "prior helper")
+                if reversing == rollback:
+                    self.tool.rename(displaced)
+                    self.tool.write_bytes(changed)
+            if swap:
+                # Model a swap even on test volumes without renamex_np.
+                temporary = self.home / "swap"
+                source.rename(temporary)
+                target.rename(source)
+                temporary.rename(target)
+            else:
+                original(source, target)
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=race), \
+                self.assertRaisesRegex(RuntimeError, "Rollback needs attention"):
+            deploy.deploy(self.parent, self.args)
+        self.assertTrue((self.pending / "plan.json").is_file())
+        self.assertEqual(deploy.managed_identity(self.app), self.saved)
+        self.assertEqual(displaced.read_text(), "new payload" if rollback else "prior helper")
+        self.assertIn(changed, [path.read_bytes() for path in self.pending.glob("0/*") if path.is_file()])
+        with self.assertRaisesRegex(RuntimeError, "recovery"):
+            deploy.check_pending(self.parent)
+
+    def test_swapped_companion_is_checked_after_publication(self):
+        self.check_companion_race(False, False)
+
+    def test_displaced_companion_is_checked_during_fallback_publication(self):
+        self.check_companion_race(True, False)
+
+    def test_swapped_companion_is_checked_after_rollback(self):
+        self.check_companion_race(False, True)
+
+    def test_withdrawn_companion_is_checked_during_fallback_rollback(self):
+        self.check_companion_race(True, True)
+
     def test_failed_rollback_keeps_marker_and_recoverable_originals(self):
         original = deploy.move
 
