@@ -110,6 +110,63 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
     });
 }
 static void audioTests(void) {
+    test("a delayed wheel end cannot commit, dirty or roll back a different live owner or newer state", ^BOOL{
+        for (int replace = 0; replace < 3; ++replace) {
+            project(YES); host.undoManager.groupsByEvent = NO;
+            id root = rbm_root(); NSString *key = storeFile(), *meter = rbm_meterKey(root, @"dialogue");
+            FFAnchoredClip *old = rbx_levelOwner(root, key, @"dialogue");
+            uintptr_t cookie = rbm_reserveMeter(meter, gStreamEpoch);
+            if (!cookie) return NO;
+            @try {
+                if (!rbm_trimBegin(@"dialogue")) return NO;
+                rbm_begin(@"Wheel");
+                BOOL accepted = rbx_liveLevel(root, key, @"dialogue", old, -12, -6, -6, meter);
+                FFAnchoredClip *clip = replace ? makeClip(kRoleMixName, @"mix", 0.91) : old;
+                if (replace == 2) clip.localAudioEffects.gain = old.localAudioEffects.gain;
+                else {
+                    FixtureEffect *eq = [FixtureEffect new]; eq.effectID = @"EQ"; eq.parameter = @9; eq.enabled = YES;
+                    clip.localAudioEffects.gain = 0.91; clip.localAudioEffects.effects = @[eq];
+                }
+                host.primaryObject.anchoredItems[1] = clip; ++gRBGen;
+                NSDictionary *edited = rbm_stackState(clip.localAudioEffects);
+                NSString *result = rbm_end();
+                float x[] = {1,1,1};
+                AudioBufferList list = {.mNumberBuffers=1, .mBuffers={{1,sizeof x,x}}};
+                AudioUnitRenderActionFlags flags = kAudioUnitRenderAction_PostRender;
+                rbm_meterNotify((void *)cookie, &flags, NULL, 0, 3, &list);
+                if (!accepted || ![result hasPrefix:@"ERR"] || host.undoManager.canUndo || clip.localAudioEffects.dirty ||
+                    ![edited isEqual:rbm_stackState(clip.localAudioEffects)] || x[0] != 1 || x[2] != 1) return NO;
+            } @finally { rbm_retire(cookie); }
+        }
+        return YES;
+    });
+    test("the last accepted wheel setting gets one Undo and Redo, even after refused input", ^BOOL{
+        project(YES); NSUndoManager *um = host.undoManager; um.groupsByEvent = NO;
+        rbm_begin(@"Wheel");
+        NSString *first = [RBBusModel setLevelDB:-8 forRole:@"dialogue"];
+        NSString *last = [RBBusModel setLevelDB:-12 forRole:@"dialogue"];
+        NSString *bad = [RBBusModel setLevelDB:NAN forRole:@"dialogue"];
+        NSString *result = rbm_end();
+        if (![first isEqual:@"edit pending"] || ![last isEqual:@"edit pending"] || ![bad hasPrefix:@"ERR"] ||
+            ![result hasPrefix:@"edit ended:"] || !um.canUndo || fabs(dialogue().gain - rbm_lin(-12)) > 1e-6) return NO;
+        [um undo];
+        if (um.canUndo || !um.canRedo || dialogue().gain != 0.5) return NO;
+        [um redo];
+        return fabs(dialogue().gain - rbm_lin(-12)) < 1e-6;
+    });
+    test("a manager lost at gesture end cannot turn a fader move into an untracked edit", ^BOOL{
+        project(YES); NSUndoManager *um = host.undoManager;
+        rbm_begin(@"Wheel");
+        NSString *edit = [RBBusModel setLevelDB:-8 forRole:@"dialogue"];
+        [um disableUndoRegistration]; NSString *end = rbm_end(); [um enableUndoRegistration];
+        if (![edit isEqual:@"edit pending"] || ![end hasPrefix:@"ERR"] || dialogue().gain != 0.5 || um.canUndo) return NO;
+        FixtureStack *previous = dialogue();
+        rbm_begin(@"Wheel");
+        edit = [RBBusModel setLevelDB:-8 forRole:@"dialogue"];
+        project(YES); end = rbm_end();
+        return [edit isEqual:@"edit pending"] && [end hasPrefix:@"ERR"] && !um.canUndo && previous.gain == 0.5 &&
+            !host.undoManager.canUndo && intact(0.5);
+    });
     test("a rejected mute and rollback use the saved mute on playback and export through reopen and retry", ^BOOL{
         FixtureProject *copy = project(YES), *source = project(YES);
         copy.URL = source.URL;
