@@ -209,12 +209,15 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @end
 
 @interface FixtureRoot : NSObject
+@property (copy) void (^onRoles)(void);
 @property (weak) id sequence;
 @property NSArray *containedItems;
 @property NSMutableArray<FFAnchoredClip *> *anchoredItems;
-@property NSSet *roles;
+@property (nonatomic, strong) NSSet *roles;
 @end
 @implementation FixtureRoot
+@synthesize roles = _roles;
+- (NSSet *)roles { if (self.onRoles) self.onRoles(); return _roles; }
 - (BOOL)isPrimaryObjectForSequence { return YES; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1)); }
 @end

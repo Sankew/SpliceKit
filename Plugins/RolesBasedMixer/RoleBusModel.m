@@ -204,7 +204,8 @@ static id rbm_stack(id root, NSString *uuid, BOOL create, BOOL *isClip) {
     NSString *nm = rbm_nameOf(root, uuid) ?: @"?";
     NSMutableDictionary *e = [@{ @"stack": st, @"name": [kBusPrefix stringByAppendingString:nm] } mutableCopy];
     e[@"stackData"] = archive(st) ?: [NSData data];
-    if (subRoleMap(root)[uuid]) e[@"subMix"] = @YES;
+    NSString *main = rb_audioParents(root)[uuid];
+    if (main && ![main isEqual:uuid]) { e[@"subMix"] = @YES; e[@"main"] = main; }
     ents[uuid] = e;
     rb_log(@"rbm: created empty stack for %@ (%@)", nm, how);
     return st;

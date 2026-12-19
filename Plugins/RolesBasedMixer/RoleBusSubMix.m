@@ -65,7 +65,9 @@ static BOOL rbsm_busEnabled(id root, NSString *uid) { id clip = rbm_clipFor(root
 static BOOL rbsm_tileLit(id root, NSString *uid) { return root && uid && rbsm_busExists(root, uid); }
 static NSDictionary *rbsm_desired(id root) {      // v475: EVERY used Dialogue subrole has a mix clip while the role mixes are on (no M add/remove model); the view filter hides them while the Dialogue subrole lanes are collapsed or the Roles-row tile hid one
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
-    for (NSString *u in subRoleMap(root)) { NSDictionary *sb = subRoleMap(root)[u]; id role = sb[@"role"]; if (!role || rbIsMixSubrole(role) || !rbsm_subMixMain(role)) continue;
+    NSDictionary *map = subRoleMap(root);
+    if (!map) return nil;
+    for (NSString *u in map) { NSDictionary *sb = map[u]; id role = sb[@"role"]; if (!role || rbIsMixSubrole(role) || !rbsm_subMixMain(role)) continue;
         d[u] = @{ @"role": role, @"name": sb[@"name"], @"main": sb[@"main"] }; }
     return d;
 }
@@ -131,6 +133,7 @@ static void rbsm_reconcile(void) {
     if (!gEnabled) return; id root = rbm_root(); if (!root || rb_restorePending(root)) return;
     NSArray *all = findBusClips(root); BOOL base = NO; for (NSDictionary *c in all) if (!isSubMixClip(c[@"clip"])) base = YES;
     NSDictionary *desired = base ? rbsm_desired(root) : @{}; NSArray *present = rbsm_present(root);
+    if (!desired || !rb_liveByKey(scanBusClips(root))) return;
     NSMutableSet *have = [NSMutableSet set]; NSMutableArray *rm = [NSMutableArray array];
     for (NSDictionary *c in present) { NSString *k = busKeyOfClip(c[@"clip"]); if (k && desired[k]) [have addObject:k]; else [rm addObject:c]; }
     NSMutableDictionary *add = [NSMutableDictionary dictionary]; for (NSString *k in desired) if (![have containsObject:k]) add[k] = desired[k];
@@ -238,11 +241,9 @@ static NSString *rbsm_arrangeSubs(id s, SEL c, BOOL expand) { return RBM_ON_MAIN
 //   * a role that gains clips (role reassign, paste, connect, import) gets its role mix (doShow creates / restores the missing ones; settings come back from the store)
 //   * a role that lost its last clip: its mix is hidden like Hide does (stack + clip saved in the store, clip removed)
 // Runs from the 1 s poll, only after the difference survived one more poll second, with undo registration OFF and the selection frozen/restored (no undo entry, no selection change).
-static NSSet *rbrm_usedMains(id root) {      // main uuids of audio roles carried by real (non-mix) content
-    NSMutableSet *used = [NSMutableSet set], *mains = [NSMutableSet set]; id lib = msg0(activeSequence(), "library");
-    for (NSString *k in @[@"containedItems", @"anchoredItems"]) { id c = msg0(root, k.UTF8String); if ([c respondsToSelector:@selector(countByEnumeratingWithState:objects:count:)]) for (id x in [c copy]) rbSubCollect(x, used, 1); }
-    for (NSString *u in used) { id r = lib ? ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), u) : nil; if (!r || !isAudioRole(r) || rbIsMixSubrole(r)) continue; NSString *mu = mainUUIDOfRole(r); if (mu) [mains addObject:mu]; }
-    return mains;
+static NSSet *rbrm_usedMains(id root) {
+    NSDictionary *used = rb_usage(root);
+    return used ? [NSSet setWithArray:used.allValues] : nil;
 }
 static NSString *gRMPend; static int gRMTries;
 static void rbrm_reconcile(void) {
@@ -251,6 +252,7 @@ static void rbrm_reconcile(void) {
     id lib = msg0(activeSequence(), "library");
     if (!lib || ![msg0(lib, "mainRoles") count]) return;      // uninitialized library: never remove everything
     NSSet *used = rbrm_usedMains(root);
+    if (!used || !rb_liveByKey(scanBusClips(root))) return;
     NSMutableSet *have = [NSMutableSet set]; NSMutableArray *gone = [NSMutableArray array];
     for (NSDictionary *c in all) { id clip = c[@"clip"]; if (isSubMixClip(clip) || isMasterClip(clip)) continue; NSString *k = mainUUIDOfClip(clip); if (!k) continue; [have addObject:k]; if (![used containsObject:k]) [gone addObject:c]; }
     NSMutableSet *add = [used mutableCopy]; [add minusSet:have];

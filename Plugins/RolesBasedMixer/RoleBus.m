@@ -615,7 +615,7 @@ static BOOL rb_writeStoreAt(NSString *seqID, NSString *seqName, NSDictionary *en
     NSMutableDictionary *b = [NSMutableDictionary dictionary];
     [entries enumerateKeysAndObjectsUsingBlock:^(NSString *uuid, NSDictionary *e, BOOL *stop) {
         NSMutableDictionary *pe = [NSMutableDictionary dictionary];
-        for (NSString *k in @[@"clipData", @"stackData", @"name", @"enabled", @"subMix"]) if (e[k]) pe[k] = e[k];
+        for (NSString *k in @[@"clipData", @"stackData", @"name", @"enabled", @"subMix", @"main"]) if (e[k]) pe[k] = e[k];
         b[uuid] = pe;
     }];
     for (NSDictionary *entry in b.allValues) if (![entry[@"stackData"] isKindOfClass:[NSData class]]) return NO;
@@ -702,41 +702,49 @@ static NSDictionary *subRoleMap(id root) {     // cached per (root, generation, 
         CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
         if (cMap && cRoot == root && cGen == gRBGen && now - cAt < 2.0) return cMap;
     }
+    long generation = gRBGen;
     NSDictionary *m = subRoleMapRaw(root);
-    @synchronized (lock) { cRoot = root; cGen = gRBGen; cAt = CFAbsoluteTimeGetCurrent(); cMap = m; }
+    @synchronized (lock) {
+        if (!m || generation != gRBGen) return nil;
+        cRoot = root; cGen = generation; cAt = CFAbsoluteTimeGetCurrent(); cMap = m;
+    }
     return m;
 }
-static void rbSubCollect(id it, NSMutableSet *used, int depth) {      // v234: subrole uids used by real content (the Role Mix / Master Mix clips carry "<Role>-1" and must not count)
-    if (!it || depth > 6) return;
-    if (depth > 0 && isBusClip(it)) return;
-    BOOL assigned = NO;
-    for (id r in [msg0(it, "roles") copy]) {
-        NSString *u = uidOfRole(r);
-        if (u && isAudioRole(r)) { [used addObject:u]; assigned = YES; }
+// The UI and reconciler need proof of real usage. Playback instead uses
+// the requesting root's role table, including hidden and deeply nested roles.
+static BOOL rbn2_content(id root, int depth, NSMutableDictionary *roles);
+static NSDictionary *rb_usage(id root) {
+    long generation = gRBGen;
+    NSMutableDictionary *used = [NSMutableDictionary dictionary];
+    @try {
+        if (!root || !rbn2_content(root, 0, used) || generation != gRBGen) return nil;
+        return [used copy];
+    } @catch (id e) { return nil; }
+}
+static NSDictionary *rb_audioParents(id root) {
+    id roles = [msg0(root, "roles") copy];
+    if (![roles conformsToProtocol:@protocol(NSFastEnumeration)]) return nil;
+    NSMutableDictionary *parents = [NSMutableDictionary dictionary];
+    for (id r in roles) {
+        if (!isAudioRole(r)) continue;
+        NSString *uid = uidOfRole(r), *main = mainUUIDOfRole(r);
+        if (!uid.length || !main.length || (isSubRoleObj(r) == [uid isEqual:main]) ||
+            (parents[uid] && ![parents[uid] isEqual:main])) return nil;
+        parents[uid] = main;
     }
-    for (NSString *k in @[@"containedItems", @"anchoredItems"]) {
-        id children = msg0(it, k.UTF8String);
-        if (![children conformsToProtocol:@protocol(NSFastEnumeration)]) continue;
-        for (id child in [children copy]) {
-            // A clip can override the default -1 on its own audio components.
-            // Video/caption assignments and collections provide no such proof.
-            if (assigned && [k isEqual:@"containedItems"] && ![it isKindOfClass:objc_getClass("FFAnchoredCollection")] &&
-                [child isKindOfClass:objc_getClass("FFAnchoredMediaComponent")]) continue;
-            rbSubCollect(child, used, depth + 1);
-        }
-    }
+    return parents;
 }
 static NSDictionary *subRoleMapRaw(id root) {
+    NSDictionary *used = rb_usage(root);
+    if (!used) return nil;
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
-    NSMutableSet *used = nil; BOOL anyMix = NO; for (id r in [msg0(root, "roles") copy]) if ([mainNameOfRole(r) isEqual:kMasterMixName]) anyMix = YES;
-    if (anyMix) { used = [NSMutableSet set]; for (NSString *k in @[@"containedItems", @"anchoredItems"]) { id c = msg0(root, k.UTF8String); if ([c respondsToSelector:@selector(countByEnumeratingWithState:objects:count:)]) for (id x in [c copy]) rbSubCollect(x, used, 1); } if (!used.count) used = nil; }
     for (id r in [msg0(root, "roles") copy]) {
-        if (!isSubRoleObj(r) || !isAudioRole(r) || rbIsMixSubrole(r) || !rbsm_subMixMain(r)) continue;      // v561: every role (setting RBSubMixAllRoles, default on); v291 was Dialogue only: subrole busses exist for the Dialogue role only; any other subrole bus (stale saved ones too) is ignored everywhere
-        if (used && ![used containsObject:uidOfRole(r)]) continue;
+        if (!isSubRoleObj(r) || !isAudioRole(r) || rbIsMixSubrole(r) || !rbsm_subMixMain(r)) continue;
         NSString *u = uidOfRole(r), *mu = mainUUIDOfRole(r);
-        if (u && mu && ![u isEqual:mu] && !m[u]) m[u] = @{ @"main": mu, @"name": nameOfRole(r), @"role": r };
+        if (!u || !mu || [u isEqual:mu] || (used[u] && ![used[u] isEqual:mu])) return nil;
+        if (used[u]) m[u] = @{ @"main": mu, @"name": nameOfRole(r), @"role": r };
     }
-    return m;
+    return [m copy];
 }
 // v593 (Brian 2026-11-22, compound-clip model): a DISABLED mix clip (FCP's Disable, V, or the mixer's M) SILENCES its role / subrole (Master Mix: the whole mix),
 // like disabling a compound clip's role component. (v379-v592 it bypassed the bus.) The saved entry carries the same flag while the clip is hidden.
@@ -882,7 +890,7 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
     if (published) [uids addObjectsFromArray:published.allKeys];
     [uids addObjectsFromArray:local.allKeys];
     NSMutableArray *busses = [NSMutableArray array];
-    NSDictionary *subMap = subRoleMap(root);
+    NSDictionary *parents = uids.count ? rb_audioParents(root) : @{};
     NSMutableDictionary *plan = [@{@"shown":@(published.count || local.count)} mutableCopy];
     for (NSString *uid in uids) {
         id clip = local[uid];
@@ -917,9 +925,13 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
             else plan[@"master"] = stack;
             continue;
         }
-        BOOL sub = clip ? isSubMixClip(clip) : ([entry[@"subMix"] boolValue] || subMap[uid]);
-        NSString *main = sub ? (clip ? mainUUIDOfClip(clip) : (published[uid][@"main"] ?: subMap[uid][@"main"])) : uid;
-        if (!main.length || (sub && [main isEqual:uid])) continue;
+        if (!parents) return nil;
+        NSString *current = parents[uid];
+        BOOL sub = clip ? isSubMixClip(clip) : ([entry[@"subMix"] boolValue] || (current && ![current isEqual:uid]));
+        NSString *main = sub ? (clip ? mainUUIDOfClip(clip) : (current ?: entry[@"main"])) : uid;
+        if (sub && !current && !main && !clip && !published[uid]) continue; // dormant legacy role
+        if (!main.length || (sub && [main isEqual:uid]) ||
+            (current && ![current isEqual:main]) || (entry[@"main"] && ![entry[@"main"] isEqual:main])) return nil;
         NSMutableDictionary *bus = [@{@"main":main} mutableCopy];
         if (sub) bus[@"sub"] = uid;
         if (silent) bus[@"silent"] = @YES;
@@ -1220,9 +1232,11 @@ static void *buildMix(id src, SEL _cmd, void *ctx, id opts, id rootObj, NSArray 
     if (!plain) return NULL;
     // If the request is already limited to some roles (role stems on export), stay inside that set.
     NSSet *incoming = msg0(plain, "playRoles");
-    NSSet *all0 = incoming.count ? incoming : (msg0(rootObj, "roles") ?: [NSSet set]);
-    NSMutableSet *allM = [NSMutableSet set]; for (id r in all0) if (!rbIsMixSubrole(r)) [allM addObject:r];      // v278: the "<Role> Mix" subroles never count
-    NSSet *all = allM;
+    NSSet *all0 = incoming.count ? incoming : msg0(rootObj, "roles");
+    // A dedicated subrole can also carry ordinary audio. Its silent
+    // template contributes zero, but no role may disappear by name.
+    if (![all0 isKindOfClass:NSSet.class]) return NULL;
+    NSSet *all = all0;
     NSMutableArray *cfgs = [NSMutableArray array];
     NSMutableSet *used = [NSMutableSet set];
     NSMutableString *desc = [NSMutableString string];
@@ -2148,6 +2162,7 @@ static NSString *doShowCore(void) {
     if (!root) return @"no open project";
     if (!silencePath()) return @"Cannot verify the generated silent media. Check BusSilence.m4a before trying Show again.";
     if (rb_showBlocked(root)) return @"Previous Show is still unconfirmed. Reopen the project and check the mix.";
+    if (!rb_usage(root) || !rb_liveByKey(scanBusClips(root))) return @"Cannot verify the project roles or existing mixes.";
     (void)rbrg_heal();       // v266: a deleted Master Mix role is recreated and given back to the Master Mix clip
     NSDictionary *shownNow = rb_liveByKey(scanBusClips(root));
     if (!shownNow) return @"mix clips unavailable";
@@ -2243,8 +2258,9 @@ static NSString *doShowCore(void) {
         ![seqID isEqual:seqKeyOf(root)]) return @"could not confirm the mix edit was saved";
     if (missingRoles.count) return [NSString stringWithFormat:@"Show incomplete. Could not verify dedicated mix roles for %@. Retry Show.", [missingRoles componentsJoinedByString:@", "]];
     NSDictionary *committed = rb_liveByKey(scanBusClips(root));
-    if (failed || !committed || ![[NSSet setWithArray:uuids.array] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]] ||
-        ![[NSSet setWithArray:subRoleMap(root).allKeys] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]])
+    NSDictionary *wantedSubs = subRoleMap(root);
+    if (failed || !committed || !wantedSubs || ![[NSSet setWithArray:uuids.array] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]] ||
+        ![[NSSet setWithArray:wantedSubs.allKeys] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]])
         return @"Show incomplete. Check the role mixes and retry Show.";
     if ((made || restored) && !failed && activeSequence() == seq && msg0(seq, "primaryObject") == root) {
         @try { rbl_repair(root); } @catch (id e) { rb_log(@"show: lane repair deferred %@", e); }
@@ -2365,7 +2381,7 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
             return [NSString stringWithFormat:@"could not save the bus '%@'", msg0(clip, "displayName")];
         NSMutableDictionary *e = [@{ @"stackData": sd, @"clipData": cd, @"stack": restored,
                                      @"name": str(msg0(clip, "displayName")) ?: @"", @"enabled": on } mutableCopy];
-        if (isSubMixClip(clip)) e[@"subMix"] = @YES;
+        if (isSubMixClip(clip)) { e[@"subMix"] = @YES; e[@"main"] = mainUUIDOfClip(clip); }
         entries[u] = e;
         noteMedia(clip);
     }

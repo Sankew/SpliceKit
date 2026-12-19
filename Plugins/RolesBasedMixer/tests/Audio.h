@@ -68,6 +68,57 @@ static FixtureStack *playDialogue(NSDictionary *plan) {
     return nil;
 }
 static void audioTests(void) {
+    test("a real Dialogue Mix survives the graph split beside processed Music", ^BOOL{
+        project(NO);
+        FixtureRoot *root = host.primaryObject;
+        FixtureRole *used = host.roleMap[@"mix"], *music = role(@"music", @"Music", nil);
+        [root.containedItems.firstObject setRoles:[NSSet setWithObject:used]];
+        root.roles = [NSSet setWithObjects:used, music, nil];
+        if (rbrg_mixSubrole(host, host.roleMap[@"dialogue"], YES) || rbrg_isMasterRole(used)) return NO;
+        return fixtureCaller(^BOOL(FixtureGraph *src, FixtureGraph *opts) {
+            FixtureStack *stack = [FixtureStack new]; stack.gain = 0.5;
+            BOOL required = NO;
+            id result = (__bridge_transfer id)buildMix(src, NULL, NULL, opts, root,
+                @[@{@"main":@"music", @"stack":stack}], NO, gStreamEpoch, &required);
+            NSMutableSet *unionRoles = [NSMutableSet set];
+            for (FixtureGraph *child in fixtureChildren) [unionRoles unionSet:child.playRoles];
+            return result && required && fixtureChildren.count == 2 && [unionRoles isEqual:root.roles];
+        });
+    });
+    test("deep Dialogue plus shallow Music preserves a muted hidden and then shown Alice", ^BOOL{
+        project(YES); FixtureRoot *root = host.primaryObject;
+        id child = root.containedItems.firstObject;
+        for (int i = 0; i < 8; ++i) {
+            FFAnchoredCollection *parent = [FFAnchoredCollection new];
+            parent.roles = [NSSet set]; parent.containedItems = @[child]; parent.anchoredItems = @[];
+            child = parent;
+        }
+        FixtureRole *music = role(@"music", @"Music", nil);
+        FFAnchoredClip *score = makeClip(@"Score", nil, 1);
+        score.roles = [NSSet setWithObject:music];
+        root.roles = [NSSet setWithObjects:music, host.roleMap[@"master"], host.roleMap[@"alice"], nil];
+        root.containedItems = @[child, score]; ++gRBGen;
+        rbsm_reconcile();
+        if (!intact(0.5) || host.removeCalls || ![doHideUser() hasPrefix:@"hidden"]) return NO;
+        for (int i = 0; i < 2; ++i) {
+            BOOL found = NO;
+            for (NSDictionary *bus in rbPlanForRequest(root, i)[@"busses"])
+                if ([bus[@"sub"] isEqual:@"alice"] && [bus[@"main"] isEqual:@"dialogue"] && [bus[@"silent"] boolValue]) found = YES;
+            if (!found) return NO;
+        }
+        return [file()[@"busses"][@"alice"][@"main"] isEqual:@"dialogue"];
+    });
+    test("a cycle or raced role scan is inconclusive and cannot prune an existing bus", ^BOOL{
+        project(YES); FixtureRoot *root = host.primaryObject;
+        FFAnchoredClip *row = root.containedItems.firstObject;
+        root.onRoles = ^{ ++gRBGen; };
+        if (subRoleMap(root)) return NO;
+        root.onRoles = nil; row.containedItems = @[row];
+        BOOL complete = subRoleMap(root) != nil;
+        rbsm_reconcile(); rbrm_reconcile(); rbrm_reconcile();
+        row.containedItems = @[];
+        return !complete && !host.removeCalls && subRoleMap(root)[@"alice"] && intact(0.5);
+    });
     test("hidden mute refuses missing, unreadable and malformed disk at the stream caller and recovers", ^BOOL{
         project(YES); host.primaryObject.anchoredItems[1].isPlaybackEnabled = NO;
         if (![doHideUser() hasPrefix:@"hidden"]) return NO;
