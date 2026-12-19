@@ -83,6 +83,26 @@ static BOOL publishGain(NSString *uid, double gain) {
     buses[uid] = entry; out[@"busses"] = buses;
     return [out writeToFile:storeFile() atomically:YES];
 }
+// Read the strip from one snapshot, as refreshSlow does. Bob is assigned
+// under Dialogue with no bus of his own, so he can only inherit a mute.
+static BOOL stripMutes(NSInteger dialogueState, NSInteger bobState, BOOL pending) {
+    FixtureRoot *root = host.primaryObject;
+    NSSet *roles = root.roles; NSArray *items = root.containedItems;
+    FixtureRole *bob = role(@"bob", @"Bob", host.roleMap[@"dialogue"]);
+    FFAnchoredClip *voice = makeClip(@"Bob", nil, 1);
+    voice.roles = [NSSet setWithObject:bob]; voice.sequence = host; voice.mediaIdentifier = @"voice";
+    voice.fileURL = [NSURL fileURLWithPath:@"/Rushes/Bob.wav"];
+    root.roles = [roles setByAddingObject:bob]; root.containedItems = [items arrayByAddingObject:voice]; ++gRBGen;
+    @try {
+        NSDictionary *snapshot = rb_muteSnapshot(root);
+        BOOL d = !pending, b = !pending, a = !pending;
+        return snapshot && [rbm_parentOf(root, @"bob") isEqual:@"dialogue"] &&
+            rbx_muteState(root, @"dialogue", snapshot, &d) == dialogueState && d == pending &&
+            rbx_muteState(root, @"bob", snapshot, &b) == bobState && b == pending &&
+            rbx_muteState(root, @"alice", snapshot, &a) == 1 && a == pending &&
+            rbsm_busEnabled(root, @"dialogue") == (dialogueState == 0);
+    } @finally { root.roles = roles; root.containedItems = items; ++gRBGen; }
+}
 // Exercise the real stream hook. A dry fallback, a nil stream and a silent
 // whole mix would all be wrong when Music accompanies muted Dialogue.
 static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
@@ -494,6 +514,35 @@ static void audioTests(void) {
             stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.5 &&
             stackVolume(playDialogue(rbPlanForRequest(copy.primaryObject, YES))) == 0.5;
     });
+    test("the strip shows the saved and inherited mute the graph plays while a refused anchor awaits retry", ^BOOL{
+        FixtureProject *copy = project(YES), *source = project(YES);
+        copy.URL = source.URL;
+        toggle();
+        rbm_entries(rbm_root(), NO)[@"dialogue"][@"enabled"] = @NO;
+        if (![rbm_saveNow() isEqual:@"saved"]) return NO;
+        source.rejectToggle = YES; source.removalLimit = 0;
+        toggle();
+        // The refused object is still enabled. The strip must follow the
+        // saved mute that playback uses, flag the restore and keep the guard.
+        if (![file()[kVerifyAnchors] containsObject:@"dialogue"] || !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
+            !stripMutes(1, 2, YES) || rbx_setMuted(@"dialogue", NO) || !fixtureOnlyMusic(source, copy)) return NO;
+        FixtureProject *reopened = project(YES); reopened.URL = source.URL;
+        rb_restoreOnOpen();
+        if (!clipOn(rbm_clipFor(rbm_root(), @"dialogue")) || !stripMutes(1, 2, YES) ||
+            rbx_setMuted(@"dialogue", NO) || !fixtureOnlyMusic(reopened, copy)) return NO;
+        // An unreadable mix is an unknown state, not the live clip's bit.
+        NSDictionary *saved = file();
+        if (![@{@"busses":@"unreadable"} writeToFile:storeFile() atomically:YES] || rb_muteSnapshot(rbm_root()) ||
+            rbx_setMuted(@"dialogue", NO) || ![saved writeToFile:storeFile() atomically:YES] ||
+            !stripMutes(1, 2, YES)) return NO;
+        [reopened.primaryObject.anchoredItems removeAllObjects]; ++gRBGen;
+        rb_restoreOnOpen();
+        if (file()[kVerifyAnchors] || !intact(0.5) || clipOn(rbm_clipFor(rbm_root(), @"dialogue")) ||
+            !stripMutes(1, 2, NO)) return NO;
+        return rbx_setMuted(@"dialogue", NO) && stripMutes(0, 0, NO) &&
+            stackVolume(playDialogue(rbPlaybackPlan(rbm_root()))) == 0.5 &&
+            stackVolume(playDialogue(rbPlanForRequest(copy.primaryObject, YES))) == 0.5;
+    });
     test("manual Show cannot publish an enabled anchor over a hidden mute even inside actionEnd", ^BOOL{
         FixtureProject *copy = project(YES), *source = project(YES);
         copy.URL = source.URL;
@@ -532,6 +581,10 @@ static void audioTests(void) {
         FFAnchoredClip *live = rbm_clipFor(rbm_root(), @"dialogue");
         live.isPlaybackEnabled = YES; live.localAudioEffects.gain = 0.7;
         host.rejectAnchor = kMasterMixClipName; toggle();
+        // The confirmed survivor's own bit stays authoritative on the strip.
+        // Only the pending Master marks it as awaiting restore.
+        BOOL waiting = NO;
+        if (rbx_muteState(rbm_root(), @"dialogue", rb_muteSnapshot(rbm_root()), &waiting) != 0 || !waiting) return NO;
         return rbx_levelOwner(rbm_root(), storeFile(), @"dialogue") == live &&
             [file()[kVerifyAnchors] containsObject:kMasterUID] &&
             ![file()[kVerifyAnchors] containsObject:@"dialogue"] &&

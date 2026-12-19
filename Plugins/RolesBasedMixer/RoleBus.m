@@ -806,6 +806,41 @@ static NSDictionary *rb_routingClips(id root) {
     }
     return live;
 }
+// Both the graph and strip resolve each UID independently. An
+// unconfirmed live object may add a mute, never undo a saved one.
+static NSNumber *rb_effectiveOn(NSDictionary *saved, NSNumber *visible, BOOL pending) {
+    if (pending && !saved) return nil;
+    if (pending && !entryOn(saved)) return @NO;
+    return visible ?: @(entryOn(saved));
+}
+// Read once per strip refresh. An unavailable file or a conflicting
+// timeline is a distinct display state, never a guessed live setting.
+static NSDictionary *rb_muteSnapshot(id root) {
+    NSString *key = seqKeyOf(root);
+    if (!key || root != msg0(activeSequence(), "primaryObject")) return nil;
+    NSArray *stamp = rb_fileStamp(key);
+    if (stamp) rb_expectedStore(key, YES);
+    NSDictionary *file = stamp ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
+    if (stamp ? !rb_validStore(file, key) : !rb_verifiedAbsent(key)) return nil;
+    NSDictionary *live = rb_routingClips(root), *saved = file[@"busses"];
+    if (!live || [file[@"native"] boolValue]) return nil;
+    NSMutableSet *pending = [NSMutableSet setWithArray:file[kVerifyAnchors] ?: @[]];
+    NSMutableSet *uids = [NSMutableSet setWithArray:saved.allKeys ?: @[]];
+    [uids addObjectsFromArray:live.allKeys];
+    NSMutableSet *muted = [NSMutableSet set];
+    for (NSString *uid in uids) {
+        id clip = live[uid];
+        NSNumber *on = clip ? rb_playback(clip) : nil;
+        if (clip && !on) return nil;
+        if (clip && objc_getAssociatedObject(clip, &rbPendingBusUID)) [pending addObject:uid];
+        NSNumber *effective = rb_effectiveOn(saved[uid], on, [pending containsObject:uid]);
+        if (!effective) return nil;
+        if (!effective.boolValue) [muted addObject:uid];
+    }
+    if (root != msg0(activeSequence(), "primaryObject") || ![key isEqual:seqKeyOf(root)] ||
+        (stamp ? ![stamp isEqual:rb_fileStamp(key)] : !rb_verifiedAbsent(key))) return nil;
+    return @{@"muted":[muted copy], @"pending":[pending copy]};
+}
 static void rbRefreshLiveMix(void) {
     if (![NSThread isMainThread]) return;
     id root = msg0(activeSequence(), "primaryObject");
@@ -936,14 +971,14 @@ static NSDictionary *rb_planSnapshot(id root, BOOL exporting, NSString *key, NSD
         NSDictionary *visible = published[uid];
         BOOL pending = [verify containsObject:uid] || [visible[@"pendingRestore"] boolValue] ||
             (clip && objc_getAssociatedObject(clip, &rbPendingBusUID));
-        NSNumber *on = clip ? rb_playback(clip) : @(entryOn(visible ?: saved[uid]));
+        NSNumber *liveOn = clip ? rb_playback(clip) : visible[@"enabled"];
+        if ((clip || visible) && !liveOn) return nil;
+        NSNumber *on = rb_effectiveOn(saved[uid], liveOn, pending);
         if (!on) return nil;
         // Only these UIDs await confirmation. A genuine survivor or a
         // confirmed sibling can carry independent edits during recovery.
         // Prefer the durable stack and honor a mute from either source.
         if (pending) {
-            if (!saved[uid]) return nil;
-            if (!entryOn(saved[uid])) on = @NO;
             clip = nil;
             visible = nil;
         }

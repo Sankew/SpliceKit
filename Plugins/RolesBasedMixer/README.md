@@ -47,7 +47,7 @@ Automatic cleanup and restore run without adding an undo step. The plugin retrie
 
 Switch on to bring back the mixes in each affected project as you open it. Existing components keep your edits. Projects where you already used **Hide Role Mixes** stay hidden. With the switch on, **Hide Role Mixes** keeps the saved mix active during playback and export.
 
-If Final Cut leaves a newly restored component visible before confirming its settings, the mixer keeps its saved mute in effect. Wait for the project and its lanes to finish loading. Check the affected bus and listen before sharing. If a Single Window Option-click saves the settings but cannot confirm the lanes, check the visible subroles in the Timeline Index before switching again.
+If Final Cut leaves a newly restored component visible before confirming its settings, the mixer keeps its saved mute in effect. Its mute button shows **M!** and that saved mute until the restore is confirmed, and **?** when the saved mix cannot be read. Wait for the project and its lanes to finish loading. Check the affected bus and listen before sharing. If a Single Window Option-click saves the settings but cannot confirm the lanes, check the visible subroles in the Timeline Index before switching again.
 
 To stop loading the plugin entirely, quit all copies of Final Cut Pro and move the plugin folder to `~/Library/Application Support/SpliceKit/plugins-disabled/`. Move it back to re-enable it at the next launch.
 

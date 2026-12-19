@@ -61,7 +61,12 @@ static BOOL rbsm_subMixMain(id role) {
 static BOOL rbsm_busExists(id root, NSString *uid) {      // v383: a subrole mix exists as a clip, or as a hidden one saved by Hide (subMix), or a legacy saved bus that does something
     if (rbm_clipFor(root, uid)) return YES;
     NSDictionary *e = savedBusses(seqKeyOf(root), seqNameOf(root))[uid]; return e && ([e[@"subMix"] boolValue] || stackActive(e[@"stack"])); }
-static BOOL rbsm_busEnabled(id root, NSString *uid) { id clip = rbm_clipFor(root, uid); if (clip) return clipOn(clip); return entryOn(savedBusses(seqKeyOf(root), seqNameOf(root))[uid]); }
+static BOOL rbsm_busEnabled(id root, NSString *uid) {
+    NSDictionary *snapshot = rb_muteSnapshot(root);
+    // The model retains its last saved setting while offline. The strip
+    // displays an unknown state until the live snapshot is readable.
+    return snapshot ? ![snapshot[@"muted"] containsObject:uid] : entryOn(savedBusses(seqKeyOf(root), nil)[uid]);
+}
 static BOOL rbsm_tileLit(id root, NSString *uid) { return root && uid && rbsm_busExists(root, uid); }
 static NSDictionary *rbsm_desired(id root) {      // v475: EVERY used Dialogue subrole has a mix clip while the role mixes are on (no M add/remove model); the view filter hides them while the Dialogue subrole lanes are collapsed or the Roles-row tile hid one
     NSMutableDictionary *d = [NSMutableDictionary dictionary];
