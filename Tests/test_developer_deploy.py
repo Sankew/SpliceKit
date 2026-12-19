@@ -179,6 +179,144 @@ class DeveloperDeploymentTests(unittest.TestCase):
         for relative in ("examples/audio_ducking_4_1.lua", "lib/skducking_4_1.lua"):
             self.assertEqual((self.scripts / relative).read_bytes(), (ROOT / "Lua Scripts" / relative).read_bytes())
 
+    def model_move(self, fallback):
+        """Choose the replacement style independently of the fixture volume."""
+        exclusive = deploy.move
+
+        def move(source, target, *, swap=False):
+            if not swap:
+                return exclusive(source, target)
+            if fallback:
+                raise OSError(errno.ENOTSUP, "No swap")
+            temporary = self.home / "swap"
+            source.rename(temporary)
+            target.rename(source)
+            temporary.rename(target)
+        return move
+
+    resource = Path("Contents/PlugIns/Other.bundle/Contents/Resources/version")
+
+    def check_app_revision(self, phase, *, atomic=False, fallback=False):
+        nested = self.app / self.resource
+        nested.parent.mkdir(parents=True)
+        nested.write_bytes(b"prior")
+        move = self.model_move(fallback)
+
+        def edit(path):
+            before = path.stat()
+            if atomic:
+                replacement = self.home / "editor-save"
+                replacement.write_bytes(b"saved")
+                replacement.replace(path)
+            else:
+                path.write_bytes(b"saved")
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertEqual(os.path.samestat(before, path.stat()), not atomic)
+
+        def sign(*_):
+            if phase == "prepare":
+                edit(nested)
+                self.assertEqual(deploy.managed_identity(self.app), self.saved)
+
+        def race(source, target, *, swap=False):
+            if phase == "move" and ((not fallback and swap and target == self.app) or
+                                    (fallback and source == self.app)):
+                edit(nested)
+            move(source, target, swap=swap)
+            if source == self.pending and phase == "retire":
+                slot = target / str(len(json.loads((target / "plan.json").read_text())) - 1)
+                edit(slot / ("previous" if fallback else self.app.name) / self.resource)
+
+        with patch.object(deploy, "sign_app", side_effect=sign), patch.object(deploy, "move", side_effect=race):
+            if phase == "ordinary":
+                deploy.deploy(self.parent, self.args)
+                self.assertEqual(nested.read_bytes(), b"prior")
+                self.assertNotEqual(deploy.managed_identity(self.app), self.saved)
+                self.assertEqual(self.tool.read_text(), "new payload")
+                self.assertFalse(list(self.parent.glob(".SpliceKit-deploy-*")))
+                return
+            with self.assertRaisesRegex(RuntimeError, "changed") as failure:
+                deploy.deploy(self.parent, self.args)
+        retained, = self.parent.glob(".SpliceKit-deploy-*")
+        self.assertIn(str(retained), str(failure.exception))
+        if phase == "prepare":
+            self.assert_preserved()
+            self.assertFalse(self.pending.exists())
+            self.assertEqual(nested.read_bytes(), b"saved")
+            self.assertEqual((retained / self.app.name / self.resource).read_bytes(), b"prior")
+            return
+        self.assertEqual(retained, self.pending)
+        plan = json.loads((self.pending / "plan.json").read_text())
+        self.assertTrue(plan[-1]["original"].startswith("app:"))
+        self.assertTrue(plan[-1]["payload"].startswith("app:"))
+        slot = self.pending / str(len(plan) - 1)
+        displaced = slot / ("previous" if fallback else self.app.name) / self.resource
+        incoming = nested if nested.exists() else slot / self.app.name / self.resource
+        self.assertEqual(displaced.read_bytes(), b"saved")
+        self.assertEqual(incoming.read_bytes(), b"prior")
+        with deploy.install_lock(self.parent) as verify, self.assertRaisesRegex(RuntimeError, "changed"):
+            deploy.restore(self.parent, verify)
+        self.assertEqual(displaced.read_bytes(), b"saved")
+        self.assertEqual(incoming.read_bytes(), b"prior")
+        self.assertTrue(self.pending.is_dir())
+
+    def test_nested_resource_edit_after_copy_preserves_signed_and_live_trees(self):
+        self.check_app_revision("prepare")
+
+    def test_nested_atomic_save_after_copy_preserves_signed_and_live_trees(self):
+        self.check_app_revision("prepare", atomic=True)
+
+    def test_swap_checks_displaced_resource_after_in_place_save(self):
+        self.check_app_revision("move")
+
+    def test_swap_checks_displaced_resource_after_atomic_save(self):
+        self.check_app_revision("move", atomic=True)
+
+    def test_fallback_checks_displaced_resource_after_in_place_save(self):
+        self.check_app_revision("move", fallback=True)
+
+    def test_fallback_checks_displaced_resource_after_atomic_save(self):
+        self.check_app_revision("move", atomic=True, fallback=True)
+
+    def test_swap_retirement_preserves_late_nested_edit_and_journal(self):
+        self.check_app_revision("retire")
+
+    def test_fallback_retirement_preserves_late_nested_edit_and_journal(self):
+        self.check_app_revision("retire", atomic=True, fallback=True)
+
+    def test_unchanged_nested_resource_survives_swap(self):
+        self.check_app_revision("ordinary")
+
+    def test_unchanged_nested_resource_survives_fallback(self):
+        self.check_app_revision("ordinary", fallback=True)
+
+    def test_recovery_verifies_signed_tree_before_restoring_vacant_app(self):
+        move = self.model_move(True)
+
+        def stop(source, target, *, swap=False):
+            if target == self.app:
+                raise OSError("offline")
+            move(source, target, swap=swap)
+
+        with patch.object(deploy, "sign_app"), patch.object(deploy, "move", side_effect=stop), \
+                self.assertRaisesRegex(RuntimeError, "recover-deploy"):
+            deploy.deploy(self.parent, self.args)
+        plan = json.loads((self.pending / "plan.json").read_text())
+        slot = self.pending / str(len(plan) - 1)
+        resource = slot / self.app.name / deploy.FRAMEWORK / "Versions/A/Resources/Lua-LICENSE.txt"
+        original = resource.read_bytes()
+        resource.write_bytes(b"later change")
+        with deploy.install_lock(self.parent) as verify, self.assertRaisesRegex(RuntimeError, "changed"):
+            deploy.restore(self.parent, verify)
+        self.assertFalse(self.app.exists())
+        self.assertEqual(resource.read_bytes(), b"later change")
+        self.assertEqual((slot / "previous/prior").read_text(), "prior installation")
+        resource.write_bytes(original)
+        with deploy.install_lock(self.parent) as verify:
+            archive = deploy.restore(self.parent, verify)
+        self.assertEqual((archive / resource.relative_to(self.pending)).read_bytes(), original)
+        self.assert_preserved()
+
     def check_script_conflict(self, mode):
         original = deploy.move
         script = self.scripts / "lib/skducking_4_1.lua"

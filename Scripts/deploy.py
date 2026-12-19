@@ -302,9 +302,36 @@ def companion_digest(path):
     return file_digest(path, (item.st_dev, item.st_ino))
 
 
+def app_digest(path):
+    """Bind a whole revision across renames, including nested replacements and literal links."""
+    device = path.lstat().st_dev
+
+    def revision(entry):
+        before = entry.lstat()
+        if before.st_dev != device:
+            raise RuntimeError(f"Cannot replace a mounted item at {entry}")
+        if stat.S_ISDIR(before.st_mode):
+            content = [(child.name, revision(child)) for child in sorted(entry.iterdir())]
+        elif stat.S_ISLNK(before.st_mode):
+            content = os.readlink(entry)
+        elif stat.S_ISREG(before.st_mode):
+            content = file_digest(entry, (device, before.st_ino))
+        else:
+            raise RuntimeError(f"Unexpected item in editor at {entry}")
+        after = entry.lstat()
+        if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+            raise RuntimeError(f"Editor changed during verification at {entry}")
+        # A rename can change ctime. Compare it during a read, never across moves.
+        return hashlib.sha256(json.dumps([before.st_ino, before.st_mode, content]).encode()).hexdigest()
+
+    directory(path)
+    return "app:" + revision(path)
+
+
 def verify_item(path, expected, digest):
+    read = app_digest if digest and digest.startswith("app:") else companion_digest
     if (identity(path) != expected or
-            (digest is not None and (companion_digest(path) != digest or identity(path) != expected))):
+            (digest is not None and (read(path) != digest or identity(path) != expected))):
         raise RuntimeError(f"Destination changed at {path}. Stop and inspect it.")
 
 
@@ -361,6 +388,7 @@ class Publication:
         self.items = []
         self.originals = {}
         self.created = []
+        self.keep = False
 
     def directory(self, path):
         if not path.is_relative_to(self.home) or ".." in path.parts:
@@ -422,7 +450,7 @@ class Publication:
             if not any(name.startswith(".") for name in relative.parts) and source.is_file():
                 self.file(source, support / "lua" / relative)
 
-    def publish(self, app, expected, verify_lock):
+    def publish(self, app, expected, signed, verify_lock):
         plan = []
         for index, (target, previous) in enumerate(self.items):
             source = self.folder / str(index) / target.name
@@ -430,6 +458,8 @@ class Publication:
             if incoming is None or identity(target) != previous:
                 raise RuntimeError(f"Missing staged file or changed destination at {target}")
             record = {"name": str(target.relative_to(self.home)), "before": previous, "incoming": incoming}
+            if target == app:
+                record.update(original=self.originals[app], payload=signed)
             if target.parent == self.parent / "tools":
                 record.update(original=self.originals.get(target), payload=companion_digest(source))
             if self.home / SUPPORT / "lua" in target.parents:
@@ -446,6 +476,7 @@ class Publication:
         verify_lock()
         ready(app, expected)
         move(self.folder, pending)
+        self.keep = True
         try:
             for index, (target, previous) in enumerate(self.items):
                 if target == app:
@@ -458,25 +489,19 @@ class Publication:
             check_pending(self.parent, recovering=True)
             if identity(app) != plan[-1]["incoming"] or managed_identity(app, runnable=True)[0] != expected[0]:
                 raise RuntimeError("Cannot verify the published edition.")
-            for index, (target, previous) in enumerate(self.items):
-                record = plan[index]
-                if "payload" in record:
-                    verify_item(target, record["incoming"], record["payload"])
-                    if previous:
-                        slot = pending / str(index)
-                        saved = slot / target.name if identity(slot / target.name) else slot / "previous"
-                        verify_item(saved, previous, record["original"])
-            move(pending, self.folder)
+            retire(self.parent, plan, self.folder, published=True)
+            self.keep = False
         except BaseException as failure:
             try:
                 restore(self.parent, verify_lock, self.folder)
+                self.keep = False
             except BaseException as recovery:
                 raise RuntimeError(f"{failure}. Rollback needs attention. Keep {pending} and run "
                                    f"make -f Scripts/Makefile recover-deploy after closing the editors. {recovery}") from failure
             raise
 
     def cleanup(self):
-        if identity(self.parent / PENDING):
+        if self.keep or identity(self.parent / PENDING):
             return
         if identity(self.folder):
             shutil.rmtree(self.folder)
@@ -497,6 +522,53 @@ def recovery_target(parent, name):
         check_parents(target.parent, home)
         return target
     raise RuntimeError(f"Unexpected recovery target {name}")
+
+
+def retire(parent, plan, archive, *, published):
+    """Recheck both sides after all moves and the captured backups at their disposal names."""
+    pending = parent / PENDING
+    captured = []
+    for index, record in enumerate(plan):
+        if "payload" not in record:
+            continue  # Scripts have a separate preservation protocol.
+        target = recovery_target(parent, record["name"])
+        slot = pending / str(index)
+        directory(slot)
+        old = tuple(record["before"]) if record["before"] else None
+        new = tuple(record["incoming"])
+        original = record.get("original")
+        payload = record["payload"]
+        staged = slot / target.name
+        backup = slot / "previous"
+        if published:
+            verify_item(target, new, payload)
+            if identity(backup) is not None:
+                verify_item(staged, None, None)
+                staged = backup
+            saved, digest = old, original
+        else:
+            verify_item(target, old, original)
+            verify_item(backup, None, None)
+            saved, digest = new, payload
+        verify_item(staged, saved, digest)
+        captured.append((staged.relative_to(pending), saved, digest, target,
+                         new if published else old, payload if published else original))
+    journal = identity(pending)
+    move(pending, archive)
+    try:
+        verify_item(archive, journal, None)
+        for relative, saved, digest, target, live, revision in captured:
+            verify_item(target, live, revision)
+            verify_item(archive / relative, saved, digest)
+    except BaseException as failure:
+        # Keep the recovery gate in place on a late edit. Never overwrite a
+        # newly created marker or discard the private directory on failure.
+        try:
+            verify_item(archive, journal, None)
+            move(archive, pending)
+        except BaseException as conflict:
+            raise RuntimeError(f"Keep {archive} and {pending}. {conflict}") from failure
+        raise RuntimeError(f"Files changed during retirement. Keep {pending}. {failure}") from failure
 
 
 def restore(parent, verify_lock, retired=None):
@@ -551,8 +623,13 @@ def restore(parent, verify_lock, retired=None):
         else:
             if old and identity(backup) != old:
                 raise RuntimeError(f"Cannot verify the previous copy of {target}")
+            if old:
+                verify_item(backup, old, record.get("original"))
+            if actual is None:
+                verify_item(staged, new, record.get("payload"))
             if actual == new:
                 move(target, staged)
+                verify_item(staged, new, record.get("payload"))
             if old:
                 verify_item(backup, old, record.get("original"))
                 move(backup, target)
@@ -587,7 +664,7 @@ def restore(parent, verify_lock, retired=None):
     # Explicit recovery keeps the incoming files for inspection. Never recursively
     # delete a directory read from a journal.
     archive = retired or parent / (".SpliceKit-deploy-recovered-" + uuid.uuid4().hex)
-    move(pending, archive)
+    retire(parent, plan, archive, published=False)
     return archive
 
 
@@ -692,6 +769,7 @@ def deploy(parent, args):
         transaction = Publication(parent)
         try:
             staged = transaction.folder / app.name
+            transaction.originals[app] = app_digest(app)
             copy_app(app, staged)
             if managed_identity(staged)[0] != expected[0]:
                 raise RuntimeError("Unexpected editor edition after copying")
@@ -700,9 +778,15 @@ def deploy(parent, args):
             incoming = managed_identity(staged, runnable=True)
             if incoming[0] != expected[0]:
                 raise RuntimeError("Unexpected staged edition")
+            signed = app_digest(staged)
             transaction.companions(Path("Lua Scripts"), tools)
+            try:
+                verify_item(app, expected[1:3], transaction.originals[app])
+            except (OSError, RuntimeError) as conflict:
+                transaction.keep = True
+                raise RuntimeError(f"Editor changed during preparation. Keep {app} and {staged}. {conflict}") from conflict
             staged.rename(transaction.add(app, replace=True))
-            transaction.publish(app, expected, verify)
+            transaction.publish(app, expected, signed, verify)
             transaction.created.clear()
         finally:
             transaction.cleanup()

@@ -234,6 +234,8 @@ The Patcher and developer commands share a persistent `.splicekit-install.lock`.
 
 If developer deployment reports an incomplete rollback or leaves `~/Applications/SpliceKit/.SpliceKit-deploy-pending`, keep that directory intact. Quit both enhanced editors and shared tools, then run `make -f Scripts/Makefile recover-deploy` from this checkout. This restores only the recorded originals whose identities can be verified. On success the command prints the path of a retained recovery archive. Check the restored installation before retrying. If recovery cannot verify a file, leave the marker and backups in place and contact support with the exact error.
 
+Keep the installed app and its plug-ins unchanged until deployment finishes. Deployment checks files inside both copies of the app. If a resource changes, keep both paths in the error message, including any hidden `.SpliceKit-deploy-…` folder. A conflict during preparation leaves the original in place. Back up any edits and finish saving before you retry. If a recovery record exists, follow the recovery steps above first.
+
 If a newly installed Lua script changes before rollback, deployment reports its path and retains the incoming copy and journal. Preserve the edited script outside the installation, recovery and watched directories, then move it out of the reported public location before running recovery again. Review the retained scripts in the printed archive before merging any edits back. Automatic rollback can also leave a small archive for scripts that were open in another editor.
 
 ---
