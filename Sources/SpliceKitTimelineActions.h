@@ -245,6 +245,61 @@ static NSArray *SKVisibleEffects(id clip) {
     return [effects isKindOfClass:NSArray.class] ? [effects copy] : nil;
 }
 
+// Only known display controls may follow navigation without selecting
+// again. The toggle prefix also includes changes to the selected clip.
+static BOOL SKViewAction(NSString *name) {
+    return [@[@"zoomToFit", @"zoomIn", @"zoomOut", @"verticalZoomToFit", @"zoomToSamples",
+              @"toggleSnapping", @"toggleSkimming", @"toggleClipSkimming", @"toggleAudioSkimming",
+              @"toggleInspector", @"toggleTimeline", @"toggleTimelineIndex", @"toggleInspectorHeight",
+              @"toggleDuplicateDetection", @"togglePrecisionEditor", @"toggleVerifyObjectAlignment",
+              @"showPrecisionEditor", @"showAudioLanes", @"showVideoAnimation", @"showAudioAnimation",
+              @"showTrackingEditor", @"showCinematicEditor", @"showMagneticMaskEditor",
+              @"showDuplicateRanges", @"showKeywordEditor", @"showPreferences",
+              @"beatDetectionGrid", @"timelineScrolling", @"enterFullScreen"] containsObject:name];
+}
+
+static NSNumber *SKReadToggleFlag(id owner, NSString *key) {
+    SEL getter = NSSelectorFromString(key);
+    if (![owner respondsToSelector:getter]) return nil;
+    NSMethodSignature *sig = [owner methodSignatureForSelector:getter];
+    if (!sig || sig.numberOfArguments != 2 || !strchr("Bc", sig.methodReturnType[0])) return nil;
+    return @(((BOOL (*)(id, SEL))objc_msgSend)(owner, getter));
+}
+
+// Require evidence on the actual selected clips. Global viewer state and
+// a successful IBAction return cannot establish an effect's bypass state.
+static NSArray *SKBypassSnapshot(NSArray *clips, NSString *action) {
+    if (!clips.count) return nil;
+    BOOL color = [action isEqual:@"toggleAllColorOff"];
+    NSMutableArray *snapshot = [NSMutableArray array];
+    for (id clip in clips) {
+        id stack = SKEditObject(clip, @"effectStack") ?: clip;
+        NSNumber *flag = SKReadToggleFlag(stack, color ? @"allColorCorrectionOff" : @"selectedEffectsOff");
+        if (flag) {
+            [snapshot addObject:@[stack, flag]];
+            continue;
+        }
+        NSArray *effects = SKEditObject(stack, color ? @"colorCorrectionEffects" : @"selectedEffects");
+        NSArray *visible = SKVisibleEffects(clip);
+        if (![effects isKindOfClass:NSArray.class] || !effects.count || !visible) return nil;
+        for (id effect in effects) {
+            if ([visible indexOfObjectIdenticalTo:effect] == NSNotFound) return nil;
+            NSNumber *enabled = SKReadToggleFlag(effect, @"enabled");
+            if (!enabled) return nil;
+            [snapshot addObject:@[effect, enabled]];
+        }
+    }
+    return snapshot;
+}
+
+static BOOL SKBypassChanged(NSArray *before, NSArray *after) {
+    if (!before.count || before.count != after.count) return NO;
+    for (NSUInteger i = 0; i < before.count; ++i) {
+        if (before[i][0] != after[i][0] || [before[i][1] isEqual:after[i][1]]) return NO;
+    }
+    return YES;
+}
+
 static NSString *SKApplyCorrection(SKTimelineTarget *target, NSString *action, BOOL *uncertain) {
     SEL selector = NSSelectorFromString(SpliceKit_timelineActions()[action]);
     id host = target.edit.timeline;
@@ -340,7 +395,8 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         return nil;
     }
     BOOL navigation = [@[@"nextMarker", @"previousMarker", @"nextKeyframe", @"previousKeyframe"] containsObject:name];
-    BOOL independent = navigation || [name hasPrefix:@"zoom"] || [name hasPrefix:@"show"] || [name hasPrefix:@"toggle"] ||
+    BOOL view = SKViewAction(name);
+    BOOL independent = navigation || view ||
         [@[@"selectAll", @"deselectAll", @"addTransitionToAll", @"undo", @"redo", @"blade",
            @"addMarker", @"addTodoMarker", @"addChapterMarker", @"setRangeStart", @"setRangeEnd",
            @"clearRange", @"insertGap", @"insertPlaceholder", @"paste", @"pasteAsConnected",
@@ -416,16 +472,24 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
     if (([name hasPrefix:@"retime"] || [@[@"copy", @"cut", @"disable", @"removeEffects", @"pasteEffects",
            @"liftFromPrimaryStoryline", @"detachAudio", @"freezeFrame"] containsObject:name]) && !target.items.count)
         return @"This action requires a verified clip selection";
+    BOOL bypass = SKBypassAction(name);
+    NSArray *before = bypass ? SKBypassSnapshot(target.items, name) : nil;
+    if (bypass && !before) return @"Select clips with a readable effect bypass state before toggling";
     if (![target matches] || !request.active) return @"Target changed before action";
     *uncertain = YES;
     if (returnsBool) {
         BOOL ok = noArgs ? ((BOOL (*)(id, SEL))objc_msgSend)(host, selector)
                          : ((BOOL (*)(id, SEL, id))objc_msgSend)(host, selector, nil);
         if (!ok) return @"Timeline action was refused";
-        if (!navigation) return nil;
+        if (!navigation && !bypass) return nil;
     } else if (noArgs) ((void (*)(id, SEL))objc_msgSend)(host, selector);
     else ((void (*)(id, SEL, id))objc_msgSend)(host, selector, nil);
     if (![edit active]) return @"Original project lost during action";
+    if (bypass) {
+        if (![target matches] || !SKBypassChanged(before, SKBypassSnapshot(target.items, name)) ||
+            ![target matches]) return @"Effect bypass change unconfirmed. Inspect the selected clips before retrying";
+        return nil;
+    }
     if ([name isEqual:@"selectToPlayhead"]) return @"Range selection unconfirmed. Inspect before continuing";
     if (![edit matches]) return nil; // A structural edit is observable in the captured spine.
     if (navigation) {
@@ -435,8 +499,7 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         target.playhead = live;
         return nil;
     }
-    if ([name hasPrefix:@"zoom"] || [name hasPrefix:@"show"] || [name hasPrefix:@"toggle"])
-        return nil; // A view command has no dependent timeline mutation.
+    if (view) return nil;
     return @"Action dispatched without a verifiable result. Inspect before retrying";
 }
 

@@ -3224,6 +3224,10 @@ static NSDictionary *SpliceKit_timelineActions(void) {
 
 static NSString *SKSingleTimelineIssue(NSDictionary *params);
 
+static BOOL SKBypassAction(NSString *action) {
+    return [action isEqual:@"toggleSelectedEffectsOff"] || [action isEqual:@"toggleAllColorOff"];
+}
+
 NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     NSString *issue = SKSingleTimelineIssue(params);
     if (issue) return @{@"error":issue};
@@ -3231,6 +3235,10 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
 
     NSString *action = params[@"action"];
     if (!action) return @{@"error": @"action parameter required"};
+    // Raw selector aliases must use the same selection and readback checks.
+    if ([action isEqual:@"toggleSelectedEffectsOff:"]) action = @"toggleSelectedEffectsOff";
+    if ([action isEqual:@"toggleAllColorCorrectionOff:"] || [action isEqual:@"toggleAllColorCorrectionOff"])
+        action = @"toggleAllColorOff";
 
     // dry_run=true: report what would fire without firing. Returns the resolved
     // selector, safety classification, and whether a project/selection is present.
@@ -3246,7 +3254,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                 hasSelection = (sel != nil);
             }
         });
-        BOOL needsSelection = ([action hasPrefix:@"addColor"]
+        BOOL needsSelection = (SKBypassAction(action) || [action hasPrefix:@"addColor"]
                                || [action hasPrefix:@"retime"]
                                || [action hasPrefix:@"detach"]
                                || [action hasPrefix:@"expand"]
@@ -3281,6 +3289,12 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     }
 
     NSDictionary *actionMap = SpliceKit_timelineActions();
+
+    if (SKBypassAction(action)) {
+        NSDictionary *batch = SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":action}]});
+        if (![batch[@"status"] isEqual:@"ok"]) return @{@"error":SKActionFailureSummary(batch)};
+        return @{@"action":actionMap[action], @"status":@"ok", @"verified":@YES};
+    }
 
     // Undo/redo are special — they don't go through the timeline module's responder chain.
     // Instead we need to find the document's undo manager directly. The path is:

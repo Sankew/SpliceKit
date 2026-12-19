@@ -4,6 +4,7 @@ static NSURL *timelineMedia;
 @interface FixtureAnchoredClip : TestClip
 @property double left, length, trim;
 @property BOOL retimed, reversed;
+@property BOOL selectedEffectsOff, allColorCorrectionOff;
 @property (copy) NSString *missingMetadata;
 @property (copy) NSArray *anchoredItems;
 @property (copy) NSURL *fileURL, *originalMediaURL;
@@ -46,6 +47,8 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 @property int32_t fps;
 @property NSInteger changeCount;
 @property BOOL ignoreCopy, ignorePaste, ignoreRestore, replaceOnSelect;
+@property BOOL ignoreBypass, changeBypassSelection;
+@property NSUInteger skimmingChanges;
 @property (strong) id library;
 @property (copy) NSString *mediaIdentifier;
 @property (strong) FixtureAnchoredClip *copied;

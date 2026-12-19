@@ -36,6 +36,20 @@ static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
 
 @interface FixtureTimeline (Corrections) @end
 @implementation FixtureTimeline (Corrections)
+- (void)toggleSkimming:(id)sender { ++self.skimmingChanges; }
+- (void)toggleSelectedEffectsOff:(id)sender {
+    FixtureAnchoredClip *clip = self.selectedItems.firstObject;
+    [self.targets addObject:clip];
+    if (!self.ignoreBypass) clip.selectedEffectsOff = !clip.selectedEffectsOff;
+    if (self.changeBypassSelection) self.selectedItems = @[];
+}
+- (BOOL)toggleAllColorCorrectionOff:(id)sender {
+    FixtureAnchoredClip *clip = self.selectedItems.firstObject;
+    [self.targets addObject:clip];
+    if (!self.ignoreBypass) clip.allColorCorrectionOff = !clip.allColorCorrectionOff;
+    if (self.changeBypassSelection) self.selectedItems = @[];
+    return YES;
+}
 - (BOOL)addColorBoardEffect:(id)sender {
     CHECK(self.selectedItems.count == 1);
     [self.targets addObject:self.selectedItems.firstObject];
@@ -277,6 +291,59 @@ static void checkBatchFields(void) {
     puts("PASS full action preflight, nested and duplicate fields, both agent transports and ordinary selection deletion");
 }
 
+static void checkBypassActions(void) {
+    NSDictionary *seek = @{@"type":@"seek", @"seconds":@4}, *skim = @{@"action":@"toggleSkimming"};
+    NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
+    for (NSString *action in @[@"toggleSelectedEffectsOff", @"toggleAllColorOff"]) {
+        NSDictionary *toggle = @{@"action":action};
+        BOOL color = [action isEqual:@"toggleAllColorOff"];
+        for (NSNumber *external in @[@NO, @YES]) {
+            for (NSString *mode in @[@"one", @"separate", @"single", @"select", @"ignored"]) {
+                FixtureTimeline *host = twoTargets();
+                FixtureAnchoredClip *a = host.clips.firstObject, *b = host.clips.lastObject;
+                NSString *token = SpliceKit_beginAgentActions();
+                BOOL ok = [mode isEqual:@"select"];
+                host.ignoreSelection = [mode isEqual:@"ignored"];
+                NSDictionary *reply;
+                if ([mode isEqual:@"one"]) {
+                    reply = agentCall(external.boolValue, token, @"timeline.batchActions", @{@"actions":@[seek, skim, toggle]});
+                } else {
+                    CHECK(agentCall(external.boolValue, token, @"playback.seekToTime", @{@"seconds":@4})[@"result"]);
+                    CHECK(agentCall(external.boolValue, token, @"timeline.action", skim)[@"result"]);
+                    if ([mode isEqual:@"single"]) reply = agentCall(external.boolValue, token, @"timeline.action", toggle);
+                    else reply = agentCall(external.boolValue, token, @"timeline.batchActions",
+                        @{@"actions":ok || host.ignoreSelection ? @[select, toggle] : @[toggle]});
+                }
+                CHECK((reply[@"error"] == nil) == ok && (SpliceKit_endAgentActions(token) == nil) == ok);
+                CHECK(host.skimmingChanges == 1 && !a.selectedEffectsOff && !a.allColorCorrectionOff);
+                CHECK(host.targets.count == (ok ? 1 : 0) && (!ok || host.targets.firstObject == b));
+                CHECK(b.selectedEffectsOff == (ok && !color) && b.allColorCorrectionOff == (ok && color));
+            }
+        }
+        FixtureTimeline *host = twoTargets();
+        NSDictionary *result = SpliceKit_handleBatchActions(@{@"actions":@[seek, skim, toggle]});
+        CHECK([result[@"failedIndex"] isEqual:@2] && [result[@"completedIndices"] isEqual:@[@0, @1]]);
+        CHECK(!host.targets.count && host.skimmingChanges == 1);
+        host = twoTargets();
+        host.selectedItems = @[];
+        CHECK(SpliceKit_handleTimelineAction(toggle)[@"error"] && !host.targets.count);
+        host = twoTargets();
+        FixtureAnchoredClip *a = host.clips.firstObject;
+        a.missingMetadata = color ? @"allColorCorrectionOff" : @"selectedEffectsOff";
+        CHECK(SpliceKit_handleTimelineAction(toggle)[@"error"] && !host.targets.count);
+        a.missingMetadata = nil;
+        CHECK([SpliceKit_handleTimelineAction(toggle)[@"verified"] boolValue] && host.targets.firstObject == a);
+        for (NSString *fault in @[@"ignoreBypass", @"changeBypassSelection"]) {
+            host = twoTargets();
+            [host setValue:@YES forKey:fault];
+            result = SpliceKit_handleBatchActions(@{@"actions":@[toggle, @{@"action":@"delete"}]});
+            CHECK([result[@"status"] isEqual:@"partial"] && [result[@"receipts"][0][@"uncertain"] boolValue]);
+            CHECK(host.targets.count == 1 && !host.deletions.count);
+        }
+    }
+    puts("PASS effect and color bypass require renewed selection and readback, skimming remains independent");
+}
+
 static void checkNavigationBeforeWrite(void) {
     NSDictionary *seek = @{@"type":@"seek", @"seconds":@4};
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"}, *remove = @{@"action":@"delete"};
@@ -395,6 +462,7 @@ static void checkIntervalConfirmation(void) {
 
 static void checkAgentActions(void) {
     checkBatchFields();
+    checkBypassActions();
     checkTransitionDecisions();
     checkNavigationBeforeWrite();
     checkStandardPlans();
