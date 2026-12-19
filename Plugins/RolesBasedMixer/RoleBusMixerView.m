@@ -565,6 +565,21 @@ static id rbx_levelOwner(id root, NSString *key, NSString *uid) {
         !rbm_controlTarget(root, uid, &clip) || ![key isEqual:seqKeyOf(root)]) return nil;
     return clip;
 }
+// A marked clip can still supply the strip's reading after rejecting a gesture.
+// Resolve it from the current routing scan, never the display cache or another project.
+static NSNumber *rbx_currentLevel(id root, NSString *key, NSString *uid, id expected) {
+    @try {
+        if (!root || root != rbm_root() || ![key isEqual:seqKeyOf(root)] || !uid.length) return nil;
+        id clip = rb_routingClips(root)[uid];
+        if (!clip || (expected && clip != expected) || msg0(clip, "sequence") != activeSequence()) return nil;
+        id channel = rbm_levelCh(msg0(clip, "localAudioEffects"));
+        SEL read = SEL_("curveDoubleValueAtTime:");
+        if (![channel respondsToSelector:read]) return nil;
+        double gain = ((double(*)(id,SEL,CMTime))objc_msgSend)(channel, read, rbm_t(rbx_now()));
+        if (!isfinite(gain) || root != rbm_root() || ![key isEqual:seqKeyOf(root)]) return nil;
+        return @(rbm_dB(gain));
+    } @catch (id e) { return nil; }
+}
 // Called inside the gesture group. A refusal must never reach the render callback.
 static BOOL rbx_liveLevel(id root, NSString *key, NSString *uid, id clip, double dB,
                           double current, double initial, NSString *trimKey) {
@@ -1097,10 +1112,9 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 - (void)levelMoved { [self.window invalidateCursorRectsForView:self]; }
 - (void)refusedLevel {
     rbm_trimClearKey(_trimKey); _trimKey = nil; _trim = NO;
-    if (_levelRoot == rbm_root() && [_levelUID isEqual:_uid] && _levelClip &&
-        _levelClip == rbm_clipFor(_levelRoot, _uid)) {
-        id stack = msg0(_levelClip, "localAudioEffects");
-        if (stack) _levelDB = rbm_dB(rbm_levelAt(stack, rbx_now()));
+    if ([_levelUID isEqual:_uid]) {
+        NSNumber *value = rbx_currentLevel(_levelRoot, _levelKey, _uid, _levelClip);
+        if (value) _levelDB = value.doubleValue;
     }
     self.needsDisplay = YES; [self levelMoved];
 }

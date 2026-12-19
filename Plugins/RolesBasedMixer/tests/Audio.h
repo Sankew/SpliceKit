@@ -171,6 +171,10 @@ static void audioTests(void) {
         @try {
             if (!clip || !rbm_trimBegin(@"dialogue")) return NO;
             clip.markers = @[@"protected"];
+            NSNumber *readback = rbx_currentLevel(root, key, @"dialogue", nil);
+            if (!readback || fabs(readback.doubleValue - rbm_dB(0.5)) > 1e-5 ||
+                rbx_currentLevel(root, @"other", @"dialogue", nil) ||
+                rbx_currentLevel(root, key, @"dialogue", [NSObject new])) return NO;
             rbm_begin(@"Wheel");
             BOOL changed = rbx_liveLevel(root, key, @"dialogue", clip, -12, -6, -6, meter);
             rbm_end();
