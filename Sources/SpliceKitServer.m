@@ -1933,9 +1933,6 @@ static BOOL SpliceKit_interchangeOnMain(dispatch_block_t work) {
     return dispatch_semaphore_wait(finished, DISPATCH_TIME_NOW) == 0;
 }
 
-// A resource can itself contain a sequence. Only projects in a document,
-// library event or event are timelines for import. A project accompanied by
-// browser assets is still a project, never a reason to try both importers.
 // Used by the converter, importer and staged exporter. A source document's
 // resource IDs have no meaning in another document, even if both use "r1".
 BOOL SpliceKit_FCPXMLReferencesValid(NSXMLDocument *document) {
@@ -1989,6 +1986,9 @@ CMTime SpliceKit_FCPXMLTime(NSString *value) {
     return CMTimeMake(ticks, (int32_t)scale);
 }
 
+// A resource can itself contain a sequence. Only projects in a document,
+// library event or event are timelines for import. A project accompanied by
+// browser assets is still a project, never a reason to try both importers.
 static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSDictionary *> **requestedProjects) {
     if (![xml isKindOfClass:NSString.class] || !xml.length) return nil;
     NSXMLDocument *document = [[NSXMLDocument alloc] initWithXMLString:xml
@@ -2114,15 +2114,16 @@ static NSDictionary *SpliceKit_configureXMLDestination(id options, NSArray *libr
     id event = SpliceKit_XMLObject(sequence, @"event") ?: SpliceKit_XMLObject(sequence, @"containerEvent");
     id owner = SpliceKit_XMLObject(event, @"library");
     id sequenceLibrary = SpliceKit_XMLObject(sequence, @"library");
-    if (owner && sequenceLibrary && owner != sequenceLibrary) return nil;
-    id library = owner ?: sequenceLibrary;
+    // A sequence hint cannot by itself prove that the event belongs to
+    // that library. Require the event's owner or membership in its events.
+    id library = event ? owner : sequenceLibrary;
     if (event) {
         for (id candidate in libraries) {
             if (!SpliceKit_XMLLibraryContains(candidate, event)) continue;
             if (library && candidate != library) return nil;
             library = candidate;
         }
-        if (!library) return nil;
+        if (!library || (sequenceLibrary && sequenceLibrary != library)) return nil;
     }
     if (!library && libraries.count == 1) library = libraries.firstObject;
     if (!library || [libraries indexOfObjectIdenticalTo:library] == NSNotFound) return nil;
@@ -2140,7 +2141,7 @@ static NSDictionary *SpliceKit_configureXMLDestination(id options, NSArray *libr
 // and two wrappers for one persistent identity still represent only one edit.
 static NSSet *SpliceKit_matchXMLProjects(NSArray *candidates, NSArray *requests,
                                          NSDictionary *destination, BOOL *ownershipProven) {
-    if (!requests.count || candidates.count != requests.count) return nil;
+    if (!requests.count || candidates.count != requests.count || !destination[@"library"]) return nil;
     NSMutableArray<NSDictionary *> *remaining = [requests mutableCopy];
     BOOL multipleEvents = [NSSet setWithArray:[requests valueForKey:@"event"]].count > 1;
     NSMutableSet *identities = [NSMutableSet set], *persistentIDs = [NSMutableSet set];
@@ -2171,7 +2172,8 @@ static NSSet *SpliceKit_matchXMLProjects(NSArray *candidates, NSArray *requests,
         id owner = SpliceKit_XMLObject(event, @"library"), direct = SpliceKit_XMLObject(candidate, @"library");
         if ((owner && owner != library) || (direct && direct != library) ||
             (targetsEvent && event && !SpliceKit_sameXMLEvent(event, target))) return nil;
-        if ((targetsEvent && !event) || (!direct && !owner && !(event && SpliceKit_XMLLibraryContains(library, event))))
+        if ((targetsEvent && !event) || (!event && !direct) ||
+            (event && !owner && !SpliceKit_XMLLibraryContains(library, event)))
             *ownershipProven = NO;
     }
     return identities;

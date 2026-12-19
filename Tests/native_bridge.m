@@ -307,6 +307,9 @@ static void checkProjectReceipts(NSDictionary *request) {
     CHECK(!SpliceKit_configureXMLDestination(options, @[], active));
     CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], nil));
     CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], active));
+    active.library = b;
+    CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], active));
+    active.library = nil;
     a.events = b.events = @[event];
     CHECK(!SpliceKit_configureXMLDestination(options, @[a, b], active));
     a.events = @[];
@@ -362,6 +365,8 @@ static void checkProjectReceipts(NSDictionary *request) {
                  "<event name='Second'><project name='Edit'><sequence><spine/></sequence></project></event></fcpxml>"};
     edit.event = event;
     copy.event = otherEvent;
+    event.library = library;
+    otherEvent.library = library;
     for (id results in @[@[edit], @[edit, edit], @[edit, copy, unexpected], @[edit, unexpected], @[edit, @"other"]]) {
         importResults = results;
         CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
@@ -373,9 +378,14 @@ static void checkProjectReceipts(NSDictionary *request) {
     copy.event = event;
     CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
     copy.event = otherEvent;
+    otherEvent.library = b;
+    CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
+    otherEvent.library = nil;
+    CHECK([SpliceKit_handleFCPXMLImport(two)[@"status"] isEqual:@"accepted"]);
+    otherEvent.library = library;
     reply = SpliceKit_handleFCPXMLImport(two);
     CHECK([reply[@"status"] isEqual:@"imported"] && [reply[@"verifiedProjectCount"] isEqual:@2]);
-    CHECK(imports == before + 13 && clipImports == clips && !lastImportURL);
+    CHECK(imports == before + 15 && clipImports == clips && !lastImportURL);
     importReceipt = nil;
     importResults = nil;
     puts("PASS import resolves one library and confirms only the complete set of distinct owned projects");
