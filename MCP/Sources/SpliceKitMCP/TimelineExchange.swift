@@ -381,12 +381,21 @@ struct TimelineExchange {
                                     : ["flexMusicSafePublication", "flexMusicVerifiedDuration", "fileRevisionVerified"]
         if before != nil { required.append("fileExchangeVerified") }
         if let receipt = try await bridge.exportIfSupported(request(destination, expected: before), requiring: required) {
-            let result = try verifyOutput(receipt, url: destination, audio: audio, approved: before)
-            guard try parentIdentity(destination, xml: audio == nil) == parent,
-                  receipt["fileIdentity"] != before, try destinationStamp(destination) == receipt["fileIdentity"] else {
-                throw ToolFailure("Unconfirmed publication. Inspect the destination before retrying.")
+            do {
+                let result = try verifyOutput(receipt, url: destination, audio: audio, approved: before)
+                guard try parentIdentity(destination, xml: audio == nil) == parent,
+                      receipt["fileIdentity"] != before, try destinationStamp(destination) == receipt["fileIdentity"] else {
+                    throw ToolFailure("Unconfirmed publication. Inspect the destination before retrying.")
+                }
+                return result
+            } catch {
+                // Keep both paths if another save overtook a positive receipt.
+                guard before != nil, receipt["status"] == "ok" else { throw error }
+                let failure: Value = ["status": "error", "uncertain": true, "fileExchangeVerified": false,
+                                      "path": .string(destination.path), "recoveryPath": receipt["recoveryPath"],
+                                      "error": .string(error.localizedDescription)]
+                throw ToolFailure(try failure.json())
             }
-            return result
         }
         guard before == nil else { throw ToolFailure("Update the bridge for verified replacement or choose a new filename.") }
         var project: Value?

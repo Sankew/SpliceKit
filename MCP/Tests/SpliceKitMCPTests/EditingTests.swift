@@ -913,9 +913,12 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     let args = try arguments("import_otio", ["path": "Cut.aaf"])
     let refusal: Value = ["status": "error", "importOK": false, "error": "Event changed before submission"]
     let documents: Value = [["xml": projectXML], ["xml": projectXML]]
-    for completed in 0...2 {
+    let accepted: Value = ["status": "accepted", "importOK": true, "importKind": "project",
+                           "destinationToken": "Event-A", "imported": false]
+    for (completed, handoff) in [(0, false), (1, false), (1, true), (2, false)] {
+        let first = handoff ? accepted : importedProject
         var replies = [reply(1, importReady), reply(2, capturedEvent), reply(3, ["documents": documents]),
-                       reply(4, importReady), reply(5, completed == 0 ? refusal : importedProject)]
+                       reply(4, importReady), reply(5, completed == 0 ? refusal : first)]
         if completed > 0 {
             replies += [reply(6, importReady), reply(7, completed == 1 ? refusal : importedProject)]
         }
@@ -936,12 +939,17 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
                 #expect(completed < 2)
                 report = try Value.string(failure.message).decodedJSON()
                 #expect(report["failedIndex"] == .int(completed))
-                #expect(report["skippedIndices"] == (completed == 0 ? [1] : []))
+                let skipped: Value = completed == 0 ? [1] : []
+                #expect(report["skippedIndices"] == skipped)
                 #expect(failure.message.contains("Event changed"))
             }
-            #expect(report["timelines_imported"] == .int(completed))
+            #expect(report["timelines_imported"] == .int(handoff ? 0 : completed))
+            #expect(report["timelines_accepted"] == .int(handoff ? 1 : 0))
             #expect(report["status"].text == ["error", "partial", "imported"][completed])
-            if completed > 0 { #expect(report["details"].list.first?["destinationToken"] == "Event-A") }
+            if completed > 0 {
+                #expect(report["details"].list.first?["destinationToken"] == "Event-A")
+                #expect(report["details"].list.first?["status"] == first["status"])
+            }
         }
         let methods = requests.map { $0["method"].text }
         #expect(Array(methods.prefix(3)) == ["system.version", "fcpxml.captureImportDestination", "fixture.convert"])
@@ -1731,23 +1739,40 @@ private let exportedXML = """
             #expect(requests.map { $0["method"].text } == ["system.version"])
         }
         flags["fileExchangeVerified"] = true
-        let details: Value = ["status": "error", "uncertain": true, "fileExchangeVerified": false,
+        let message = "Save conflict. Inspect \(target.path) and \(recovery.path)."
+        let details: Value = ["status": "error", "uncertain": true, "fileExchangeVerified": false, "error": .string(message),
                               "path": .string(target.path), "recoveryPath": .string(recovery.path)]
         let conflict: Value = ["jsonrpc": "2.0", "id": 2,
-                               "error": ["code": -32000, "message": "Save conflict", "data": details]]
+                               "error": ["code": -32000, "message": .string(message), "data": details]]
         let requests = try await recordedRequests(replies: [reply(1, ["capabilities": .object(flags)]), conflict]) { bridge in
             do {
                 _ = try await TimelineExchange(bridge: bridge).run(name, args)
                 Issue.record("Unconfirmed exchange was reported as successful")
             } catch let error as ToolFailure {
                 let fields = error.message.split(separator: "\n", maxSplits: 1)
-                #expect(fields.first == "Save conflict")
+                #expect(fields.first == message[...])
                 let data = try #require(fields.last)
                 #expect(try Value.string(String(data)).decodedJSON() == details)
             }
         }
         let method = audio ? "flexmusic.renderToFile" : "fcpxml.export"
         #expect(requests.map { $0["method"].text } == ["system.version", method])
+        let stale: Value = ["status": "ok", "path": .string(target.path), "fileExchangeVerified": true,
+                            "recoveryPath": .string(recovery.path), "fileSizeBytes": .int(exportedXML.utf8.count),
+                            "bytes": .int(exportedXML.utf8.count)]
+        let calls = try await recordedRequests(replies: [reply(1, ["capabilities": .object(flags)]), reply(2, stale)]) { bridge in
+            do {
+                _ = try await TimelineExchange(bridge: bridge).run(name, args)
+                Issue.record("A stale recovery entry was reported as verified")
+            } catch let error as ToolFailure {
+                let failure = try Value.string(error.message).decodedJSON()
+                for key in ["path", "recoveryPath", "status", "uncertain", "fileExchangeVerified"] {
+                    #expect(failure[key] == details[key])
+                }
+            }
+        }
+        #expect(calls.map { $0["method"].text } == ["system.version", method])
+        #expect(try Data(contentsOf: target) == Data(exportedXML.utf8))
         #expect(try Data(contentsOf: recovery) == Data("winner".utf8))
     }
 }

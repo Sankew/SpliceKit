@@ -4789,11 +4789,19 @@ def _native_output(destination, replace, *, expected=None, **params):
             if before:
                 publish["expectedDestination"] = before
             reply = bridge.call(method, **publish, **params)
-            result = _validate_output(reply, destination, params, approved=before)
-            if (_output_parent(destination, xml=not audio) != parent or before == reply["fileIdentity"]
-                    or not _same_revision(reply["fileIdentity"], _destination_stamp(destination))):
-                raise BridgeError("Unconfirmed publication. Inspect the destination before retrying.")
-            return result
+            try:
+                result = _validate_output(reply, destination, params, approved=before)
+                if (_output_parent(destination, xml=not audio) != parent or before == reply["fileIdentity"]
+                        or not _same_revision(reply["fileIdentity"], _destination_stamp(destination))):
+                    raise BridgeError("Unconfirmed publication. Inspect the destination before retrying.")
+                return result
+            except (BridgeError, OSError, ValueError) as exc:
+                # Even a positive bridge reply can be overtaken by another save.
+                if not before or not isinstance(reply, dict) or reply.get("status") != "ok":
+                    raise
+                raise BridgeError(_fmt({"status": "error", "uncertain": True, "fileExchangeVerified": False,
+                                        "path": str(destination), "recoveryPath": reply.get("recoveryPath"),
+                                        "error": str(exc)})) from exc
 
     if before:
         raise BridgeError("Update the SpliceKit bridge for safe replacement or choose a new filename")

@@ -261,7 +261,7 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(call.call_count, 2)
 
     def test_destination_switch_during_conversion_or_after_one_document_never_retargets(self):
-        for switch in ("conversion", "after first", "stable"):
+        for switch in ("conversion", "after first", "after accepted", "stable"):
             destination = "Event-A"
             imported = []
             requests = []
@@ -288,17 +288,22 @@ class OTIOCompatTests(unittest.TestCase):
                 if params["expectedDestinationToken"] != destination:
                     return {"error": {"message": "Event changed before submission", "data": {"importOK": False}}}
                 imported.append(destination)
-                if switch == "after first":
+                if switch in ("after first", "after accepted"):
                     destination = "Event-B"
-                return IMPORTED
+                return ACCEPTED if switch == "after accepted" else IMPORTED
 
             with self.subTest(switch=switch), patch.object(self.module.otio_adapter, "convert", side_effect=adapter) as convert, \
                     patch.object(self.module.bridge, "call", side_effect=call):
                 result = self.module.import_otio(path="Cut.aaf")
                 report = json.loads(result)
-                count = {"conversion": 0, "after first": 1, "stable": 2}[switch]
+                count = {"conversion": 0, "after first": 1, "after accepted": 1, "stable": 2}[switch]
+                accepted = int(switch == "after accepted")
                 self.assertEqual(imported, ["Event-A"] * count)
-                self.assertEqual(report["timelines_imported"], count)
+                self.assertEqual(report["timelines_imported"], count - accepted)
+                self.assertEqual(report["timelines_accepted"], accepted)
+                if count:
+                    self.assertEqual(report["details"][0]["destinationToken"], "Event-A")
+                    self.assertEqual(report["details"][0]["status"], "accepted" if accepted else "imported")
                 self.assertEqual(report["status"], ("error", "partial", "imported")[count])
                 self.assertEqual(requests.count("fcpxml.captureImportDestination"), 1)
                 self.assertEqual(requests.count("fcpxml.import"), min(count + 1, 2))
@@ -1049,9 +1054,10 @@ class OTIOCompatTests(unittest.TestCase):
                     with patch.object(module.bridge, "call", return_value={"capabilities": caps}) as call:
                         self.assertIn("Update", export())
                         call.assert_called_once_with("system.version")
-                data = {"status": "error", "uncertain": True, "fileExchangeVerified": False,
+                message = f"Save conflict. Inspect {target} and {recovery}."
+                data = {"status": "error", "uncertain": True, "fileExchangeVerified": False, "error": message,
                         "path": str(target), "recoveryPath": str(recovery)}
-                error = {"code": -32000, "message": "Save conflict", "data": data}
+                error = {"code": -32000, "message": message, "data": data}
                 sock = Mock()
                 sock.recv.side_effect = [json.dumps({"jsonrpc": "2.0", "id": 1, "result": ready}).encode() + b"\n",
                                          json.dumps({"jsonrpc": "2.0", "id": 2, "error": error}).encode() + b"\n"]
@@ -1062,6 +1068,19 @@ class OTIOCompatTests(unittest.TestCase):
                 self.assertEqual([json.loads(c.args[0])["method"] for c in sock.sendall.call_args_list],
                                  ["system.version", method])
                 self.assertEqual(recovery.read_bytes(), b"winner")
+
+                # A nominal success has also lost its authority if the retained
+                # version no longer matches what we approved.
+                stale = dict(data, status="ok", uncertain=False, fileExchangeVerified=True)
+                del stale["error"]
+                with patch.object(module.bridge, "call", side_effect=[ready, stale]) as call:
+                    failed = export()
+                self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", method])
+                details = json.loads(failed[failed.index("{"):])
+                for key in ("path", "recoveryPath", "status", "uncertain", "fileExchangeVerified"):
+                    self.assertEqual(details[key], data[key])
+                self.assertEqual(recovery.read_bytes(), b"winner")
+                self.assertEqual(target.read_text(), "old" if audio else PROJECT)
 
     def test_verified_package_publication_sends_recorded_file_identity(self):
         module = load_server_module()
@@ -1093,7 +1112,10 @@ class OTIOCompatTests(unittest.TestCase):
             sock.recv.side_effect = recv
             with patch("socket.create_connection", return_value=sock):
                 result = module.export_xml(str(package), True)
-            self.assertEqual(json.loads(result)["path"], str(target))
+            receipt = json.loads(result)
+            self.assertEqual(receipt["path"], str(target))
+            self.assertIs(receipt["fileExchangeVerified"], True)
+            self.assertEqual(Path(receipt["recoveryPath"]).read_text(), PROJECT)
             self.assertEqual(sock.sendall.call_count, 2)
             request = json.loads(sock.sendall.call_args.args[0])
             self.assertEqual(request["method"], "fcpxml.export")
@@ -1202,7 +1224,10 @@ class OTIOCompatTests(unittest.TestCase):
                     self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "flexmusic.renderToFile"])
                     self.assertEqual(target.read_bytes(), b"new audio" if outcome == "ok" else b"good audio")
                     if outcome == "ok":
-                        self.assertEqual(json.loads(result)["path"], str(target))
+                        receipt = json.loads(result)
+                        self.assertEqual(receipt["path"], str(target))
+                        self.assertIs(receipt["fileExchangeVerified"], True)
+                        self.assertEqual(Path(receipt["recoveryPath"]).read_bytes(), b"good audio")
                     else:
                         self.assertIn("Error:", result)
 
