@@ -718,6 +718,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
             @"fcpxmlVerifiedPublication": @YES,
             @"fcpxmlStructureVerified": @YES,
             @"fileRevisionVerified": @YES,
+            @"fileExchangeVerified": @YES,
 #if defined(SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2) && SPLICEKIT_OTIO_TIMELINE_CONVERSION_V2
             @"otioTimelineConversionV2": @YES,
             @"otioTimelineConversionV3": @YES,
@@ -19158,11 +19159,38 @@ static BOOL SpliceKit_safePackageEntry(NSString *path, NSString *extension) {
     return YES;
 }
 
-static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
-                                          NSDictionary *expectedDestination, NSTimeInterval deadline,
-                                          NSString *(^prepare)(const struct stat *),
-                                          NSString *(^writeFile)(NSString *),
-                                          NSString *(^validate)(NSString *, NSDictionary *)) {
+// A rename can itself advance ctime. Check every other field, including the
+// digest, then return the new stamp observed on the actual directory entry.
+static NSDictionary *SpliceKit_movedRevision(NSString *path, NSDictionary *expected, nlink_t links) {
+    struct stat file;
+    if (lstat(path.fileSystemRepresentation, &file) || !S_ISREG(file.st_mode) || file.st_nlink != links)
+        return nil;
+    NSDictionary *stamp = SpliceKit_fileStamp(&file);
+    for (NSString *key in @[@"device", @"inode", @"size", @"mtimeNS"])
+        if (![stamp[key] isEqual:expected[key]]) return nil;
+    NSDictionary *actual = SpliceKit_fileRevision(path, &file, INFINITY);
+    return [actual[@"sha256"] isEqual:expected[@"sha256"]] ? actual : nil;
+}
+
+static NSDictionary *SpliceKit_exchangeConflict(NSString *path, NSString *recovery) {
+    NSString *message = [NSString stringWithFormat:
+        @"The files changed or could not be verified during exchange. Inspect both %@ and %@ before retrying. Neither entry was removed or swapped back.",
+        path, recovery];
+    return @{@"status": @"error", @"error": message, @"path": path, @"recoveryPath": recovery,
+             @"uncertain": @YES, @"fileExchangeVerified": @NO};
+}
+
+static BOOL SpliceKit_sameDirectoryFD(int fd, const struct stat *original) {
+    struct stat current;
+    return fd >= 0 && !fstat(fd, &current) && S_ISDIR(current.st_mode) &&
+        current.st_dev == original->st_dev && current.st_ino == original->st_ino;
+}
+
+NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, id replaceExisting,
+                                   NSDictionary *expectedDestination, NSTimeInterval deadline,
+                                   NSString *(^prepare)(const struct stat *),
+                                   NSString *(^writeFile)(NSString *),
+                                   NSString *(^validate)(NSString *, NSDictionary *)) {
     if (!SpliceKit_validOutputPath(path))
         return @{@"error": @"A valid output filename is required"};
     if (replaceExisting != (__bridge id)kCFBooleanTrue && replaceExisting != (__bridge id)kCFBooleanFalse)
@@ -19204,22 +19232,43 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
     if (exists && before.st_nlink != 1) return @{@"error": @"Cannot replace a file with multiple hard links"};
     if (!SpliceKit_sameDirectory(parent, &directory) || NSProcessInfo.processInfo.systemUptime >= deadline)
         return @{@"error": @"Export directory changed or preparation timed out"};
-    NSString *folder = [parent stringByAppendingPathComponent:
+    // A retained recovery entry must live outside an FCPXML package. A
+    // cross-volume move will fail safely without touching the destination.
+    NSString *resolved = parent.stringByResolvingSymlinksInPath;
+    NSString *root = [resolved.pathExtension.lowercaseString isEqual:@"fcpxmld"] ?
+        resolved.stringByDeletingLastPathComponent : parent;
+    NSString *folder = [root stringByAppendingPathComponent:
         [@".splicekit-" stringByAppendingString:NSUUID.UUID.UUIDString]];
-    NSString *stage = [folder stringByAppendingPathComponent:[@"output" stringByAppendingPathExtension:extension]];
+    NSString *name = destination.lastPathComponent;
+    NSString *stageName = [name.pathExtension.lowercaseString isEqual:extension] ?
+        name : [@"output" stringByAppendingPathExtension:extension];
+    NSString *stage = [folder stringByAppendingPathComponent:stageName];
     if (mkdir(folder.fileSystemRepresentation, 0700) != 0)
         return @{@"error": [NSString stringWithFormat:@"Cannot stage output: %s", strerror(errno)]};
     struct stat stagingDirectory;
     if (lstat(folder.fileSystemRepresentation, &stagingDirectory) || !S_ISDIR(stagingDirectory.st_mode))
         return @{@"error": @"Cannot identify the private staging directory"};
+    int parentFD = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int privateFD = open(folder.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    BOOL committed = NO;
+    NSDictionary *candidate = nil;
     @try {
+        if (!SpliceKit_sameDirectoryFD(parentFD, &directory) || !SpliceKit_sameDirectoryFD(privateFD, &stagingDirectory))
+            return @{@"error": @"Cannot pin the export directories. Choose a different location."};
         NSString *failure = writeFile(stage);
-        if (failure) return @{@"error": failure};
+        if (failure) {
+            // A failed or timed-out writer supplies no ownership receipt.
+            struct stat partial;
+            if (!lstat(stage.fileSystemRepresentation, &partial))
+                return @{@"error": [NSString stringWithFormat:@"%@. Unverified output retained at %@", failure, stage],
+                         @"stagingPath": stage};
+            return @{@"error": failure};
+        }
         struct stat generated;
         if (lstat(stage.fileSystemRepresentation, &generated) != 0 || !S_ISREG(generated.st_mode) ||
             generated.st_size <= 0 || generated.st_nlink != 1)
             return @{@"error": @"Exporter did not create a new nonempty regular file"};
-        NSDictionary *candidate = SpliceKit_fileRevision(stage, &generated, deadline);
+        candidate = SpliceKit_fileRevision(stage, &generated, deadline);
         if (!candidate) return @{@"error": @"Cannot verify the staged output before validation"};
         failure = validate(stage, candidate);
         if (failure) return @{@"error": failure};
@@ -19244,33 +19293,72 @@ static NSDictionary *SpliceKit_exportFile(NSString *path, NSString *extension, i
                 return @{@"error": @"Export directory or staged output changed during validation"};
             if (NSProcessInfo.processInfo.systemUptime >= deadline)
                 return @{@"error": @"Export timed out before publication"};
-            int rc = exists ? rename(stage.fileSystemRepresentation, destination.fileSystemRepresentation)
-                            : renamex_np(stage.fileSystemRepresentation, destination.fileSystemRepresentation, RENAME_EXCL);
-            if (!exists && rc && (errno == ENOTSUP || errno == EINVAL)) {
-                rc = link(stage.fileSystemRepresentation, destination.fileSystemRepresentation);
-                if (!rc) unlink(stage.fileSystemRepresentation);
+            // Pin both directories through the kernel operation. Another app
+            // can still change the *entry* after the comparison above. A swap
+            // keeps precisely what was displaced, even in that last window.
+            const char *from = stageName.fileSystemRepresentation, *to = name.fileSystemRepresentation;
+            int rc = renameatx_np(privateFD, from, parentFD, to, exists ? RENAME_SWAP : RENAME_EXCL);
+            if (!rc) committed = YES;
+            else if (exists) {
+                int reason = errno;
+                if (!SpliceKit_sameDirectory(folder, &stagingDirectory) ||
+                    !SpliceKit_revisionMatches(stage, &staged, candidate, INFINITY)) {
+                    candidate = nil; // No cleanup authority after an ambiguous exchange.
+                    return SpliceKit_exchangeConflict(path, stage);
+                }
+                return @{@"error": [NSString stringWithFormat:
+                    @"Cannot safely exchange files here (%s). Choose a fresh filename.", strerror(reason)]};
+            } else {
+                if (errno == ENOTSUP || errno == EINVAL || errno == EPERM || errno == ENOSYS)
+                    rc = linkat(privateFD, from, parentFD, to, 0);
+                if (rc) {
+                    if (errno == EEXIST) return @{@"error": @"Destination already exists. Choose a fresh filename."};
+                    return @{@"error": [NSString stringWithFormat:
+                        @"Cannot publish a new file exclusively (%s). Choose a writable volume supporting exclusive rename or hard links.",
+                        strerror(errno)]};
+                }
+                committed = YES;
+                // Drop only our matching private link. A changed entry or
+                // unexpected link count must survive for inspection.
+                if (!SpliceKit_sameDirectory(folder, &stagingDirectory) ||
+                    !SpliceKit_movedRevision(stage, candidate, 2) || unlinkat(privateFD, from, 0))
+                    return @{@"error": [NSString stringWithFormat:
+                        @"Cannot confirm the new file. Inspect %@ and %@ before retrying.", path, stage],
+                        @"uncertain": @YES, @"path": path, @"stagingPath": stage};
             }
-            if (rc) return @{@"error": [NSString stringWithFormat:@"Cannot publish output: %s", strerror(errno)]};
         }
-        // Rename can update ctime. Return the committed stamp and require
-        // the same bytes that passed XML validation or audio decoding.
-        struct stat committed;
-        if (!lstat(destination.fileSystemRepresentation, &committed) &&
-            committed.st_ino == generated.st_ino && committed.st_dev == generated.st_dev &&
-            committed.st_size == generated.st_size && committed.st_nlink == 1) {
-            NSDictionary *identity = SpliceKit_fileRevision(destination, &committed, INFINITY);
-            if ([identity[@"sha256"] isEqual:candidate[@"sha256"]])
-                return @{@"status": @"ok", @"path": path, @"bytes": @(committed.st_size), @"fileIdentity": identity};
+        // Never exchange back or discard the prior inode. An open descriptor
+        // can deliver another save to it even after a matching verification.
+        if (exists && (!SpliceKit_sameDirectory(folder, &stagingDirectory) ||
+                       !SpliceKit_movedRevision(stage, approved, 1)))
+            return SpliceKit_exchangeConflict(path, stage);
+        NSDictionary *identity = SpliceKit_sameDirectory(parent, &directory) ?
+            SpliceKit_movedRevision(destination, candidate, 1) : nil;
+        if (!identity) {
+            if (exists) return SpliceKit_exchangeConflict(path, stage);
+            return @{@"error": @"The published file changed or could not be confirmed. Inspect the destination before retrying.",
+                     @"uncertain": @YES, @"path": path};
         }
-        return @{@"error": @"The published file changed or could not be confirmed. Inspect the destination before retrying."};
+        NSMutableDictionary *receipt = [@{@"status": @"ok", @"path": path, @"bytes": identity[@"size"],
+                                          @"fileIdentity": identity} mutableCopy];
+        if (exists) {
+            receipt[@"fileExchangeVerified"] = @YES;
+            receipt[@"recoveryPath"] = stage;
+        }
+        return receipt;
     } @catch (NSException *exception) {
+        if (committed && exists) return SpliceKit_exchangeConflict(path, stage);
         return @{@"error": exception.reason ?: @"Export exception"};
     } @finally {
-        // Never recursively remove an arbitrary destination or package.
-        if (SpliceKit_sameDirectory(folder, &stagingDirectory)) {
-            unlink(stage.fileSystemRepresentation);
+        if (!(exists && committed) && SpliceKit_sameDirectory(folder, &stagingDirectory)) {
+            struct stat current;
+            if (!committed && candidate && !lstat(stage.fileSystemRepresentation, &current) &&
+                current.st_nlink == 1 && SpliceKit_revisionMatches(stage, &current, candidate, deadline))
+                unlinkat(privateFD, stageName.fileSystemRepresentation, 0);
             rmdir(folder.fileSystemRepresentation);
         }
+        if (privateFD >= 0) close(privateFD);
+        if (parentFD >= 0) close(parentFD);
     }
 }
 
@@ -19548,10 +19636,28 @@ NSDictionary *SpliceKit_XMLApprovedDestination(NSString *path) {
 void SpliceKit_removeXMLCapture(NSDictionary *snapshot) {
     NSString *source = snapshot[@"path"];
     struct stat current;
-    if (SpliceKit_validOutputPath(source) && !lstat(source.fileSystemRepresentation, &current) &&
-        S_ISREG(current.st_mode) && SpliceKit_revisionMatches(source, &current, snapshot[@"fileIdentity"],
-                                                             NSProcessInfo.processInfo.systemUptime + 20))
-        unlink(source.fileSystemRepresentation);
+    if (!SpliceKit_validOutputPath(source) || lstat(source.fileSystemRepresentation, &current) ||
+        !S_ISREG(current.st_mode) || current.st_nlink != 1 ||
+        !SpliceKit_revisionMatches(source, &current, snapshot[@"fileIdentity"], NSProcessInfo.processInfo.systemUptime + 20))
+        return;
+    // Withdraw the temporary capture before deleting it. A different entry
+    // saved to the original pathname during cleanup must remain recoverable.
+    NSString *parent = source.stringByDeletingLastPathComponent;
+    NSString *retired = [@".splicekit-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *path = [parent stringByAppendingPathComponent:retired];
+    int fd = open(parent.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return;
+    @try {
+        if (renameatx_np(fd, source.lastPathComponent.fileSystemRepresentation, fd, retired.fileSystemRepresentation, RENAME_EXCL))
+            return;
+        if (SpliceKit_movedRevision(path, snapshot[@"fileIdentity"], 1)) {
+            unlinkat(fd, retired.fileSystemRepresentation, 0);
+        } else if (renameatx_np(fd, retired.fileSystemRepresentation, fd, source.lastPathComponent.fileSystemRepresentation, RENAME_EXCL)) {
+            SpliceKit_log(@"[OTIO] Changed XML capture retained at %@", path);
+        }
+    } @finally {
+        close(fd);
+    }
 }
 
 static NSDictionary *SpliceKit_exportXMLFile(NSString *requestedPath, id replaceExisting,
@@ -23392,11 +23498,12 @@ static NSDictionary *SpliceKit_renderMusic(NSDictionary *params, Class exportCla
             return SpliceKit_checkRenderedMusic(stage, durationSeconds, fitted, deadline, &measured);
         });
     if (published[@"error"]) return published;
-    return @{@"status": @"ok", @"path": outputPath, @"format": format,
+    NSMutableDictionary *receipt = [published mutableCopy];
+    [receipt addEntriesFromDictionary:@{@"format": format,
              @"durationSeconds": durationSecondsNum, @"requestedDurationSeconds": durationSecondsNum,
              @"fittedDurationSeconds": @(fitted), @"actualDurationSeconds": @(measured),
-             @"durationToleranceSeconds": @(SpliceKit_musicTolerance), @"fileSizeBytes": published[@"bytes"],
-             @"fileIdentity": published[@"fileIdentity"]};
+             @"durationToleranceSeconds": @(SpliceKit_musicTolerance), @"fileSizeBytes": published[@"bytes"]}];
+    return receipt;
 }
 
 static NSDictionary *SpliceKit_handleFlexMusicRender(NSDictionary *params) {
@@ -27870,6 +27977,9 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     }
 
     if (result[@"error"] && ![result[@"error"] isKindOfClass:[NSDictionary class]]) {
+        if ((result[@"uncertain"] || result[@"stagingPath"]) &&
+            ([method isEqual:@"fcpxml.export"] || [method isEqual:@"flexmusic.renderToFile"]))
+            return @{@"error": @{@"code": @(-32000), @"message": result[@"error"], @"data": result}};
         if (result[@"partial"] && ([method hasPrefix:@"mixer."] || [method isEqualToString:@"inspector.set"])) {
             return @{@"error": @{@"code": @(-32000), @"message": result[@"error"], @"data": result}};
         }

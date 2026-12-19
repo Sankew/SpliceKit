@@ -2,6 +2,10 @@
 // for editor objects. Never access the real pasteboard or start the bridge.
 #import <AppKit/AppKit.h>
 #import <sys/stat.h>
+#import <stdio.h>
+#import <unistd.h>
+#import <fcntl.h>
+#include <errno.h>
 #include <float.h>
 // Model one destination on a coarse volume. Keep the actual directory,
 // inode, size, links and bytes. Only its two recorded timestamps stand still.
@@ -16,6 +20,8 @@ static int applyExportClock(int status, struct stat *item) {
 }
 static int exportLstat(const char *path, struct stat *item) { return applyExportClock(lstat(path, item), item); }
 static int exportFstat(int fd, struct stat *item) { return applyExportClock(fstat(fd, item), item); }
+static int fixtureExportRename(int fromFD, const char *from, int toFD, const char *to, unsigned int flags);
+static int fixtureExportLink(int fromFD, const char *from, int toFD, const char *to, int flags);
 static NSUInteger generalReads, releases, imports, clipImports;
 static BOOL acceptImport, importPartially, missingDocumentSelector;
 static id importReceipt, importResults;
@@ -68,7 +74,11 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #define NSPasteboard TestPasteboard
 #define lstat exportLstat
 #define fstat exportFstat
+#define renameatx_np fixtureExportRename
+#define linkat fixtureExportLink
 #import "../Sources/SpliceKitServer.m"
+#undef linkat
+#undef renameatx_np
 #undef fstat
 #undef lstat
 #undef NSPasteboard
@@ -820,7 +830,7 @@ static void checkGain(void) {
                              @"otioTimelineConversionV2", @"fcpxmlImportAcknowledgement", @"fcpxmlProjectReceiptVerified",
                              @"fcpxmlImportDestinationVerified", @"fcpxmlImportDestinationCapture",
                              @"flexMusicSafePublication", @"flexMusicVerifiedDuration",
-                             @"fcpxmlVerifiedPublication", @"fcpxmlStructureVerified", @"fileRevisionVerified",
+                             @"fcpxmlVerifiedPublication", @"fcpxmlStructureVerified", @"fileRevisionVerified", @"fileExchangeVerified",
                              @"otioTimelineConversionV3", @"otioTimelineConversionV4"]) {
         CHECK(version[@"result"][@"capabilities"][name] == (__bridge id)kCFBooleanTrue);
     }
