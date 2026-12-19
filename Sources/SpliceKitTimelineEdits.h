@@ -28,7 +28,10 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 - (NSArray *)sourceRevision;
 - (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
 - (BOOL)hasSingleAudioSource:(NSDictionary *)row;
+- (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
+                         revision:(NSArray *)revision analyzed:(NSUInteger)analyzed skipped:(NSUInteger)skipped;
 - (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges;
+- (NSDictionary *)mutationFailure:(NSString *)failure;
 - (NSString *)editFrom:(double)start to:(double)end moveTo:(NSNumber *)destination;
 @end
 

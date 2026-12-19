@@ -1330,7 +1330,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     [self updateStatusUI:@"Deleting search results..."];
     for (NSNumber *idx in [NSOrderedSet orderedSetWithArray:wordIndicesToDelete]) {
         NSDictionary *step = [self deleteWordsFromIndex:idx.unsignedIntegerValue count:1];
-        if (step[@"error"]) return;
+        if (![step[@"status"] isEqual:@"ok"]) return;
     }
     [self updateStatusUI:@"Deleted search results"];
 }
@@ -4580,7 +4580,8 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     [self updateStatusUI:@"Moving clips on timeline..."];
 
     NSDictionary *result = [self moveWordsFromIndex:srcStart count:srcCount toIndex:destWordIdx];
-    [self updateStatusUI:result[@"error"] ?: [NSString stringWithFormat:@"Moved %lu word(s)", (unsigned long)srcCount]];
+    [self updateStatusUI:result[@"error"] ?: result[@"lastError"] ?:
+        [NSString stringWithFormat:@"Moved %lu word(s)", (unsigned long)srcCount]];
 }
 
 #pragma mark - Timeline Editing Operations
@@ -4660,7 +4661,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     failure = [self.editSession editFrom:start to:end moveTo:destination ? @(dest) : nil];
     if (failure) {
         self.editRevision = nil;
-        return @{@"error":[failure stringByAppendingString:@". Inspect the edit and refresh before continuing"]};
+        return [self.editSession mutationFailure:failure];
     }
     double length = end - start;
     double inserted = dest > start ? dest - length : dest;
@@ -4677,9 +4678,10 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             [self.mutableWords insertObjects:moved atIndexes:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(index, count)]];
         }
     }
-    if (![self refreshAfterEdits]) return @{@"error":@"Edit applied. Refresh transcript before editing again"};
-    if (self.editSession.selectionWarning)
-        return @{@"error":[@"Edit applied. " stringByAppendingString:self.editSession.selectionWarning]};
+    if (![self refreshAfterEdits] || self.editSession.selectionWarning) {
+        self.editRevision = nil;
+        return [self.editSession mutationFailure:@"Edit applied but refresh or selection restoration failed"];
+    }
     NSDictionary *range = @{@"start":@(start), @"end":@(end)};
     return destination ? @{@"status":@"ok", @"movedWords":@(count), @"from":range, @"to":@(dest)} :
         @{@"status":@"ok", @"deletedWords":@(count), @"timeRange":range, @"duration":@(length)};
@@ -4688,7 +4690,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 - (NSDictionary *)deleteWordsFromIndex:(NSUInteger)index count:(NSUInteger)count {
     __block NSDictionary *result;
     SpliceKit_executeOnMainThread(^{ result = [self editWords:index count:count destination:nil]; });
-    if (result[@"error"]) [self updateStatusUI:result[@"error"]];
+    if (result[@"error"] || result[@"lastError"]) [self updateStatusUI:result[@"error"] ?: result[@"lastError"]];
     return result;
 }
 

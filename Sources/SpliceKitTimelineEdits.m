@@ -234,7 +234,40 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return time - shift;
 }
 
-@implementation SpliceKitEditSession
+@implementation SpliceKitEditSession {
+    NSMutableArray<NSDictionary *> *_verifiedChanges;
+    NSDictionary *_pendingChange;
+}
+
+// A void call can throw or return before a change is observable. Keep it
+// separate from both a preflight failure and a change verified by readback.
+- (void)beginChange:(NSString *)stage start:(double)start end:(double)end {
+    _pendingChange = @{@"stage":stage, @"start":@(start), @"end":@(end)};
+}
+
+- (void)confirmChange {
+    if (!_verifiedChanges) _verifiedChanges = [NSMutableArray array];
+    [_verifiedChanges addObject:_pendingChange];
+    _pendingChange = nil;
+}
+
+- (NSDictionary *)mutationFailure:(NSString *)failure {
+    BOOL partial = _verifiedChanges.count || _pendingChange || _selectionWarning;
+    NSString *message = failure ?: @"Unconfirmed edit";
+    if (_selectionWarning && ![message containsString:_selectionWarning])
+        message = [message stringByAppendingFormat:@". %@", _selectionWarning];
+    if (partial) {
+        message = [message stringByAppendingFormat:@". Verified %lu change(s)%@. Inspect the timeline and refresh before retrying",
+            (unsigned long)_verifiedChanges.count, _pendingChange ?
+            [NSString stringWithFormat:@", %@ unconfirmed", _pendingChange[@"stage"]] : @""];
+    }
+    NSMutableDictionary *result = [@{@"status":partial ? @"partial" : @"error", @"lastError":message,
+        @"verifiedChanges":[_verifiedChanges copy] ?: @[], @"uncertain":_pendingChange ? @YES : @NO,
+        @"lastVerifiedStage":_verifiedChanges.lastObject[@"stage"] ?: @"none"} mutableCopy];
+    if (_pendingChange) result[@"attemptedChange"] = _pendingChange;
+    if (_selectionWarning) result[@"selectionWarning"] = _selectionWarning;
+    return result;
+}
 
 + (instancetype)capture {
     @try {
@@ -421,6 +454,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     @try {
         NSArray *target = @[row[@"item"]];
         if (![self setItems:target] || ![self at:time selected:target]) return @"Blade target was not confirmed";
+        [self beginChange:@"split" start:time end:time];
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, blade, nil);
         NSArray *after = [self readRows];
         NSUInteger index = [_rows indexOfObjectIdenticalTo:row];
@@ -432,6 +466,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
             if (i != index && !SKEditSameRow(_rows[i], after[i + (i > index)], 0))
                 return @"Another item changed during the split";
         _rows = after;
+        [self confirmChange];
     } @finally {
         [self restoreItems:previous affected:row[@"item"]];
     }
@@ -505,13 +540,14 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     if (copied == before || ![board.types containsObject:@"com.apple.flexo.proFFPasteboardUTI"] ||
         ![self matches] || ![self setItems:@[]] || ![self seek:at] || ![self at:at selected:@[]] ||
         board.changeCount != copied) return @"Copy or destination not confirmed. Original retained";
+    double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
+    [self beginChange:@"paste" start:at end:at + length];
     ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(paste:), nil);
     NSArray *after = [self readRows];
     NSString *uncertain = @"Paste not confirmed. Original retained. Inspect the timeline before retrying";
     if (after.count != _rows.count + 1) return uncertain;
     NSUInteger index = 0;
     while (index < _rows.count && [_rows[index][@"start"] doubleValue] < at) ++index;
-    double length = [row[@"end"] doubleValue] - [row[@"start"] doubleValue];
     NSDictionary *inserted = after[index];
     if (![inserted[@"source"] isEqual:row[@"source"]] || inserted[@"item"] == row[@"item"] ||
         !SKEditClose([inserted[@"start"] doubleValue], at) ||
@@ -520,10 +556,14 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (!SKEditSameRow(_rows[i], after[i + (i >= index)], i >= index ? length : 0)) return uncertain;
     }
     _rows = after;
+    [self confirmChange];
     return nil;
 }
 
 - (NSString *)editFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    _verifiedChanges = nil;
+    _pendingChange = nil;
+    _selectionWarning = nil;
     NSArray *previous = SKEditSelection(_timeline);
     id original = [self rowAt:start][@"item"];
     BOOL changedSelection = NO;
@@ -550,6 +590,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (index == NSNotFound || ![segment[@"source"][@"linear"] boolValue] ||
             ![self selectionIsItems:@[segment[@"item"]]] || ![self active])
             return @"Original selection, mapping or sequence changed";
+        [self beginChange:@"delete" start:[segment[@"start"] doubleValue] end:[segment[@"end"] doubleValue]];
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);
         NSArray *after = [self readRows];
         if (!after || after.count + 1 != _rows.count) return @"Ripple delete not confirmed. Inspect before retrying";
@@ -558,12 +599,27 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
                 return @"Unexpected ripple result. Inspect the timeline before retrying";
         }
         _rows = after;
+        [self confirmChange];
         return nil;
     } @catch (NSException *e) {
         return e.reason ?: @"Edit not confirmed. Inspect before retrying";
     } @finally {
         if (changedSelection) [self restoreItems:previous affected:original];
     }
+}
+
+- (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
+                         revision:(NSArray *)revision analyzed:(NSUInteger)analyzed skipped:(NSUInteger)skipped {
+    NSMutableDictionary *report = [@{@"originalCount":@(inventory.count), @"analyzedCount":@(analyzed),
+        @"skippedCount":@(skipped), @"deletedCount":@0, @"status":@"error"} mutableCopy];
+    if (skipped || !inventory.count || analyzed != inventory.count) {
+        report[@"lastError"] = @"Incomplete audio coverage. Resolve skipped items and scan again. No cuts made";
+    } else if (_rows != inventory || ![self matches] || ![revision isEqual:self.sourceRevision]) {
+        report[@"lastError"] = @"Project or source changed during the scan. No cuts made";
+    } else {
+        [report addEntriesFromDictionary:[self removePauses:ranges]];
+    }
+    return report;
 }
 
 - (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges {
@@ -579,6 +635,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         @try { failure = [self editFrom:start to:end moveTo:nil]; }
         @catch (NSException *e) { failure = e.reason ?: @"Removal unconfirmed. Inspect the timeline"; }
         NSMutableDictionary *entry = [@{@"index":@(entries.count), @"success":failure ? @NO : @YES} mutableCopy];
+        entry[@"range"] = @{@"start":@(start), @"end":@(end)};
         [entries addObject:entry];
         if (failure) { entry[@"error"] = failure; break; }
         [removed addObject:@{@"start":@(start), @"end":@(end)}];
@@ -586,6 +643,11 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (_selectionWarning) { entry[@"warning"] = _selectionWarning; break; }
     }
     NSMutableDictionary *summary = [SKBatchSummary(entries, plan.count, @"ok") mutableCopy];
+    if (failure || (entries.count && _selectionWarning)) {
+        [summary addEntriesFromDictionary:[self mutationFailure:failure ?: _selectionWarning]];
+        if (removed.count) summary[@"status"] = @"partial";
+        summary[@"failedRange"] = entries.lastObject[@"range"];
+    }
     [summary addEntriesFromDictionary:@{@"deletedCount":@(removed.count), @"totalSilences":@(plan.count),
                                       @"timeRemoved":@(total), @"removed":removed}];
     return summary;

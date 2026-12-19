@@ -47,7 +47,64 @@ static NSDictionary *runPauseEdit(BOOL selected) {
     return SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":@0.3});
 }
 
+static void checkScanScopeAndProgress(void) {
+    for (NSNumber *count in @[@1, @2, @501]) {
+        FixtureTimeline *host = editFixture();
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSUInteger i = 0; i < count.unsignedIntegerValue; ++i) [items addObject:piece(4*i, 4, 0)];
+        host.clips = items;
+        host.selectedItems = @[];
+        if (items.count == 2) [items.lastObject setFileURL:nil];
+        FixtureEdit *edit = [FixtureEdit capture];
+        double start = items.count == 501 ? 2001 : 1;
+        NSArray *ranges = @[@{@"start":@(start), @"end":@(start + 1)}];
+        BOOL skipped = items.count == 2;
+        NSDictionary *report = [edit applySilenceScan:ranges inventory:edit.rows revision:edit.sourceRevision
+                                             analyzed:items.count - skipped skipped:skipped];
+        CHECK([report[@"originalCount"] isEqual:count] && [report[@"skippedCount"] boolValue] == skipped);
+        if (skipped) CHECK(report[@"lastError"] && !host.blades && !host.deletions.count);
+        else CHECK([report[@"deletedCount"] isEqual:@1] && edit.rows.count == items.count + 1 &&
+                   [host.deletions.firstObject[0] isEqual:@(start)]);
+    }
+    FixtureTimeline *host = editFixture();
+    host.clips = @[piece(0, 4, 0)];
+    host.selectedItems = @[];
+    FixtureEdit *edit = [FixtureEdit capture];
+    NSDictionary *whole = [edit applySilenceScan:@[@{@"start":@0, @"end":@4}] inventory:edit.rows
+                                      revision:edit.sourceRevision analyzed:1 skipped:0];
+    CHECK([whole[@"originalCount"] isEqual:@1] && [whole[@"deletedCount"] isEqual:@1] && !edit.rows.count);
+
+    for (NSString *mode in @[@"ignoreSelection", @"ignoreBlade", @"ignoreDeleteNumber", @"ignoreRestore"]) {
+        host = transcriptHost();
+        [host setValue:@YES forKey:mode];
+        addSpokenWord(0, 2);
+        addSpokenWord(3, 1);
+        [fixturePanel detectSilences];
+        NSDictionary *failure = runPauseEdit(NO);
+        CHECK([failure[@"status"] isEqual:@"partial"] && [failure[@"deletedCount"] isEqual:@0]);
+        CHECK([failure[@"failedRange"] isEqual:@{@"start":@2, @"end":@3}]);
+        CHECK(!fixturePanel.editRevision && [fixturePanel.notice isEqual:failure[@"lastError"]]);
+        if (host.ignoreSelection) {
+            CHECK(![failure[@"uncertain"] boolValue] && [failure[@"lastVerifiedStage"] isEqual:@"split"]);
+            CHECK([failure[@"verifiedChanges"] count] == 2 && !host.deletions.count);
+        } else if (host.ignoreRestore) {
+            CHECK(failure[@"selectionWarning"] && [failure[@"verifiedChanges"] count] == 1);
+        } else {
+            CHECK([failure[@"uncertain"] boolValue] &&
+                  [failure[@"attemptedChange"][@"stage"] isEqual:(host.ignoreBlade ? @"split" : @"delete")]);
+        }
+    }
+    host = transcriptHost();
+    host.ignoreSelection = YES;
+    addSpokenWord(2, 1);
+    NSDictionary *word = [fixturePanel deleteWordsFromIndex:0 count:1];
+    CHECK([word[@"status"] isEqual:@"partial"] && [word[@"verifiedChanges"] count] == 2);
+    CHECK([fixturePanel.notice isEqual:word[@"lastError"]] && !host.deletions.count);
+    puts("PASS fixed scan scope, item 501, skipped media, whole clip, split-only and uncertain edits");
+}
+
 static void checkTranscriptPauses(void) {
+    checkScanScopeAndProgress();
     for (NSNumber *ui in @[@NO, @YES]) {
         for (NSNumber *final in @[@NO, @YES]) {
             FixtureTimeline *host = transcriptHost();

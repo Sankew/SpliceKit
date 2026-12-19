@@ -3737,6 +3737,7 @@ static NSString *FCPStripStopWords(NSString *query) {
 
 - (void)performRemoveSilencesWithThreshold:(NSString *)threshold minDuration:(double)minDuration padding:(double)padding {
     SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+    NSArray *inventory = edit.rows;
     NSArray *revision = edit.sourceRevision;
     NSPanel *hud = [self showProcessingHUD:@"Analyzing audio for silences..."];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -3758,7 +3759,7 @@ static NSString *FCPStripStopWords(NSString *query) {
             NSString *padStr = [NSString stringWithFormat:@"%.2f", padding];
             NSMutableArray *proposals = [NSMutableArray array];
             NSUInteger analyzed = 0, skipped = 0;
-            for (NSDictionary *row in edit.rows) {
+            for (NSDictionary *row in inventory) {
                 @autoreleasepool {
                     NSDictionary *source = row[@"source"];
                     NSString *path = source[@"path"];
@@ -3793,11 +3794,8 @@ static NSString *FCPStripStopWords(NSString *query) {
             }
             __block NSDictionary *outcome = nil;
             SpliceKit_executeOnMainThread(^{
-                if (![edit matches] || ![revision isEqual:edit.sourceRevision]) {
-                    outcome = @{@"error":@"Cannot verify the original project, media and complete timeline. No cuts made."};
-                } else {
-                    outcome = [edit removePauses:proposals];
-                }
+                outcome = [edit applySilenceScan:proposals inventory:inventory revision:revision
+                                         analyzed:analyzed skipped:skipped];
             });
             [self dismissProcessingHUD:hud];
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -3810,7 +3808,7 @@ static NSString *FCPStripStopWords(NSString *query) {
                 alert.informativeText = [NSString stringWithFormat:
                     @"Analyzed %lu of %lu items. Skipped %lu offline, unsupported or unreadable items.\n"
                      "Confirmed %lu removals (%.2fs). Threshold %@, minimum %@s, padding %@s.%@",
-                    (unsigned long)analyzed, (unsigned long)edit.rows.count, (unsigned long)skipped,
+                    (unsigned long)analyzed, (unsigned long)inventory.count, (unsigned long)skipped,
                     (unsigned long)done, [outcome[@"timeRemoved"] doubleValue], threshold, minDurStr, padStr,
                     error ? [@"\n" stringByAppendingString:error] : @""];
                 [alert runModal];
