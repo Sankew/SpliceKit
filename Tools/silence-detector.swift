@@ -5,8 +5,7 @@
 //  Uses AVAssetReader + vDSP (Accelerate) for all-native audio analysis.
 //  Two modes:
 //    - Fixed threshold: silence = RMS below a given dB level
-//    - Adaptive (default): classifies speech vs silence using sliding-window
-//      energy variance, so it works across different recording levels.
+//    - Adaptive (default): require affirmative quiet evidence on every channel.
 //
 //  Used by the Command Palette's silence analysis.
 //
@@ -29,6 +28,7 @@ struct SilentRange: Codable {
 struct AnalysisResult: Codable {
     let filePath: String
     let audioTrackCount: Int
+    let channelAnalysisVersion: Int
     let totalDuration: Double
     let silentRanges: [SilentRange]
     let analysisRange: AnalysisRange?
@@ -92,7 +92,7 @@ func readRMSValues(
     startTime: Double?,
     endTime: Double?,
     chunkSize: Int = 4096
-) async -> (rmsValues: [(time: Double, rms: Float)], totalDuration: Double, audioEnd: Double)? {
+) async -> (rmsValues: [(time: Double, levels: [Float])], totalDuration: Double, audioEnd: Double)? {
     let url = URL(fileURLWithPath: filePath)
     let asset = AVURLAsset(url: url)
 
@@ -149,22 +149,20 @@ func readRMSValues(
     }
 
     let sampleRate: Double = 44100.0
-    var rmsValues: [(time: Double, rms: Float)] = []
+    var rmsValues: [(time: Double, levels: [Float])] = []
     var totalSamplesProcessed = 0
     var accumulator = [Float]()
     var channels = 0
 
     func consume(_ frames: Int) {
-        let rms = accumulator.withUnsafeBufferPointer { samples -> Float in
-            var loudest: Float = 0
-            for channel in 0..<channels {
+        let levels = accumulator.withUnsafeBufferPointer { samples in
+            (0..<channels).map { channel -> Float in
                 var rms: Float = 0
                 vDSP_rmsqv(samples.baseAddress!.advanced(by: channel), vDSP_Stride(channels), &rms, vDSP_Length(frames))
-                loudest = max(loudest, rms)
+                return rms
             }
-            return loudest
         }
-        rmsValues.append((start + Double(totalSamplesProcessed) / sampleRate, rms))
+        rmsValues.append((start + Double(totalSamplesProcessed) / sampleRate, levels))
         accumulator.removeFirst(frames * channels)
         totalSamplesProcessed += frames
     }
@@ -213,72 +211,25 @@ func readRMSValues(
     return (rmsValues, totalDuration, min(end, audioEnd))
 }
 
-// MARK: - Adaptive threshold using energy variance
-//
-// The key insight: speech has *varying* energy (words, pauses, emphasis),
-// while silence/room tone has *constant* energy. We detect this by computing
-// the variance of dB values in a sliding window. High variance = speech.
-
-/// Classify each chunk as speech or silence using sliding window energy variance.
-func classifySpeechSilence(
-    rmsValues: [(time: Double, rms: Float)],
-    windowChunks: Int = 8  // ~0.75s window at 4096/44100
-) -> (isSpeech: [Bool], noiseFloorDB: Double, speechDB: Double) {
-    let count = rmsValues.count
-    // A short voiced selection has too little context to estimate a noise
-    // floor. Only classify digital silence for removal in that case.
-    guard count > windowChunks else { return (rmsValues.map { $0.rms > 0 }, -96, -96) }
-
-    // Convert to dB for perceptually meaningful variance calculation
-    let dbValues = rmsValues.map { $0.rms > 0 ? 20.0 * log10(Double($0.rms)) : -96.0 }
-
-    // Compute sliding window variance of dB values
-    var variances = [Double](repeating: 0, count: count)
-    let half = windowChunks / 2
-    for i in 0..<count {
-        let lo = max(0, i - half)
-        let hi = min(count - 1, i + half)
-        let n = hi - lo + 1
-        var sum = 0.0, sumSq = 0.0
-        for j in lo...hi {
-            sum += dbValues[j]
-            sumSq += dbValues[j] * dbValues[j]
-        }
-        let mean = sum / Double(n)
-        variances[i] = sumSq / Double(n) - mean * mean
+// Estimate each channel separately. Flat or short non-zero audio cannot
+// establish a floor. Never promote an audible steady signal to room tone.
+func classifyChannel(_ levels: [Float]) -> (quiet: [Bool], floor: Double, speech: Double, threshold: Double) {
+    let db = levels.map { $0 > 0 ? 20 * log10(Double($0)) : -96.0 }
+    let sorted = db.sorted()
+    let noise = sorted[sorted.count / 10]
+    let speech = sorted[sorted.count * 8 / 10]
+    let reliable = levels.count > 8 && speech - noise >= 12 && noise < -55
+    // Only low-level audio close to a well-separated floor can qualify.
+    // The absolute ceiling also applies when the speech estimate is loud.
+    let threshold = reliable ? min(-55, noise + 6) : -96
+    let quiet = levels.indices.map { i -> Bool in
+        if levels[i] == 0 { return true }
+        guard reliable, db[i] < threshold else { return false }
+        // Preserve changing low-level dialogue, even under a louder channel.
+        let window = db[max(0, i - 2)...min(db.count - 1, i + 2)]
+        return (window.max()! - window.min()!) <= 3
     }
-
-    // Threshold: chunks with variance above median*0.3 have enough fluctuation to be speech.
-    // The 0.5 floor prevents false positives in very quiet content.
-    let sortedVar = variances.sorted()
-    let medianVar = sortedVar[count / 2]
-    let varThreshold = max(medianVar * 0.3, 0.5)
-
-    var isSpeech = variances.map { $0 > varThreshold }
-
-    // Smooth: fill small gaps in speech (< 3 chunks ~ 0.28s) to avoid choppy cuts
-    for i in 0..<count {
-        if !isSpeech[i] {
-            let lookback = max(0, i - 3)
-            let lookahead = min(count - 1, i + 3)
-            let backSpeech = (lookback..<i).contains(where: { isSpeech[$0] })
-            let aheadSpeech = i + 1 <= lookahead && (i+1...lookahead).contains(where: { isSpeech[$0] })
-            if backSpeech && aheadSpeech { isSpeech[i] = true }
-        }
-    }
-
-    // Also mark as speech if the absolute level is well above the noise floor
-    let sortedDB = dbValues.sorted()
-    let noiseFloor = sortedDB[max(0, count / 10)]      // 10th percentile = noise floor
-    let speechLevel = sortedDB[min(count - 1, count * 8 / 10)]  // 80th percentile = speech
-
-    // If a chunk is > noise floor + 70% of dynamic range, it's definitely speech
-    let highLevelThreshold = noiseFloor + (speechLevel - noiseFloor) * 0.7
-    for i in 0..<count {
-        if dbValues[i] > highLevelThreshold { isSpeech[i] = true }
-    }
-
-    return (isSpeech, noiseFloor, speechLevel)
+    return (quiet, noise, speech, threshold)
 }
 
 // MARK: - Find silent ranges from RMS values
@@ -286,8 +237,7 @@ func classifySpeechSilence(
 /// Convert RMS measurements into discrete silent time ranges.
 /// Applies minimum duration filtering and padding to avoid cutting into speech.
 func findSilentRanges(
-    rmsValues: [(time: Double, rms: Float)],
-    thresholdLinear: Float,
+    chunks: [(time: Double, quiet: Bool)],
     minSilenceDuration: Double,
     padding: Double,
     audioEnd: Double
@@ -295,8 +245,8 @@ func findSilentRanges(
     var silentRanges: [SilentRange] = []
     var currentSilenceStart: Double? = nil
 
-    for (time, rms) in rmsValues {
-        if rms <= thresholdLinear {
+    for (time, quiet) in chunks {
+        if quiet {
             if currentSilenceStart == nil {
                 currentSilenceStart = time
             }
@@ -365,59 +315,31 @@ func analyzeAudio(
     var speechDB: Double? = nil
     var computedDB: Double? = nil
     let effectiveDB: Double
-    let silentRanges: [SilentRange]
-
+    let quiet: [Bool]
     if let manualDB = thresholdDB {
-        // Fixed threshold mode -- user specified an exact dB level
-        let thresholdLinear = Float(pow(10.0, manualDB / 20.0))
+        let threshold = Float(pow(10.0, manualDB / 20.0))
         effectiveDB = manualDB
-        silentRanges = findSilentRanges(
-            rmsValues: rmsValues,
-            thresholdLinear: thresholdLinear,
-            minSilenceDuration: minSilenceDuration,
-            padding: padding,
-            audioEnd: audioEnd
-        )
+        quiet = rmsValues.map { $0.levels.allSatisfy { $0 <= threshold } }
     } else {
-        // Adaptive mode: use energy variance to classify speech vs silence
-        let (isSpeech, noise, speech) = classifySpeechSilence(rmsValues: rmsValues)
-        noiseFloorDB = noise
-        speechDB = speech
-        // Place the threshold at 35% of the dynamic range above the noise floor
-        effectiveDB = noise + (speech - noise) * 0.35
+        var allQuiet = [Bool](repeating: true, count: rmsValues.count)
+        var floors = [Double](), estimates = [Double](), thresholds = [Double]()
+        for channel in rmsValues[0].levels.indices {
+            let decision = classifyChannel(rmsValues.map { $0.levels[channel] })
+            floors.append(decision.floor)
+            estimates.append(decision.speech)
+            thresholds.append(decision.threshold)
+            for i in allQuiet.indices where !decision.quiet[i] { allQuiet[i] = false }
+        }
+        quiet = allQuiet
+        noiseFloorDB = floors.max()
+        speechDB = estimates.max()
+        effectiveDB = thresholds.max() ?? -96
         computedDB = effectiveDB
-        fputs("Adaptive: noise=\(String(format: "%.1f", noise)) dB, speech=\(String(format: "%.1f", speech)) dB\n", stderr)
-
-        // Convert boolean classification to time ranges
-        var ranges: [SilentRange] = []
-        var silenceStart: Double? = nil
-        for i in 0..<rmsValues.count {
-            let time = rmsValues[i].time
-            if !isSpeech[i] {
-                if silenceStart == nil { silenceStart = time }
-            } else {
-                if let start = silenceStart {
-                    let dur = time - start
-                    if dur >= minSilenceDuration {
-                        let ps = start + padding
-                        let pe = time - padding
-                        if pe > ps { ranges.append(SilentRange(start: ps, end: pe, duration: pe - ps)) }
-                    }
-                    silenceStart = nil
-                }
-            }
-        }
-        // Trailing silence
-        if let start = silenceStart {
-            let dur = audioEnd - start
-            if dur >= minSilenceDuration {
-                let ps = start + padding
-                let pe = audioEnd - padding
-                if pe > ps { ranges.append(SilentRange(start: ps, end: pe, duration: pe - ps)) }
-            }
-        }
-        silentRanges = ranges
     }
+    let silentRanges = findSilentRanges(
+        chunks: rmsValues.indices.map { (time: rmsValues[$0].time, quiet: quiet[$0]) },
+        minSilenceDuration: minSilenceDuration, padding: padding, audioEnd: audioEnd
+    )
 
     var analysisRange: AnalysisResult.AnalysisRange? = nil
     if startTime != nil || endTime != nil {
@@ -427,6 +349,7 @@ func analyzeAudio(
     return AnalysisResult(
         filePath: filePath,
         audioTrackCount: 1,
+        channelAnalysisVersion: 2,
         totalDuration: totalDuration,
         silentRanges: silentRanges,
         analysisRange: analysisRange,

@@ -25,7 +25,7 @@ static NSArray<NSDictionary *> *SpliceKit_detectSilentRanges(NSTask *task, NSStr
     if (![ranges isKindOfClass:NSArray.class]) return nil;
     NSDictionary *analysis = result[@"analysisRange"];
     if (![analysis isKindOfClass:NSDictionary.class] || ![result[@"filePath"] isEqual:path] ||
-        ![result[@"audioTrackCount"] isEqual:@1] ||
+        ![result[@"channelAnalysisVersion"] isEqual:@2] || ![result[@"audioTrackCount"] isEqual:@1] ||
         CFGetTypeID((__bridge CFTypeRef)result[@"audioTrackCount"]) == CFBooleanGetTypeID()) return nil;
     for (id number in @[result[@"totalDuration"] ?: NSNull.null, analysis[@"start"] ?: NSNull.null,
                         analysis[@"end"] ?: NSNull.null]) {

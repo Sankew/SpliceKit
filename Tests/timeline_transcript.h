@@ -67,6 +67,16 @@ static void checkTranscriptPauses(void) {
             CHECK(!host.blades && !host.deletions.count);
         }
         FixtureTimeline *host = transcriptHost();
+        host.fps = 24;
+        fixturePanel.editSession = [FixtureEdit capture];
+        fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+        fixturePanel.silenceThreshold = 0.5;
+        for (NSUInteger i = 0; i < 8; ++i) addSpokenWord(i / 4.0, 0.25);
+        SpliceKitTranscriptWord *sentinel = addSpokenWord(2, 1.5);
+        [fixturePanel detectSilences];
+        CHECK(!fixturePanel.silences.count && [runPauseEdit(ui.boolValue)[@"deletedCount"] isEqual:@0]);
+        CHECK(sentinel.duration == 1.5 && !host.blades && !host.deletions.count);
+        host = transcriptHost();
         addSpokenWord(0, 2);
         addSpokenWord(3, 5);
         SpliceKitTranscriptWord *last = addSpokenWord(10, 1.2);

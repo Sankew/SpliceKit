@@ -9,8 +9,9 @@ static int emitFixture(NSString *mode) {
     alarm(15);
     if ([mode isEqual:@"legacy"]) { puts("{\"silentRanges\":[]}"); return 0; }
     printf("{\"filePath\":\"media\",\"totalDuration\":40000,\"analysisRange\":{\"start\":0,\"end\":%d},"
-           "\"audioTrackCount\":%d,\"silentRanges\":",
-           [mode isEqual:@"short"] ? 10 : 40000, [mode isEqual:@"multi"] ? 2 : 1);
+           "\"audioTrackCount\":%d,\"channelAnalysisVersion\":%d,\"silentRanges\":",
+           [mode isEqual:@"short"] ? 10 : 40000, [mode isEqual:@"multi"] ? 2 : 1,
+           [mode isEqual:@"oldAuto"] ? 1 : 2);
     if ([mode isEqual:@"large"]) {
         char bytes[8192] = {0};
         for (int i = 0; i < 128; i++) fwrite(bytes, 1, sizeof(bytes), stderr);
@@ -44,7 +45,7 @@ int main(int argc, const char **argv) {
         CHECK([detect(@"empty") isEqual:@[]]);
         CHECK(!detect(@"failed") && !detect(@"malformed") && !detect(@"overlap"));
         puts("PASS empty, failed and malformed analysis results are distinct");
-        CHECK(!detect(@"short") && !detect(@"multi") && !detect(@"legacy"));
+        CHECK(!detect(@"short") && !detect(@"multi") && !detect(@"legacy") && !detect(@"oldAuto"));
         puts("PASS incomplete, multitrack and unverified analyses are rejected");
     }
 }
