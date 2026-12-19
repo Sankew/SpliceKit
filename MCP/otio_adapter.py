@@ -26,33 +26,61 @@ def _otio_prepare_for_fcp(timeline):
     # The FCPXML writer cannot represent notes on containers. Refuse the
     # conversion before handing a silently changed timeline to the editor.
     containers = [timeline.tracks]
+    gaps = []
     while containers:
         container = containers.pop()
         if getattr(container, "markers", None):
             raise ValueError("Track and Stack markers cannot be preserved in FCPXML")
-        containers.extend(child for child in container
-                          if isinstance(child, (otio.schema.Track, otio.schema.Stack)))
-    for track in timeline.tracks:
-        for i, item in enumerate(list(track)):
-            if (isinstance(item, otio.schema.Clip) and
-                    isinstance(item.media_reference, otio.schema.GeneratorReference)):
-                if not _otio_is_title_generator_reference(item.media_reference):
-                    track[i] = otio.schema.Gap(source_range=item.source_range)
+        for i, item in enumerate(container):
+            if isinstance(item, (otio.schema.Track, otio.schema.Stack)):
+                containers.append(item)
+            elif (isinstance(item, otio.schema.Clip)
+                  and isinstance(item.media_reference, otio.schema.GeneratorReference)
+                  and not _otio_is_title_generator_reference(item.media_reference)):
+                if getattr(item, "markers", None):
+                    raise ValueError(_GENERATOR_MARKER_ERROR)
+                gaps.append((container, i, item.source_range))
+    # Validate the entire timeline before changing even an earlier clip.
+    for container, i, source_range in gaps:
+        container[i] = otio.schema.Gap(source_range=source_range)
     return timeline
+
+
+_GENERATOR_MARKER_ERROR = "Cannot preserve a marker on a non-title generator. Move the marker before importing."
 
 
 def _otio_is_title_generator_reference(media_reference):
     """Detect title-like GeneratorReference metadata across adapter variants."""
-    title_generator_kinds = {"Title", "title", "fcpx.title"}
-    gen_kind = getattr(media_reference, "generator_kind", "")
-    if gen_kind in title_generator_kinds:
+    if isinstance(media_reference, dict):
+        kind, parameters = media_reference.get("generator_kind"), media_reference.get("parameters")
+    else:
+        kind, parameters = media_reference.generator_kind, media_reference.parameters
+    if kind in ("Title", "title", "fcpx.title"):
         return True
 
-    parameters = getattr(media_reference, "parameters", {}) or {}
-    # Real OTIO objects expose an AnyDictionary, not a built-in dict.
+    # The OTIO bindings use AnyDictionary and AnyVector for these fields.
     if not hasattr(parameters, "get"):
         return False
-    return bool(parameters.get("text_xml") or parameters.get("text_style_def_xml"))
+    return any(value and hasattr(value, "__getitem__") and not hasattr(value, "keys")
+               for value in (parameters.get("text_xml"), parameters.get("text_style_def_xml")))
+
+
+def check_generator_markers(node):
+    """Check the same active references as the native reader before adapter fallback."""
+    if not isinstance(node, dict):
+        return
+    if str(node.get("OTIO_SCHEMA", "")).startswith("Clip.") and node.get("markers") not in (None, []):
+        refs = node.get("media_references") or {}
+        key = node.get("active_media_reference_key")
+        ref = (refs.get(key if key is not None else "DEFAULT_MEDIA")
+               if refs or key is not None else node.get("media_reference"))
+        if (isinstance(ref, dict) and str(ref.get("OTIO_SCHEMA", "")).startswith("GeneratorReference.")
+                and not _otio_is_title_generator_reference(ref)):
+            raise ValueError(_GENERATOR_MARKER_ERROR)
+    if "tracks" in node:
+        check_generator_markers(node["tracks"])
+    for child in node.get("children") or []:
+        check_generator_markers(child)
 
 
 def _otio_fcpx_adapter_candidates():

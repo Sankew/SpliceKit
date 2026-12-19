@@ -131,8 +131,38 @@ struct TimelineExchange {
         }
         try Task.checkCancellation()
         let adapter = importAdapter ?? convert
-        let documents = try await adapter(["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]])
+        var input: [String: Value] = ["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]]
+        if ext == "otio" || path.isEmpty {
+            // An older adapter can silently turn a marked generator into a
+            // gap. Check the actual JSON passed to it, including collections.
+            let json: Value = path.isEmpty ? a["otio_json"] : .string(try String(contentsOf: url, encoding: .utf8))
+            try Self.checkGeneratorMarkers(json.decodedJSON())
+            input["otio_json"] = json
+            input["path"] = ""
+        }
+        let documents = try await adapter(input)
         return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext, destinationToken: token)
+    }
+
+    private static func checkGeneratorMarkers(_ node: Value) throws {
+        if node["OTIO_SCHEMA"].text.hasPrefix("Clip."), !node["markers"].isNull,
+           node["markers"].arrayValue?.isEmpty != true {
+            let refs = node["media_references"].fields
+            let key = node["active_media_reference_key"].stringValue
+            let ref = refs.isEmpty && key == nil ? node["media_reference"] : refs[key ?? "DEFAULT_MEDIA"] ?? .null
+            if ref["OTIO_SCHEMA"].text.hasPrefix("GeneratorReference."),
+               !["Title", "title", "fcpx.title"].contains(ref["generator_kind"].text) {
+                let title = ["text_xml", "text_style_def_xml"].contains { key in
+                    let value = ref["parameters"][key]
+                    return !value.text.isEmpty || !value.list.isEmpty
+                }
+                guard title else {
+                    throw ToolFailure("Cannot preserve a marker on a non-title generator. Move the marker before importing.")
+                }
+            }
+        }
+        if let tracks = node.fields["tracks"] { try checkGeneratorMarkers(tracks) }
+        for child in node["children"].list { try checkGeneratorMarkers(child) }
     }
 
     // Older adapters ignore replacement flags. Only the client sees the final

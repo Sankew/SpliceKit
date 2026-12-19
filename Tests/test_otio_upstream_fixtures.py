@@ -207,6 +207,56 @@ class OTIOUpstreamFixtureTests(unittest.TestCase):
             self.assertEqual((report["path"], report["bytes"]), (str(edit), edit.stat().st_size))
             self.assertEqual(otio.adapters.read_from_file(str(edit)).name, "Transitions_Test_Project")
 
+    def test_real_adapter_refuses_marked_generators_in_json_positional_and_menu_imports(self):
+        executable = self.fixture_root.parents[2] / "MCP" / "otio-adapter"
+        env = {**os.environ, "SPLICEKIT_OTIO_PYTHON": sys.executable}
+        env.pop("SPLICEKIT_OTIO_MENU_XML", None)
+        span = otio.opentime.TimeRange(otio.opentime.RationalTime(0, 24), otio.opentime.RationalTime(24, 24))
+        timeline = otio.schema.Timeline(name="Marked generator")
+        track = otio.schema.Track(kind=otio.schema.TrackKind.Video)
+        timeline.tracks.append(track)
+        media = otio.schema.ExternalReference(target_url="file:///original.mov", available_range=span)
+        track.append(otio.schema.Clip(name="Original", source_range=span, media_reference=media))
+        generator = otio.schema.GeneratorReference(generator_kind="color", available_range=span)
+        clip = otio.schema.Clip(name="Color", media_reference=generator, source_range=span)
+        clip.markers.append(otio.schema.Marker(name="Keep", marked_range=span))
+        track.append(clip)
+        with tempfile.TemporaryDirectory() as folder:
+            edit, xml = Path(folder) / "Cut.otio", Path(folder) / "Cut.fcpxml"
+            otio.adapters.write_to_file(timeline, str(edit))
+            original = edit.read_bytes()
+            request = json.dumps({"operation": "import", "path": str(edit)})
+            result = subprocess.run([executable], input=request, env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            failed, = json.loads(result.stdout)
+            self.assertIn("marker on a non-title generator", failed["error"])
+            self.assertNotIn("xml", failed)
+            for mode in ("fresh", "replace", "menu"):
+                flags = []
+                if mode == "replace":
+                    xml.write_bytes(b"existing project")
+                    flags.append("--replace-existing")
+                if mode == "menu":
+                    env["SPLICEKIT_OTIO_MENU_XML"] = "1"
+                result = subprocess.run([executable, "import", edit, xml, *flags], env=env, capture_output=True,
+                                        text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("marker on a non-title generator", result.stderr)
+                self.assertEqual(edit.read_bytes(), original)
+                if mode == "fresh":
+                    self.assertFalse(xml.exists())
+                else:
+                    self.assertEqual(xml.read_bytes(), b"existing project")
+
+        generator.generator_kind = "Title"
+        prepare = self.module.otio_adapter._otio_prepare_for_fcp
+        self.assertEqual(prepare(timeline).tracks[0][1].markers[0].name, "Keep")
+        generator.generator_kind = "color"
+        clip.markers.clear()
+        gap = prepare(timeline).tracks[0][1]
+        self.assertIsInstance(gap, otio.schema.Gap)
+        self.assertEqual(gap.source_range, span)
+
     def test_title_parameters_in_real_otio_dictionary(self):
         ref = otio.schema.GeneratorReference(generator_kind="custom", parameters={"text_xml": ["<text/>"]})
         self.assertTrue(self.module.otio_adapter._otio_is_title_generator_reference(ref))

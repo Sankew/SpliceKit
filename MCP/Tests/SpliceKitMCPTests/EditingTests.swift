@@ -1022,6 +1022,50 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     }
 }
 
+@Test func nativeRefusalCannotSendMarkedGeneratorsToALossyAdapter() async throws {
+    let generator: Value = ["OTIO_SCHEMA": "GeneratorReference.1", "generator_kind": "color"]
+    let title: Value = ["OTIO_SCHEMA": "GeneratorReference.1", "generator_kind": "fcpx.title"]
+    let text: Value = ["OTIO_SCHEMA": "GeneratorReference.1", "parameters": ["text_xml": ["<text/>"]]]
+    let empty: Value = ["OTIO_SCHEMA": "GeneratorReference.1", "parameters": ["text_xml": []]]
+    let cases = [(true, generator, true, false), (false, generator, true, false), (false, empty, true, false),
+                 (true, title, true, true), (false, text, true, true), (false, generator, false, true)]
+    let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".otio")
+    defer { try? FileManager.default.removeItem(at: file) }
+    for (legacy, ref, marked, allowed) in cases {
+        let markers: Value = marked ? [["name": "Keep"]] : []
+        let clip: Value = legacy
+            ? ["OTIO_SCHEMA": "Clip.1", "media_reference": ref, "markers": markers]
+            : ["OTIO_SCHEMA": "Clip.2", "active_media_reference_key": "chosen", "markers": markers,
+               "media_references": ["DEFAULT_MEDIA": title, "chosen": ref]]
+        let track: Value = ["children": [["OTIO_SCHEMA": "Clip.2"], clip]]
+        let tree: Value = ["children": [["tracks": ["children": [track]]]]]
+        let json = try tree.json()
+        try json.write(to: file, atomically: true, encoding: .utf8)
+        let args = try arguments("import_otio", legacy ? ["otio_json": .string(json)] : ["path": .string(file.path)])
+        var replies = [reply(1, importReady), reply(2, capturedEvent),
+                       reply(3, ["capabilities": ["otioTimelineConversionV4": true]]),
+                       reply(4, ["error": "unsupported timeline"])]
+        if allowed { replies += [reply(5, importReady), reply(6, importedProject)] }
+        let requests = try await recordedRequests(replies: replies) { bridge in
+            do {
+                let result = try await TimelineExchange(bridge: bridge).run("import_otio", args, importAdapter: { input in
+                    #expect(allowed)
+                    #expect(input["path"] == "" && input["otio_json"] == .string(json))
+                    return [["xml": projectXML]]
+                })
+                #expect(allowed)
+                #expect(try Value.string(result).decodedJSON()["status"] == "imported")
+            } catch let failure as ToolFailure {
+                #expect(!allowed && failure.message.contains("marker on a non-title generator"))
+            }
+        }
+        #expect(requests.filter { $0["method"] == "otio.toFCPXML" }.count == 1)
+        let submissions = requests.filter { $0["method"] == "fcpxml.import" }
+        #expect(submissions.count == (allowed ? 1 : 0))
+        if allowed { #expect(submissions.first?["params"]["expectedDestinationToken"] == "Event-A") }
+    }
+}
+
 @Test func fcpxmlPackageImportsAllProjectsWithoutAnAdapter() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".fcpxmld")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)

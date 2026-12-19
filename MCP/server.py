@@ -5048,6 +5048,16 @@ def import_otio(path: str = "", otio_json: str = "", rate: float = 0) -> str:
                      "timelines_imported": total if reply["status"] == "imported" else 0,
                      "timelines_accepted": total if reply["status"] == "accepted" else 0})
 
+    if ext == ".otio" or not path:
+        try:
+            # An older converter could silently replace a marked generator
+            # with a gap. Give it only the exact JSON we checked.
+            if path:
+                otio_json = Path(path).read_text(encoding="utf-8-sig")
+                path = ""
+            otio_adapter.check_generator_markers(json.loads(otio_json))
+        except (ValueError, OSError, TypeError, AttributeError) as exc:
+            return FailedResult(_fmt({**summary, "status": "error", "error": str(exc)}))
     try:
         documents = otio_adapter.convert({"operation": "import", "path": path, "otio_json": otio_json, "rate": rate})
     except ImportError as exc:

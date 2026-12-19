@@ -366,6 +366,60 @@ class OTIOCompatTests(unittest.TestCase):
                 self.assertIn("Track and Stack markers", self.module.import_otio(path="collection.aaf"))
             self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "fcpxml.captureImportDestination"] * 3)
 
+    def test_marked_generator_stops_adapter_before_any_gap_or_submission(self):
+        plain = FakeClip(FakeGeneratorReference("color"), "first")
+        marked = FakeClip(FakeGeneratorReference("color"), "second")
+        marked.markers = ["Keep this note"]
+        track = FakeTrack([plain, FakeTrack([FakeTrack([marked])])])
+        timeline = FakeTimeline([track])
+        writer = Mock(return_value=PROJECT)
+        with self.fake_otio(write_to_string=writer) as otio, \
+                patch.object(self.module.bridge, "call", side_effect=[READY, CAPTURE]) as call:
+            otio.adapters.read_from_file = Mock(return_value=timeline)
+            report = self.module.import_otio(path="Cut.aaf")
+            self.assertIsInstance(report, self.module.FailedResult)
+            self.assertIn("marker on a non-title generator", report)
+            self.assertIs(track[0], plain)
+            self.assertIs(track[1][0][0], marked)
+            self.assertEqual(marked.markers, ["Keep this note"])
+            writer.assert_not_called()
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["system.version", "fcpxml.captureImportDestination"])
+
+    def test_native_refusal_never_falls_back_to_an_adapter_that_would_drop_a_generator_marker(self):
+        generator = {"OTIO_SCHEMA": "GeneratorReference.1", "generator_kind": "color"}
+        title = dict(generator, generator_kind="fcpx.title")
+        for legacy, ref, marked, allowed in (
+            (True, generator, True, False), (False, generator, True, False),
+            (False, dict(generator, parameters={"text_xml": []}), True, False),
+            (True, title, True, True), (False, dict(generator, parameters={"text_style_def_xml": ["style"]}), True, True),
+            (False, generator, False, True),
+        ):
+            clip = {"markers": [{"name": "Keep"}] if marked else []}
+            if legacy:
+                clip.update(OTIO_SCHEMA="Clip.1", media_reference=ref)
+            else:
+                clip.update(OTIO_SCHEMA="Clip.2", active_media_reference_key="chosen",
+                            media_references={"DEFAULT_MEDIA": title, "chosen": ref})
+            raw = json.dumps({"children": [{"tracks": {"children": [{"children": [{"OTIO_SCHEMA": "Clip.2"}, clip]}]}}]})
+            responses = [READY, CAPTURE, READY, {"error": "unsupported timeline"}] + ([READY, IMPORTED] if allowed else [])
+            with self.subTest(clip=clip), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(self.module.otio_adapter, "convert", return_value=[{"xml": PROJECT}]) as convert, \
+                    patch.object(self.module.bridge, "call", side_effect=responses) as call:
+                path = Path(folder) / "京都.otio"
+                path.write_text(raw, encoding="utf-8")
+                report = self.module.import_otio(otio_json=raw) if legacy else self.module.import_otio(path=str(path))
+                methods = [c.args[0] for c in call.call_args_list]
+                self.assertEqual(methods.count("otio.toFCPXML"), 1)
+                self.assertEqual(methods.count("fcpxml.import"), int(allowed))
+                if allowed:
+                    self.assertEqual(json.loads(report)["status"], "imported")
+                    convert.assert_called_once_with({"operation": "import", "path": "", "otio_json": raw, "rate": 0})
+                    self.assertEqual(call.call_args.kwargs["expectedDestinationToken"], "Event-A")
+                else:
+                    self.assertIsInstance(report, self.module.FailedResult)
+                    self.assertIn("marker on a non-title generator", report)
+                    convert.assert_not_called()
+
     def test_adapter_only_host_accepts_without_claiming_completion(self):
         timeline = '<asset-clip duration="300/30s"><audio lane="-1" ref="music" duration="240/24s"/></asset-clip>'
         xml = PROJECT.replace("<spine/>", "<spine>" + timeline + "</spine>")
@@ -373,7 +427,7 @@ class OTIOCompatTests(unittest.TestCase):
         docs = [{"summary": {"name": "Mixed"}, "xml": xml}]
         with patch.object(self.module.otio_adapter, "convert", return_value=docs), \
                 patch.object(self.module.bridge, "call", side_effect=[probe, CAPTURE, probe, probe, ACCEPTED]) as call:
-            report = json.loads(self.module.import_otio(path="京都.otio"))
+            report = json.loads(self.module.import_otio(otio_json="{}"))
         self.assertEqual(report["status"], "accepted")
         self.assertEqual((report["timelines_imported"], report["timelines_accepted"]), (0, 1))
         self.assertEqual([c.args[0] for c in call.call_args_list],
@@ -1231,11 +1285,13 @@ class OTIOCompatTests(unittest.TestCase):
                 media_reference=FakeGeneratorReference(generator_kind="fcpx.generator"),
                 source_range="gap-range",
             )
+            title_kind.markers = ["Keep this title"]
             timeline = FakeTimeline(tracks=[FakeTrack([title_kind, title_params, non_title])])
 
             prepared = self.module.otio_adapter._otio_prepare_for_fcp(timeline)
 
             self.assertIs(prepared.tracks[0][0], title_kind)
+            self.assertEqual(title_kind.markers, ["Keep this title"])
             self.assertIs(prepared.tracks[0][1], title_params)
             self.assertIsInstance(prepared.tracks[0][2], FakeGap)
             self.assertEqual(prepared.tracks[0][2].source_range, "gap-range")
