@@ -567,6 +567,41 @@ static void checkImportEvidence(NSDictionary *request) {
     CHECK(imports == before && !lastImportURL);
     puts("PASS read-only capture binds document one and permits browser XML only with explicit project opt-out");
 
+    // The raw import and pasteboard routes must agree for one captured target.
+    for (NSString *method in @[@"fcpxml.import", @"fcpxml.pasteImport"]) {
+        for (NSString *kind in @[@"project", @"clips"]) {
+            BOOL project = [kind isEqual:@"project"];
+            NSMutableDictionary *bound = [@{@"internal": @YES, @"allowFileFallback": @NO,
+                @"expectedDestinationToken": capture[@"destinationToken"],
+                @"xml": project ? request[@"xml"] : next[@"xml"]} mutableCopy];
+            for (NSDictionary *option in @[@{}, @{@"requireProject": @YES}, @{@"requireProject": @NO}]) {
+                [bound addEntriesFromDictionary:option];
+                NSDictionary *reply = SpliceKit_handleRequest(@{@"method": method, @"params": bound});
+                if (project || [option[@"requireProject"] isEqual:@NO]) {
+                    NSDictionary *result = reply[@"result"];
+                    CHECK([result[@"importOK"] isEqual:@YES] && [result[@"status"] isEqual:@"accepted"]);
+                    CHECK([result[@"imported"] isEqual:@NO] && [result[@"importKind"] isEqual:kind]);
+                    CHECK([result[@"destinationToken"] isEqual:capture[@"destinationToken"]]);
+                    if (project) before++;
+                    else clips++;
+                } else {
+                    CHECK(!reply[@"result"] && [reply[@"error"][@"data"][@"importOK"] isEqual:@NO]);
+                }
+                CHECK(imports == before && clipImports == clips && !lastImportURL);
+            }
+            NSUInteger privateBoards = releases;
+            for (id invalid in @[@0, @1, @"false", NSNull.null]) {
+                bound[@"requireProject"] = invalid;
+                NSDictionary *reply = SpliceKit_handleRequest(@{@"method": method, @"params": bound});
+                CHECK(!reply[@"result"] && [reply[@"error"][@"data"][@"importOK"] isEqual:@NO]);
+                CHECK([reply[@"error"][@"message"] containsString:@"requireProject"]);
+                CHECK(imports == before && clipImports == clips && releases == privateBoards && !lastImportURL);
+            }
+        }
+    }
+    CHECK(SpliceKit_handlePasteboardImportXML(@{@"requireProject": NSNull.null})[@"error"] && generalReads == reads);
+    puts("PASS bound import and pasteboard agree on omitted, true and false project flags and refuse malformed flags before dispatch");
+
     NSString *folder = testExportFolder();
     NSString *input = [folder stringByAppendingPathComponent:@"Edit.otio"];
     CHECK([@"{}" writeToFile:input atomically:YES encoding:NSUTF8StringEncoding error:nil]);

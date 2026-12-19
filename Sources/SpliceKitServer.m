@@ -2143,6 +2143,10 @@ static NSString *SpliceKit_FCPXMLKind(NSString *xml, NSArray<NSDictionary *> **r
     return clips ? @"clips" : nil;
 }
 
+static BOOL SpliceKit_validXMLProjectFlag(id flag) {
+    return !flag || flag == (__bridge id)kCFBooleanTrue || flag == (__bridge id)kCFBooleanFalse;
+}
+
 // Existing bound requests are project-only unless the caller explicitly
 // allows a direct browser document. Never infer permission from a missing key.
 static BOOL SpliceKit_requiresXMLProject(NSDictionary *params) {
@@ -2151,6 +2155,8 @@ static BOOL SpliceKit_requiresXMLProject(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
+    if (!SpliceKit_validXMLProjectFlag(params[@"requireProject"]))
+        return @{@"error": @"requireProject must be a Boolean", @"importOK": @NO};
     NSString *xml = params[@"xml"];
     if (![xml isKindOfClass:NSString.class] || !xml.length) return @{@"error": @"xml parameter required"};
     BOOL useInternal = [params[@"internal"] boolValue];
@@ -2459,6 +2465,8 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
 }
 
 NSDictionary *SpliceKit_handlePasteboardImportXML(NSDictionary *params) {
+    if (!SpliceKit_validXMLProjectFlag(params[@"requireProject"]))
+        return @{@"error": @"requireProject must be a Boolean", @"importOK": @NO};
     NSString *xml = params[@"xml"];
     id expected = params[@"expectedDestinationToken"];
     if (expected && (![expected isKindOfClass:NSString.class] || ![expected length]))
