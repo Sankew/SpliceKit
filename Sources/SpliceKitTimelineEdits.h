@@ -22,10 +22,17 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 @property (nonatomic, readonly, copy) NSString *selectionWarning;
 + (instancetype)capture;
 - (BOOL)matches;
+- (BOOL)active;
+// Optional operation lifetime, checked again at the native write boundary.
+@property (nonatomic, copy) BOOL (^mayEdit)(void);
+- (BOOL)seek:(double)time;
+- (BOOL)selectionIsItems:(NSArray *)items;
+- (void)restoreItems:(NSArray *)previous affected:(id)affected;
 - (double)align:(double)seconds direction:(NSInteger)direction;
 - (NSDictionary *)rowAt:(double)time;
 - (NSString *)bladeAt:(double)time;
 - (NSString *)selectAt:(double)time;
+- (NSString *)deleteItems:(NSArray *)selected attempted:(BOOL *)attempted;
 - (NSArray *)sourceRevision;
 - (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
 - (BOOL)hasSingleAudioSource:(NSDictionary *)row;

@@ -704,6 +704,7 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
         @"splicekit_version": @SPLICEKIT_VERSION,
         @"capabilities": @{
             @"transcriptRevision": @YES,
+            @"guardedTimelineActions": @YES,
             @"volumeAtPlayhead": @YES,
             @"volumeKeyframeVerified": @YES,
             // The protected flexmusic.renderToFile publisher is part of this server.
@@ -2511,49 +2512,10 @@ static NSUInteger SpliceKit_transitionCount(id timeline);
 // FCP's editing engine. These were found by disassembling Flexo.framework
 // and looking at IB action connections, responder chain handlers, and
 // menu item targets.
-NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
-    SpliceKit_installEffectDragSwizzlesNow();
-
-    NSString *action = params[@"action"];
-    if (!action) return @{@"error": @"action parameter required"};
-
-    // dry_run=true: report what would fire without firing. Returns the resolved
-    // selector, safety classification, and whether a project/selection is present.
-    if ([params[@"dry_run"] boolValue]) {
-        NSDictionary *dryMeta = SpliceKit_builtinMetadataForMethod(@"timeline.action");
-        __block BOOL hasProject = NO;
-        __block BOOL hasSelection = NO;
-        SpliceKit_executeOnMainThread(^{
-            id timeline = SpliceKit_getActiveTimelineModule();
-            hasProject = (timeline != nil);
-            if (timeline) {
-                id sel = SpliceKit_getSelectedTimelineItem(timeline);
-                hasSelection = (sel != nil);
-            }
-        });
-        BOOL needsSelection = ([action hasPrefix:@"addColor"]
-                               || [action hasPrefix:@"retime"]
-                               || [action hasPrefix:@"detach"]
-                               || [action hasPrefix:@"expand"]
-                               || [action hasPrefix:@"freeze"]
-                               || [action isEqualToString:@"solo"]
-                               || [action isEqualToString:@"disable"]
-                               || [action isEqualToString:@"favorite"]
-                               || [action isEqualToString:@"reject"]);
-        return @{
-            @"dry_run": @YES,
-            @"action": action,
-            @"safety": dryMeta[@"safety"] ?: @"state_dependent",
-            @"requires_project": @YES,
-            @"requires_selection": @(needsSelection),
-            @"project_loaded": @(hasProject),
-            @"clip_selected": @(hasSelection),
-            @"would_fire": @(hasProject && (!needsSelection || hasSelection)),
-            @"note": @"No action was performed. Remove dry_run=true to execute.",
-        };
-    }
-
-    NSDictionary *actionMap = @{
+static NSDictionary *SpliceKit_timelineActions(void) {
+    static NSDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ map = @{
         // Blade/Split
         @"blade":            @"blade:",
         @"bladeAll":         @"bladeAll:",
@@ -2942,7 +2904,65 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         @"deleteActiveVariant":        @"actionDeleteActiveVariantMakeNextActive:",
         @"removeCutawayEffects":       @"actionRemoveCutawayEffects:",
         @"toggleVerifyObjectAlignment": @"actionToggleVerifyObjectAlignment:",
-    };
+    }; });
+    return map;
+}
+
+NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
+    SpliceKit_installEffectDragSwizzlesNow();
+
+    NSString *action = params[@"action"];
+    if (!action) return @{@"error": @"action parameter required"};
+
+    // dry_run=true: report what would fire without firing. Returns the resolved
+    // selector, safety classification, and whether a project/selection is present.
+    if ([params[@"dry_run"] boolValue]) {
+        NSDictionary *dryMeta = SpliceKit_builtinMetadataForMethod(@"timeline.action");
+        __block BOOL hasProject = NO;
+        __block BOOL hasSelection = NO;
+        SpliceKit_executeOnMainThread(^{
+            id timeline = SpliceKit_getActiveTimelineModule();
+            hasProject = (timeline != nil);
+            if (timeline) {
+                id sel = SpliceKit_getSelectedTimelineItem(timeline);
+                hasSelection = (sel != nil);
+            }
+        });
+        BOOL needsSelection = ([action hasPrefix:@"addColor"]
+                               || [action hasPrefix:@"retime"]
+                               || [action hasPrefix:@"detach"]
+                               || [action hasPrefix:@"expand"]
+                               || [action hasPrefix:@"freeze"]
+                               || [action isEqualToString:@"solo"]
+                               || [action isEqualToString:@"disable"]
+                               || [action isEqualToString:@"favorite"]
+                               || [action isEqualToString:@"reject"]);
+        return @{
+            @"dry_run": @YES,
+            @"action": action,
+            @"safety": dryMeta[@"safety"] ?: @"state_dependent",
+            @"requires_project": @YES,
+            @"requires_selection": @(needsSelection),
+            @"project_loaded": @(hasProject),
+            @"clip_selected": @(hasSelection),
+            @"would_fire": @(hasProject && (!needsSelection || hasSelection)),
+            @"note": @"No action was performed. Remove dry_run=true to execute.",
+        };
+    }
+
+    if ([action isEqual:@"selectClipAtPlayhead"]) {
+        __block NSDictionary *selection;
+        SpliceKit_executeOnMainThread(^{
+            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+            double now = CMTimeGetSeconds(SKEditTime(edit.timeline, @"playheadTime"));
+            NSString *failure = edit && isfinite(now) ? [edit selectAt:now] : @"Cannot verify the playhead";
+            selection = failure ? @{@"error":edit.selectionWarning ?: failure} :
+                @{@"status":@"ok", @"action":@"selectClipAtPlayhead:", @"verified":@YES};
+        });
+        return selection ?: @{@"error":@"Selection unconfirmed"};
+    }
+
+    NSDictionary *actionMap = SpliceKit_timelineActions();
 
     // Undo/redo are special — they don't go through the timeline module's responder chain.
     // Instead we need to find the document's undo manager directly. The path is:
@@ -3016,27 +3036,23 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                     return;
                 }
 
+                SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+                NSArray *previous = SKEditSelection(timelineModule);
+                NSArray *all = [edit.rows valueForKey:@"item"];
+                if (edit.timeline != timelineModule || ![edit selectionIsItems:previous] ||
+                    ![timelineModule respondsToSelector:@selector(selectAll:)] ||
+                    ![timelineModule respondsToSelector:@selector(addTransition:)]) {
+                    allResult = @{@"error":@"Cannot verify all transition targets"};
+                    return;
+                }
                 NSUInteger before = SpliceKit_transitionCount(timelineModule);
-
-                // Select all clips
-                SEL selectAllSel = @selector(selectAll:);
-                if ([timelineModule respondsToSelector:selectAllSel]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, selectAllSel, nil);
-                } else {
-                    [[NSApplication sharedApplication] sendAction:selectAllSel to:nil from:nil];
+                ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, @selector(selectAll:), nil);
+                if (![edit matches] || ![edit selectionIsItems:all] || ![edit active]) {
+                    [edit restoreItems:previous affected:nil];
+                    allResult = @{@"error":edit.selectionWarning ?: @"All clips were not selected"};
+                    return;
                 }
-
-                // Let selection register
-                [[NSRunLoop currentRunLoop] runUntilDate:
-                    [NSDate dateWithTimeIntervalSinceNow:0.15]];
-
-                // Add transition — FCP adds to all edit points when all clips selected
-                SEL addSel = @selector(addTransition:);
-                if ([timelineModule respondsToSelector:addSel]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, addSel, nil);
-                } else {
-                    [[NSApplication sharedApplication] sendAction:addSel to:nil from:nil];
-                }
+                ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, @selector(addTransition:), nil);
 
                 // Wait for transitions to appear
                 [[NSRunLoop currentRunLoop] runUntilDate:
@@ -3044,6 +3060,10 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
 
                 NSUInteger after = SpliceKit_transitionCount(timelineModule);
                 NSUInteger added = (after > before) ? (after - before) : 0;
+                if (!added || ![edit active]) {
+                    allResult = @{@"error":@"Transition insertion unconfirmed. Inspect before retrying"};
+                    return;
+                }
 
                 SpliceKit_log(@"[Transition] Added %lu transitions to all edit points (total: %lu)",
                               (unsigned long)added, (unsigned long)after);
@@ -3071,23 +3091,15 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                     return;
                 }
 
-                BOOL autoSelected = NO;
-                id clip = SpliceKit_getSelectedTimelineItem(timelineModule);
-                if (!clip) {
-                    SEL selectAtPlayhead = NSSelectorFromString(@"selectClipAtPlayhead:");
-                    if ([timelineModule respondsToSelector:selectAtPlayhead]) {
-                        ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, selectAtPlayhead, nil);
-                    } else {
-                        [[NSApplication sharedApplication] sendAction:selectAtPlayhead to:nil from:nil];
-                    }
-                    autoSelected = YES;
-                    [[NSRunLoop currentRunLoop] runUntilDate:
-                        [NSDate dateWithTimeIntervalSinceNow:0.05]];
-                    clip = SpliceKit_getSelectedTimelineItem(timelineModule);
-                }
-
-                if (!clip) {
-                    clearResult = @{@"error": @"No clip selected and none found at playhead"};
+                SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+                NSArray *selection = SKEditSelection(timelineModule);
+                BOOL autoSelected = !selection.count;
+                if (autoSelected && edit.timeline == timelineModule &&
+                    ![edit selectAt:CMTimeGetSeconds(SKEditTime(timelineModule, @"playheadTime"))])
+                    selection = SKEditSelection(timelineModule);
+                id clip = selection.firstObject;
+                if (!clip || edit.timeline != timelineModule || ![edit selectionIsItems:selection]) {
+                    clearResult = @{@"error":@"Cannot verify the clip for keyframe removal"};
                     return;
                 }
 
@@ -3095,6 +3107,10 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                 NSUInteger keyframesRemoved = 0;
                 NSMutableArray *targetResults = [NSMutableArray array];
                 for (id target in SpliceKit_keyframeTargetsForClip(clip)) {
+                    if (![edit matches] || ![edit selectionIsItems:selection] || ![edit active]) {
+                        clearResult = @{@"error":@"Keyframe target changed. Inspect the clip before continuing"};
+                        return;
+                    }
                     NSDictionary *targetResult = SpliceKit_removeAllKeyframesFromEffectStack(
                         target, @"Remove All Keyframes");
                     if (!targetResult) continue;
@@ -3149,34 +3165,13 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                     return;
                 }
 
-                // Check for selected items
-                SEL selectedSel = NSSelectorFromString(@"selectedItems");
-                id selectedItems = nil;
-                if ([timelineModule respondsToSelector:selectedSel]) {
-                    selectedItems = ((id (*)(id, SEL))objc_msgSend)(timelineModule, selectedSel);
-                }
-
-                // If nothing selected, select clip at playhead first
-                BOOL autoSelected = NO;
-                if (!selectedItems || [selectedItems count] == 0) {
-                    SEL selectAtPlayhead = NSSelectorFromString(@"selectClipAtPlayhead:");
-                    if ([timelineModule respondsToSelector:selectAtPlayhead]) {
-                        ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, selectAtPlayhead, nil);
-                        autoSelected = YES;
-                    } else {
-                        [[NSApplication sharedApplication] sendAction:selectAtPlayhead to:nil from:nil];
-                        autoSelected = YES;
-                    }
-                    // Let selection register
-                    [[NSRunLoop currentRunLoop] runUntilDate:
-                        [NSDate dateWithTimeIntervalSinceNow:0.05]];
-                    // Re-read selection
-                    if ([timelineModule respondsToSelector:selectedSel]) {
-                        selectedItems = ((id (*)(id, SEL))objc_msgSend)(timelineModule, selectedSel);
-                    }
-                }
-
-                if (!selectedItems || [selectedItems count] == 0) {
+                SpliceKitEditSession *edit = [SpliceKitEditSession capture];
+                NSArray *selectedItems = SKEditSelection(timelineModule);
+                BOOL autoSelected = !selectedItems.count;
+                if (autoSelected && edit.timeline == timelineModule &&
+                    ![edit selectAt:CMTimeGetSeconds(SKEditTime(timelineModule, @"playheadTime"))])
+                    selectedItems = SKEditSelection(timelineModule);
+                if (!selectedItems.count || edit.timeline != timelineModule || ![edit selectionIsItems:selectedItems]) {
                     muteResult = @{@"error": @"No clip selected and none found at playhead"};
                     return;
                 }
@@ -3211,28 +3206,13 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                 BOOL shouldMute = !isMuted;
                 NSString *actionName = shouldMute ? @"Mute Audio" : @"Unmute Audio";
 
-                if (shouldMute) {
-                    // Mute: set volume to -96 dB (silence)
-                    ((void (*)(id, SEL, double, BOOL, id))objc_msgSend)(
-                        timelineModule, adjustVolSel, -96.0, NO, actionName);
-                } else {
-                    // Unmute: undo the mute (restore previous volume via undo manager)
-                    id um = SpliceKit_getUndoManager();
-                    if (um && ((BOOL (*)(id, SEL))objc_msgSend)(um, @selector(canUndo))) {
-                        NSString *undoName = ((id (*)(id, SEL))objc_msgSend)(um, @selector(undoActionName));
-                        if ([undoName containsString:@"Mute"] || [undoName containsString:@"Volume"]) {
-                            ((void (*)(id, SEL))objc_msgSend)(um, @selector(undo));
-                        } else {
-                            // No mute action to undo — set to 0 dB as fallback
-                            ((void (*)(id, SEL, double, BOOL, id))objc_msgSend)(
-                                timelineModule, adjustVolSel, 0.0, NO, actionName);
-                        }
-                    } else {
-                        // No undo available — set to 0 dB as fallback
-                        ((void (*)(id, SEL, double, BOOL, id))objc_msgSend)(
-                            timelineModule, adjustVolSel, 0.0, NO, actionName);
-                    }
+                if (![edit matches] || ![edit selectionIsItems:selectedItems] || ![edit active]) {
+                    muteResult = @{@"error":@"The selection changed before the volume adjustment"};
+                    return;
                 }
+                // A library-wide Undo named "Volume" could undo a different clip.
+                ((void (*)(id, SEL, double, BOOL, id))objc_msgSend)(
+                    timelineModule, adjustVolSel, shouldMute ? -96.0 : 0.0, NO, actionName);
 
                 NSUInteger count = [selectedItems count];
                 SpliceKit_log(@"[Audio] %@ audio on %lu clip(s)%s",
@@ -4417,14 +4397,8 @@ static NSDictionary *SpliceKit_sendPlayerAction(NSString *selectorName) {
     return result;
 }
 
-NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
-    NSString *action = params[@"action"];
-    if (!action) return @{@"error": @"action parameter required"};
-
-    // All playback actions go through the responder chain (NSApp.sendAction:to:from:)
-    // This is how FCP's menu items work - they route to FFPlayerModule,
-    // PEEditorContainerModule, etc. automatically.
-    NSDictionary *actionMap = @{
+static NSDictionary *SpliceKit_playbackActions(void) {
+    return @{
         @"playPause":         @"playPause:",
         @"goToStart":         @"gotoStart:",
         @"goToEnd":           @"gotoEnd:",
@@ -4453,6 +4427,12 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
         @"playRateMinus2X":   @"playRateMinus2X:",
         @"playRateMinus32X":  @"playRateMinus32X:",
     };
+}
+
+NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
+    NSString *action = params[@"action"];
+    if (!action) return @{@"error": @"action parameter required"};
+    NSDictionary *actionMap = SpliceKit_playbackActions();
 
     NSString *selector = actionMap[action];
     if (!selector) {
@@ -5865,6 +5845,7 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 @property (atomic, copy) NSDictionary *reply, *progress;
 - (BOOL)active;
 - (NSURL *)chooseFolder;
+- (void)waitForSeconds:(double)seconds;
 @end
 @implementation SKTimelineRequest
 - (instancetype)init {
@@ -5873,6 +5854,10 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 }
 - (BOOL)active {
     return !self.cancelled && NSProcessInfo.processInfo.systemUptime < self.deadline;
+}
+- (void)waitForSeconds:(double)seconds {
+    if (seconds > 0 && self.active)
+        [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:seconds]];
 }
 - (NSURL *)chooseFolder {
     NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -5893,110 +5878,7 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 }
 @end
 
-NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
-    NSArray *actions = params[@"actions"];
-    if (!actions || ![actions isKindOfClass:[NSArray class]] || actions.count == 0) {
-        return @{@"error": @"actions array required"};
-    }
-    for (NSDictionary *act in actions) {
-        if (![act isKindOfClass:NSDictionary.class]) return @{@"error": @"Expected action objects"};
-        NSString *type = act[@"type"] ?: @"timeline";
-        if ([type isEqual:@"seek"] || [type isEqual:@"wait"]) {
-            if ((act[@"seconds"] || [type isEqual:@"seek"]) && !SpliceKit_validSeconds(act[@"seconds"]))
-                return @{@"error": @"Invalid seconds in action batch"};
-        } else if ([type isEqual:@"timeline"] || [type isEqual:@"playback"]) {
-            if (![act[@"action"] isKindOfClass:NSString.class] || ![act[@"action"] length])
-                return @{@"error": @"Missing action name in batch"};
-        } else {
-            return @{@"error": @"Unknown action type in batch"};
-        }
-        NSNumber *repeat = act[@"repeat"];
-        if (repeat && (!SpliceKit_validSeconds(repeat) || repeat.integerValue < 1 ||
-                       repeat.doubleValue != repeat.integerValue))
-            return @{@"error": @"repeat must be a positive integer"};
-    }
-
-    __block NSDictionary *result = nil;
-    SpliceKit_executeOnMainThread(^{
-        @try {
-            NSMutableArray *results = [NSMutableArray array];
-            NSUInteger executed = 0;
-            id original = SpliceKit_getActiveTimelineModule();
-            id sequence = SKEditObject(original, @"sequence");
-            NSNumber *position = nil;
-            for (NSDictionary *act in actions) {
-                if (sequence && !SKEditActive(original, sequence)) {
-                    result = @{@"error":@"Project changed during batch", @"executed":@(executed), @"results":results};
-                    return;
-                }
-                NSString *type = act[@"type"] ?: @"timeline";
-                NSString *actionName = act[@"action"] ?: @"";
-                NSInteger repeat = [act[@"repeat"] integerValue];
-                if (repeat < 1) repeat = 1;
-
-                if ([type isEqualToString:@"wait"]) {
-                    double secs = [act[@"seconds"] doubleValue];
-                    if (secs <= 0) secs = 0.5;
-                    [NSThread sleepForTimeInterval:secs];
-                    [results addObject:[NSString stringWithFormat:@"wait %.2fs", secs]];
-                } else if ([type isEqualToString:@"playback"] || [type isEqualToString:@"timeline"]) {
-                    for (NSInteger i = 0; i < repeat; i++) {
-                        if ((sequence && !SKEditActive(original, sequence)) ||
-                            (position && !(fabs(CMTimeGetSeconds(SKEditTime(original, @"playheadTime")) -
-                                                 position.doubleValue) <= 1e-7))) {
-                            result = @{@"error":@"Playhead changed during batch", @"executed":@(executed), @"results":results};
-                            return;
-                        }
-                        NSDictionary *step;
-                        if ([type isEqual:@"timeline"] &&
-                            ([actionName isEqual:@"blade"] || [actionName isEqual:@"selectClipAtPlayhead"])) {
-                            SpliceKitEditSession *edit = [SpliceKitEditSession capture];
-                            double t = CMTimeGetSeconds(SKEditTime(original, @"playheadTime"));
-                            NSString *failure = @"Cannot verify timeline";
-                            if (edit && edit.sequence == sequence && isfinite(t)) {
-                                failure = [actionName isEqual:@"blade"] ? [edit bladeAt:[edit align:t direction:0]] :
-                                                                         [edit selectAt:t];
-                                if (!failure) failure = edit.selectionWarning;
-                            }
-                            step = failure ? @{@"error":failure} : @{@"status":@"ok"};
-                        } else {
-                            step = [type isEqualToString:@"playback"] ? SpliceKit_handlePlayback(@{@"action": actionName})
-                                : SpliceKit_handleTimelineAction(@{@"action": actionName});
-                        }
-                        position = nil;
-                        if (!step || step[@"error"]) {
-                            result = @{@"error": step[@"error"] ?: @"Batch action failed",
-                                       @"executed": @(executed), @"results": results};
-                            return;
-                        }
-                    }
-                    [results addObject:[NSString stringWithFormat:@"%@.%@%@",
-                        type, actionName, repeat > 1 ? [NSString stringWithFormat:@" x%ld", (long)repeat] : @""]];
-                } else if ([type isEqualToString:@"seek"]) {
-                    double secs = [act[@"seconds"] doubleValue];
-                    NSDictionary *seek = SpliceKit_handlePlaybackSeek(@{@"seconds": @(secs)});
-                    if (!seek || seek[@"error"]) {
-                        result = @{@"error": seek[@"error"] ?: @"Batch seek failed",
-                                   @"executed": @(executed), @"results": results};
-                        return;
-                    }
-                    position = seek[@"actualTime"];
-                    [results addObject:[NSString stringWithFormat:@"seek %.2fs", secs]];
-                }
-                executed++;
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"executed": @(executed),
-                @"results": results,
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
-        }
-    });
-    return result ?: @{@"error": @"Failed to execute batch actions"};
-}
+#import "SpliceKitTimelineActions.h"
 
 NSDictionary *SpliceKit_repeatOnTimeline(SpliceKitEditSession *edit, NSString *action, double interval) {
     if (![edit matches] || !isfinite(interval) || interval < CMTimeGetSeconds(edit.frame))
@@ -7354,7 +7236,7 @@ static double SpliceKit_sceneThreshold(NSDictionary *params) {
     return SpliceKit_validSeconds(value) && [value doubleValue] <= 1 ? [value doubleValue] : NAN;
 }
 
-NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession *edit) {
+static NSDictionary *SKDetectScenes(NSDictionary *params, SpliceKitEditSession *edit, SKTimelineTarget *plan) {
     NSString *action = params[@"action"] ?: @"detect";
     NSString *path = params[@"fileURL"];
     if (![@[@"detect", @"blade", @"markers"] containsObject:action] ||
@@ -7515,6 +7397,10 @@ NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession 
     if (shouldEdit) {
         __block NSDictionary *application = nil;
         SpliceKit_executeOnMainThread(^{
+            if (plan && ![plan matches]) {
+                application = @{@"error":@"Scene target changed or plan expired during analysis"};
+                return;
+            }
             application = SpliceKit_applyScenes(edit, revision, target, sceneChanges, action);
         });
         if (!application) return @{@"error":@"Scene edits unconfirmed. Inspect the timeline before retrying"};
@@ -7523,11 +7409,21 @@ NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession 
     return summary;
 }
 
+NSDictionary *SpliceKit_detectScenes(NSDictionary *params, SpliceKitEditSession *edit) {
+    return SKDetectScenes(params, edit, nil);
+}
+
 NSDictionary *SpliceKit_handleDetectSceneChanges(NSDictionary *params) {
     __block SpliceKitEditSession *edit = nil;
-    if (!params[@"fileURL"] || (params[@"action"] && ![params[@"action"] isEqual:@"detect"]))
+    __block SKTimelineTarget *plan = nil;
+    if (params[@"expectedPlanToken"]) {
+        SpliceKit_executeOnMainThread(^{ plan = SKConsumePlan(params[@"expectedPlanToken"]); });
+        if (!plan) return @{@"error":@"Scene plan expired, consumed or changed. Request a fresh plan"};
+        edit = plan.edit;
+    } else if (!params[@"fileURL"] || (params[@"action"] && ![params[@"action"] isEqual:@"detect"])) {
         SpliceKit_executeOnMainThread(^{ edit = [SpliceKitEditSession capture]; });
-    return SpliceKit_detectScenes(params, edit);
+    }
+    return SKDetectScenes(params, edit, plan);
 }
 
 #pragma mark - Effects Browse & Apply Handlers
@@ -7725,6 +7621,11 @@ static NSDictionary *SpliceKit_resolveEffectDescriptor(NSString *effectID,
 }
 
 NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
+    return SpliceKit_applyBoundEffect(params, nil, nil);
+}
+
+static NSDictionary *SpliceKit_applyBoundEffect(NSDictionary *params, SKTimelineTarget *target,
+                                                SKTimelineRequest *request) {
     NSString *effectID = params[@"effectID"];
     NSString *name = params[@"name"];
 
@@ -7844,42 +7745,48 @@ NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
                 return;
             }
 
-            // Get effect class for selected items lookup
-            id effectClass = ((id (*)(id, SEL, id))objc_msgSend)(
-                (id)ffEffect, @selector(classForEffectID:), resolvedID);
+            // An AI or batch operation may never substitute the browser selection.
+            NSArray *items = target.items;
+            if (!target) {
+                // Get effect class for selected items lookup
+                id effectClass = ((id (*)(id, SEL, id))objc_msgSend)(
+                    (id)ffEffect, @selector(classForEffectID:), resolvedID);
 
-            // Get selected items from the media browser container module
-            // or fall back to timeline selection
-            id app = [NSApplication sharedApplication];
-            id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
+                // Get selected items from the media browser container module
+                // or fall back to timeline selection
+                id app = [NSApplication sharedApplication];
+                id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
 
-            // Try to get the browser module to find selected items
-            SEL browserSel = NSSelectorFromString(@"mediaBrowserContainerModule");
-            id browserModule = nil;
-            if ([delegate respondsToSelector:browserSel]) {
-                browserModule = ((id (*)(id, SEL))objc_msgSend)(delegate, browserSel);
-            }
-
-            // Get selected items appropriate for this effect
-            NSArray *items = nil;
-            if (browserModule) {
-                SEL itemsSel = NSSelectorFromString(@"_newSelectedItemsForAddEffectOperationForEffectClass:");
-                if ([browserModule respondsToSelector:itemsSel]) {
-                    items = ((id (*)(id, SEL, id))objc_msgSend)(browserModule, itemsSel, effectClass);
+                // Try to get the browser module to find selected items
+                SEL browserSel = NSSelectorFromString(@"mediaBrowserContainerModule");
+                id browserModule = nil;
+                if ([delegate respondsToSelector:browserSel]) {
+                    browserModule = ((id (*)(id, SEL))objc_msgSend)(delegate, browserSel);
                 }
-            }
 
-            // If no items from browser, try getting selected clips from timeline
-            if (!items || [(NSArray *)items count] == 0) {
-                id timelineModule = SpliceKit_getActiveTimelineModule();
-                if (timelineModule) {
-                    SEL selItemsSel = NSSelectorFromString(@"selectedItems");
-                    if ([timelineModule respondsToSelector:selItemsSel]) {
-                        items = ((id (*)(id, SEL))objc_msgSend)(timelineModule, selItemsSel);
+                // Get selected items appropriate for this effect
+                if (browserModule) {
+                    SEL itemsSel = NSSelectorFromString(@"_newSelectedItemsForAddEffectOperationForEffectClass:");
+                    if ([browserModule respondsToSelector:itemsSel]) {
+                        items = ((id (*)(id, SEL, id))objc_msgSend)(browserModule, itemsSel, effectClass);
+                    }
+                }
+
+                // If no items from browser, try getting selected clips from timeline
+                if (!items || [(NSArray *)items count] == 0) {
+                    id timelineModule = SpliceKit_getActiveTimelineModule();
+                    if (timelineModule) {
+                        SEL selItemsSel = NSSelectorFromString(@"selectedItems");
+                        if ([timelineModule respondsToSelector:selItemsSel]) {
+                            items = ((id (*)(id, SEL))objc_msgSend)(timelineModule, selItemsSel);
+                        }
                     }
                 }
             }
-
+            if (target && (items.count != 1 || ![target matches] || !request.active)) {
+                result = @{@"error":@"Select exactly one clip on the original timeline"};
+                return;
+            }
             if (!items || [(NSArray *)items count] == 0) {
                 result = @{@"error": @"No clips selected. Select a clip first with timeline_action('selectClipAtPlayhead')"};
                 return;
@@ -7899,6 +7806,10 @@ NSDictionary *SpliceKit_handleEffectsApply(NSDictionary *params) {
                 }
             }
 
+            if (target && (![target matches] || !request.active)) {
+                result = @{@"error":@"Effect target changed or the request expired"};
+                return;
+            }
             BOOL success = ((BOOL (*)(id, SEL))objc_msgSend)(cmd, @selector(execute));
 
             id appliedName = ((id (*)(id, SEL, id))objc_msgSend)(
@@ -12744,6 +12655,11 @@ NSDictionary *SpliceKit_handleTransitionsList(NSDictionary *params) {
 }
 
 NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
+    return SpliceKit_applyBoundTransition(params, nil, nil);
+}
+
+static NSDictionary *SpliceKit_applyBoundTransition(NSDictionary *params, SKTimelineTarget *target,
+                                                    SKTimelineRequest *request) {
     NSString *effectID = params[@"effectID"];
     NSString *name = params[@"name"];
     BOOL freezeExtend = params[@"freezeExtend"] ? [params[@"freezeExtend"] boolValue] : YES;
@@ -12827,22 +12743,18 @@ NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
                 }
             }
 
+            if (target && (![target matches] || !request.active)) {
+                result = @{@"error":@"Transition target expired"};
+                return;
+            }
             // Save the current default transition
             id originalDefault = ((id (*)(id, SEL))objc_msgSend)((id)ffEffect,
                 @selector(defaultVideoTransitionEffectID));
 
-            // Set the new default via NSUserDefaults
-            [[NSUserDefaults standardUserDefaults] setObject:resolvedID
-                                                      forKey:@"FFDefaultVideoTransition"];
-
-            // Call addTransition: on the timeline module
+            @try {
+            [[NSUserDefaults standardUserDefaults] setObject:resolvedID forKey:@"FFDefaultVideoTransition"];
             id timelineModule = SpliceKit_getActiveTimelineModule();
             if (!timelineModule) {
-                // Restore default
-                if (originalDefault) {
-                    [[NSUserDefaults standardUserDefaults] setObject:originalDefault
-                                                              forKey:@"FFDefaultVideoTransition"];
-                }
                 result = @{@"error": @"No active timeline module"};
                 return;
             }
@@ -12973,6 +12885,12 @@ NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
             }
 
             SEL addSel = @selector(addTransition:);
+            if (target && (target.edit.timeline != timelineModule || ![timelineModule respondsToSelector:addSel] ||
+                           ![target matches] || !request.active)) {
+                SpliceKit_clearFreezeExtendTransientState();
+                result = @{@"error":@"Cannot verify the original edit point"};
+                return;
+            }
             if ([timelineModule respondsToSelector:addSel]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(timelineModule, addSel, nil);
             } else {
@@ -13000,12 +12918,6 @@ NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
             sFreezeExtendAutoKeptTrimmedTransition = NO;
             SpliceKit_clearFreezeExtendTransientState();
 
-            // Restore the original default transition
-            if (originalDefault) {
-                [[NSUserDefaults standardUserDefaults] setObject:originalDefault
-                                                          forKey:@"FFDefaultVideoTransition"];
-            }
-
             if (!inserted) {
                 result = @{@"error": @"No transition was inserted at the current edit point"};
                 return;
@@ -13022,6 +12934,10 @@ NSDictionary *SpliceKit_handleTransitionsApply(NSDictionary *params) {
                 @"freezeExtended": @(freezeExtended),
                 @"rippleTrimmed": @(rippleTrimmed),
             };
+            } @finally {
+                if (originalDefault) [NSUserDefaults.standardUserDefaults setObject:originalDefault forKey:@"FFDefaultVideoTransition"];
+                else [NSUserDefaults.standardUserDefaults removeObjectForKey:@"FFDefaultVideoTransition"];
+            }
         } @catch (NSException *e) {
             sFreezeExtendDidApply = NO;
             sFreezeExtendAutoKeptTrimmedTransition = NO;
@@ -13130,8 +13046,9 @@ static NSDictionary *SpliceKit_handleCommandAI(NSDictionary *params) {
     if (engine == SpliceKitAIEngineGemma4) {
         return SpliceKit_handleCommandAIGemma(params);
     }
-
-    // Default: non-agentic Apple Intelligence
+    // Capture before context collection or inference, never after a project switch.
+    __block SKTimelineTarget *plan;
+    SpliceKit_executeOnMainThread(^{ plan = [SKTimelineTarget capture]; });
     __block NSDictionary *result = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 
@@ -13144,9 +13061,13 @@ static NSDictionary *SpliceKit_handleCommandAI(NSDictionary *params) {
             }
             dispatch_semaphore_signal(sem);
         }];
-
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
-    return result ?: @{@"error": @"AI request timed out"};
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC)))
+        return @{@"error": @"AI request timed out"};
+    if (result[@"error"] || ![result[@"actions"] count]) return result;
+    __block NSString *token;
+    SpliceKit_executeOnMainThread(^{ token = SKIssuePlan(plan); });
+    if (!token) return @{@"error":@"Cannot verify the original project, selection and playhead. Request a new plan"};
+    return @{@"actions":result[@"actions"], @"count":result[@"count"], @"planToken":token};
 }
 
 static NSDictionary *SpliceKit_handleCommandAIGemma(NSDictionary *params) {

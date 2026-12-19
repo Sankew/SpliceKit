@@ -330,7 +330,8 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 }
 
 - (BOOL)active {
-    return SKEditActive(_timeline, _sequence) && SKEditObject(_sequence, @"primaryObject") == _primary &&
+    return (!_mayEdit || _mayEdit()) && SKEditActive(_timeline, _sequence) &&
+           SKEditObject(_sequence, @"primaryObject") == _primary &&
            SKEditObject(_sequence, @"library") == _library &&
            (!_libraryIdentity || [_libraryIdentity isEqual:SKEditLibraryIdentity(_library)]) &&
            CMTimeCompare(SKEditTime(_sequence, @"frameDuration"), _frame) == 0;
@@ -458,11 +459,51 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 - (NSString *)selectAt:(double)time {
     NSDictionary *row = [self rowAt:time];
     SEL select = @selector(selectClipAtPlayhead:);
-    if (!row || ![row[@"source"][@"lane"] isEqual:@0] ||
+    NSArray *previous = SKEditSelection(_timeline);
+    if (!row || ![row[@"source"][@"lane"] isEqual:@0] || ![self selectionIsItems:previous] ||
         ![_timeline respondsToSelector:select] || ![self matches] || ![self seek:time])
         return @"Cannot confirm selection position";
-    ((void (*)(id, SEL, id))objc_msgSend)(_timeline, select, nil);
-    return [self at:time selected:@[row[@"item"]]] ? nil : @"Clip selection was not confirmed";
+    BOOL confirmed = NO;
+    @try {
+        // Prove that select actually ran even when this clip was selected on entry.
+        if (previous.count && ![self setItems:@[]]) return @"Cannot isolate the requested selection";
+        if (![self at:time selected:@[]]) return @"Selection or playhead changed";
+        ((void (*)(id, SEL, id))objc_msgSend)(_timeline, select, nil);
+        confirmed = [self at:time selected:@[row[@"item"]]];
+        return confirmed ? nil : @"Clip selection was not confirmed";
+    } @finally {
+        if (!confirmed) [self restoreItems:previous affected:nil];
+    }
+}
+
+// A dependent delete must consume precisely the selected primary items.
+// In particular, a second repeat must never delete an automatically chosen neighbour.
+- (NSString *)deleteItems:(NSArray *)selected attempted:(BOOL *)attempted {
+    if (!selected.count || ![_timeline respondsToSelector:@selector(delete:)] ||
+        ![self matches] || ![self selectionIsItems:selected]) return @"No verified selection to delete";
+    NSMutableArray *kept = [NSMutableArray array];
+    double shift = 0;
+    NSUInteger found = 0;
+    for (NSDictionary *row in _rows) {
+        if ([selected indexOfObjectIdenticalTo:row[@"item"]] == NSNotFound) {
+            [kept addObject:@[row, @(shift)]];
+        } else {
+            ++found;
+            shift += [row[@"start"] doubleValue] - [row[@"end"] doubleValue];
+        }
+    }
+    if (found != selected.count || ![self selectionIsItems:selected] || ![self active])
+        return @"Delete requires an unchanged primary selection";
+    *attempted = YES;
+    ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);
+    NSArray *after = [self readRows];
+    if (!after || after.count != kept.count) return @"Deletion unconfirmed. Inspect before retrying";
+    for (NSUInteger i = 0; i < kept.count; ++i) {
+        if (!SKEditSameRow(kept[i][0], after[i], [kept[i][1] doubleValue]))
+            return @"Unexpected timeline after deletion. Inspect before retrying";
+    }
+    _rows = after;
+    return nil;
 }
 
 // Never let a restoration failure conceal a confirmed mutation, or attempt

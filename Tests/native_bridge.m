@@ -414,6 +414,7 @@ static void checkFraming(void) {
 
 #import "../Sources/SpliceKitTimelineEdits.m"
 #import "timeline_edits.h"
+#import "timeline_actions.h"
 #import "timeline_share.h"
 #import "timeline_transcript.h"
 
@@ -601,6 +602,7 @@ int main(void) {
         checkExportCleanup();
         checkFraming();
         checkTimedEdits();
+        checkGuardedActions();
         checkTranscriptPauses();
         checkOriginalMedia();
         CHECK([NSFileManager.defaultManager removeItemAtURL:timelineMedia error:nil]);

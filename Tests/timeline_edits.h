@@ -353,7 +353,8 @@ static void checkTimedEdits(void) {
         CHECK(host.blades == (host.ignoreBlade ? 1 : 0));
         host = editFixture();
         [host setValue:@YES forKey:mode];
-        CHECK(SpliceKit_handleBatchActions(@{@"actions":batch})[@"error"] && host.clips.count == 2);
+        NSDictionary *stopped = SpliceKit_handleBatchActions(@{@"actions":batch});
+        CHECK(stopped[@"lastError"] && !stopped[@"error"] && ![stopped[@"status"] isEqual:@"ok"] && host.clips.count == 2);
     }
     host = editFixture();
     CHECK([SpliceKit_handleBatchActions(@{@"actions":batch})[@"executed"] isEqual:@2]);

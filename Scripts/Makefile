@@ -280,6 +280,7 @@ $(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj
 $(BUILD_DIR)/obj/SpliceKitLua.o: $(LUA_DIR)/lua.h
 $(BUILD_DIR)/obj/SpliceKitTimelineEdits.o $(BUILD_DIR)/obj/SpliceKitServer.o \
 $(BUILD_DIR)/obj/SpliceKitCommandPalette.o $(BUILD_DIR)/obj/SpliceKitTranscriptPanel.o: Sources/SpliceKitTimelineEdits.h
+$(BUILD_DIR)/obj/SpliceKitServer.o: Sources/SpliceKitTimelineActions.h
 $(BUILD_DIR)/obj/SpliceKitCommandPalette.o: Sources/SpliceKitSilenceDetector.h Sources/SpliceKitTaskOutput.h
 $(BUILD_DIR)/obj/SpliceKitTranscriptPanel.o $(BUILD_DIR)/obj/SpliceKitTranscriptDiagnostics.o: Sources/SpliceKitTaskOutput.h
 $(BUILD_DIR)/obj/SpliceKitURLImport.o: Sources/SpliceKitTaskOutput.h
