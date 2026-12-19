@@ -591,13 +591,27 @@ static id rbn2_committedItem(id map, NSString *uid) {
     }
     return found;
 }
+static BOOL rbn2_flat(id stack, double gain) {
+    NSDictionary *state = rbm_stackState(stack), *level = state[@"level"];
+    return level && ![state[@"effects"] count] && ![state[@"panner"] count] && ![level[@"points"] count] &&
+        [level[@"zero"] doubleValue] == gain && [level[@"initial"] doubleValue] == gain;
+}
 static BOOL rbn2_verifyItem(id map, NSString *uid, NSDictionary *bus) {
     id item = rbn2_committedItem(map, uid);
     const char *getter = [item respondsToSelector:SEL_("isEnabled")] ? "isEnabled" : "enabled";
     BOOL silent = [bus[@"silent"] boolValue];
     if (![item respondsToSelector:SEL_(getter)] || bool0(item, getter) == silent) return NO;
-    if (silent) return YES;
+    if (!rbn2_primaryKey() || ![map respondsToSelector:SEL_("effectStackForKey:layoutItemKey:")]) return NO;
     id stack = ((id(*)(id,SEL,id,id))objc_msgSend)(map, SEL_("effectStackForKey:layoutItemKey:"), rbn2_primaryKey(), item);
+    if (!bus || silent) {
+        if (stack) return rbn2_flat(stack, 1);
+        // A pristine component may have no materialized effect stack.
+        // Require explicit absence from both the item and its source.
+        if (![item respondsToSelector:SEL_("effectStack")] || msg0(item, "effectStack") ||
+            ![map respondsToSelector:SEL_("audioComponentSourceForKey:layoutItemKey:")]) return NO;
+        id source = ((id(*)(id,SEL,id,id))objc_msgSend)(map, SEL_("audioComponentSourceForKey:layoutItemKey:"), rbn2_primaryKey(), item);
+        return [source respondsToSelector:SEL_("audioEffectsForIdentifier:")] && !rbn2_send(source, "audioEffectsForIdentifier:", nil);
+    }
     return rbm_channelsMatch(stack, bus[@"stack"]);
 }
 static BOOL rbn2_verifyComponents(id clip, long long mode, NSDictionary *busses) {
@@ -608,7 +622,7 @@ static BOOL rbn2_verifyComponents(id clip, long long mode, NSDictionary *busses)
         NSString *uid = rbn2_itemUID(item);
         const char *getter = [item respondsToSelector:SEL_("isEnabled")] ? "isEnabled" : "enabled";
         if (!uid.length || [seen containsObject:uid] || ![item respondsToSelector:SEL_(getter)] ||
-            bool0(item, getter) == [busses[uid][@"silent"] boolValue]) return NO;
+            bool0(item, getter) == [busses[uid][@"silent"] boolValue] || !rbn2_verifyItem(map, uid, busses[uid])) return NO;
         [seen addObject:uid];
     }
     if (!seen.count) return NO;
@@ -618,25 +632,26 @@ static BOOL rbn2_verifyComponents(id clip, long long mode, NSDictionary *busses)
         BOOL main = [uid isEqual:gRBNPlan[@"used"][uid]];
         if ((mode == 2 ? main : !main) && ![seen containsObject:uid]) return NO;
     }
-    for (NSString *uid in busses) if (!rbn2_verifyItem(map, uid, busses[uid])) return NO;
+    for (NSString *uid in busses) if (![seen containsObject:uid]) return NO;
     return YES;
 }
 static id rbn2_onlyClip(id root) {
     NSArray *items = [msg0(root, "containedItems") copy];
     return items.count == 1 ? items.firstObject : nil;
 }
+static BOOL rbn2_localStack(id clip, id planned, BOOL silent) {
+    id stack = msg0(clip, "localAudioEffects") ?: rbn2_send(clip, "audioEffectsForIdentifier:", nil);
+    return planned && !silent ? rbm_channelsMatch(stack, planned) : rbn2_flat(stack, silent ? 0 : 1);
+}
 static BOOL rbn2_verifyMix(id root, NSDictionary *roles, NSDictionary *subs, id master, BOOL silent) {
     id outer = rbn2_onlyClip(root);
     if (![rb_playback(outer) boolValue] || !rbn2_verifyComponents(outer, 2, roles)) return NO;
     if (subs.count) {
         id inner = rbn2_onlyClip(msg0(rbn2_innerSeq(outer), "primaryObject"));
-        if (![rb_playback(inner) boolValue] || !rbn2_verifyComponents(inner, 1, subs)) return NO;
+        if (![rb_playback(inner) boolValue] || !rbn2_verifyComponents(inner, 1, subs) ||
+            !rbn2_localStack(inner, nil, NO)) return NO;
     }
-    if (!silent && !master) return YES;
-    id stack = msg0(outer, "localAudioEffects") ?: rbn2_send(outer, "audioEffectsForIdentifier:", nil);
-    if (!silent) return rbm_channelsMatch(stack, master);
-    NSDictionary *level = rbm_stackState(stack)[@"level"];
-    return level && ![level[@"points"] count] && ![level[@"zero"] doubleValue] && ![level[@"initial"] doubleValue];
+    return rbn2_localStack(outer, master, silent);
 }
 static NSString *rbn2_applyItem(id map, id item, NSDictionary *bus, NSString *name, NSMutableArray *notes) {
     NSString *key = rbn2_primaryKey();
@@ -844,7 +859,14 @@ static NSDictionary *rbn2_plan(id root, NSString **failure) {
         if (isMaster) master = config;
         else (sub ? subs : roles)[uid] = config;
     }
-    return @{@"roles":roles, @"subs":subs, @"master":master, @"notes":notes, @"anchors":anchors, @"used":used};
+    NSMutableDictionary *paths = [NSMutableDictionary dictionary];
+    for (NSString *uid in used) {
+        NSString *main = used[uid], *name = rbn2_busName(root, main, NO);
+        if (name.length) paths[uid] = [uid isEqual:main] ? name :
+            [name stringByAppendingFormat:@".%@", rbn2_busName(root, uid, YES)];
+    }
+    return @{@"roles":roles, @"subs":subs, @"master":master, @"notes":notes, @"anchors":anchors,
+             @"used":used, @"paths":[paths copy]};
 }
 // lanes by order, not number: under each parent, connected lanes become -1, -2, … (below) and 1, 2, … (above) in their order.
 // Taking the mix clips out renumbers lanes in Final Cut too (lane -5 becomes -2), without changing which clip is above which.
@@ -897,27 +919,76 @@ static BOOL rbn2_equalTime(NSString *a, NSString *b) {
 }
 // Generated wrappers contain only component sources and settings. An edit
 // attached here is outside the inner sequence compared by rbn_compare.
-static BOOL rbn2_wrapper(NSXMLElement *ref, NSDictionary *busses) {
-    if (![(rbn_attr(ref, @"enabled") ?: @"1") isEqual:@"1"] ||
-        ![(rbn_attr(ref, @"srcEnable") ?: @"all") isEqual:@"all"]) return NO;
-    for (NSXMLElement *child in [ref nodesForXPath:@"./*" error:nil]) {
-        if ([rbn_payloadOrder() containsObject:child.name] && ![child.name isEqual:@"mute"]) continue;
-        if ([@[@"metadata", @"note", @"adjust-transform", @"adjust-conform", @"adjust-blend"] containsObject:child.name]) continue;
-        if (![@[@"audio-role-source", @"audio-channel-source"] containsObject:child.name]) return NO;
-        NSString *flag = rbn_attr(child, @"active") ?: @"1";
-        if (![@[@"0", @"1"] containsObject:flag]) return NO;
-        NSString *role = rbn_attr(child, @"role");
-        NSString *name = [role componentsSeparatedByString:@"."].lastObject;
-        NSDictionary *match = nil;
-        for (NSString *uid in busses) {
-            NSString *busName = busses[uid][@"name"];
-            if (![uid isEqual:role] && !(busName.length && name.length &&
-                [busName caseInsensitiveCompare:name] == NSOrderedSame)) continue;
-            if (match) return NO;
-            match = busses[uid];
-        }
-        if ([flag isEqual:@"0"] != [match[@"silent"] boolValue]) return NO;
+static NSArray *rbn2_audioXML(NSXMLElement *node, NSDictionary *sig, RBNTime shift) {
+    NSMutableArray *payload = [NSMutableArray array];
+    for (NSXMLElement *element in [node nodesForXPath:@"./*" error:nil]) {
+        if (![rbn_payloadOrder() containsObject:element.name]) continue;
+        NSXMLElement *copy = [element copy];
+        rbn_shiftKeys(copy, shift);
+        [payload addObject:rbn_canonOf(copy, sig, NULL)];
     }
+    return [payload copy];
+}
+// Resolve a unique exported path, including the parent of a same-named
+// subrole. Never use a suffix alone to assign processing or a mute.
+static NSString *rbn2_xmlRole(NSString *path, NSDictionary *busses, BOOL sub) {
+    if (!path.length) return nil;
+    NSMutableSet *keys = [NSMutableSet setWithArray:busses.allKeys ?: @[]];
+    NSDictionary *paths = gRBNPlan[@"paths"], *used = gRBNPlan[@"used"];
+    for (NSString *uid in paths) if (sub != [uid isEqual:used[uid]]) [keys addObject:uid];
+    NSString *match = nil;
+    for (NSString *uid in keys) {
+        NSString *name = paths[uid] ?: busses[uid][@"name"];
+        if (![uid isEqual:path] && !(name.length && [name caseInsensitiveCompare:path] == NSOrderedSame)) continue;
+        if (match) return nil;
+        match = uid;
+    }
+    return match;
+}
+static BOOL rbn2_payloadMatches(NSXMLElement *node, NSDictionary *bus, NSString *uid, BOOL master, NSDictionary *sig) {
+    id stack = bus[@"stack"];
+    BOOL mute = [bus[@"silent"] boolValue];
+    NSArray *payload = rbn2_audioXML(node, sig, (RBNTime){0, 1});
+    double gain = mute && master ? 0 : (stack ? stackVolume(stack) : 1);
+    if (stack && !rbn2_flat(stack, gain)) {
+        // Ordered payload and resolved resource identities from the
+        // original shown bus, plus exact independent host stack readback.
+        // No XML reference means the conversion remains unverified.
+        return payload.count && [payload isEqual:gRBNPlan[@"audioXML"][uid]];
+    }
+    if (!payload.count) return gain == 1;
+    if (payload.count != 1) return NO;
+    NSXMLElement *level = rbn_child(node, @"adjust-volume");
+    NSString *amount = rbn_attr(level, @"amount");
+    if (!level || level.attributes.count != 1 || [level nodesForXPath:@"./*" error:nil].count ||
+        ![amount hasSuffix:@"dB"]) return NO;
+    if (!gain) return [amount.lowercaseString isEqual:@"-infdb"];
+    NSScanner *scanner = [NSScanner scannerWithString:[amount substringToIndex:amount.length - 2]];
+    double actual = 0;
+    return gain > 0 && [scanner scanDouble:&actual] && scanner.isAtEnd && isfinite(actual) &&
+        fabs(actual - 20 * log10(gain)) <= 0.005;
+}
+static BOOL rbn2_wrapper(NSXMLElement *ref, NSDictionary *busses, BOOL sub, NSDictionary *sig) {
+    if (![(rbn_attr(ref, @"enabled") ?: @"1") isEqual:@"1"] ||
+        ![(rbn_attr(ref, @"srcEnable") ?: @"all") isEqual:@"all"] ||
+        rbn_attr(ref, @"audioRole") || rbn_attr(ref, @"audioStart") || rbn_attr(ref, @"audioDuration") ||
+        !rbn2_payloadMatches(ref, sub ? nil : gRBNPlan[@"master"], kMasterUID, YES, sig)) return NO;
+    NSMutableSet *seen = [NSMutableSet set];
+    for (NSXMLElement *child in [ref nodesForXPath:@"./*" error:nil]) {
+        if ([rbn_payloadOrder() containsObject:child.name]) continue;
+        if ([@[@"metadata", @"note", @"adjust-transform", @"adjust-conform", @"adjust-blend"] containsObject:child.name]) continue;
+        if (![child.name isEqual:@"audio-role-source"]) return NO;
+        for (NSXMLNode *a in child.attributes) if (![@[@"active", @"role"] containsObject:a.name]) return NO;
+        for (NSXMLElement *e in [child nodesForXPath:@"./*" error:nil])
+            if (![rbn_payloadOrder() containsObject:e.name]) return NO;
+        NSString *flag = rbn_attr(child, @"active") ?: @"1";
+        NSString *uid = rbn2_xmlRole(rbn_attr(child, @"role"), busses, sub);
+        if (!uid || [seen containsObject:uid] || ![@[@"0", @"1"] containsObject:flag] ||
+            [flag isEqual:@"0"] != [busses[uid][@"silent"] boolValue] ||
+            !rbn2_payloadMatches(child, busses[uid], uid, NO, sig)) return NO;
+        [seen addObject:uid];
+    }
+    for (NSString *uid in busses) if (![seen containsObject:uid]) return NO;
     for (NSXMLElement *child in [ref nodesForXPath:@".//*" error:nil]) {
         if (rbn_isItem(child) || [@[@"spine", @"audio", @"video", @"clip", @"asset-clip", @"ref-clip",
             @"sync-clip", @"mc-clip", @"gap", @"title", @"audition", @"timeMap"] containsObject:child.name]) return NO;
@@ -990,6 +1061,9 @@ static NSString *rbn2_captureOriginal(id seq) {
     // Exclude only the exact multiset of currently verified anchors. A
     // shared resource, by itself, says nothing about an individual edit.
     NSCountedSet *names = [NSCountedSet set];
+    NSMutableDictionary *payloads = [NSMutableDictionary dictionary];
+    NSDictionary *signatures = rbn_idsig(res);
+    if (!signatures) return @"could not resolve the original audio effects";
     NSArray *live = scanBusClips(msg0(seq, "primaryObject"));
     if (!live) return @"could not inspect the original";
     for (NSDictionary *record in live) [names addObject:msg0(record[@"clip"], "displayName")];
@@ -998,9 +1072,22 @@ static NSString *rbn2_captureOriginal(id seq) {
         NSString *name = rbn_attr(e, @"name");
         if (![names countForObject:name]) return @"ambiguous silent edit in the original";
         [names removeObject:name];
+        NSString *path = rbn_attr(rbn_child(e, @"audio-channel-source"), @"role") ?: rbn_attr(e, @"audioRole");
+        NSString *uid = nil;
+        if ([name isEqual:kMasterMixClipName]) uid = kMasterUID;
+        else if ([name isEqual:kRoleMixName]) uid = rbn2_xmlRole([path componentsSeparatedByString:@"."].firstObject, gRBNPlan[@"roles"], NO);
+        else uid = rbn2_xmlRole(path, gRBNPlan[@"subs"], YES);
+        if (uid && gRBNPlan[@"anchors"][uid]) {
+            if (payloads[uid]) return @"ambiguous exported mix processing";
+            NSXMLElement *parent = (NSXMLElement *)e.parent;
+            RBNTime shift = rbn_tadd(rbn_tadd(rbn_attrT(parent, @"offset"), rbn_tneg(rbn_attrT(parent, @"start"))),
+                                    rbn_tadd(rbn_attrT(e, @"offset"), rbn_tneg(rbn_attrT(e, @"start"))));
+            payloads[uid] = rbn2_audioXML(e, signatures, shift);
+        }
         [e detach];
     }
     if (names.count) return @"could not match every mix clip in the original export";
+    NSMutableDictionary *plan = [gRBNPlan mutableCopy]; plan[@"audioXML"] = [payloads copy]; gRBNPlan = [plan copy];
     rbn2_normLanes(sq);
     gRBN2OrigSeq = sq; gRBN2OrigSig = rbn_idsig(res);
     if (!gRBN2OrigSig) return @"the original has ambiguous or unresolved media resources";
@@ -1016,14 +1103,16 @@ static NSString *rbn2_checkDocument(NSXMLDocument *d, NSString *innerName, BOOL 
     if (!cur || !innerName.length || !gRBN2OrigSeq || !gRBN2Format)
         return @"A unique project sequence, resource map or original edit is unavailable.";
     NSXMLElement *res = rbn_child(d.rootElement, @"resources");
+    NSDictionary *signatures = rbn_idsig(res);
+    if (!signatures) return @"Could not resolve the copy's audio effects and media.";
     NSMutableDictionary *media = [NSMutableDictionary dictionary];
     for (NSXMLElement *r in [res elementsForName:@"media"]) if (rbn_attr(r, @"id")) media[rbn_attr(r, @"id")] = r;
     for (int hop = 0; hop < 4 && cur && !inner; hop++) {
         NSArray *spine = [cur nodesForXPath:@"spine/*" error:nil];
         NSXMLElement *ref = spine.firstObject;
         if (spine.count != 1 || ![ref.name isEqual:@"ref-clip"]) return @"The outer edit is not one compound. Check the copy before delivery.";
-        if (!rbn2_wrapper(ref, gRBNPlan[hop ? @"subs" : @"roles"]))
-            return @"A compound has unexpected connected content or unverified audio or video enablement.";
+        if (!rbn2_wrapper(ref, gRBNPlan[hop ? @"subs" : @"roles"], hop != 0, signatures))
+            return @"Could not confirm the compound's audio processing, routing, enablement or connected edits.";
         NSXMLElement *m = media[rbn_attr(ref, @"ref") ?: @""]; if (!m) break;
         if ([[m elementsForName:@"sequence"] count] != 1) return @"The compound has no unique sequence.";
         NSXMLElement *next = rbn_child(m, @"sequence");

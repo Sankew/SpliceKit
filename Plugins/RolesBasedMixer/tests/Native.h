@@ -33,7 +33,7 @@ NSString *kFFAudioClipPrimaryComponentsLayoutKey = @"primary";
 - (id)demandMutableLayoutItemForKey:(NSString *)key layoutItemKey:(id)item {
     return [key isEqual:@"primary"] && item == self ? (self.working ?: self) : nil;
 }
-- (id)effectStackForKey:(id)key layoutItemKey:(id)item { return self.effectStack; }
+- (id)effectStackForKey:(id)key layoutItemKey:(id)item { return [(FixtureLayout *)item effectStack]; }
 @end
 
 static FixtureLayout *layout(NSString *uid) {
@@ -100,6 +100,80 @@ static BOOL fixtureExportStatus(NSXMLDocument *doc, BOOL want) {
         ([result hasPrefix:@"UNVERIFIED"] && [result containsString:@"Do not use"] && ![result containsString:@"Created"]));
 }
 static void nativeTests(void) {
+    test("neither compound may acquire gain or a filter, and neutral components must stay neutral", ^BOOL{
+        project(YES);
+        FFAnchoredClip *layer = makeClip(@"Compound", nil, 1);
+        if (!rbn2_localStack(layer, nil, NO)) return NO;
+        layer.localAudioEffects.gain = 0.5;
+        if (rbn2_localStack(layer, nil, NO) || !rbn2_localStack(layer, dialogue(), NO)) return NO;
+        NSXMLDocument *doc = fixtureNestedExport();
+        for (NSXMLElement *ref in [doc nodesForXPath:@"//ref-clip" error:nil]) {
+            for (NSXMLElement *extra in @[rbn_el(@"adjust-volume", @{@"amount":@"-30dB"}), rbn_el(@"filter-audio", @{@"ref":@"p"})]) {
+                [ref addChild:extra]; if (!fixtureExportStatus(doc, NO)) return NO; [extra detach];
+            }
+        }
+        FixtureLayout *main = layout(@"dialogue"), *music = layout(@"music");
+        main.extra = @[music]; main.layoutMode = 2;
+        if (!fixtureExportStatus(doc, YES) || !rbn2_verifyComponents(main, 2, @{})) return NO;
+        music.effectStack.gain = 0.7;
+        if (rbn2_verifyComponents(main, 2, @{})) return NO;
+        music.effectStack.gain = 1; music.effectStack.noState = YES;
+        return !rbn2_verifyComponents(main, 2, @{});
+    });
+    test("Native wrappers require a unique muted source, its parent and the actual Master level", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *outer = [[doc nodesForXPath:@"//ref-clip[@ref='m1']" error:nil] firstObject];
+        NSXMLElement *inner = [[doc nodesForXPath:@"//ref-clip[@ref='m2']" error:nil] firstObject];
+        FixtureStack *master = [FixtureStack new]; master.gain = pow(10, -6.0/20);
+        gRBNPlan = @{@"roles":@{}, @"subs":@{@"alice":@{@"name":@"Alice", @"silent":@YES}},
+                     @"master":@{@"stack":master}, @"used":@{@"alice":@"dialogue", @"dialogue":@"dialogue"},
+                     @"paths":@{@"alice":@"Dialogue.Alice", @"dialogue":@"Dialogue"}};
+        @try {
+            NSXMLElement *gain = rbn_el(@"adjust-volume", @{@"amount":@"-6dB"});
+            [outer addChild:gain];
+            if (!fixtureExportStatus(doc, NO)) return NO;
+            NSXMLElement *mute = rbn_el(@"audio-role-source", @{@"role":@"Music.Alice", @"active":@"0"});
+            [inner addChild:mute]; if (!fixtureExportStatus(doc, NO)) return NO;
+            rbn_set(mute, @"role", @"Dialogue.Alice"); if (!fixtureExportStatus(doc, YES)) return NO;
+            [inner addChild:[mute copy]]; if (!fixtureExportStatus(doc, NO)) return NO;
+            [[inner.children lastObject] detach];
+            rbn_set(mute, @"active", @"1"); if (!fixtureExportStatus(doc, NO)) return NO;
+            rbn_set(mute, @"active", @"0"); rbn_set(gain, @"amount", @"-30dB"); if (!fixtureExportStatus(doc, NO)) return NO;
+            rbn_set(gain, @"amount", @"-6dB"); [mute addChild:rbn_el(@"filter-audio", @{@"ref":@"p"})];
+            return fixtureExportStatus(doc, NO);
+        } @finally { gRBNPlan = nil; }
+    });
+    test("wrapper processing must retain original effect identities and order after renumbering", ^BOOL{
+        NSXMLDocument *doc = fixtureNestedExport();
+        NSXMLElement *res = rbn_child(doc.rootElement, @"resources");
+        FixtureStack *planned = [FixtureStack new]; planned.gain = 1;
+        FixtureEffect *a = [FixtureEffect new], *b = [FixtureEffect new];
+        a.effectID = @"Compressor"; a.parameter = @1; a.enabled = YES;
+        b.effectID = @"Limiter"; b.parameter = @1; b.enabled = YES;
+        planned.effects = @[a, b];
+        for (int sub = 0; sub < 2; ++sub) {
+            NSString *uid = sub ? @"alice" : @"dialogue";
+            NSXMLElement *ref = rbn_el(@"ref-clip", @{}), *src = rbn_el(@"audio-role-source", @{@"role":uid});
+            [ref addChild:src];
+            NSXMLElement *first = rbn_el(@"filter-audio", @{@"ref":@"p"}), *last = rbn_el(@"filter-audio", @{@"ref":@"q"});
+            [src addChild:first]; [src addChild:last];
+            NSDictionary *buses = @{uid:@{@"stack":planned}};
+            NSArray *expected = rbn2_audioXML(src, rbn_idsig(res), (RBNTime){0, 1});
+            gRBNPlan = @{@"audioXML":@{uid:expected}};
+            @try {
+                if (!rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return NO;
+                NSXMLElement *resource = [[res elementsForName:@"effect"] firstObject];
+                rbn_set(resource, @"id", @"new"); rbn_set(first, @"ref", @"new");
+                NSXMLElement *original = [[doc nodesForXPath:@"//asset-clip/filter-audio" error:nil] firstObject];
+                rbn_set(original, @"ref", @"new");
+                if (!rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return NO;
+                [first detach]; [src addChild:first];
+                if (rbn2_wrapper(ref, buses, sub, rbn_idsig(res))) return NO;
+                rbn_set(resource, @"id", @"p"); rbn_set(original, @"ref", @"p");
+            } @finally { gRBNPlan = nil; }
+        }
+        return YES;
+    });
     test("conversion needs a mapped duplicate, a reloaded complete tree and every audio lane off", ^BOOL{
         FixtureProject *original = project(YES);
         FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = original.URL; lib.projects = @[original];
@@ -212,7 +286,7 @@ static void nativeTests(void) {
         if (rbn2_verifyComponents(main, 2, @{}) || !rbn2_verifyComponents(main, 2, silent)) return NO;
         NSXMLElement *ref = rbn_el(@"ref-clip", @{});
         [ref addChild:rbn_el(@"audio-role-source", @{@"role":@"Music", @"active":@"0"})];
-        return !rbn2_wrapper(ref, @{}) && rbn2_wrapper(ref, silent);
+        return !rbn2_wrapper(ref, @{}, NO, @{}) && rbn2_wrapper(ref, silent, NO, @{});
     });
     test("a finished copy fills only its new mapped project and keeps destination settings", ^BOOL{
         FixtureProject *src = project(YES); toggle();
