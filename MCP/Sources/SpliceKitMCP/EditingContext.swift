@@ -45,7 +45,9 @@ extension EditingWorkflows {
             throw ToolFailure("Missing guarded AI plan token or project timebase. No actions submitted.")
         }
         if actions.count == 1, let entry = actions.first, ["scene_detect", "scene_markers"].contains(entry["type"].text) {
-            guard (entry.fields["repeat"] ?? 1).intValue == 1 else { throw ToolFailure("Scene plans require one action.") }
+            guard Set(entry.fields.keys).isSubset(of: ["type", "repeat"]), (entry.fields["repeat"] ?? 1).intValue == 1 else {
+                throw ToolFailure("Scene plans require one action.")
+            }
             return try await rpc("scene.detect", ["threshold": 0.35, "sampleInterval": 0.1, "expectedPlanToken": .string(token),
                                                   "action": entry["type"] == "scene_detect" ? "detect" : "markers"]).json()
         }

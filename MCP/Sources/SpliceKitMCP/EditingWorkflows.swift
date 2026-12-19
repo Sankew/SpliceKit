@@ -101,9 +101,27 @@ struct EditingWorkflows {
     }
 
     private func batchActions(_ a: Arguments) async throws -> String {
-        guard let entries = try a["actions"].decodedJSON().arrayValue else {
+        guard a.values.count == 1, let source = a["actions"].stringValue,
+              let entries = try a["actions"].decodedJSON().arrayValue else {
             throw ToolFailure("Expected an array of actions.")
         }
+        // Foundation collapses duplicate keys. In valid JSON each colon
+        // outside a string represents one member, including escaped keys.
+        var quoted = false, escaped = false, members = 0
+        for byte in source.utf8 {
+            if escaped { escaped = false }
+            else if quoted && byte == 92 { escaped = true }
+            else if byte == 34 { quoted.toggle() }
+            else if !quoted && byte == 58 { members += 1 }
+        }
+        func count(_ value: Value) -> Int {
+            switch value {
+            case .object(let fields): fields.values.reduce(fields.count) { $0 + count($1) }
+            case .array(let items): items.reduce(0) { $0 + count($1) }
+            default: 0
+            }
+        }
+        guard !quoted && members == count(.array(entries)) else { throw ToolFailure("Duplicate batch field.") }
         return try await guardedActions(entries)
     }
 
@@ -122,6 +140,19 @@ struct EditingWorkflows {
                       let count = (entry.fields["repeat"] ?? 1).intValue, (1...10000).contains(count) else {
                     throw ToolFailure("Invalid action type or repeat.")
                 }
+                var allowed: Set<String> = ["type", "repeat"]
+                switch type {
+                case "repeat_pattern": allowed = ["type", "count", "actions"]
+                case "timeline", "playback":
+                    allowed.insert("action")
+                    if type == "timeline" && entry["action"].isDefaultTransition { allowed.insert("freezeExtend") }
+                case "wait", "seek": allowed.insert("seconds")
+                case "effect", "transition":
+                    allowed.insert(entry.fields["name"] == nil ? "effectID" : "name")
+                    if type == "transition" { allowed.insert("freezeExtend") }
+                default: throw ToolFailure("Unknown action type '\(type)'.")
+                }
+                guard allowed.isSuperset(of: entry.fields.keys) else { throw ToolFailure("Unexpected field in \(type) action.") }
                 if type == "repeat_pattern" {
                     guard count == 1, let times = (entry.fields["count"] ?? 1).intValue, (1...1000).contains(times) else {
                         throw ToolFailure("Invalid pattern count.")
@@ -151,14 +182,14 @@ struct EditingWorkflows {
                     }
                     parameters["seconds"] = seconds
                 case "effect", "transition":
-                    guard count == 1, let name = entry["name"].stringValue,
+                    let key = entry.fields["name"] == nil ? "effectID" : "name"
+                    guard count == 1, let name = entry[key].stringValue,
                           !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                        throw ToolFailure("Expected a single named effect or transition.")
+                        throw ToolFailure("Provide exactly one effect or transition name or ID.")
                     }
-                    parameters["name"] = .string(name)
+                    parameters[key] = .string(name)
                 default: throw ToolFailure("Unknown action type '\(type)'.")
                 }
-                if entry.fields["freeze_extend"] != nil { throw ToolFailure("Use freezeExtend in a batch.") }
                 if entry.isTransitionStep, let freeze = entry.fields["freezeExtend"] {
                     guard freeze == true || freeze == false else { throw ToolFailure("freezeExtend must be a Boolean.") }
                     parameters["freezeExtend"] = freeze
@@ -185,7 +216,7 @@ struct EditingWorkflows {
             p["action"] = a["correction"]
         } else {
             for key in ["name", "effectID"] where a[key].truthy { p[key] = a[key] }
-            guard !p.isEmpty else { throw ToolFailure("Provide an effect name or effectID.") }
+            guard p.count == 1 else { throw ToolFailure("Provide exactly one effect name or effectID.") }
         }
         let count = a["clip_count"].intValue ?? 0
         guard (0...1000).contains(count) else { throw ToolFailure("clip_count must be between 0 and 1000.") }

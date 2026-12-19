@@ -53,6 +53,11 @@ class MCPProtocolTests(unittest.IsolatedAsyncioTestCase):
                         result = await session.call_tool(name, args)
                         self.assertTrue(result.isError, name)
                         self.assertIn("Lost reply", result.content[0].text)
+                with patch.object(server.bridge, "call") as call:
+                    for tail in ('{"action":"delete","start":2,"end":4}', '{"action":"copy","action":"delete"}'):
+                        result = await session.call_tool("batch_timeline_actions", {"actions": '[{"action":"blade"},' + tail + ']'})
+                        self.assertIs(result.isError, True)
+                    call.assert_not_called()
                 ready = {"capabilities": {"guardedTimelineActions": True, "guardedTimelineActionsV2": True}}
                 trim = {"status": "partial", "freezeExtendRequested": False, "freezeExtended": False, "rippleTrimmed": True,
                         "timingChanged": True, "durationBefore": 10, "durationAfter": 9, "lastError": "Trim prompt"}

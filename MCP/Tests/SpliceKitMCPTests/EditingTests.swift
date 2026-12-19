@@ -269,6 +269,56 @@ private func guardedResult(_ repeats: [Int]) -> Value {
     }
 }
 
+@Test func batchDecoderRefusesRangedDeletesAndDuplicateOrConflictingKeysBeforeDispatch() async throws {
+    let name = "batch_timeline_actions"
+    let invalid = [
+        #"{"type":"timeline","action":"delete","start":2,"end":4}"#,
+        #"{"action":"delete","freezeExtend":false}"#,
+        #"{"type":"playback","action":"nextFrame","seconds":3}"#,
+        #"{"type":"wait","seconds":1,"action":"delete"}"#,
+        #"{"type":"seek","seconds":1,"offset":2}"#,
+        #"{"type":"effect","name":"Blur","effectID":"other"}"#,
+        #"{"type":"effect","name":"Blur","freezeExtend":true}"#,
+        #"{"type":"transition","name":"Flow","freezeExtend":false,"freezeExtend":true}"#,
+        #"{"type":"repeat_pattern","repeat":1,"actions":[{"action":"delete"}]}"#,
+        #"{"type":"repeat_pattern","count":1,"actions":[{"action":"delete","end":4}]}"#,
+        #"{"type":"repeat_pattern","actions":[{"action":"delete","repeat":1,"repeat":2}]}"#,
+        #"{"action":"copy","action":"delete"}"#,
+        #"{"action":"copy","\u0061ction":"delete"}"#
+    ]
+    for tail in invalid {
+        let rejected = try await recordedRequests(replies: []) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            let source = #"[{"action":"blade"},"# + tail + "]"
+            let args = try arguments(name, ["actions": .string(source)])
+            await #expect(throws: ToolFailure.self) { try await flow.call(name, args) }
+        }
+        #expect(rejected.isEmpty)
+    }
+    let rejected = try await recordedRequests(replies: []) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        let conflicting = try arguments("batch_apply_effect", ["name": "Blur", "effectID": "other"])
+        await #expect(throws: ToolFailure.self) { try await flow.call("batch_apply_effect", conflicting) }
+    }
+    #expect(rejected.isEmpty)
+    let selection: Value = [["type": "timeline", "action": "selectClipAtPlayhead", "repeat": 1],
+                            ["type": "timeline", "action": "delete", "repeat": 1]]
+    let effect: Value = ["type": "effect", "effectID": #"id:"quoted"\:end"#]
+    let inputs: [(String, Value)] = [
+        (#"[{"action":"selectClipAtPlayhead"},{"action":"delete"}]"#, selection),
+        (#"[{"type":"repeat_pattern","count":2,"actions":[{"type":"effect","effectID":"id:\"quoted\"\\:end"}]}]"#, [effect, effect])
+    ]
+    for (source, expected) in inputs {
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, guardedResult([1, 1]))]) { bridge in
+            let args = try arguments(name, ["actions": .string(source)])
+            let text = try await EditingWorkflows(bridge: bridge).call(name, args)
+            #expect(text.contains("Executed 2 actions"))
+        }
+        #expect(requests.map { $0["method"].text } == ["system.version", "timeline.batchActions"])
+        #expect(requests.last?["params"]["actions"] == expected)
+    }
+}
+
 @Test func aiEffectPlanIsSingleUseAndGemmaIsExplicit() async throws {
     let effect: Value = ["type": "effect", "name": "Blur"]
     let plan: Value = ["seekTimebase": "project", "planToken": "once", "actions": [["type": "repeat_pattern", "count": 2, "actions": [effect]]]]

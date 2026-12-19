@@ -2030,6 +2030,41 @@ def _batch_result(r, key, expected=None):
     return _fmt(r)
 
 
+def _unique_members(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate batch field")
+    return result
+
+
+def _action_fields(entry, *, patterns=True):
+    """Reject scope, target or timing fields that this step cannot honor."""
+    if not isinstance(entry, dict):
+        raise ValueError("Invalid action")
+    kind = entry.get("type", "timeline")
+    if kind in ("timeline", "playback"):
+        allowed = {"type", "action", "repeat"}
+        if kind == "timeline" and entry.get("action") in _DEFAULT_TRANSITIONS:
+            allowed.add("freezeExtend")
+    elif kind in ("wait", "seek"):
+        allowed = {"type", "seconds", "repeat"}
+    elif kind in ("effect", "transition"):
+        if ("name" in entry) == ("effectID" in entry):
+            raise ValueError("Provide exactly one effect name or effectID")
+        allowed = {"type", "repeat", "name", "effectID"}
+        if kind == "transition":
+            allowed.add("freezeExtend")
+    elif kind == "repeat_pattern" and patterns:
+        allowed = {"type", "count", "actions"}
+    else:
+        raise ValueError("Unsupported action type")
+    if set(entry) - allowed:
+        raise ValueError(f"Unexpected field in {kind} action")
+    if "freezeExtend" in entry and type(entry["freezeExtend"]) is not bool:
+        raise ValueError("Use the Boolean freezeExtend field on transition steps")
+    return kind
+
+
 def _planned_actions(entries):
     """Preflight the entire plan before submitting one native request."""
     actions = []
@@ -2041,11 +2076,7 @@ def _planned_actions(entries):
         if not isinstance(items, list) or not items or len(items) > 1000 or depth > 12:
             raise ValueError("Expected a nonempty bounded array of actions")
         for entry in items:
-            if not isinstance(entry, dict):
-                raise ValueError("Invalid action")
-            kind = entry.get("type", "timeline")
-            if "freeze_extend" in entry or ("freezeExtend" in entry and type(entry["freezeExtend"]) is not bool):
-                raise ValueError("Use the Boolean freezeExtend field on transition steps")
+            kind = _action_fields(entry)
             repeat = entry.get("repeat", 1)
             if type(repeat) is not int or repeat < 1 or repeat > 10000:
                 raise ValueError("Invalid action repeat")
@@ -2076,10 +2107,11 @@ def _planned_actions(entries):
                         raise ValueError("Waits cannot exceed ten seconds")
                 actions.append({"type": kind, "seconds": seconds, **({"repeat": repeat} if repeat > 1 else {})})
             elif kind in ("effect", "transition") and repeat == 1:
-                name = entry.get("name")
+                key = "name" if "name" in entry else "effectID"
+                name = entry[key]
                 if not isinstance(name, str) or not name.strip():
-                    raise ValueError("Missing effect or transition name")
-                step = {"type": kind, "name": name}
+                    raise ValueError("Missing effect or transition name or ID")
+                step = {"type": kind, key: name}
                 if kind == "transition" and "freezeExtend" in entry:
                     step["freezeExtend"] = entry["freezeExtend"]
                 actions.append(step)
@@ -2150,13 +2182,11 @@ def batch_timeline_actions(actions: str) -> str:
     add_markers_at_times() for timed markers.
     """
     try:
-        action_list = json.loads(actions)
-    except json.JSONDecodeError as e:
-        return f"Invalid JSON: {e}"
-
-    try:
+        action_list = json.loads(actions, object_pairs_hook=_unique_members)
         plan = _planned_actions(action_list)
-    except (ValueError, OverflowError) as exc:
+    except json.JSONDecodeError as exc:
+        return f"Invalid JSON: {exc}"
+    except (ValueError, OverflowError, RecursionError) as exc:
         return f"Error: {exc}"
     return _guarded_actions(plan)
 
@@ -2944,8 +2974,8 @@ def call_method(class_name: str, selector: str, class_method: bool = True) -> st
 def raw_call(method: str, params: str = "{}") -> str:
     """Send a raw JSON-RPC call to SpliceKit. Last resort when no other tool fits."""
     try:
-        p = json.loads(params)
-    except json.JSONDecodeError as e:
+        p = json.loads(params, object_pairs_hook=_unique_members if method == "timeline.batchActions" else None)
+    except (ValueError, RecursionError) as e:
         return f"Invalid JSON params: {e}"
     if not isinstance(p, dict):
         return "Error: params must be a JSON object"
@@ -3003,8 +3033,14 @@ def raw_call(method: str, params: str = "{}") -> str:
         return _batch_result(bridge.call(method, **p), "clips")
     if method == "timeline.batchActions":
         actions = p.get("actions")
-        if not isinstance(actions, list) or not actions or any(not isinstance(a, dict) for a in actions):
-            return "Error: Expected a nonempty array of actions"
+        if (not isinstance(actions, list) or not actions or set(p) - {"actions", "clipCount", "expectedPlanToken"}
+                or ("clipCount" in p and "expectedPlanToken" in p)):
+            return "Error: Expected actions with an optional clipCount or expectedPlanToken"
+        try:
+            for step in actions:
+                _action_fields(step, patterns=False)
+        except ValueError as exc:
+            return f"Error: {exc}"
         r = _guarded_timeline(method, **p)
         return _action_report(r, actions, p.get("clipCount"), raw=True)
     if method in ("timeline.bladeAtTimes", "timeline.addMarkers"):
@@ -3564,7 +3600,8 @@ def ai_command(query: str) -> str:
     if not isinstance(token, str) or not token.strip() or r.get("seekTimebase") != "project":
         return "Error: Missing guarded AI plan token or project timebase. No actions submitted."
     if len(actions) == 1 and isinstance(actions[0], dict) and actions[0].get("type") in ("scene_detect", "scene_markers"):
-        if type(actions[0].get("repeat", 1)) is not int or actions[0].get("repeat", 1) != 1:
+        if (set(actions[0]) - {"type", "repeat"} or type(actions[0].get("repeat", 1)) is not int
+                or actions[0].get("repeat", 1) != 1):
             return "Error: Scene plans require one action."
         action = "detect" if actions[0]["type"] == "scene_detect" else "markers"
         try:
@@ -8006,8 +8043,8 @@ def batch_apply_effect(name: str = "", effectID: str = "", clip_count: int = 0) 
 
     Select the starting clip first, or position the playhead at the first clip.
     """
-    if not name and not effectID:
-        return "Error: provide either name or effectID"
+    if bool(name) == bool(effectID):
+        return "Error: provide exactly one of name or effectID"
     return _batch_effects(clip_count, {k: v for k, v in {"name": name, "effectID": effectID}.items() if v})
 
 
