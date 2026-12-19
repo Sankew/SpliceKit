@@ -711,6 +711,78 @@ private let projectXML: Value = "<fcpxml><project><sequence><spine/></sequence><
     #expect(requests.map { $0["method"].text } == ["system.version", "fcpxml.import"])
 }
 
+@Test func convertedExportRefusesAnExistingEditBeforeCapturingXML() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let original = Data("edit".utf8)
+    for ext in ["otio", "edl", "aaf", "otioz"] {
+        let target = folder.appendingPathComponent("Edit." + ext)
+        try original.write(to: target)
+        let requests = try await recordedRequests(replies: []) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            let flags: [Value] = ext == "otioz" ? [.null, false, true] : [.null, false]
+            for flag in flags {
+                var input: [String: Value] = ["path": .string(target.path)]
+                if !flag.isNull { input["replace_existing"] = flag }
+                let args = try arguments("export_otio", input)
+                await #expect(throws: ToolFailure.self) { try await flow.call("export_otio", args) }
+            }
+        }
+        #expect(requests.isEmpty)
+        #expect(try Data(contentsOf: target) == original)
+    }
+}
+
+@Test func convertedExportContainsLegacyWritersAndProtectsLateDestinations() async throws {
+    let files = FileManager.default
+    let folder = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: folder) }
+    let exchange = TimelineExchange(bridge: Bridge())
+    let target = folder.appendingPathComponent("Été 京都.otio")
+    let original = Data("old".utf8), late = Data("new".utf8), output = Data("converted".utf8)
+    func convertEdit(_ scenario: String, replace: Bool) async throws -> Value {
+        try await exchange.exportConverted(to: target, replace: replace, rate: 24, capture: { source in
+            try Data(exportedXML.utf8).write(to: source)
+            if scenario == "capture" { try late.write(to: target) }
+        }, adapter: { request in
+            #expect(request["operation"] == "export")
+            #expect(request["replaceExisting"] == false)
+            #expect(request["rate"] == 24)
+            let source = URL(fileURLWithPath: request["source"].text)
+            #expect(try Data(contentsOf: source) == Data(exportedXML.utf8))
+            let staged = URL(fileURLWithPath: request["path"].text)
+            #expect(staged != target)
+            #expect(!files.fileExists(atPath: staged.path))
+            // Simulate a legacy executable that always overwrites the supplied path.
+            try output.write(to: staged)
+            if scenario == "conversion" { try late.write(to: target, options: .atomic) }
+            return ["status": "ok", "path": request["path"], "bytes": .int(scenario == "bad size" ? 1 : output.count)]
+        })
+    }
+    for scenario in ["capture", "conversion"] {
+        for replace in [false, true] {
+            await #expect(throws: ToolFailure.self) { try await convertEdit(scenario, replace: replace) }
+            #expect(try Data(contentsOf: target) == late)
+            try files.removeItem(at: target)
+        }
+    }
+    let created = try await convertEdit("new", replace: false)
+    #expect(created["path"].text == target.path)
+    #expect(try Data(contentsOf: target) == output)
+    try original.write(to: target)
+    await #expect(throws: ToolFailure.self) { try await convertEdit("bad size", replace: true) }
+    #expect(try Data(contentsOf: target) == original)
+    await #expect(throws: ToolFailure.self) { try await convertEdit("conversion", replace: true) }
+    #expect(try Data(contentsOf: target) == late)
+    let replaced = try await convertEdit("replace", replace: true)
+    #expect(replaced["path"].text == target.path)
+    #expect(try Data(contentsOf: target) == output)
+    #expect(try files.contentsOfDirectory(atPath: folder.path).count == 1)
+}
+
 @Test(.enabled(if: ProcessInfo.processInfo.environment["SPLICEKIT_OTIO_PYTHON"] != nil))
 func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws {
     let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
@@ -722,6 +794,12 @@ func optionalOTIOAdapterImportsTransitionsThroughTheEditingBridge() async throws
     let export: Value = ["operation": "export", "source": .string(fixture.path), "path": .string(output.path)]
     _ = try await CompanionTools.run(package.appendingPathComponent("otio-adapter"), arguments: [],
                                      input: JSONEncoder().encode(export))
+    let exchange = TimelineExchange(bridge: Bridge())
+    let replaced = try await exchange.exportConverted(to: output, replace: true, rate: 0, capture: { source in
+        try FileManager.default.copyItem(at: fixture, to: source)
+    }, adapter: exchange.convert)
+    #expect(replaced["path"].text == output.path)
+    #expect(replaced["clips"].intValue == 3)
     let replies = [reply(1, importReady), reply(2, importReady), reply(3, importedProject)]
     let requests = try await recordedRequests(replies: replies) { bridge in
         let args = try arguments("import_otio", ["path": .string(output.path)])

@@ -12,7 +12,7 @@ struct TimelineExchange {
         self.fileInfo = fileInfo
     }
 
-    private func convert(_ input: [String: Value]) async throws -> Value {
+    func convert(_ input: [String: Value]) async throws -> Value {
         let files = FileManager.default
         let candidates: [URL]
         if let override = ProcessInfo.processInfo.environment["SPLICEKIT_OTIO_ADAPTER"], !override.isEmpty {
@@ -58,8 +58,8 @@ struct TimelineExchange {
         let nativeXML = ["fcpxml", "fcpxmld", "xml"].contains(ext)
         let xmlURL = ext == "fcpxmld" ? url.appendingPathComponent("Info.fcpxml") : url
         if name == "export_xml" || name == "export_otio" {
+            let replace = !path.isEmpty && a["replace_existing"] == true
             if nativeXML || name == "export_xml" {
-                let replace = !path.isEmpty && a["replace_existing"] == true
                 let files = FileManager.default
                 var created: stat?
                 if ext == "fcpxmld" {
@@ -86,14 +86,8 @@ struct TimelineExchange {
                 summary["format"] = .string(ext)
                 return try Value.object(summary).json()
             }
-            _ = try parentIdentity(url, xml: false)
-            let source = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("fcpxml")
-            defer { try? FileManager.default.removeItem(at: source) }
-            _ = try await write(source, replace: false)
-            let result = try await convert(["operation": "export", "source": .string(source.path), "path": .string(url.path), "rate": a["rate"]])
-            guard result["status"] == "ok", result["path"] == .string(url.path), (result["bytes"].intValue ?? 0) > 0 else {
-                throw ToolFailure(result["error"].stringValue ?? "Invalid export response from OpenTimelineIO adapter.")
-            }
+            let result = try await exportConverted(to: url, replace: replace, rate: a["rate"],
+                capture: { _ = try await write($0, replace: false) }, adapter: convert)
             return try result.json()
         }
         guard !path.isEmpty || a["otio_json"].truthy else { throw ToolFailure("Provide a path or raw otio_json.") }
@@ -119,6 +113,60 @@ struct TimelineExchange {
         try Task.checkCancellation()
         let documents = try await convert(["operation": "import", "path": a["path"], "rate": a["rate"], "otio_json": a["otio_json"]])
         return try await importDocuments(documents, format: path.isEmpty ? "otio_json" : ext)
+    }
+
+    // Older adapters ignore replacement flags. Only the client sees the final
+    // path, and it captures consent before either of the two long operations.
+    func exportConverted(to destination: URL, replace: Bool, rate: Value,
+                         capture: (URL) async throws -> Void,
+                         adapter: ([String: Value]) async throws -> Value) async throws -> Value {
+        let files = FileManager.default
+        let parent = try parentIdentity(destination, xml: false)
+        let before = try destinationStamp(destination)
+        let ext = destination.pathExtension.lowercased()
+        guard before == nil || (replace && ["otio", "edl", "aaf"].contains(ext)) else {
+            throw ToolFailure("Output exists. Request replacement for a regular timeline file or choose a new name.")
+        }
+        let folder = destination.deletingLastPathComponent().appendingPathComponent(".splicekit-" + UUID().uuidString)
+        try files.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: folder) }
+        let source = folder.appendingPathComponent("timeline.fcpxml")
+        let staged = folder.appendingPathComponent(destination.lastPathComponent)
+        try await capture(source)
+        let result = try await adapter(["operation": "export", "source": .string(source.path),
+                                        "path": .string(staged.path), "rate": rate, "replaceExisting": false])
+        try Task.checkCancellation()
+        guard !result.rejectsEdit, result["status"] == "ok", result["path"] == .string(staged.path),
+              let bytes = result["bytes"].intValue, bytes > 0 else {
+            throw ToolFailure(result["error"].stringValue ?? "Invalid export response from OpenTimelineIO adapter.")
+        }
+        guard try parentIdentity(destination, xml: false) == parent else {
+            throw ToolFailure("Destination directory changed during conversion.")
+        }
+        let status: Int32
+        if ext == "otiod" {
+            guard let info = try fileInfo(staged), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR),
+                  try !files.contentsOfDirectory(atPath: staged.path).isEmpty else {
+                throw ToolFailure("Missing OpenTimelineIO bundle.")
+            }
+            status = renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL))
+        } else {
+            guard try destinationStamp(staged)?["size"].intValue == bytes else {
+                throw ToolFailure("Missing or incomplete OpenTimelineIO export.")
+            }
+            if let before {
+                guard try destinationStamp(destination) == before else {
+                    throw ToolFailure("Destination changed during conversion.")
+                }
+                status = Darwin.rename(staged.path, destination.path)
+            } else {
+                status = Darwin.link(staged.path, destination.path)
+            }
+        }
+        guard status == 0 else { throw ToolFailure("Cannot publish \(destination.path): \(String(cString: strerror(errno)))") }
+        var receipt = result.fields
+        receipt["path"] = .string(destination.path)
+        return .object(receipt)
     }
 
     static func readFileInfo(_ url: URL) throws -> stat? {
