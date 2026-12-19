@@ -130,7 +130,13 @@ static NSDictionary *SKAgentTimelineCall(SKAgentState *state, NSString *method, 
         return r;
     }
     if ([method isEqual:@"timeline.setRange"]) return SpliceKit_handleSetRange(params);
-    if ([method isEqual:@"transcript.deleteSilences"]) return SpliceKit_handleTranscriptDeleteSilences(params);
+    if ([method isEqual:@"transcript.deleteSilences"]) {
+        // Nested transcript dispatch has its own reply slot and shares this deadline.
+        SKTimelineRequest *editRequest = [SKTimelineRequest new];
+        editRequest.deadline = operation.deadline;
+        editRequest.parent = operation;
+        return SKDeleteTranscriptSilences(params, editRequest);
+    }
     if ([method isEqual:@"share.export"] && !state.dependent) return SpliceKit_handleShareExport(params);
     if ([method isEqual:@"roles.assign"] || [method isEqual:@"menu.execute"] || [method isEqual:@"share.export"])
         return @{@"error":@"Menu responders cannot verify the dependent clip or range. Use a bound timeline command"};

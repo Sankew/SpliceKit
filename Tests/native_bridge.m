@@ -64,7 +64,14 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #pragma clang diagnostic ignored "-Wprotocol"
 @implementation SpliceKitCaptionPanel @end
 @implementation SpliceKitCaptionStyle @end
-@implementation SpliceKitCommandPalette @end
+static dispatch_block_t fixtureInference;
+@implementation SpliceKitCommandPalette
++ (instancetype)sharedPalette { return [self new]; }
+- (void)executeNaturalLanguage:(NSString *)query completion:(void(^)(NSArray<NSDictionary *> *, NSString *))completion {
+    if (fixtureInference) fixtureInference();
+    completion(@[@{@"type":@"effect", @"name":@"Fixture"}], nil);
+}
+@end
 @implementation SpliceKitLogPanel @end
 #pragma clang diagnostic pop
 

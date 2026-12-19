@@ -41,7 +41,7 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 
 @interface FixtureTimeline : TestTimeline
 @property BOOL ignoreSeek, clamp, switchProject, ignoreBlade, ignoreSelection, delayMarker, nilBaseline, ignoreRename;
-@property NSUInteger reads, ignoreDeleteNumber, audioTracks;
+@property NSUInteger reads, ignoreDeleteNumber, audioTracks, loseMarkerReceiptOnCall;
 @property int32_t fps;
 @property NSInteger changeCount;
 @property BOOL ignoreCopy, ignorePaste, ignoreRestore, replaceOnSelect;
@@ -132,6 +132,8 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     FixtureMarker *m = [FixtureMarker new];
     m.anchoredObject = target;
     if (!self.delayMarker) [self.markers insertObject:m atIndex:0];
+    if (self.loseMarkerReceiptOnCall == self.targets.count)
+        [NSException raise:@"fixture" format:@"marker acknowledgement lost"];
     self.lastRange = range;
     return YES;
 }

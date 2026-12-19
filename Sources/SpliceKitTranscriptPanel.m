@@ -541,6 +541,15 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     return valid;
 }
 
+- (NSDictionary *)performEditWhileActive:(BOOL (^)(void))active operation:(NSDictionary *(^)(void))operation {
+    if (!active()) return @{@"error":@"Transcript request expired. Refresh before editing"};
+    SpliceKitEditSession *edit = self.editSession;
+    BOOL (^prior)(void) = edit.mayEdit;
+    edit.mayEdit = ^BOOL{ return active() && (!prior || prior()); };
+    @try { return operation(); }
+    @finally { edit.mayEdit = prior; }
+}
+
 #pragma mark - Singleton
 
 + (instancetype)sharedPanel {

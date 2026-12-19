@@ -5850,6 +5850,7 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
 @interface SKTimelineRequest : NSObject
 @property (nonatomic) NSTimeInterval deadline;
 @property (atomic) BOOL cancelled;
+@property (nonatomic, strong) SKTimelineRequest *parent;
 @property (atomic, copy) NSDictionary *reply, *progress;
 - (BOOL)active;
 - (NSURL *)chooseFolder;
@@ -5861,7 +5862,8 @@ static NSDictionary *SpliceKit_handleTrimClipsToBeats(NSDictionary *params) {
     return self;
 }
 - (BOOL)active {
-    return !self.cancelled && NSProcessInfo.processInfo.systemUptime < self.deadline;
+    return !self.cancelled && NSProcessInfo.processInfo.systemUptime < self.deadline &&
+        (!self.parent || self.parent.active);
 }
 - (void)waitForSeconds:(double)seconds {
     if (seconds > 0 && self.active)
@@ -6552,18 +6554,26 @@ static NSDictionary *SpliceKit_handleTranscriptGetState(NSDictionary *params) {
     return SpliceKit_readTranscript(nil);
 }
 
-static NSDictionary *SpliceKit_editTranscript(NSDictionary *params,
+static NSDictionary *SKEditTranscriptBound(NSDictionary *params, SKTimelineRequest *request,
         NSDictionary *(^operation)(SpliceKitTranscriptPanel *panel)) {
-    __block NSDictionary *result;
     SpliceKit_executeOnMainThread(^{
+        if (!request.active) return;
         SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
         if (![panel consumeExpectedRevision:params[@"expectedRevision"]]) {
-            result = @{@"error":@"Missing or stale expectedRevision. Read the transcript again before editing"};
+            request.reply = @{@"error":@"Missing or stale expectedRevision. Read the transcript again before editing"};
             return;
         }
-        result = operation(panel);
+        request.reply = [panel performEditWhileActive:^BOOL{ return request.active; } operation:^NSDictionary *{
+            return operation(panel);
+        }];
     });
-    return result ?: @{@"error":@"Transcript edit unconfirmed. Inspect the timeline and read the transcript again"};
+    if (!request.reply) request.cancelled = YES;
+    return request.reply ?: @{@"error":@"Transcript edit unconfirmed. Inspect the timeline and read the transcript again"};
+}
+
+static NSDictionary *SpliceKit_editTranscript(NSDictionary *params,
+        NSDictionary *(^operation)(SpliceKitTranscriptPanel *panel)) {
+    return SKEditTranscriptBound(params, [SKTimelineRequest new], operation);
 }
 
 static BOOL SpliceKit_validTranscriptIndex(NSNumber *value) {
@@ -6602,13 +6612,17 @@ static NSDictionary *SpliceKit_handleTranscriptSearch(NSDictionary *params) {
     return SpliceKit_readTranscript(query);
 }
 
-static NSDictionary *SpliceKit_handleTranscriptDeleteSilences(NSDictionary *params) {
+static NSDictionary *SKDeleteTranscriptSilences(NSDictionary *params, SKTimelineRequest *request) {
     if (params[@"minDuration"] && !SpliceKit_validSeconds(params[@"minDuration"]))
         return @{@"error":@"minDuration must be a nonnegative number"};
     double minDuration = [params[@"minDuration"] doubleValue]; // 0 = delete all
-    return SpliceKit_editTranscript(params, ^NSDictionary *(SpliceKitTranscriptPanel *panel) {
+    return SKEditTranscriptBound(params, request, ^NSDictionary *(SpliceKitTranscriptPanel *panel) {
         return [panel deleteSilencesLongerThan:minDuration];
     });
+}
+
+static NSDictionary *SpliceKit_handleTranscriptDeleteSilences(NSDictionary *params) {
+    return SKDeleteTranscriptSilences(params, [SKTimelineRequest new]);
 }
 
 static NSDictionary *SpliceKit_handleTranscriptSetSilenceThreshold(NSDictionary *params) {
@@ -7409,6 +7423,10 @@ static NSDictionary *SKDetectScenes(NSDictionary *params, SpliceKitEditSession *
                 application = @{@"error":@"Scene target changed or plan expired during analysis"};
                 return;
             }
+            if (plan.expires) {
+                NSTimeInterval expires = plan.expires;
+                edit.mayEdit = ^BOOL{ return NSProcessInfo.processInfo.systemUptime < expires; };
+            }
             application = SpliceKit_applyScenes(edit, revision, target, sceneChanges, action);
         });
         if (!application) return @{@"error":@"Scene edits unconfirmed. Inspect the timeline before retrying"};
@@ -7814,9 +7832,16 @@ static NSDictionary *SpliceKit_applyBoundEffect(NSDictionary *params, SKTimeline
                 }
             }
 
-            if (target && (![target matches] || !request.active)) {
-                result = @{@"error":@"Effect target changed or the request expired"};
-                return;
+            if (target) {
+                NSMethodSignature *signature = [cmd methodSignatureForSelector:@selector(execute)];
+                if (signature.numberOfArguments != 2 || !strchr("Bc", signature.methodReturnType[0])) {
+                    result = @{@"error":@"Effect command has no verifiable completion result"};
+                    return;
+                }
+                if (![target matches] || !request.active) {
+                    result = @{@"error":@"Effect target changed or the request expired"};
+                    return;
+                }
             }
             BOOL success = ((BOOL (*)(id, SEL))objc_msgSend)(cmd, @selector(execute));
 

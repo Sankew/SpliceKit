@@ -80,6 +80,17 @@ static void checkGuardedActions(void) {
     NSDictionary *ignored = SpliceKit_handleBatchActions(@{@"actions":@[select, remove, color]});
     CHECK([ignored[@"receipts"][1][@"uncertain"] boolValue] && [ignored[@"completedIndices"] isEqual:@[@0]]);
     CHECK(host.deletions.count == 1 && host.clips.count == 2 && !host.targets.count);
+    host = editFixture();
+    host.loseMarkerReceiptOnCall = 2;
+    NSDictionary *wire = SpliceKit_handleRequest(@{@"method":@"timeline.batchActions",
+        @"params":@{@"actions":@[@{@"action":@"addMarker", @"repeat":@3}, remove]}});
+    CHECK(!wire[@"error"] && [wire[@"result"][@"status"] isEqual:@"partial"]);
+    CHECK([wire[@"result"][@"receipts"][0][@"uncertain"] boolValue] &&
+          [wire[@"result"][@"receipts"][0][@"completed"] isEqual:@1]);
+    CHECK([wire[@"result"][@"failedRepetition"] isEqual:@1] && host.markers.count == 2 && !host.deletions.count);
+    host = editFixture();
+    host.selectedItems = @[piece(0, 12, 0)];
+    CHECK(SpliceKit_handleBatchActions(@{@"actions":@[color]})[@"error"] && !host.targets.count);
     for (NSString *event in @[@"project", @"selection", @"time", @"layout", @"expired", @"ok"]) {
         host = editFixture();
         FixtureWait *request = [FixtureWait new];
@@ -217,6 +228,16 @@ static void checkAgentActions(void) {
         CHECK(SpliceKit_endAgentActions(token));
     }
     FixtureTimeline *host = editFixture();
+    NSDictionary *query = @{@"engine":@"standard", @"query":@"apply fixture"};
+    fixtureInference = ^{ host.otherSequence = [NSObject new]; };
+    CHECK(SpliceKit_handleCommandAI(query)[@"error"] && !host.targets.count);
+    fixtureInference = nil;
+    host.otherSequence = nil;
+    NSDictionary *generated = SpliceKit_handleCommandAI(query);
+    CHECK([generated[@"planToken"] length] && [generated[@"count"] isEqual:@1]);
+    CHECK([SpliceKit_executePalettePlan(generated[@"planToken"], generated[@"actions"])[@"executed"] isEqual:@1]);
+    CHECK(host.targets.firstObject == host.clips.firstObject);
+    host = editFixture();
     NSString *plan = SpliceKit_capturePalettePlan();
     NSDictionary *pattern = @{@"type":@"repeat_pattern", @"count":@2, @"actions":@[select, @{@"type":@"effect", @"name":@"Fixture"}]};
     CHECK([SpliceKit_executePalettePlan(plan, @[pattern])[@"executed"] isEqual:@4] && host.targets.count == 2);

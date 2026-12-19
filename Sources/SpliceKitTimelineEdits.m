@@ -174,7 +174,9 @@ static NSURL *SKEditMediaURL(id item, id media, BOOL *ambiguous) {
     *ambiguous = YES;
     if ((paths && !urls) || (references && !assets) || urls.count > 1 || assets.count > 1) return nil;
     NSURL *original = nil;
-    for (id candidate in @[SKEditObject(media, @"originalMediaURL") ?: NSNull.null,
+    for (id candidate in @[SKEditObject(item, @"originalMediaURL") ?: NSNull.null,
+                            SKEditObject(media, @"originalMediaURL") ?: NSNull.null,
+                            SKEditObject(rep, @"originalMediaURL") ?: NSNull.null,
                             SKEditObject(rep, @"fileURL") ?: NSNull.null, urls.firstObject ?: NSNull.null,
                             SKEditObject(rep, @"URL") ?: NSNull.null,
                             SKEditObject(assets.firstObject, @"originalMediaURL") ?: NSNull.null]) {
@@ -492,7 +494,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
             shift += [row[@"start"] doubleValue] - [row[@"end"] doubleValue];
         }
     }
-    if (found != selected.count || ![self selectionIsItems:selected] || ![self active])
+    if (found != selected.count || ![self matches] || ![self selectionIsItems:selected] || ![self active])
         return @"Delete requires an unchanged primary selection";
     *attempted = YES;
     ((void (*)(id, SEL, id))objc_msgSend)(_timeline, @selector(delete:), nil);

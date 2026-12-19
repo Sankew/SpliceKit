@@ -163,6 +163,10 @@ static void checkTranscriptRevisions(void) {
     [fixturePanel detectSilences];
     NSString *revision = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
     CHECK(revision.length && [revision isEqual:SpliceKit_handleTranscriptSearch(@{@"query":@"pauses"})[@"revision"]]);
+    SKTimelineRequest *expired = [SKTimelineRequest new];
+    expired.parent = [SKTimelineRequest new];
+    expired.parent.cancelled = YES;
+    CHECK(SKDeleteTranscriptSilences(@{@"expectedRevision":revision}, expired)[@"error"] && !host.blades);
     NSDictionary *params = @{@"startIndex":@0, @"count":@1, @"expectedRevision":revision};
     CHECK(SpliceKit_handleTranscriptDeleteWords(@{@"startIndex":@0, @"count":@1})[@"error"]);
     CHECK([SpliceKit_handleTranscriptDeleteWords(params)[@"deletedWords"] isEqual:@1]);

@@ -11,6 +11,23 @@
 - (BOOL)matches;
 @end
 
+static BOOL SKSelectionInSpine(SpliceKitEditSession *edit, NSArray *items) {
+    // A host can keep returning an object from a closed editor, or a
+    // connected clip that has been removed from an unchanged primary clip.
+    for (id item in items) {
+        BOOL found = NO;
+        for (NSDictionary *row in edit.rows) {
+            id anchor = row[@"item"];
+            if (item == anchor) { found = YES; break; }
+            id connected = SKEditObject(anchor, @"anchoredItems");
+            if ([connected isKindOfClass:NSArray.class] &&
+                [connected indexOfObjectIdenticalTo:item] != NSNotFound) { found = YES; break; }
+        }
+        if (!found) return NO;
+    }
+    return YES;
+}
+
 @implementation SKTimelineTarget
 + (instancetype)capture {
     SKTimelineTarget *target = [self new];
@@ -23,7 +40,7 @@
     CMTime now = SKEditTime(_edit.timeline, @"playheadTime");
     return (!_expires || NSProcessInfo.processInfo.systemUptime < _expires) &&
         CMTIME_IS_NUMERIC(now) && CMTIME_IS_NUMERIC(_playhead) && !CMTimeCompare(_playhead, now) &&
-        [_edit matches] && [_edit selectionIsItems:_items] && [_edit active];
+        [_edit matches] && SKSelectionInSpine(_edit, _items) && [_edit selectionIsItems:_items] && [_edit active];
 }
 @end
 
@@ -148,7 +165,9 @@ static NSString *SKApplyCorrection(SKTimelineTarget *target, NSString *action, B
     NSArray *before = SKVisibleEffects(clip);
     NSMethodSignature *signature = [host methodSignatureForSelector:selector];
     BOOL returnsBool = signature && !strcmp(signature.methodReturnType, @encode(BOOL));
-    if (!returnsBool && !before) return @"Cannot verify a color correction on this clip";
+    if (signature.numberOfArguments != 3 || [signature getArgumentTypeAtIndex:2][0] != '@' ||
+        (!returnsBool && (!before || strcmp(signature.methodReturnType, @encode(void)))))
+        return @"Cannot verify a color correction on this clip";
     if (![target matches]) return @"Color target changed";
     *uncertain = YES;
     if (returnsBool) {
@@ -200,7 +219,8 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         if (![stepResult[@"status"] isEqual:@"ok"]) return stepResult[@"error"] ?: @"Playback action refused";
         return [target matches] ? nil : @"Playback changed the target";
     }
-    if (clip || [type isEqual:@"effect"] || [name isEqual:@"selectClipAtPlayhead"]) {
+    if (clip || [type isEqual:@"effect"] ||
+        ([type isEqual:@"timeline"] && [name isEqual:@"selectClipAtPlayhead"])) {
         NSDictionary *row = clip ?: [edit rowAt:position];
         double at = clip ? [clip[@"start"] doubleValue] : position;
         if (!row || [edit rowAt:at] != row) return @"Cannot identify one primary clip";
@@ -294,11 +314,48 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
     if (![edit active]) return @"Original project lost during action";
     if ([name isEqual:@"selectToPlayhead"]) return @"Range selection unconfirmed. Inspect before continuing";
     if (![edit matches]) return nil; // A structural edit is observable in the captured spine.
-    if ([@[@"nextMarker", @"previousMarker", @"nextKeyframe", @"previousKeyframe"] containsObject:name])
-        return CMTimeCompare(target.playhead, SKEditTime(host, @"playheadTime")) ? nil : @"Navigation was ignored";
+    if ([@[@"nextMarker", @"previousMarker", @"nextKeyframe", @"previousKeyframe"] containsObject:name]) {
+        CMTime live = SKEditTime(host, @"playheadTime");
+        if (!CMTIME_IS_NUMERIC(live) || !CMTimeCompare(target.playhead, live)) return @"Navigation was ignored";
+        target.playhead = live;
+        return nil;
+    }
     if ([name hasPrefix:@"zoom"] || [name hasPrefix:@"show"] || [name hasPrefix:@"toggle"])
         return nil; // A view command has no dependent timeline mutation.
     return @"Action dispatched without a verifiable result. Inspect before retrying";
+}
+
+// Only a documented structural change may replace the captured layout.
+// Neither a notification selecting another clip nor a same-path relink is
+// evidence that a requested timeline command ran.
+static BOOL SKCanRebind(SKTimelineTarget *before, SKTimelineTarget *after, NSString *type, NSString *action) {
+    if (!after || before.edit.timeline != after.edit.timeline || before.edit.sequence != after.edit.sequence ||
+        before.edit.primary != after.edit.primary || before.edit.library != after.edit.library ||
+        (after.items.count && !SKEditSameItems(before.items, after.items))) return NO;
+    BOOL expected = [type isEqual:@"transition"] || ([type isEqual:@"timeline"] && (
+        [action hasPrefix:@"retime"] || [action hasPrefix:@"trim"] || [action hasPrefix:@"insert"] ||
+        [action hasPrefix:@"nudge"] || [action hasPrefix:@"paste"] ||
+        [@[@"addTransition", @"addTransitionToAll", @"undo", @"redo", @"cut", @"joinClips", @"bladeAll",
+           @"replaceWithGap", @"detachAudio", @"freezeFrame", @"connectToPrimaryStoryline", @"appendEdit",
+           @"overwriteEdit", @"createCompoundClip", @"breakApartClipItems", @"extendEditToPlayhead",
+           @"liftFromPrimaryStoryline", @"overwriteToPrimaryStoryline"] containsObject:action]));
+    if (!expected || [before.edit matches]) return NO;
+    BOOL layout = before.edit.rows.count != after.edit.rows.count;
+    for (NSDictionary *old in before.edit.rows) {
+        BOOL found = NO;
+        for (NSDictionary *row in after.edit.rows) {
+            if (old[@"item"] != row[@"item"]) continue;
+            found = YES;
+            NSDictionary *oldMedia = old[@"source"], *newMedia = row[@"source"];
+            if (old[@"media"] != row[@"media"] || newMedia[@"unavailable"] ||
+                ![(oldMedia[@"file"] ?: NSNull.null) isEqual:newMedia[@"file"] ?: NSNull.null] ||
+                ![(oldMedia[@"path"] ?: NSNull.null) isEqual:newMedia[@"path"] ?: NSNull.null]) return NO;
+            if (![old[@"range"] isEqual:row[@"range"]] || ![oldMedia isEqual:newMedia]) layout = YES;
+            break;
+        }
+        if (!found) layout = YES;
+    }
+    return layout;
 }
 
 static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target, SKTimelineRequest *request) {
@@ -308,7 +365,8 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
     if (failure) return @{@"error":failure};
     if (!request.active || ![target matches]) return @{@"error":@"No current project with a verifiable selection and playhead"};
     SpliceKitEditSession *original = target.edit;
-    BOOL (^active)(void) = ^BOOL{ return request.active; };
+    NSTimeInterval expires = target.expires;
+    BOOL (^active)(void) = ^BOOL{ return request.active && (!expires || NSProcessInfo.processInfo.systemUptime < expires); };
     original.mayEdit = active;
     NSMutableArray *clips = [NSMutableArray array];
     NSUInteger count = actions.count;
@@ -350,13 +408,8 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
                 if (!failure && ![target matches]) {
                     // A successful structural operation may replace objects, but
                     // cannot move a dependent action to another editor or library.
-                    BOOL structural = [type isEqual:@"transition"] || ([type isEqual:@"timeline"] &&
-                        ![name isEqual:@"selectClipAtPlayhead"] && !SKColorAction(name) &&
-                        ![name isEqual:@"delete"] && ![name isEqual:@"blade"]);
-                    SKTimelineTarget *after = structural && !clipCount ? [SKTimelineTarget capture] : nil;
-                    if (!after || ![original active] || after.edit.sequence != original.sequence ||
-                        after.edit.timeline != original.timeline || after.edit.primary != original.primary ||
-                        after.edit.library != original.library) {
+                    SKTimelineTarget *after = clipCount ? nil : [SKTimelineTarget capture];
+                    if (![original active] || !SKCanRebind(target, after, type, name)) {
                         failure = @"Target lost after action. Inspect before continuing";
                     } else {
                         target.edit = after.edit;
@@ -373,9 +426,10 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
         }
         [receipts addObject:@{@"index":@(i), @"attempted":@(repeat), @"completed":@(repeat),
                               @"confirmed":@YES, @"uncertain":@NO}];
-        [results addObject:[NSString stringWithFormat:@"%@.%@%@", type, name ?: step[@"name"] ?:
-                            step[@"effectID"] ?: step[@"seconds"] ?: @0.5,
-                            repeat > 1 ? [NSString stringWithFormat:@" x%lu", (unsigned long)repeat] : @""]];
+        NSString *description = ([type isEqual:@"seek"] || [type isEqual:@"wait"]) ?
+            [NSString stringWithFormat:@"%@ %.2fs", type, [(step[@"seconds"] ?: @0.5) doubleValue]] :
+            [NSString stringWithFormat:@"%@.%@", type, name ?: step[@"name"] ?: step[@"effectID"]];
+        [results addObject:repeat > 1 ? [description stringByAppendingFormat:@" x%lu", (unsigned long)repeat] : description];
     }
     return SKActionResult(results, receipts, count, 0, 0, NO, nil);
 }

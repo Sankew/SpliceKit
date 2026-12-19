@@ -2965,7 +2965,7 @@ static NSString *FCPStripStopWords(NSString *query) {
     SpliceKitCommand *cmd = [self commandForDisplayRow:row];
     if (!cmd || cmd.isSeparatorRow) return;
     if ([cmd.type isEqual:@"plannedEffect"] || [cmd.type isEqual:@"plannedTransition"]) {
-        NSString *token = self.aiPlanToken;
+        NSString *token = objc_getAssociatedObject(cmd, @selector(showMatchingEffects:type:));
         NSString *type = [cmd.type isEqual:@"plannedEffect"] ? @"effect" : @"transition";
         [self hidePalette];
         [self executeAIResults:@[@{@"type":type, @"effectID":cmd.action}] plan:token];
@@ -4487,6 +4487,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
 }
 
 - (void)showMatchingEffects:(NSString *)keyword type:(NSString *)effectType {
+    NSString *plan = self.aiPlanToken;
     // Search installed effects/transitions matching the keyword and show as selectable rows
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
@@ -4519,6 +4520,7 @@ static NSString *FCPFavoriteKey(NSString *type, NSString *action) {
                     cmd.name = item[@"name"] ?: @"Unknown";
                     cmd.action = item[@"effectID"] ?: @"";
                     cmd.type = applyType;
+                    objc_setAssociatedObject(cmd, @selector(showMatchingEffects:type:), plan, OBJC_ASSOCIATION_COPY);
                     cmd.category = SpliceKitCommandCategoryEffects;
                     cmd.categoryName = item[@"category"] ?: effectType;
                     cmd.shortcut = @"";
