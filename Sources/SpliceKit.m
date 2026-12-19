@@ -687,7 +687,7 @@ static NSDictionary *otio_mediaRef(NSDictionary *clip) {
     NSDictionary *refs = clip[@"media_references"];
     NSString *key = clip[@"active_media_reference_key"] ?: @"DEFAULT_MEDIA";
     NSDictionary *ref = refs[key];
-    if (!ref) ref = clip[@"media_reference"];
+    if (!ref && !refs.count && !clip[@"active_media_reference_key"]) ref = clip[@"media_reference"];
     return ref;
 }
 
@@ -759,6 +759,17 @@ static NSArray *otio_fcpxAssetMediaReps(NSDictionary *meta) {
     return otio_array(asset[@"media_reps"]) ?: @[];
 }
 
+// Normalise file:/// URLs and POSIX paths without consulting the filesystem.
+// A proxy or a stale original from another take cannot identify the active media.
+static BOOL otio_sameMedia(NSString *src, NSString *target) {
+    if (![src isKindOfClass:NSString.class] || !src.length) return NO;
+    NSURL *a = [NSURL URLWithString:otio_mediaSrcURL(src)], *b = [NSURL URLWithString:target];
+    if (!a.isFileURL || !b.isFileURL) return [src isEqual:target];
+    NSString *hostA = a.host.length ? a.host.lowercaseString : @"localhost";
+    NSString *hostB = b.host.length ? b.host.lowercaseString : @"localhost";
+    return [hostA isEqual:hostB] && [a.URLByStandardizingPath.path isEqual:b.URLByStandardizingPath.path];
+}
+
 static NSString *otio_fcpxEffectRef(NSDictionary *meta) {
     return otio_string(
         meta[@"ref"] ?:
@@ -777,9 +788,9 @@ static NSString *otio_fcpxEffectUID(NSDictionary *meta) {
 }
 
 static NSString *otio_fcpxEffectName(NSDictionary *effect, NSDictionary *meta) {
+    if ([otio_string(effect[@"effect_name"]) length]) return otio_string(effect[@"effect_name"]);
+    if ([otio_string(effect[@"name"]) length]) return otio_string(effect[@"name"]);
     return otio_string(
-        effect[@"effect_name"] ?:
-        effect[@"name"] ?:
         meta[@"name"] ?:
         otio_dict(meta[@"resource"])[@"name"] ?:
         otio_fcpxNestedValue(meta, @"effect", @"name")
@@ -918,8 +929,8 @@ static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
 
     NSString *tsId = [NSString stringWithFormat:@"ts%d", (*tsCounter)++];
 
-    // Use round-tripped ref or fall back to Basic Title effect
-    NSString *effectRef = genMeta[@"ref"] ?: titleEffectRef;
+    // References in an input document cannot name resources in this one.
+    NSString *effectRef = titleEffectRef;
     [xml appendFormat:@"<title name=\"%@\" ref=\"%@\" offset=\"%@\" duration=\"%@\" start=\"3600s\"",
         clipName, effectRef, offsetStr, durationStr];
     if (lane) [xml appendFormat:@" lane=\"%ld\"", (long)lane];
@@ -1064,6 +1075,42 @@ static NSString *otio_timeMap(NSDictionary *effect, NSDictionary *clip, NSString
     return map;
 }
 
+// A Clip marker is expressed in the clip's source clock. Subtract the
+// available-range origin just as for the clip's own start. Its position
+// is independent of its lane, timeline offset and other uses of this URL.
+static NSString *otio_clipMarkers(NSDictionary *clip, NSString **error) {
+    NSMutableString *xml = [NSMutableString string];
+    CMTime start = [clip[@"sourceStart"] CMTimeValue];
+    CMTime end = CMTimeAdd(start, [clip[@"timelineDuration"] CMTimeValue]);
+    CMTime origin = [clip[@"sourceOrigin"] CMTimeValue];
+    for (NSDictionary *marker in otio_array(clip[@"markers"])) {
+        NSDictionary *meta = otio_fcpxMeta(marker);
+        NSString *type = meta[@"marker_type"] ?: @"marker";
+        CMTime position = CMTimeSubtract(otio_readTime(marker[@"marked_range"][@"start_time"]), origin);
+        CMTime length = otio_readTime(marker[@"marked_range"][@"duration"]);
+        CMTime limit = CMTimeAdd(position, length);
+        if (!otio_exact(position) || !otio_exact(length) || !otio_exact(limit) || length.value < 0 ||
+            CMTimeCompare(position, start) < 0 || CMTimeCompare(position, end) >= 0 ||
+            CMTimeCompare(limit, end) > 0)
+            return otio_reject(error, @"Marker falls outside its source trim or cannot be represented");
+        if (![@[@"marker", @"chapter-marker"] containsObject:type])
+            return otio_reject(error, @"Unsupported OTIO marker type");
+        [xml appendFormat:@"\n                        <%@ start=\"%@\" duration=\"%@\" value=\"%@\"",
+             type, otio_seconds(position, 0), otio_seconds(length, 0), otio_esc(marker[@"name"] ?: @"Marker")];
+        if ([type isEqual:@"chapter-marker"]) {
+            NSString *offset = meta[@"posterOffset"] ?: @"0s";
+            if (!otio_exact(SpliceKit_FCPXMLTime(offset))) return otio_reject(error, @"Invalid chapter poster offset");
+            [xml appendFormat:@" posterOffset=\"%@\"", offset];
+        } else if ([marker[@"color"] isEqual:@"RED"]) {
+            [xml appendString:@" completed=\"0\""];
+        } else if ([marker[@"color"] isEqual:@"GREEN"]) {
+            [xml appendString:@" completed=\"1\""];
+        }
+        [xml appendString:@"/>"];
+    }
+    return xml;
+}
+
 static BOOL otio_fullRange(NSDictionary *container, CMTime length) {
     id trim = container[@"source_range"];
     if (!trim || trim == NSNull.null) return YES;
@@ -1087,6 +1134,11 @@ static NSArray *otio_timedChildren(NSDictionary *track, BOOL primary, CMTime *to
     BOOL previousTransition = NO;
     for (NSDictionary *child in children) {
         NSString *schema = child[@"OTIO_SCHEMA"];
+        if (child[@"markers"] && child[@"markers"] != NSNull.null && !otio_array(child[@"markers"]))
+            return otio_reject(error, @"Malformed OTIO marker list");
+        if ([otio_array(child[@"markers"]) count] &&
+            (![schema hasPrefix:@"Clip."] || !otio_isExternal(otio_mediaRef(child))))
+            return otio_reject(error, @"Markers on gaps, transitions or generators require the external adapter");
         NSMutableDictionary *item = [child mutableCopy];
         CMTime offset = cursor, duration;
         if ([schema hasPrefix:@"Transition."]) {
@@ -1140,6 +1192,7 @@ static NSArray *otio_timedChildren(NSDictionary *track, BOOL primary, CMTime *to
                 // Asset starts are normalized to zero. Keep the actual in-point
                 // relative to that origin, even for independently recorded audio.
                 item[@"sourceStart"] = [NSValue valueWithCMTime:start];
+                item[@"sourceOrigin"] = [NSValue valueWithCMTime:origin];
                 item[@"assetDuration"] = [NSValue valueWithCMTime:extent];
             }
         }
@@ -1241,7 +1294,7 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
     NSMutableDictionary *formats = [@{frameDur: @"r1"} mutableCopy];
     NSMutableString *assetXml = [NSMutableString string];
     NSMutableString *browserXml = [NSMutableString string];
-    NSMutableDictionary *effectRefs = [NSMutableDictionary dictionary]; // effectRef → effectId
+    NSMutableDictionary *effectRefs = [NSMutableDictionary dictionary]; // element, UID and name → generated ID
     NSMutableString *effectXml = [NSMutableString string];
     int resCounter = 5; // r1=format, r2=cross dissolve, r3=audio crossfade, r4=basic title
 
@@ -1270,8 +1323,24 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                 assetFormats[url] = formats[unit];
             }
 
-            // Preserve asset metadata from FCPXML round-trip (uid, audioChannels, etc.)
+            // Relinks invalidate the previous asset UID, representation
+            // signature and channel layout together.
             NSDictionary *refMeta = otio_fcpxMeta(ref);
+            NSString *srcURL = otio_mediaSrcURL(url);
+            NSDictionary *mediaRep = nil;
+            BOOL hadOriginal = NO;
+            for (NSDictionary *rep in otio_fcpxAssetMediaReps(refMeta)) {
+                if (![rep isKindOfClass:NSDictionary.class] || ![rep[@"kind"] isEqual:@"original-media"]) continue;
+                hadOriginal = YES;
+                if (otio_sameMedia(rep[@"src"], srcURL)) mediaRep = rep;
+                break;
+            }
+            NSString *oldSource = otio_fcpxAssetValue(refMeta, @"src");
+            if ((!mediaRep && (hadOriginal || !oldSource.length)) ||
+                (oldSource.length && !otio_sameMedia(oldSource, srcURL))) {
+                refMeta = nil;
+                mediaRep = nil;
+            }
             NSMutableString *assetAttrs = [NSMutableString stringWithFormat:
                 @"        <asset name=\"%@\" id=\"%@\" duration=\"%@\" start=\"0s\" hasVideo=\"%d\" hasAudio=\"1\"",
                 otio_esc(c[@"name"] ?: @"Clip"), aid, durStr, isVideo ? 1 : 0];
@@ -1287,66 +1356,15 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
             [assetAttrs appendString:@">\n"];
             [assetXml appendString:assetAttrs];
 
-            // Preserve media-rep attributes from FCPXML adapter PR #7 metadata.
-            // Fall back to target_url when the OTIO came from another producer.
-            NSString *uidVal = otio_fcpxAssetValue(refMeta, @"uid");
-            NSString *srcURL = otio_mediaSrcURL(url);
-            NSDictionary *mediaRep = nil;
-            for (NSDictionary *rep in otio_fcpxAssetMediaReps(refMeta)) {
-                if (![rep isKindOfClass:[NSDictionary class]]) continue;
-                if (!mediaRep || [rep[@"kind"] isEqualToString:@"original-media"]) {
-                    mediaRep = rep;
-                }
-                if ([rep[@"kind"] isEqualToString:@"original-media"]) break;
+            // Always use the active OTIO URL. Keep a signature only when
+            // the original representation was proved to describe this URL.
+            NSMutableString *repAttrs = [NSMutableString string];
+            for (NSString *key in @[@"sig", @"suggestedFilename"]) {
+                NSString *value = otio_string(mediaRep[key]);
+                if (value.length) [repAttrs appendFormat:@" %@=\"%@\"", key, otio_esc(value)];
             }
-            if (mediaRep) {
-                NSMutableString *repAttrs = [NSMutableString string];
-                NSMutableSet *seenRepKeys = [NSMutableSet set];
-                for (NSString *key in mediaRep) {
-                    id val = mediaRep[key];
-                    if (!val || val == (id)kCFNull) continue;
-                    [seenRepKeys addObject:key];
-                    [repAttrs appendFormat:@" %@=\"%@\"", key, otio_esc(val)];
-                }
-                if (![seenRepKeys containsObject:@"src"]) {
-                    [repAttrs appendFormat:@" src=\"%@\"", otio_esc(srcURL)];
-                }
-                if (uidVal.length > 0 && ![seenRepKeys containsObject:@"sig"]) {
-                    [repAttrs appendFormat:@" sig=\"%@\"", otio_esc(uidVal)];
-                }
-                [assetXml appendFormat:@"            <media-rep%@/>\n        </asset>\n", repAttrs];
-            } else if (uidVal && uidVal.length > 0) {
-                [assetXml appendFormat:
-                    @"            <media-rep kind=\"original-media\" sig=\"%@\" src=\"%@\"/>\n"
-                    @"        </asset>\n", otio_esc(uidVal), otio_esc(srcURL)];
-            } else {
-                [assetXml appendFormat:
-                    @"            <media-rep kind=\"original-media\" src=\"%@\"/>\n"
-                    @"        </asset>\n", otio_esc(srcURL)];
-            }
-
-            // Collect effect resources from clip effects
-            for (NSDictionary *eff in c[@"effects"] ?: @[]) {
-                NSDictionary *fcpxMeta = otio_fcpxMeta(eff);
-                NSString *eRef = otio_fcpxEffectRef(fcpxMeta);
-                NSString *eName = otio_fcpxEffectName(eff, fcpxMeta);
-                // Skip adjust-* (not effect resources) and empty refs
-                if (!eRef || eRef.length == 0) continue;
-                if ([eName hasPrefix:@"adjust-"]) continue;
-                if (effectRefs[eRef]) continue;
-                NSString *eid = [NSString stringWithFormat:@"r%d", resCounter++];
-                effectRefs[eRef] = eid;
-                NSString *uid = otio_fcpxEffectUID(fcpxMeta) ?: @"";
-                if (uid.length > 0) {
-                    [effectXml appendFormat:
-                        @"        <effect id=\"%@\" name=\"%@\" uid=\"%@\"/>\n",
-                        eid, otio_esc(eName), otio_esc(uid)];
-                } else {
-                    [effectXml appendFormat:
-                        @"        <effect id=\"%@\" name=\"%@\"/>\n",
-                        eid, otio_esc(eName)];
-                }
-            }
+            [assetXml appendFormat:@"            <media-rep kind=\"original-media\" src=\"%@\"%@/>\n"
+                                    @"        </asset>\n", otio_esc(srcURL), repAttrs];
         }
     }
 
@@ -1445,30 +1463,32 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                         NSString *map = otio_timeMap(eff, child, &videoDuration, error);
                         if (!map) return nil;
                         [timeMapXml appendString:map];
-                    } else if ([fcpxElement isEqualToString:@"filter-audio"] ||
-                               [fcpxMeta[@"type"] isEqualToString:@"audio"]) {
-                        // filter-audio goes inside <video> — skip if no valid ref
-                        NSString *eRef = otio_fcpxEffectRef(fcpxMeta) ?: @"";
-                        if (eRef.length == 0) continue;
-                        NSString *mappedRef = effectRefs[eRef] ?: eRef;
-                        [filterXml appendFormat:
-                            @"\n                            <filter-audio name=\"%@\" ref=\"%@\"/>",
-                            otio_esc(eName), mappedRef];
-                    } else if (eName.length > 0) {
-                        // filter-video goes inside <video> — skip if no valid ref
-                        NSString *eRef = otio_fcpxEffectRef(fcpxMeta) ?: @"";
-                        if (eRef.length == 0) continue;
-                        NSString *mappedRef = effectRefs[eRef] ?: eRef;
-                        [filterXml appendFormat:
-                            @"\n                            <filter-video name=\"%@\" ref=\"%@\"",
-                            otio_esc(eName), mappedRef];
+                    } else {
+                        // Allocate per effect identity as occurrences are written. The
+                        // old ref can collide with an asset or a built-in transition.
+                        BOOL audioFilter = [fcpxElement isEqual:@"filter-audio"] || [fcpxMeta[@"type"] isEqual:@"audio"];
+                        NSString *element = audioFilter ? @"filter-audio" : @"filter-video";
+                        NSString *uid = otio_fcpxEffectUID(fcpxMeta);
+                        if (!uid.length || !eName.length ||
+                            (fcpxElement.length && ![@[@"filter-audio", @"filter-video", @"audio", @"video"] containsObject:fcpxElement]))
+                            return otio_reject(error, [NSString stringWithFormat:
+                                @"Cannot identify the OTIO filter %@ (%@). Use the external adapter.",
+                                eName, otio_fcpxEffectRef(fcpxMeta) ?: @"no reference"]);
+                        NSArray *key = @[element, uid, eName];
+                        NSString *mappedRef = effectRefs[key];
+                        if (!mappedRef) {
+                            mappedRef = [NSString stringWithFormat:@"r%d", resCounter++];
+                            effectRefs[key] = mappedRef;
+                            [effectXml appendFormat:@"        <effect id=\"%@\" name=\"%@\" uid=\"%@\"/>\n",
+                                mappedRef, otio_esc(eName), otio_esc(uid)];
+                        }
+                        [filterXml appendFormat:@"\n                            <%@ name=\"%@\" ref=\"%@\"",
+                            element, otio_esc(eName), mappedRef];
                         id params = otio_fcpxEffectParams(fcpxMeta);
-                        BOOL hasParams = ([params isKindOfClass:[NSDictionary class]] && [(NSDictionary *)params count] > 0) ||
-                                         ([params isKindOfClass:[NSArray class]] && [(NSArray *)params count] > 0);
-                        if (hasParams) {
+                        if ([otio_dict(params) count] || [otio_array(params) count]) {
                             [filterXml appendString:@">"];
                             otio_appendParams(filterXml, params, @"\n                                ");
-                            [filterXml appendString:@"\n                            </filter-video>"];
+                            [filterXml appendFormat:@"\n                            </%@>", element];
                         } else {
                             [filterXml appendString:@"/>"];
                         }
@@ -1477,6 +1497,8 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
 
                 // Phase 2: retime metadata before <video>
                 if (timeMapXml.length > 0) {
+                    if ([otio_array(child[@"markers"]) count])
+                        return otio_reject(error, @"Retimed markers require the external OTIO adapter");
                     [cx appendString:timeMapXml];
                     item[@"retimed"] = @YES;
                 }
@@ -1493,33 +1515,10 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                         sourceStr, sourceStr, aid, videoDuration];
                 }
 
-                // Anchor items must precede markers in the final clip.
-                NSMutableString *markers = item[@"markers"];
-                for (NSDictionary *m in child[@"markers"] ?: @[]) {
-                    NSDictionary *fcpxMeta = otio_fcpxMeta(m);
-                    NSString *markerType = fcpxMeta[@"marker_type"] ?: @"marker";
-                    NSString *startStr = otio_seconds(otio_readTime(m[@"marked_range"][@"start_time"]), 0);
-                    NSString *durStr = otio_seconds(otio_readTime(m[@"marked_range"][@"duration"]), 0);
-                    if (!startStr || !durStr) return otio_reject(error, @"Invalid OTIO marker range");
-                    NSString *name = otio_esc(m[@"name"] ?: @"Marker");
-
-                    if ([markerType isEqualToString:@"chapter-marker"]) {
-                        NSString *posterOff = fcpxMeta[@"posterOffset"] ?: @"0s";
-                        [markers appendFormat:
-                            @"\n                        <chapter-marker start=\"%@\" duration=\"%@\" value=\"%@\" posterOffset=\"%@\"/>",
-                            startStr, durStr, name, posterOff];
-                    } else {
-                        NSMutableString *attrs = [NSMutableString stringWithFormat:
-                            @"start=\"%@\" duration=\"%@\" value=\"%@\"", startStr, durStr, name];
-                        NSString *color = m[@"color"];
-                        if ([color isEqualToString:@"RED"]) {
-                            [attrs appendString:@" completed=\"0\""];
-                        } else if ([color isEqualToString:@"GREEN"]) {
-                            [attrs appendString:@" completed=\"1\""];
-                        }
-                        [markers appendFormat:@"\n                        <%@ %@/>", markerType, attrs];
-                    }
-                }
+                // Connected media precedes the primary clip's own markers.
+                NSString *markers = otio_clipMarkers(child, error);
+                if (!markers) return nil;
+                item[@"markers"] = markers;
             }
         }
         [spineItems addObject:item];
@@ -1585,7 +1584,10 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                 [cx appendFormat:@" format=\"%@\" srcEnable=\"video\"", assetFormats[url]];
             }
             if (child[@"enabled"] && ![child[@"enabled"] boolValue]) [cx appendString:@" enabled=\"0\""];
-            [cx appendString:@"/>"];
+            NSString *markers = otio_clipMarkers(child, error);
+            if (!markers) return nil;
+            if (markers.length) [cx appendFormat:@">%@</%@>", markers, audio ? @"audio" : @"asset-clip"];
+            else [cx appendString:@"/>"];
         }
     }
 
