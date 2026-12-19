@@ -183,8 +183,14 @@ static void rb_restoreIfFlagged(id root) {
                 journal[kVerifyAnchors] = verify.allObjects;
                 if (!journal[kOffRecovery]) journal[kOffRecovery] = verify.allObjects;
                 if (!rb_saveUpdate(key, journal)) return;
-                NSString *result = live.count ? doShow() : doShowUser();
-                rb_log(@"on: %@", result);
+                objc_setAssociatedObject(root, &rbShowBaseline, @{@"key":key, @"file":[journal copy]},
+                    OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                @try {
+                    NSString *result = live.count ? doShow() : doShowUser();
+                    rb_log(@"on: %@", result);
+                } @finally {
+                    objc_setAssociatedObject(root, &rbShowBaseline, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
                 gRBGen++;
                 rbRefreshLiveMix();
             }

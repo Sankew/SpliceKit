@@ -1960,7 +1960,7 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRole
 // back. Keep recovery until a successful edit or a fresh project load.
 static NSHashTable *gUnconfirmedShows;
 static NSString *const kVerifyAnchors = @"verifyAnchors";
-static char rbConfirmedAnchors;
+static char rbConfirmedAnchors, rbShowBaseline;
 // A second anchor can fail before it reaches rb_trackAnchor. Retire each
 // successful sibling independently. If the file cannot be updated, retain
 // the exact confirmed objects on their original root and retry the save.
@@ -1970,7 +1970,7 @@ static BOOL rb_recordProgress(id root) {
     NSString *key = progress[@"key"];
     if (![key isEqual:seqKeyOf(root)] || root != msg0(activeSequence(), "primaryObject")) return NO;
     NSMutableDictionary *file = rb_storeForUpdate(key, nil);
-    if (![file[kVerifyAnchors] isKindOfClass:NSArray.class] || ![file[@"busses"] isEqual:progress[@"busses"]]) return NO;
+    if (![file[kVerifyAnchors] isKindOfClass:NSArray.class] || ![rb_mixImage(file) isEqual:progress[@"image"]]) return NO;
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
     if (!live) return NO;
     NSMutableArray *left = [file[kVerifyAnchors] mutableCopy];
@@ -2018,14 +2018,17 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
         else [confirmed addObject:uid];
     }
     if (confirmed.count) {
-        NSString *key = seqKeyOf(root);
-        NSDictionary *file = key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
+        // The volume may go offline inside actionEnd. Keep proof against
+        // the revision used to create these clips, even during that outage.
+        NSDictionary *baseline = objc_getAssociatedObject(root, &rbShowBaseline);
+        NSString *key = baseline[@"key"] ?: seqKeyOf(root);
+        NSDictionary *file = baseline[@"file"] ?: (key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil);
         if ([file[kVerifyAnchors] isKindOfClass:NSArray.class] && [file[@"busses"] isKindOfClass:NSDictionary.class]) {
             NSMutableDictionary *clips = [NSMutableDictionary dictionary];
             for (NSString *uid in confirmed) if ([file[kVerifyAnchors] containsObject:uid]) clips[uid] = after[uid];
             if (clips.count) {
                 objc_setAssociatedObject(root, &rbConfirmedAnchors,
-                    @{@"key":key, @"clips":clips, @"busses":file[@"busses"]}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    @{@"key":key, @"clips":clips, @"image":rb_mixImage(file)}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 if (!rb_recordProgress(root)) { rb_log(@"Show: could not record progress"); saved = NO; }
             }
         }

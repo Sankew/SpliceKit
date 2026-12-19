@@ -155,6 +155,27 @@ static void switchTests(void) {
         doHideUser();
         return !countMixes() && stackVolume(unarchive(file()[@"busses"][kMasterUID][@"stackData"])) == 0.65;
     });
+    test("a journal outage at actionEnd keeps proof of a restored sibling through later edits", ^BOOL{
+        project(YES); toggle();
+        NSString *key = storeFile(), *backup = [key stringByAppendingString:@".offline"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        host.hideDedicatedRole = YES;
+        __block BOOL unavailable = NO;
+        host.afterSave = ^{
+            if (!unavailable) unavailable = [fm moveItemAtPath:key toPath:backup error:nil] &&
+                [fm createDirectoryAtPath:key withIntermediateDirectories:NO attributes:nil error:nil];
+        };
+        toggle(); host.afterSave = nil;
+        FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
+        if (!unavailable || !master || !objc_getAssociatedObject(rbm_root(), &rbConfirmedAnchors) ||
+            objc_getAssociatedObject(rbm_root(), &rbShowBaseline)) return NO;
+        master.localAudioEffects.gain = 0.62;
+        if (![fm removeItemAtPath:key error:nil] || ![fm moveItemAtPath:backup toPath:key error:nil]) return NO;
+        host.hideDedicatedRole = NO;
+        rb_restoreOnOpen(); rb_restoreOnOpen();
+        return countMixes() == 3 && rbm_clipFor(rbm_root(), kMasterUID) == master &&
+            master.localAudioEffects.gain == 0.62 && !file()[kOffRecovery] && !rb_flagged(key);
+    });
     test("refused, incomplete and misdirected Show cannot authorize a dimmed control", ^BOOL{
         project(YES); doHideUser(); host.rejectSave = YES;
         if (rbx_ensureShown(@"dialogue", @"mute") || !countMixes() || rbx_setMuted(@"dialogue", YES)) return NO;
