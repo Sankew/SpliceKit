@@ -46,19 +46,155 @@ static void checkXMLTime(NSXMLElement *node, NSString *attribute, int64_t value,
     CHECK(parts.count <= 2 && denominator > 0 && [parts[0] longLongValue] * scale == value * denominator);
 }
 
+// Keep the document alive while a case follows absolute resource paths from
+// the sequence. The returned node need not retain its parent under ARC.
+static NSXMLDocument *convertedDocument;
 static NSXMLElement *convertedSequence(NSArray *tracks) {
     NSString *previous = lastOTIOPath;
     NSDictionary *reply = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": testTimelineJSON(tracks)});
     CHECK([reply[@"status"] isEqual:@"ok"] && !reply[@"error"]);
     CHECK(lastOTIOPath && ![previous isEqual:lastOTIOPath] &&
           ![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
-    NSXMLDocument *doc = [[NSXMLDocument alloc] initWithXMLString:reply[@"fcpxml"]
+    NSXMLDocument *doc = convertedDocument = [[NSXMLDocument alloc] initWithXMLString:reply[@"fcpxml"]
         options:NSXMLNodeLoadExternalEntitiesNever error:nil];
     CHECK([onlyElement(doc, @"/fcpxml/event/project") attributeForName:@"name"].stringValue.length);
     return onlyElement(doc, @"/fcpxml/event/project/sequence");
 }
 
+static NSMutableDictionary *trimmedClip(NSString *file, double trim, double length, double available) {
+    return [@{@"OTIO_SCHEMA": @"Clip.1", @"name": file.lastPathComponent,
+              @"source_range": testRange((100 + trim) * 24, length * 24, 24),
+              @"media_reference": @{@"OTIO_SCHEMA": @"ExternalReference.1", @"target_url": file,
+                  @"available_range": testRange(2400, available * 24, 24)}} mutableCopy];
+}
+
+static void expectConversionError(NSArray *tracks) {
+    NSUInteger projects = imports, clips = clipImports;
+    NSDictionary *reply = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": testTimelineJSON(tracks)});
+    CHECK(reply[@"error"] && !reply[@"fcpxml"] && imports == projects && clipImports == clips);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
+}
+
+static void checkTimeMaps(void) {
+    for (NSNumber *scalar in @[@2, @(-2), @0, @0.5]) {
+        NSMutableDictionary *clip = trimmedClip(@"/retime.mov", 2, 3, 8);
+        clip[@"effects"] = @[scalar.doubleValue ?
+            @{@"OTIO_SCHEMA": @"LinearTimeWarp.1", @"time_scalar": scalar} :
+            @{@"OTIO_SCHEMA": @"FreezeFrame.1"}];
+        NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[clip])]);
+        NSXMLElement *in = onlyElement(sequence, @"spine/clip/timeMap/timept[1]");
+        NSXMLElement *out = onlyElement(sequence, @"spine/clip/timeMap/timept[2]");
+        checkXMLTime(in, @"time", 2, 1);
+        checkXMLTime(out, @"time", 5, 1);
+        checkXMLTime(in, @"value", scalar.doubleValue < 0 ? 8 : 2, 1);
+        checkXMLTime(out, @"value", scalar.doubleValue > 0 ? 4 + 6 * scalar.doubleValue : 4, 2);
+        checkXMLTime(sequence, @"duration", 3, 1);
+        checkXMLTime(onlyElement(sequence, @"spine/clip/video"), @"duration", fabs(scalar.doubleValue) == 2 ? 6 : 3, 1);
+    }
+    for (NSArray *args in @[@[@0,@1,@1,@2], @[@0,@5,@10,@3], @[@2,@3,@7,@2], @[@2,@3,@7,@(-2)],
+                            @[@2,@3,@8,@0], @[@2,@3,@8,@YES], @[@2,@3,@8,@"2"]]) {
+        NSMutableDictionary *clip = trimmedClip(@"/retime.mov", [args[0] doubleValue],
+                                                  [args[1] doubleValue], [args[2] doubleValue]);
+        clip[@"effects"] = @[@{@"OTIO_SCHEMA": @"LinearTimeWarp.1", @"time_scalar": args[3]}];
+        expectConversionError(@[testTrack(@"Video", @[clip])]);
+    }
+    NSMutableDictionary *clip = trimmedClip(@"/retime.mov", 2, 3, 8);
+    NSString *valid = @"<timeMap><timept time='2s' value='2s' interp='linear'/>"
+                       "<timept time='5s' value='8s' interp='linear'/></timeMap>";
+    for (NSString *raw in @[valid, [valid stringByReplacingOccurrencesOfString:@"8s" withString:@"9s"],
+                            [valid stringByReplacingOccurrencesOfString:@"5s" withString:@"4s"],
+                            [valid stringByReplacingOccurrencesOfString:@"linear" withString:@"smooth2"],
+                            [valid stringByReplacingOccurrencesOfString:@"2s" withString:@"0s"]]) {
+        NSDictionary *effect = @{@"OTIO_SCHEMA": @"TimeEffect.1", @"metadata": @{@"fcpx": @{@"time_map": @[raw]}}};
+        clip[@"effects"] = @[effect];
+        if ([raw isEqual:valid]) {
+            NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[clip])]);
+            checkXMLTime(onlyElement(sequence, @"spine/clip/timeMap/timept[2]"), @"value", 8, 1);
+            clip[@"effects"] = @[effect, effect];
+        }
+        expectConversionError(@[testTrack(@"Video", @[clip])]);
+    }
+    puts("PASS trimmed forward, reverse, freeze and preserved maps stay within the referenced occurrence");
+}
+
+static void checkReferencedMedia(void) {
+    for (NSString *old in @[@"file:///takes/Camera%20A.mov", @"file:///takes/Camera%20B.mov"]) {
+        NSDictionary *meta = @{@"asset": @{@"attrs": @{@"uid": @"oldUID", @"audioChannels": @"4"},
+            @"media_reps": @[@{@"kind": @"original-media", @"src": old, @"sig": @"oldSig"}]}};
+        NSDictionary *ref = @{@"OTIO_SCHEMA": @"ExternalReference.1", @"target_url": @"/takes/Camera B.mov",
+                              @"metadata": @{@"fcpx": meta}};
+        NSDictionary *clip = @{@"OTIO_SCHEMA": @"Clip.2", @"source_range": testRange(0, 24, 24),
+            @"active_media_reference_key": @"B", @"media_references": @{@"B": ref}};
+        NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[clip])]);
+        NSXMLElement *asset = onlyElement(sequence, @"/fcpxml/resources/asset");
+        NSXMLElement *rep = onlyElement(asset, @"media-rep");
+        NSString *active = @"file:///takes/Camera%20B.mov";
+        CHECK([[rep attributeForName:@"src"].stringValue isEqual:active]);
+        BOOL same = [old isEqual:active];
+        CHECK(([asset attributeForName:@"uid"] != nil) == same);
+        CHECK(([asset attributeForName:@"audioChannels"] != nil) == same);
+        CHECK(([rep attributeForName:@"sig"] != nil) == same);
+    }
+    NSDictionary *(^filter)(NSString *, NSString *, NSString *) = ^NSDictionary *(NSString *kind, NSString *ref, NSString *uid) {
+        return @{@"OTIO_SCHEMA": @"Effect.1", @"name": @"FX", @"effect_name": @"",
+            @"metadata": @{@"fcpx": @{@"element": kind, @"ref": ref, @"resource": @{@"uid": uid},
+                                       @"params": @{@"mix": @"0.5"}}}};
+    };
+    NSDictionary *first = testClip(@"/repeat.mov", 0, 24, 24);
+    NSMutableDictionary *second = [first mutableCopy], *third = [first mutableCopy];
+    second[@"effects"] = @[filter(@"filter-video", @"r2", @"Picture One"), filter(@"filter-audio", @"r99", @"Sound")];
+    third[@"effects"] = @[filter(@"filter-video", @"r2", @"Picture Two"), filter(@"filter-audio", @"r99", @"Sound")];
+    NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[first, second, third])]);
+    CHECK([sequence nodesForXPath:@"/fcpxml/resources/asset" error:nil].count == 1);
+    CHECK([sequence nodesForXPath:@"/fcpxml/resources/effect[@name='FX']" error:nil].count == 3);
+    CHECK([sequence nodesForXPath:@"spine/clip[1]/video/*" error:nil].count == 0);
+    for (NSUInteger i = 2; i <= 3; i++) {
+        for (NSString *type in @[@"filter-video", @"filter-audio"]) {
+            NSXMLElement *applied = onlyElement(sequence, [NSString stringWithFormat:@"spine/clip[%lu]/video/%@", (unsigned long)i, type]);
+            CHECK([[onlyElement(applied, @"param") attributeForName:@"value"].stringValue isEqual:@"0.5"]);
+            NSString *key = [applied attributeForName:@"ref"].stringValue;
+            NSXMLElement *effect = onlyElement(sequence, [NSString stringWithFormat:@"/fcpxml/resources/effect[@id='%@']", key]);
+            NSString *uid = [type isEqual:@"filter-audio"] ? @"Sound" : (i == 2 ? @"Picture One" : @"Picture Two");
+            CHECK([[effect attributeForName:@"uid"].stringValue isEqual:uid]);
+        }
+    }
+    second[@"effects"] = @[filter(@"filter-video", @"r2", @"")];
+    expectConversionError(@[testTrack(@"Video", @[first, second])]);
+    puts("PASS active relinks and repeated video and audio filters keep their own resources");
+}
+
+static void checkConnectedMarkers(void) {
+    NSMutableDictionary *sound = trimmedClip(@"/Score.wav", 2, 1, 10);
+    NSMutableDictionary *picture = trimmedClip(@"/detail.mov", 2, 1, 10);
+    NSDictionary *note = @{@"name": @"Cue & go", @"color": @"RED", @"marked_range": testRange(2460, 1, 24)};
+    NSDictionary *chapter = @{@"name": @"Chapter", @"marked_range": testRange(2454, 2, 24),
+        @"metadata": @{@"fcpx": @{@"marker_type": @"chapter-marker", @"posterOffset": @"1/24s"}}};
+    NSDictionary *unmarked = [sound copy];
+    sound[@"markers"] = @[note];
+    picture[@"markers"] = @[chapter];
+    NSArray *tracks = @[testTrack(@"Video", @[testGap(48,24)]),
+                        testTrack(@"Audio", @[unmarked, sound]), testTrack(@"Video", @[picture])];
+    NSXMLElement *sequence = convertedSequence(tracks);
+    NSXMLElement *cue = onlyElement(sequence, @"spine/gap/audio[2]/marker[@completed='0']");
+    CHECK([[cue attributeForName:@"value"].stringValue isEqual:@"Cue & go"]);
+    CHECK(![sequence nodesForXPath:@"spine/gap/audio[1]/marker" error:nil].count);
+    checkXMLTime(cue, @"start", 5, 2);
+    checkXMLTime(cue, @"duration", 1, 24);
+    NSXMLElement *mark = onlyElement(sequence, @"spine/gap/asset-clip[@lane='1']/chapter-marker");
+    checkXMLTime(mark, @"start", 9, 4);
+    checkXMLTime(mark, @"posterOffset", 1, 24);
+    sequence = convertedSequence(@[testTrack(@"Video", @[picture])]);
+    checkXMLTime(onlyElement(sequence, @"spine/clip/chapter-marker"), @"start", 9, 4);
+    sound[@"markers"] = @[@{@"marked_range": testRange(2400, 1, 24)}];
+    expectConversionError(tracks);
+    puts("PASS connected markers keep their source occurrence, type, time, duration and text");
+}
+
 static void checkNativeOTIO(void) {
+    checkTimeMaps();
+    checkReferencedMedia();
+    checkConnectedMarkers();
+    convertedDocument = nil;
     NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[testGap(24,24), testGap(30,30)])]);
     checkXMLTime(sequence, @"duration", 2, 1);
     checkXMLTime(onlyElement(sequence, @"spine/gap[2]"), @"offset", 1, 1);

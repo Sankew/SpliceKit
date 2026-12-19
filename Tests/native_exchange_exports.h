@@ -11,56 +11,164 @@ static NSString *readExport(NSString *path) {
     return [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
 }
 
-static NSString *const projectXML = @"<fcpxml version='1.14'><project name='Edit'><sequence>"
+static NSDictionary *existingOutput(NSString *path) {
+    struct stat s;
+    CHECK(lstat(path.fileSystemRepresentation, &s) == 0);
+    return @{@"device": @(s.st_dev), @"inode": @(s.st_ino), @"size": @(s.st_size),
+        @"mtimeNS": @(s.st_mtimespec.tv_sec * 1000000000LL + s.st_mtimespec.tv_nsec),
+        @"ctimeNS": @(s.st_ctimespec.tv_sec * 1000000000LL + s.st_ctimespec.tv_nsec)};
+}
+
+static NSString *const projectXML = @"<fcpxml version='1.14'><project name='Edit'><sequence duration='24/24s'>"
                                      "<spine><gap duration='1s'/></spine></sequence></project></fcpxml>";
 
+@interface TestExportTimeline : TestTimeline
+@property (copy) NSString *displayName, *projectUID;
+@property (strong) NSURL *originalMediaURL;
+@property SpliceKit_CMTime duration;
+@end
+@implementation TestExportTimeline @end
+
 static void checkXMLExports(void) {
+    TestTimeline *previousTimeline = timeline;
+    TestExportTimeline *editor = [TestExportTimeline new];
+    editor.displayName = @"Edit";
+    editor.duration = (SpliceKit_CMTime){1, 1, 1, 0};
+    timeline = editor;
     NSFileManager *files = NSFileManager.defaultManager;
     NSString *folder = testExportFolder();
     NSString *package = [folder stringByAppendingPathComponent:@"Edit.fcpxmld"];
     NSString *info = [package stringByAppendingPathComponent:@"Info.fcpxml"];
-    NSString *sidecar = [package stringByAppendingPathComponent:@"keep"];
+    NSString *sidecar = [package stringByAppendingPathComponent:@"keep.xml"];
+    NSString *previous = [projectXML stringByReplacingOccurrencesOfString:@"Edit" withString:@"Previous"];
     CHECK([files createDirectoryAtPath:package withIntermediateDirectories:NO attributes:nil error:nil]);
-    CHECK([@"previous" writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([previous writeToFile:info atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     CHECK([@"untouched" writeToFile:sidecar atomically:YES encoding:NSUTF8StringEncoding error:nil]);
-
+    NSDictionary *identity = existingOutput(info);
+    NSDictionary *replace = @{@"path": info, @"replaceExisting": @YES, @"expectedDestination": identity};
+    NSString *dangling = [projectXML stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>"
+                                                             withString:@"<asset-clip ref='r42' duration='1s'/>"];
+    NSString *wrongType = [dangling stringByReplacingOccurrencesOfString:@"<project"
+        withString:@"<resources><format id='r42'/></resources><project"];
+    NSString *aliasSource = [dangling stringByReplacingOccurrencesOfString:@"<project"
+        withString:@"<resources><asset id='r42' src='Info.fcpxml'/></resources><project"];
+    __block NSUInteger writes = 0;
     for (NSString *payload in @[@"false", @"no write", @"", @"<fcpxml>", @"<other/>", @"<fcpxml/>",
-                                @"<fcpxml><project><sequence/></project></fcpxml>"]) {
+            @"<fcpxml><project><sequence/></project></fcpxml>", dangling, wrongType, aliasSource, previous,
+            [projectXML stringByReplacingOccurrencesOfString:@"24/24s" withString:@"23/24s"],
+            [projectXML stringByReplacingOccurrencesOfString:@"24/24s" withString:@"1/0s"],
+            [projectXML stringByReplacingOccurrencesOfString:@"<gap duration='1s'/>" withString:@""],
+            [projectXML stringByReplacingOccurrencesOfString:@"</fcpxml>" withString:
+                @"<project name='Extra'><sequence><spine/></sequence></project></fcpxml>"]]) {
         xmlWriter = ^BOOL(NSURL *url) {
+            writes++;
             CHECK(![url.path isEqual:info] && ![files fileExistsAtPath:url.path]);
             if ([payload isEqual:@"no write"]) return YES;
             CHECK([payload writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil]);
             return ![payload isEqual:@"false"];
         };
-        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info})[@"error"]);
-        CHECK([readExport(info) isEqual:@"previous"] && [readExport(sidecar) isEqual:@"untouched"]);
-        CHECK([files contentsOfDirectoryAtPath:package error:nil].count == 2);
+        NSUInteger before = writes;
+        CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"] && writes == before + 1);
+        CHECK([existingOutput(info) isEqual:identity] && [readExport(info) isEqual:previous]);
+        CHECK([readExport(sidecar) isEqual:@"untouched"] && [files contentsOfDirectoryAtPath:package error:nil].count == 2);
     }
-    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": folder})[@"error"]);
-    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @NO})[@"error"]);
-    NSString *linkPath = [folder stringByAppendingPathComponent:@"link.fcpxml"];
-    CHECK([files createSymbolicLinkAtPath:linkPath withDestinationPath:info error:nil]);
-    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": linkPath})[@"error"]);
+    puts("PASS partial, dangling, mistyped, stale and wrong-duration XML leave the previous project intact");
+
     xmlWriter = ^BOOL(NSURL *url) {
+        writes++;
         return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
     };
-    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @1})[@"error"]);
-    CHECK([readExport(info) isEqual:@"previous"]);
-    timeoutMain = YES;
+    NSUInteger before = writes;
+    NSString *movie = [folder stringByAppendingPathComponent:@"interview.mov"];
+    NSString *disguised = [folder stringByAppendingPathComponent:@"movie.xml"];
+    for (NSString *path in @[movie, disguised]) {
+        CHECK([@"footage" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        NSDictionary *original = existingOutput(path);
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": path})[@"error"]);
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": path, @"replaceExisting": @YES})[@"error"]);
+        CHECK([existingOutput(path) isEqual:original] && [readExport(path) isEqual:@"footage"]);
+    }
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": folder})[@"error"]);
     CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info})[@"error"]);
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @NO})[@"error"]);
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": sidecar, @"replaceExisting": @YES})[@"error"]);
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @1})[@"error"]);
+    for (NSString *key in identity) {
+        NSMutableDictionary *changed = [identity mutableCopy];
+        changed[key] = @([changed[key] longLongValue] + 1);
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES, @"expectedDestination": changed})[@"error"]);
+    }
+    NSString *linkPath = [folder stringByAppendingPathComponent:@"link.fcpxml"];
+    CHECK([files createSymbolicLinkAtPath:linkPath withDestinationPath:info error:nil]);
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": linkPath, @"replaceExisting": @YES})[@"error"]);
+    editor.originalMediaURL = [NSURL fileURLWithPath:linkPath];
+    CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"]);
+    editor.originalMediaURL = nil;
+    CHECK(writes == before && [existingOutput(info) isEqual:identity]);
+    timeoutMain = YES;
+    CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"]);
     timeoutMain = NO;
     CHECK(deferredMain);
     deferredMain();
     deferredMain = nil;
-    CHECK([readExport(info) isEqual:@"previous"]);
-    NSDictionary *published = SpliceKit_handleFCPXMLExport(@{@"path": info});
+    CHECK(writes == before && [readExport(info) isEqual:previous]);
+    editor.projectUID = @"Expected";
+    CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"] && [existingOutput(info) isEqual:identity]);
+    editor.projectUID = nil;
+    NSDictionary *published = SpliceKit_handleFCPXMLExport(replace);
     CHECK([published[@"status"] isEqual:@"ok"] && [published[@"bytes"] unsignedIntegerValue] == projectXML.length);
-    CHECK([readExport(info) isEqual:projectXML]);
-    CHECK(SpliceKit_publishFCPXMLCopy(sidecar, package)[@"error"]);
+    CHECK([published[@"projectName"] isEqual:@"Edit"] && [published[@"durationSeconds"] isEqual:@1]);
+    CHECK([published[@"path"] isEqual:info] && [readExport(info) isEqual:projectXML]);
+    CHECK(SpliceKit_handleFCPXMLExport(replace)[@"error"]);
+    NSString *plain = [folder stringByAppendingPathComponent:@"Cut.xml"];
+    NSDictionary *capture = SpliceKit_handleFCPXMLExport(@{@"path": plain});
+    CHECK([capture[@"status"] isEqual:@"ok"]);
+    NSDictionary *approval = SpliceKit_XMLApprovedDestination(package);
+    CHECK([SpliceKit_publishFCPXMLCopy(capture, package, approval)[@"status"] isEqual:@"ok"]);
+    CHECK(SpliceKit_publishFCPXMLCopy(capture, package, approval)[@"error"]);
+    CHECK([dangling writeToFile:plain atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK(SpliceKit_publishFCPXMLCopy(capture, package, SpliceKit_XMLApprovedDestination(package))[@"error"]);
+    SpliceKit_removeXMLCapture(capture);
+    CHECK([readExport(plain) isEqual:dangling]);
     CHECK([readExport(info) isEqual:projectXML] && [readExport(sidecar) isEqual:@"untouched"]);
-    CHECK([SpliceKit_publishFCPXMLCopy(info, package)[@"status"] isEqual:@"ok"]);
     CHECK([files contentsOfDirectoryAtPath:package error:nil].count == 2);
-    puts("PASS XML rejects stale, partial, empty and late writes and preserves bundle contents");
+    puts("PASS footage, source aliases, changed captures, package siblings and initial file identities are protected");
+
+    NSString *initiallyAbsent = [folder stringByAppendingPathComponent:@"Created.fcpxml"];
+    xmlWriter = ^BOOL(NSURL *url) {
+        CHECK([previous writeToFile:initiallyAbsent atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": initiallyAbsent, @"replaceExisting": @YES})[@"error"]);
+    CHECK([readExport(initiallyAbsent) isEqual:previous]);
+    CHECK([files removeItemAtPath:initiallyAbsent error:nil]);
+    xmlWriter = ^BOOL(NSURL *url) {
+        editor.displayName = @"Another edit";
+        return [projectXML writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": initiallyAbsent})[@"error"] && ![files fileExistsAtPath:initiallyAbsent]);
+    editor.displayName = @"Edit";
+    editor.duration = (SpliceKit_CMTime){0, 1, 1, 0};
+    xmlWriter = ^BOOL(NSURL *url) {
+        NSString *empty = @"<fcpxml><project name='Edit'><sequence duration='0s'><spine/></sequence></project></fcpxml>";
+        return [empty writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSDictionary *empty = SpliceKit_handleFCPXMLExport(@{@"path": initiallyAbsent});
+    CHECK([empty[@"status"] isEqual:@"ok"] && [empty[@"durationSeconds"] isEqual:@0]);
+    editor.duration = (SpliceKit_CMTime){1, 1, 1, 0};
+    puts("PASS new files publish exclusively, project changes abort and empty projects remain exportable");
+
+    NSString *newPackage = [folder stringByAppendingPathComponent:@"New.fcpxmld"];
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": newPackage})[@"error"] && ![files fileExistsAtPath:newPackage]);
+    NSString *winner = [projectXML stringByReplacingOccurrencesOfString:@"1.14" withString:@"1.13"];
+    xmlWriter = ^BOOL(NSURL *url) {
+        return [winner writeToURL:url atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSDictionary *newCapture = SpliceKit_handleFCPXMLExport(@{@"path": newPackage});
+    CHECK([newCapture[@"status"] isEqual:@"ok"]);
+    CHECK([newCapture[@"path"] isEqual:[newPackage stringByAppendingPathComponent:@"Info.fcpxml"]]);
+    CHECK([readExport(newCapture[@"path"]) isEqual:winner]);
+    puts("PASS direct package creation returns the exact verified XML file path");
 
     // Force both writers inside the handler at once, including on a serial test runner.
     dispatch_group_t jobs = dispatch_group_create();
@@ -96,20 +204,21 @@ static void checkXMLExports(void) {
     // Let a second request publish to the same path after the first captured
     // the previous destination but before that first writer returns.
     dispatch_group_async(jobs, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info})[@"error"]);
+        CHECK(SpliceKit_handleFCPXMLExport(@{@"path": info, @"replaceExisting": @YES})[@"error"]);
     });
     CHECK(!dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
-    NSString *winner = [projectXML stringByReplacingOccurrencesOfString:@"Edit" withString:@"Latest"];
-    NSDictionary *second = SpliceKit_exportXMLFile(info, @YES, ^NSString *(NSString *stage) {
-        CHECK([winner writeToFile:stage atomically:NO encoding:NSUTF8StringEncoding error:nil]);
-        return nil;
-    });
+    NSDictionary *second = SpliceKit_publishFCPXMLCopy(newCapture, package, SpliceKit_XMLApprovedDestination(package));
     CHECK([second[@"status"] isEqual:@"ok"]);
     dispatch_semaphore_signal(proceed);
     CHECK(!dispatch_group_wait(jobs, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)));
     CHECK([readExport(info) isEqual:winner] && [readExport(sidecar) isEqual:@"untouched"]);
     CHECK([files contentsOfDirectoryAtPath:package error:nil].count == 2);
+    NSString *nested = [package stringByAppendingPathComponent:@"Other"];
+    CHECK([files createDirectoryAtPath:nested withIntermediateDirectories:NO attributes:nil error:nil]);
+    CHECK(SpliceKit_handleFCPXMLExport(@{@"path": [nested stringByAppendingPathComponent:@"Info.fcpxml"]})[@"error"]);
+    CHECK(![files contentsOfDirectoryAtPath:nested error:nil].count);
     xmlWriter = nil;
+    timeline = previousTimeline;
     CHECK([files removeItemAtPath:folder error:nil]);
     puts("PASS a late XML writer cannot overwrite a concurrently published package entry");
 }
@@ -117,14 +226,19 @@ static void checkXMLExports(void) {
 @interface TestMusicSource : NSObject
 @property (strong) NSURL *sourceURL;
 @property BOOL directAsset;
+@property int64_t fittedMilliseconds;
+@property (copy) dispatch_block_t onPrepare;
 @end
 @implementation TestMusicSource
-- (id)renditionForDuration:(SpliceKit_CMTime)time { return self; }
+- (id)renditionForDuration:(SpliceKit_CMTime)time {
+    if (self.onPrepare) self.onPrepare();
+    return self;
+}
 - (id)avComposition {
     if (self.directAsset) return [AVURLAsset URLAssetWithURL:self.sourceURL options:nil];
     return self;
 }
-- (CMTime)duration { return CMTimeMake(1, 1); }
+- (CMTime)duration { return CMTimeMake(self.fittedMilliseconds ?: 1000, 1000); }
 - (NSArray *)tracks { return @[self]; }
 - (NSArray *)segments {
     if (self.sourceURL) {
@@ -206,20 +320,64 @@ static void checkMusicExports(void) {
     CHECK([files removeItemAtPath:alias error:nil]);
     CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"verify source media"]);
     song.sourceURL = nil;
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"verify source media"]);
+    CHECK([files createSymbolicLinkAtPath:alias withDestinationPath:path error:nil]);
+    song.sourceURL = [NSURL fileURLWithPath:alias];
+    CHECK([SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] containsString:@"over source media"]);
+    CHECK([files removeItemAtPath:alias error:nil]);
+    CHECK([@"original" writeToFile:alias atomically:NO encoding:NSUTF8StringEncoding error:nil]);
     CHECK(!musicSessions && [readExport(path) isEqual:@"old"]);
+    for (NSNumber *request in @[@10, @30, @0.75]) {
+        params[@"durationSeconds"] = request;
+        CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+        CHECK(!musicSessions && [readExport(path) isEqual:@"old"]);
+    }
+    params[@"durationSeconds"] = @1;
+    NSMutableDictionary *changed = [existingOutput(path) mutableCopy];
+    changed[@"mtimeNS"] = @([changed[@"mtimeNS"] longLongValue] + 1);
+    params[@"expectedDestination"] = changed;
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"] && !musicSessions);
+    params[@"expectedDestination"] = existingOutput(path);
     for (NSString *mode in @[@"no session", @"failed", @"missing", @"invalid", @"late"]) {
         musicMode = mode;
         CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 0.25)[@"error"]);
-        CHECK([readExport(path) isEqual:@"old"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 1);
+        CHECK([readExport(path) isEqual:@"old"] && [files contentsOfDirectoryAtPath:folder error:nil].count == 2);
     }
     CHECK(cancelledMusic && lateCompletion);
     lateCompletion();
     lateCompletion = nil;
     CHECK([readExport(path) isEqual:@"old"]);
     musicMode = @"valid";
+    for (NSArray *pair in @[@[@1.16, @1080], @[@1.08, @1160]]) {
+        params[@"durationSeconds"] = pair[0];
+        song.fittedMilliseconds = [pair[1] longLongValue];
+        NSUInteger before = musicSessions;
+        CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+        CHECK(musicSessions == before + 1 && [readExport(path) isEqual:@"old"]);
+    }
+    params[@"durationSeconds"] = @1.05;
+    song.fittedMilliseconds = 1030;
+    song.onPrepare = ^{
+        CHECK([@"newer" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    };
+    CHECK(SpliceKit_renderMusic(params, TestMusicSession.class, 5)[@"error"]);
+    CHECK([readExport(path) isEqual:@"newer"]);
+    song.onPrepare = nil;
+    params[@"expectedDestination"] = existingOutput(path);
     NSDictionary *result = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
     CHECK([result[@"status"] isEqual:@"ok"] && [result[@"fileSizeBytes"] isEqual:@8044]);
+    CHECK([result[@"durationSeconds"] isEqual:@1.05] && [result[@"requestedDurationSeconds"] isEqual:@1.05]);
+    CHECK([result[@"fittedDurationSeconds"] isEqual:@1.03] && [result[@"actualDurationSeconds"] isEqual:@1]);
+    CHECK([result[@"durationToleranceSeconds"] isEqual:@0.1] && [readExport(alias) isEqual:@"original"]);
     CHECK([[NSData dataWithContentsOfFile:path] length] == 8044);
+    [params removeObjectForKey:@"expectedDestination"];
+    [params removeObjectForKey:@"replaceExisting"];
+    [params removeObjectForKey:@"outputPath"];
+    params[@"durationSeconds"] = @1;
+    song.fittedMilliseconds = 1000;
+    result = SpliceKit_renderMusic(params, TestMusicSession.class, 5);
+    CHECK([result[@"status"] isEqual:@"ok"] && [result[@"actualDurationSeconds"] isEqual:@1]);
+    CHECK([files removeItemAtPath:result[@"path"] error:nil]);
     SpliceKit_releaseHandle(handle);
     CHECK([files removeItemAtPath:folder error:nil]);
     puts("PASS FlexMusic protects existing files, rejects source media, cancels timeout and publishes valid WAV");
