@@ -19,6 +19,28 @@ static void test(const char *name, BOOL (^body)(void)) {
 }
 
 static void switchTests(void) {
+    test("Single Window Option-switch reports a refused write and leaves the shown layout alone", ^BOOL{
+        gSWOn = 1; project(YES); host.focus = 2;
+        if (![NSFileManager.defaultManager createDirectoryAtPath:storeFile() withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+        NSString *result = doShowSubsOnlyUser();
+        BOOL directory = NO;
+        return [result hasPrefix:@"Layout switch refused"] && !host.expanded && !host.allAudioLanes &&
+            host.focus == 2 && intact(0.5) && [NSFileManager.defaultManager fileExistsAtPath:storeFile() isDirectory:&directory] && directory;
+    });
+    test("Single Window Option-switch distinguishes a saved partial layout from both successful directions", ^BOOL{
+        gSWOn = 1; project(YES); host.focus = 2;
+        rbui_state(storeFile())[@"swHidden"] = @[@"dialogue"];
+        if (!rbui_save(storeFile())) return NO;
+        host.rejectComponents = YES;
+        if (![doShowSubsOnlyUser() hasPrefix:@"Settings saved"] || host.expanded ||
+            ![file()[@"ui"][@"swShown"] containsObject:@"alice"]) return NO;
+        host.rejectComponents = NO;
+        if (![doShowSubsOnlyUser() isEqual:@"subrole mixes on"] || !host.expanded || !host.allAudioLanes ||
+            ![file()[@"ui"][@"swShown"] containsObject:@"alice"] || !rbsw_subVisible(rbm_root(), @"alice")) return NO;
+        return [doShowSubsOnlyUser() isEqual:@"subrole mixes off"] && !host.expanded &&
+            !file()[@"ui"][@"swShown"] && [file()[@"ui"][@"swHidden"] containsObject:@"dialogue"] &&
+            host.focus == 2 && intact(0.5);
+    });
     test("two incomplete expanded lane reads cannot capture Show and the arrived child restores exactly", ^BOOL{
         project(YES); doHideUser();
         host.expanded = YES; host.focus = 2; host.delayChild = YES;
