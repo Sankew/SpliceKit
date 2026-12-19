@@ -128,13 +128,34 @@ static id rbm_clipFor(id root, NSString *uuid) {
     @synchronized (lock) { if (cMap && cRoot == root && cGen == gRBGen && now - cAt < 0.25) m = cMap; }
     if (!m) {
         NSMutableDictionary *mm = [NSMutableDictionary dictionary];
-        for (NSDictionary *c in findBusClips(root)) { NSString *k = busKeyOfClip(c[@"clip"]); if (k && !mm[k]) mm[k] = c[@"clip"]; }
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSDictionary *c in scanBusClips(root)) {
+            id x = c[@"clip"]; NSString *k = busKeyOfClip(x);
+            if (!k) continue;
+            if (c[@"conflict"] || [seen containsObject:k] || !rb_busRoleMatchesTitle(x)) [mm removeObjectForKey:k];
+            else mm[k] = x;
+            [seen addObject:k];
+        }
         m = [mm copy];
         @synchronized (lock) { cMap = m; cRoot = root; cGen = gRBGen; cAt = now; }
     }
     id clip = m[uuid];
-    return isBusClip(clip) && msg0(clip, "sequence") == msg0(root, "sequence") &&
+    return isBusClip(clip) && rb_busRoleMatchesTitle(clip) && msg0(clip, "sequence") == msg0(root, "sequence") &&
         [busKeyOfClip(clip) isEqual:uuid] ? clip : nil;
+}
+// The short display cache cannot authorize a mutation. A nil target is
+// writable as a hidden bus only after an unambiguous current scan.
+static BOOL rbm_controlTarget(id root, NSString *uid, id *out) {
+    if (!root || root != rbm_root() || !uid.length || !seqKeyOf(root) || rb_idleHere() ||
+        rb_showBlocked(root) || objc_getAssociatedObject(root, &rbNewAnchors)) return NO;
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (!live) return NO;
+    id clip = live[uid];
+    if (clip && (msg0(clip, "sequence") != activeSequence() || !rbMediaIsSilence(clip))) return NO;
+    if (clip != rbm_clipFor(root, uid)) gRBGen++;
+    if (clip != rbm_clipFor(root, uid) || root != rbm_root()) return NO;
+    if (out) *out = clip;
+    return YES;
 }
 static NSMutableDictionary *rbm_entries(id root, BOOL create) {   // gStore[key] (loads the file on first use)
     NSString *key = seqKeyOf(root); if (!key) return nil;
@@ -438,6 +459,7 @@ static void rbm_registerUndo(NSUndoManager *um, NSDictionary *states, NSString *
         NSUndoManager *manager = owner;
         if (!manager || manager != seqUndoManager() || ![key isEqual:seqKeyOf(root)]) return;
         for (NSString *u in states) {
+            if (!rbm_controlTarget(root, u, NULL)) return;
             id st = rbm_stack(root, u, NO, NULL);
             NSData *d = st ? archive(st) : nil;
             if (st && !d) return;
@@ -501,11 +523,15 @@ static NSString *rbm_mutate(NSString *roleArg, NSString *action, NSString *what,
     if (gEditDepth && (root != gEditRoot || ![gEditKey isEqual:seqKeyOf(root)])) return @"ERR project changed during the edit";
     NSString *u = rbm_resolve(root, roleArg); if (!u) return [NSString stringWithFormat:@"ERR no audio role '%@' in this project", roleArg];
     NSString *key = seqKeyOf(root);
-    if (!rbm_clipFor(root, u) && !rbs_sync(key, activeSequence())) return @"ERR Could not verify the saved mix timecode.";
+    id target = nil;
+    if (!rbm_controlTarget(root, u, &target)) return @"ERR Conflicting, protected or unconfirmed mix. No edit was made.";
+    if (!target && !rbs_sync(key, activeSequence())) return @"ERR Could not verify the saved mix timecode.";
     id existing = rbm_stack(root, u, NO, NULL);
     id callBefore = existing ? archive(existing) : [NSNull null];
     if (!callBefore) return @"ERR could not snapshot the bus";
     id st = existing ?: rbm_stack(root, u, YES, NULL); if (!st) return @"ERR could not get or create the bus stack";
+    if (root != rbm_root() || ![key isEqual:seqKeyOf(root)] ||
+        (target && st != msg0(target, "localAudioEffects"))) return @"ERR Mix target changed before the edit.";
     BOOL addedEditEntry = NO;
     if (gEditDepth > 0) {
         if (!gEditBefore[u]) { gEditBefore[u] = callBefore; addedEditEntry = YES; }

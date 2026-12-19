@@ -148,7 +148,8 @@ static NSString *rbrm_pRoles(id s, SEL c);
 static void rbsm_tileClick(NSString *uid) {      // M tile: on = add a fresh subrole mix (one undo step "Add Subrole Mix"); off = remove it and forget its settings (one undo step "Remove Subrole Mix")
     id root = rbm_root(); if (!root || !uid) return; id seq = activeSequence();
     if (rb_restorePending(root) || !rbs_sync(seqKeyOf(root), seq)) return;
-    id clip = rbm_clipFor(root, uid);
+    id clip = nil;
+    if (!rbm_controlTarget(root, uid, &clip)) return;
     if (!clip && !rbsm_busExists(root, uid)) {
         NSDictionary *want = rbsm_desired(root); (void)want; NSDictionary *g = rbx_subGroups(YES); NSDictionary *one = nil;
         for (NSString *mu in g) for (NSDictionary *sb in g[mu]) if ([sb[@"uuid"] isEqual:uid] && !rbIsMixSubrole(sb[@"role"]) && rbsm_subMixMain(sb[@"role"])) one = @{ uid: @{ @"role": sb[@"role"], @"name": sb[@"name"], @"main": mu } };

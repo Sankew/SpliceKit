@@ -1688,7 +1688,7 @@ static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NS
         }
         NSNumber *on = rb_playback(clip);
         if (ok && on && on.boolValue != entryOn(entry)) rbsm_setClipOn(seq, clip, entryOn(entry));
-        if (ok && [busKeyOfClip(clip) isEqual:uid] && [rb_playback(clip) isEqual:@(entryOn(entry))] &&
+        if (ok && rb_busRoleMatchesTitle(clip) && [busKeyOfClip(clip) isEqual:uid] && [rb_playback(clip) isEqual:@(entryOn(entry))] &&
             [uidOfRole(rbFirstRole(clip)) isEqual:uidOfRole(role)] &&
             (!entry || rbm_channelsMatch(msg0(clip, "localAudioEffects"), entry[@"stack"]))) return YES;
     } @catch (id e) { rb_log(@"anchor setup exception %@", e); }
@@ -1703,7 +1703,30 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create);      // RoleBusRole
 // Failed actionEnd can leave the edit visible until Final Cut rolls it
 // back. Keep recovery until a successful edit or a fresh project load.
 static NSHashTable *gUnconfirmedShows;
+static NSString *const kVerifyAnchors = @"verifyAnchors";
+static char rbConfirmedAnchors;
+// A second anchor can fail before it reaches rb_trackAnchor. Retire each
+// successful sibling independently. If the file cannot be updated, retain
+// the exact confirmed objects on their original root and retry the save.
+static BOOL rb_recordProgress(id root) {
+    NSDictionary *progress = objc_getAssociatedObject(root, &rbConfirmedAnchors);
+    if (!progress) return YES;
+    NSString *key = progress[@"key"];
+    if (![key isEqual:seqKeyOf(root)] || root != msg0(activeSequence(), "primaryObject")) return NO;
+    NSMutableDictionary *file = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
+    if (![file[kVerifyAnchors] isKindOfClass:NSArray.class] || ![file[@"busses"] isEqual:progress[@"busses"]]) return NO;
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
+    if (!live) return NO;
+    NSMutableArray *left = [file[kVerifyAnchors] mutableCopy];
+    for (NSString *uid in progress[@"clips"])
+        if (live[uid] == progress[@"clips"][uid]) [left removeObject:uid];
+    file[kVerifyAnchors] = left;
+    if (![file writeToFile:key atomically:YES]) return NO;
+    objc_setAssociatedObject(root, &rbConfirmedAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
+}
 static BOOL rb_showBlocked(id root) {
+    if (!rb_recordProgress(root)) return YES;
     if (![gUnconfirmedShows containsObject:root]) return NO;
     NSArray *records = scanBusClips(root);
     if (!records) return YES;
@@ -1719,7 +1742,6 @@ static BOOL rb_showBlocked(id root) {
 static void rb_beginShow(id root) {
     objc_setAssociatedObject(root, &rbNewAnchors, [NSMutableDictionary dictionary], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
-static NSString *const kVerifyAnchors = @"verifyAnchors";
 static BOOL rb_endShow(id seq, id root, NSString *title) {
     NSDictionary *attempt = objc_getAssociatedObject(root, &rbNewAnchors);
     objc_setAssociatedObject(root, &rbNewAnchors, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1739,16 +1761,17 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
             ![rbm_stackState(msg0(clip, "localAudioEffects")) isEqual:want[@"state"]]) [bad addObject:want];
         else [confirmed addObject:uid];
     }
-    if (confirmed.count && bad.count) {
-        // The successful siblings of a failed anchor now belong to the
-        // editor. Later retries must not reject newer edits on those clips.
+    if (confirmed.count) {
         NSString *key = seqKeyOf(root);
-        NSMutableDictionary *file = [[NSDictionary dictionaryWithContentsOfFile:key] mutableCopy];
-        if ([file[kVerifyAnchors] isKindOfClass:NSArray.class]) {
-            NSMutableArray *left = [file[kVerifyAnchors] mutableCopy];
-            [left removeObjectsInArray:confirmed];
-            file[kVerifyAnchors] = left;
-            if (![file writeToFile:key atomically:YES]) rb_log(@"Show: could not record partial progress");
+        NSDictionary *file = key ? [NSDictionary dictionaryWithContentsOfFile:key] : nil;
+        if ([file[kVerifyAnchors] isKindOfClass:NSArray.class] && [file[@"busses"] isKindOfClass:NSDictionary.class]) {
+            NSMutableDictionary *clips = [NSMutableDictionary dictionary];
+            for (NSString *uid in confirmed) if ([file[kVerifyAnchors] containsObject:uid]) clips[uid] = after[uid];
+            if (clips.count) {
+                objc_setAssociatedObject(root, &rbConfirmedAnchors,
+                    @{@"key":key, @"clips":clips, @"busses":file[@"busses"]}, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                if (!rb_recordProgress(root)) { rb_log(@"Show: could not record progress"); saved = NO; }
+            }
         }
     }
     if (!bad.count && saved && !err && after) return YES;
@@ -1786,9 +1809,18 @@ static NSString *doShowCore(void) {
         NSString *u = mainUUIDOfRole(r);
         if (u && isAudioRole(r) && !subRoleFor[u]) subRoleFor[u] = r;
     }
-    { id lib0 = msg0(seq, "library"); for (NSString *u0 in subRoleFor.allKeys) { id r0 = subRoleFor[u0]; id mr0 = msg0(r0, "mainRole") ?: r0;
-        id ms = rbrg_mixSubrole(lib0, mr0, YES); if (ms) subRoleFor[u0] = ms; } }      // v278: the Role Mix clip sits on its own "<Role> Mix" subrole
+    NSMutableArray *missingRoles = [NSMutableArray array];
+    for (NSString *u0 in subRoleFor.allKeys) {
+        id role = subRoleFor[u0], main = msg0(role, "mainRole") ?: role;
+        id mix = rbrg_mixSubrole(msg0(seq, "library"), main, YES);
+        if (activeSequence() != seq || ![seqID isEqual:seqKeyOf(root)]) return @"The project changed before Show.";
+        if (!rbIsMixSubrole(mix) || ![mainUUIDOfRole(mix) isEqual:u0] || !uidOfRole(mix).length || !isAudioRole(mix)) {
+            [subRoleFor removeObjectForKey:u0];
+            [missingRoles addObject:mainNameOfRole(main)];
+        } else subRoleFor[u0] = mix;
+    }
     id mrole = rb_masterRole(seq); if (mrole) subRoleFor[kMasterUID] = mrole; else rb_log(@"show: no Master Mix role, master clip skipped");
+    if (!mrole) [missingRoles addObject:kMasterMixName];
     NSMutableOrderedSet *uuids = [NSMutableOrderedSet orderedSet];
     if (mrole) [uuids addObject:kMasterUID];
     NSArray *sorted = [subRoleFor.allKeys sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
@@ -1854,7 +1886,13 @@ static NSString *doShowCore(void) {
     } @finally {
         rb_endShow(seq, root, actName);
     }
-    if ([gUnconfirmedShows containsObject:root]) return @"could not confirm the mix edit was saved";
+    if ([gUnconfirmedShows containsObject:root] || activeSequence() != seq || msg0(seq, "primaryObject") != root ||
+        ![seqID isEqual:seqKeyOf(root)]) return @"could not confirm the mix edit was saved";
+    if (missingRoles.count) return [NSString stringWithFormat:@"Show incomplete. Could not verify dedicated mix roles for %@. Retry Show.", [missingRoles componentsJoinedByString:@", "]];
+    NSDictionary *committed = rb_liveByKey(scanBusClips(root));
+    if (failed || !committed || ![[NSSet setWithArray:uuids.array] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]] ||
+        ![[NSSet setWithArray:subRoleMap(root).allKeys] isSubsetOfSet:[NSSet setWithArray:committed.allKeys]])
+        return @"Show incomplete. Check the role mixes and retry Show.";
     if ((made || restored) && !failed && activeSequence() == seq && msg0(seq, "primaryObject") == root) {
         @try { rbl_repair(root); } @catch (id e) { rb_log(@"show: lane repair deferred %@", e); }
     }

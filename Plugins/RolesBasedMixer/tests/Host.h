@@ -230,6 +230,8 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL sawSnapshot;
 @property BOOL rejectSave, rejectToggle, loseLevelOnSave;
 @property BOOL delayLanes, rejectComponents, rejectFocus, throwFocus;
+@property (copy) void (^afterSave)(void);
+@property BOOL hideDedicatedRole;
 @property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
 @property NSInteger sortCalls, anchorCalls;
 @property NSArray *previousRoles, *previousLanes;
@@ -248,7 +250,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (NSArray *)orderedSubRoleUIDsForMainRoleUID:(NSString *)uid {
     return [uid isEqual:@"dialogue"] ? @[@"mix", @"alice"] : @[];
 }
-- (id)findRoleWithUID:(NSString *)uid { return self.roleMap[uid]; }
+- (id)findRoleWithUID:(NSString *)uid { return self.hideDedicatedRole && [uid isEqual:@"mix"] ? nil : self.roleMap[uid]; }
 - (void)recordEdit {
     if (!self.undoManager || self.undoManager.undoRegistrationEnabled) self.editsWithUndo++;
 }
@@ -295,6 +297,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
         }
     }
     if (self.loseLevelOnSave) self.primaryObject.anchoredItems.lastObject.localAudioEffects.gain = 0.98;
+    if (self.afterSave) self.afterSave();
     return !self.rejectSave;
 }
 - (BOOL)actionAnchorItem:(FFAnchoredClip *)clip withAnchorInLocalTime:(CMTime)a atTime:(CMTime)b

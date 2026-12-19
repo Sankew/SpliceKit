@@ -203,11 +203,17 @@ static NSSet *rbx_disabledUIDs(id root) {
 static void rbsm_setClipOn(id seq, id clip, BOOL on); static BOOL rbsm_busEnabled(id root, NSString *uid);      // RoleBusSubMix.m
 static BOOL rbx_setMuted(NSString *uuid, BOOL muted) {
     id root = rbm_root(), seq = activeSequence(); if (!root || !seq || !uuid) return NO;
-    id clip = rbm_clipFor(root, uuid);
+    id clip = nil;
+    NSString *key = seqKeyOf(root);
+    if (!rbm_controlTarget(root, uuid, &clip)) return NO;
     if (clip) {
         if (!rb_playback(clip)) return NO;
         rbsm_setClipOn(seq, clip, !muted);
-        return rbm_clipFor(root, uuid) == clip && [rb_playback(clip) isEqual:@(!muted)];
+        id current = nil;
+        gRBGen++;
+        rbRefreshLiveMix();
+        return [key isEqual:seqKeyOf(root)] && rbm_controlTarget(root, uuid, &current) && current == clip &&
+            [rb_playback(clip) isEqual:@(!muted)];
     }
     if (gEditDepth || !rbs_sync(seqKeyOf(root), seq)) return NO;
     NSMutableDictionary *entry = rbm_entries(root, NO)[uuid];
@@ -241,7 +247,8 @@ static NSInteger rbx_soloState(id root, NSString *uuid, NSSet *soloed) {
 static void rbx_setSolo(NSString *uuid, BOOL on) {
     id root = rbm_root(), seq = activeSequence(); if (!root || !seq) return;
     NSMutableSet *cur = [NSMutableSet setWithSet:rbx_soloed() ?: [NSSet set]];
-    id clip = rbm_clipFor(root, uuid);
+    id clip = nil;
+    if (!rbm_controlTarget(root, uuid, &clip)) return;
     if (clip) { if (on) [cur addObject:clip]; else [cur removeObject:clip]; }      // the solo hook adds / removes the clips this mix stands for
     else { NSArray *items = rbx_realItems(root, uuid); if (!items.count) return; if (on) [cur addObjectsFromArray:items]; else [cur minusSet:[NSSet setWithArray:items]]; }
     ((void(*)(id,SEL,id))objc_msgSend)(seq, SEL_("setSoloedObjects:"), cur.count ? [NSSet setWithSet:cur] : nil);
@@ -536,14 +543,25 @@ static __weak id gRBXMixView;      // v611: the mixer view (plate clicks pin the
 // then does what was clicked, so a hidden, plugin-owned bus copy is never edited. A "Show Role Mixes to edit" line sits at the top.
 static double gRBXHoldT;      // > 0: a click just showed the mixes; keep the strip layout (line at the top, strips) until that gesture / popover / menu is over
 static BOOL rbx_hiddenNow(void) { id root = rbm_root(); return root && !findBusClips(root).count; }
-static BOOL rbx_ensureShown(NSString *what) {      // YES = the mixes are shown (now), the edit may go on
-    if (!rbx_hiddenNow()) return YES;
-    gRBXHoldT = CFAbsoluteTimeGetCurrent();
-    NSString *r = gEnabled ? doShowUser() : @"Role Bus off"; gRBGen++;      // gRBGen: rbm_clipFor caches per generation
-    BOOL ok = !rbx_hiddenNow(); gRBXHoldT = CFAbsoluteTimeGetCurrent();
-    rb_log(@"dim: %@ with the mixes hidden -> Show Role Mixes: %@%@", what, r, ok ? @"" : @" (FAILED, nothing edited)");
-    if (!ok) NSBeep(); else if (gRBXMixView) ((void(*)(id,SEL))objc_msgSend)(gRBXMixView, @selector(refreshSlow));
-    return ok;
+static BOOL rbx_reveal(id root, NSString *key, NSString *uid, NSString *what) {
+    if (!gEnabled || !root || root != rbm_root() || ![key isEqual:seqKeyOf(root)] || rb_showBlocked(root)) return NO;
+    BOOL hidden = rbx_hiddenNow();
+    if (hidden) {
+        gRBXHoldT = CFAbsoluteTimeGetCurrent();
+        NSString *result = doShowUser();
+        gRBGen++; gRBXHoldT = CFAbsoluteTimeGetCurrent();
+        rb_log(@"dim: %@ -> %@", what, result);
+        if (![result hasPrefix:@"shown:"] || root != rbm_root() || ![key isEqual:seqKeyOf(root)] ||
+            rb_showBlocked(root) || rb_restorePending(root)) return NO;
+        if (gRBXMixView) ((void(*)(id,SEL))objc_msgSend)(gRBXMixView, @selector(refreshSlow));
+    }
+    id clip = nil;
+    if (uid && (!rbm_controlTarget(root, uid, &clip) || !clip)) return NO;
+    return gEnabled && root == rbm_root() && [key isEqual:seqKeyOf(root)] && !rbx_hiddenNow();
+}
+static BOOL rbx_ensureShown(NSString *uid, NSString *what) {
+    id root = rbm_root();
+    return rbx_reveal(root, seqKeyOf(root), uid, what);
 }
 @interface RBMixerStrip : NSView <NSViewToolTipOwner>
 @property (nonatomic) BOOL dim;      // v641: role mixes hidden
@@ -1094,6 +1112,8 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 - (void)mouseDown:(NSEvent *)e {
     @try {
         NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; RBXGeom g = [self geom];
+        id clickRoot = rbm_root();
+        NSString *clickKey = seqKeyOf(clickRoot), *clickUID = [_uid copy];
         if (_field) [self cancelField];
         [self endScrollEdit];
         BOOL dbl = e.clickCount >= 2 || (_lastDownT > 0 && e.timestamp - _lastDownT < [NSEvent doubleClickInterval] && hypot(p.x - _lastDownP.x, p.y - _lastDownP.y) < 6);   // own timing too: the first click after a window activation can come with clickCount 1
@@ -1101,7 +1121,9 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
         {   // v641: mixes hidden = show them first, then go on with this same click
             BOOL menu = rbx_A() && NSPointInRect(p, g.fx) && (e.modifierFlags & NSEventModifierFlagControl);      // the context menu's items check for themselves
             BOOL edit = (NSPointInRect(p, g.fx) && !menu) || NSPointInRect(p, g.arm) || NSPointInRect(p, g.mute) || (!_isMaster && NSPointInRect(p, g.solo)) || NSPointInRect(p, NSInsetRect(g.panPanel, -2, -2)) || NSPointInRect(p, g.dbPanel) || (NSPointInRect(p, g.fpanel) && !(rbx_A() && NSPointInRect(p, g.peak)));
-            if (edit && !rbx_ensureShown([NSString stringWithFormat:@"click on %@", _roleName])) return;
+            if (edit && (!clickUID || ![clickUID isEqual:_uid] ||
+                !rbx_reveal(clickRoot, clickKey, clickUID, [NSString stringWithFormat:@"click on %@", _roleName]) ||
+                ![clickUID isEqual:_uid])) { NSBeep(); return; }
         }
         if (rbx_A() && NSPointInRect(p, g.fx)) {      // v563 slot box: slot = controls (option: bypass), "+" = add menu, "N more" / empty = popover
             NSInteger k = [self slotAt:p];
@@ -1192,7 +1214,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     NSString *s = [f.stringValue lowercaseString]; double dB = [s doubleValue]; BOOL inf = [s containsString:@"inf"] || [s containsString:@"∞"];
     [self cancelField];
     if (!inf && s.length == 0) return;
-    if (!rbx_ensureShown(@"dB field")) return;
+    if (!rbx_ensureShown(_uid, @"dB field")) return;
     [RBBusModel beginEdit:@"Set Bus Level"]; [self applyDB:inf ? -100 : MAX(-96, MIN(kRBLaneMaxDB, dB))]; [RBBusModel endEdit];
 }
 - (void)controlTextDidEndEditing:(NSNotification *)n { if (_field && n.object == _field) { NSInteger mv = [n.userInfo[@"NSTextMovement"] integerValue]; if (mv == NSReturnTextMovement) return; [self cancelField]; } }
@@ -1211,12 +1233,12 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 // ---- v563: fx slot box actions ----
 - (void)fxChanged { [[RBMixerCtl shared] performSelector:@selector(slowSoon) withObject:nil afterDelay:0.05]; }
 - (void)openSlot:(NSInteger)k {      // the effect's own window (Edit…), or its parameter rows in the popover when it has none
-    if (!rbx_ensureShown(@"effect slot")) return;
+    if (!rbx_ensureShown(_uid, @"effect slot")) return;
     NSString *r = [RBBusModel openEffectAt:(NSUInteger)k forRole:_uid]; rb_log(@"mixer: slot %ld of %@ -> %@", (long)k, _roleName, r);
     if ([r hasPrefix:@"no-window"]) [self showFxExpanding:k];
 }
 - (void)toggleSlot:(NSInteger)k {
-    if (!rbx_ensureShown(@"effect slot")) return;
+    if (!rbx_ensureShown(_uid, @"effect slot")) return;
     if (k < 0 || k >= (NSInteger)_fxList.count) return; BOOL on = [_fxList[k][@"on"] boolValue];
     NSString *r = [RBBusModel setEffectAt:(NSUInteger)k enabled:!on forRole:_uid]; rb_log(@"mixer: slot %ld bypass -> %@", (long)k, r);
     NSMutableArray *l = [_fxList mutableCopy]; NSMutableDictionary *d = [l[k] mutableCopy]; d[@"on"] = @(!on); l[k] = d; self.fxList = l; [self fxChanged];
@@ -1235,7 +1257,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
 }
 - (void)slotMenuOpen:(NSMenuItem *)it { [self openSlot:it.tag]; }
 - (void)slotMenuToggle:(NSMenuItem *)it { [self toggleSlot:it.tag]; }
-- (void)slotMenuRemove:(NSMenuItem *)it { if (!rbx_ensureShown(@"remove effect")) return; NSString *r = [RBBusModel removeEffectAt:(NSUInteger)it.tag forRole:_uid]; rb_log(@"mixer: slot %ld removed -> %@", (long)it.tag, r); [self fxChanged]; }
+- (void)slotMenuRemove:(NSMenuItem *)it { if (!rbx_ensureShown(_uid, @"remove effect")) return; NSString *r = [RBBusModel removeEffectAt:(NSUInteger)it.tag forRole:_uid]; rb_log(@"mixer: slot %ld removed -> %@", (long)it.tag, r); [self fxChanged]; }
 - (void)popSlotMenu:(NSInteger)k event:(NSEvent *)e { NSMenu *m = [self slotMenu:k]; dispatch_async(dispatch_get_main_queue(), ^{ [NSMenu popUpContextMenu:m withEvent:e forView:self]; }); }
 - (NSMenu *)menuForEvent:(NSEvent *)e {
     if (!rbx_A()) return [super menuForEvent:e];
@@ -1248,7 +1270,7 @@ static void rbx_meterZones(NSRect col, NSRect m, CGFloat alpha) {      // red ab
     NSRect r = [self rectFor:@"slotadd"];
     dispatch_async(dispatch_get_main_queue(), ^{ [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(r.origin.x, NSMaxY(r) + 2) inView:self]; if (self->_addMenu == m) self->_addMenu = nil; });
 }
-- (void)addFxPicked:(NSMenuItem *)it { if (!rbx_ensureShown(@"add effect")) return; NSString *r = [RBBusModel addEffectID:it.representedObject forRole:_uid]; rb_log(@"mixer: add effect %@ on %@ -> %@", it.representedObject, _roleName, r); [self fxChanged]; }
+- (void)addFxPicked:(NSMenuItem *)it { if (!rbx_ensureShown(_uid, @"add effect")) return; NSString *r = [RBBusModel addEffectID:it.representedObject forRole:_uid]; rb_log(@"mixer: add effect %@ on %@ -> %@", it.representedObject, _roleName, r); [self fxChanged]; }
 @end
 
 // ---------- the left column (roles list, styled like the Roles index) ----------
@@ -1651,7 +1673,7 @@ static const CGFloat kRBXMasterBoxW = 8 + 72 + kRBXDivGap;
     if ([self onEdge:q]) { if (e.clickCount >= 2) { [[NSUserDefaults standardUserDefaults] removeObjectForKey:kRBXVPropKey]; rbx_vApply(); rb_log(@"vertical: mixer height back to the Scopes proportion"); return; }
         _edgeDrag = YES; _edgeY0 = e.locationInWindow.y; _edgeH0 = self.frame.size.height - _topGap; return; }
     if (_hdr > 0 && NSPointInRect(q, _viewRect)) { [self showViewMenu]; return; }
-    if (_banner > 0 && q.y >= _hdr && q.y < _hdr + _banner) { rbx_ensureShown(@"the line at the top"); gRBXHoldT = 0; [self refreshSlow]; return; }
+    if (_banner > 0 && q.y >= _hdr && q.y < _hdr + _banner) { rbx_ensureShown(nil, @"the line at the top"); gRBXHoldT = 0; [self refreshSlow]; return; }
     if ([self onGrip:q]) { if (e.clickCount >= 2) { _gripDrag = 0; [self setMasterWidth:72]; rb_log(@"mixer: Master width reset to 72"); return; }
         _gripDrag = [self gripAt:q]; _gripX0 = q.x; _gripW0 = [self effMasterW]; self.needsDisplay = YES; return; }
     if (rbx_A()) return; NSInteger t = [self tabAtPoint:[self convertPoint:e.locationInWindow fromView:nil]]; if (t >= 0) [self setTab:t]; }

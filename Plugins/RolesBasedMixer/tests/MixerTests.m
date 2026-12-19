@@ -136,6 +136,50 @@ static void switchTests(void) {
         host.rejectAnchor = nil; rb_restoreOnOpen();
         return intact(0.7) && !file()[kOffRecovery];
     });
+    test("a missing dedicated role defers before tracking and lets confirmed siblings be edited", ^BOOL{
+        project(YES); toggle(); host.hideDedicatedRole = YES; toggle();
+        FFAnchoredClip *master = rbm_clipFor(rbm_root(), kMasterUID);
+        if (!master || rbm_clipFor(rbm_root(), @"dialogue") || !file()[kOffRecovery] ||
+            [file()[kVerifyAnchors] containsObject:kMasterUID] || ![file()[kVerifyAnchors] containsObject:@"dialogue"]) return NO;
+        for (FFAnchoredClip *clip in host.primaryObject.anchoredItems) if ([clip.displayName isEqual:kRoleMixName]) return NO;
+        master.localAudioEffects.gain = 0.65;
+        host.hideDedicatedRole = NO; rb_restoreOnOpen(); rb_restoreOnOpen();
+        if (file()[kOffRecovery] || master != rbm_clipFor(rbm_root(), kMasterUID) || countMixes() != 3) return NO;
+        doHideUser();
+        return !countMixes() && stackVolume(unarchive(file()[@"busses"][kMasterUID][@"stackData"])) == 0.65;
+    });
+    test("refused, incomplete and misdirected Show cannot authorize a dimmed control", ^BOOL{
+        project(YES); doHideUser(); host.rejectSave = YES;
+        if (rbx_ensureShown(@"dialogue", @"mute") || !countMixes() || rbx_setMuted(@"dialogue", YES)) return NO;
+        project(YES); doHideUser(); host.rejectAnchor = kSubMixName;
+        if (rbx_ensureShown(@"dialogue", @"mute") || countMixes() != 2) return NO;
+        FixtureProject *other = project(YES);
+        FixtureProject *source = project(YES); doHideUser();
+        source.afterSave = ^{ host = other; };
+        if (rbx_ensureShown(@"dialogue", @"mute") || host != other || !intact(0.5)) return NO;
+        project(YES); doHideUser();
+        return rbx_ensureShown(@"dialogue", @"mute") && rbx_setMuted(@"dialogue", YES) &&
+            !clipOn(rbm_clipFor(rbm_root(), @"dialogue")) && !rbx_ensureShown(@"missing", @"mute");
+    });
+    test("controls reject ambiguous roles, marked clips and duplicate UIDs even with a warm lookup", ^BOOL{
+        project(YES); doHideUser(); doShowUser();
+        FFAnchoredClip *mix = rbm_clipFor(rbm_root(), @"dialogue");
+        NSDictionary *saved = file()[@"busses"];
+        if (!mix) return NO;
+        mix.roles = [NSSet setWithObject:host.roleMap[@"alice"]];
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return NO;
+        mix.roles = [NSSet setWithObject:host.roleMap[@"mix"]];
+        mix.markers = @[@"note"];
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"]) return NO;
+        mix.markers = @[];
+        FFAnchoredClip *other = makeClip(kRoleMixName, @"mix", 0.9);
+        [host.primaryObject.anchoredItems addObject:other];
+        if (rbx_setMuted(@"dialogue", YES) || ![[RBBusModel setLevelDB:-12 forRole:@"dialogue"] hasPrefix:@"ERR"] ||
+            ![saved isEqual:file()[@"busses"]] || !clipOn(mix) || !clipOn(other) ||
+            mix.localAudioEffects.gain != 0.5 || other.localAudioEffects.gain != 0.9) return NO;
+        [host.primaryObject.anchoredItems removeObjectIdenticalTo:other];
+        return rbx_setMuted(@"dialogue", YES) && !clipOn(mix);
+    });
     test("failed role assignment rolls back only its own new clip", ^BOOL{
         project(YES); toggle(); host.rejectRole = @"mix"; toggle();
         if (countMixes() != 2 || !rb_flagged(storeFile())) return NO;

@@ -161,7 +161,7 @@ static void rb_restoreIfFlagged(id root) {
     if (!saved.count) return;
     for (NSString *uid in pending) if (!saved[uid][@"stack"]) return;
     NSDictionary *live = rb_liveByKey(scanBusClips(root));
-    if (!live || rb_showBlocked(root) || !rb_verifyRestored(file, live, saved)) return;
+    if (!live || rb_showBlocked(root) || !rb_verifyRestored([NSDictionary dictionaryWithContentsOfFile:key], live, saved)) return;
     // User edits while off can change the role set. Keep dormant busses saved.
     // Check every currently applicable role and subrole, even on a partial retry.
     NSMutableSet *expected = [NSMutableSet setWithObject:kMasterUID];
@@ -189,7 +189,7 @@ static void rb_restoreIfFlagged(id root) {
             }
             if (rbm_root() != root || ![rbdup_storeFile(activeSequence()) isEqual:key]) return;
             NSDictionary *after = rb_liveByKey(scanBusClips(root));
-            if (!after || [gUnconfirmedShows containsObject:root] ||
+            if (!after || [gUnconfirmedShows containsObject:root] || objc_getAssociatedObject(root, &rbConfirmedAnchors) ||
                 !rb_verifyRestored([NSDictionary dictionaryWithContentsOfFile:key], after, saved) ||
                 ![expected isSubsetOfSet:[NSSet setWithArray:after.allKeys]]) return;
             if (rb_clearRecovery(key, NO)) { gRestoreKey = key; gRestoredRoot = root; }
