@@ -997,6 +997,73 @@ static NSString *otio_buildTitleElement(NSDictionary *child, NSDictionary *ref,
     return xml;
 }
 
+// The clip's local clock and the nested video both begin at sourceStart,
+// measured from the available-media origin. Never borrow a longer extent
+// from another occurrence of the same URL.
+static NSString *otio_timeMap(NSDictionary *effect, NSDictionary *clip, NSString **videoDuration, NSString **error) {
+    CMTime start = [clip[@"sourceStart"] CMTimeValue];
+    CMTime duration = [clip[@"timelineDuration"] CMTimeValue];
+    CMTime end = CMTimeAdd(start, duration);
+    CMTime extent = [clip[@"assetDuration"] CMTimeValue];
+    CMTime high = start;
+    NSMutableString *map = [NSMutableString stringWithString:@"\n                        <timeMap>"];
+    id raw = otio_fcpxMeta(effect)[@"time_map"];
+    if (raw) {
+        // Accept a preserved linear map only when the entire domain and
+        // every source point are known. Curved interpolation can overshoot.
+        if ([raw isKindOfClass:NSArray.class] && [raw count] == 1) raw = [raw firstObject];
+        NSXMLDocument *doc = [raw isKindOfClass:NSString.class] ?
+            [[NSXMLDocument alloc] initWithXMLString:raw options:NSXMLNodeLoadExternalEntitiesNever error:nil] : nil;
+        NSXMLElement *root = doc.rootElement;
+        NSArray *points = [root elementsForName:@"timept"];
+        if (![root.name isEqual:@"timeMap"] || points.count < 2 ||
+            points.count != [root nodesForXPath:@"*" error:nil].count)
+            return otio_reject(error, @"Unsupported preserved time map");
+        CMTime previous = kCMTimeInvalid;
+        for (NSXMLElement *point in points) {
+            CMTime time = SpliceKit_FCPXMLTime([point attributeForName:@"time"].stringValue);
+            CMTime value = SpliceKit_FCPXMLTime([point attributeForName:@"value"].stringValue);
+            NSString *interp = [point attributeForName:@"interp"].stringValue;
+            if (!otio_exact(time) || !otio_exact(value) || (interp && ![interp isEqual:@"linear"]) ||
+                (otio_exact(previous) ? CMTimeCompare(time, previous) <= 0 : CMTimeCompare(time, start) != 0) ||
+                CMTimeCompare(value, start) < 0 || CMTimeCompare(value, extent) > 0)
+                return otio_reject(error, @"Time map is outside the trim or has unsupported interpolation");
+            if (CMTimeCompare(value, high) > 0) high = value;
+            previous = time;
+        }
+        if (CMTimeCompare(previous, end) != 0)
+            return otio_reject(error, @"Preserved time map does not cover the trimmed clip");
+        map = [root.XMLString mutableCopy];
+    } else {
+        BOOL reverse = NO;
+        if ([effect[@"OTIO_SCHEMA"] hasPrefix:@"LinearTimeWarp."]) {
+            NSNumber *scalar = effect[@"time_scalar"];
+            if (![scalar isKindOfClass:NSNumber.class] ||
+                CFGetTypeID((__bridge CFTypeRef)scalar) == CFBooleanGetTypeID() ||
+                !isfinite(scalar.doubleValue) || scalar.doubleValue == 0)
+                return otio_reject(error, @"Invalid linear time warp");
+            if (scalar.doubleValue == 1) return @"";
+            reverse = scalar.doubleValue < 0;
+            NSDictionary *source = clip[@"source_range"][@"duration"];
+            CMTime span = otio_readTime(@{@"value": @([source[@"value"] doubleValue] * fabs(scalar.doubleValue)),
+                                          @"rate": source[@"rate"]});
+            high = CMTimeAdd(start, span);
+            if (!otio_exact(span) || span.value <= 0 || !otio_exact(high) || CMTimeCompare(high, extent) > 0)
+                return otio_reject(error, @"Linear time warp exceeds the available media or cannot be represented");
+        }
+        NSString *lowValue = otio_seconds(start, 0), *highValue = otio_seconds(high, 0);
+        [map appendFormat:@"\n                            <timept time=\"%@\" value=\"%@\" interp=\"linear\"/>"
+                          @"\n                            <timept time=\"%@\" value=\"%@\" interp=\"linear\"/>"
+                          @"\n                        </timeMap>",
+                          lowValue, reverse ? highValue : lowValue, otio_seconds(end, 0), reverse ? lowValue : highValue];
+    }
+    if (CMTimeCompare(high, end) > 0) {
+        *videoDuration = otio_seconds(CMTimeSubtract(high, start), 0);
+        if (!*videoDuration) return otio_reject(error, @"Unrepresentable mapped video extent");
+    }
+    return map;
+}
+
 static BOOL otio_fullRange(NSDictionary *container, CMTime length) {
     id trim = container[@"source_range"];
     if (!trim || trim == NSNull.null) return YES;
@@ -1340,6 +1407,7 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                 // Phase 1: adjust-* elements (before timeMap/video)
                 NSMutableString *filterXml = [NSMutableString string]; // filters go inside <video>
                 NSMutableString *timeMapXml = [NSMutableString string];
+                NSString *videoDuration = durationStr;
                 for (NSDictionary *eff in child[@"effects"] ?: @[]) {
                     NSDictionary *fcpxMeta = otio_fcpxMeta(eff);
                     NSString *eName = otio_fcpxEffectName(eff, fcpxMeta);
@@ -1370,41 +1438,13 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                         } else {
                             [cx appendString:@"/>"];
                         }
-                    } else if (fcpxMeta[@"time_map"]) {
-                        id rawTimeMap = fcpxMeta[@"time_map"];
-                        NSArray *rawEntries = [rawTimeMap isKindOfClass:[NSArray class]] ? rawTimeMap : nil;
-                        if ([rawTimeMap isKindOfClass:[NSString class]]) rawEntries = @[rawTimeMap];
-                        for (NSString *raw in rawEntries ?: @[]) {
-                            if (![raw isKindOfClass:[NSString class]] || raw.length == 0) continue;
-                            [timeMapXml appendFormat:@"\n                        %@", raw];
-                        }
-                    } else if ([eSchema hasPrefix:@"FreezeFrame."]) {
-                        [timeMapXml appendFormat:
-                            @"\n                        <timeMap>"
-                            @"\n                            <timept time=\"0s\" value=\"0s\" interp=\"linear\"/>"
-                            @"\n                            <timept time=\"%@\" value=\"0s\" interp=\"linear\"/>"
-                            @"\n                        </timeMap>",
-                            durationStr];
-                    } else if ([eSchema hasPrefix:@"LinearTimeWarp."]) {
-                        double timeScalar = [eff[@"time_scalar"] doubleValue];
-                        if (!isfinite(timeScalar) || timeScalar == 0.0)
-                            return otio_reject(error, @"Invalid linear time warp");
-                        if (timeScalar != 1.0) {
-                            NSDictionary *sourceDuration = child[@"source_range"][@"duration"];
-                            CMTime mapped = otio_readTime(@{
-                                @"value": @([sourceDuration[@"value"] doubleValue] * fabs(timeScalar)),
-                                @"rate": sourceDuration[@"rate"]});
-                            NSString *mappedEnd = otio_seconds(mapped, 0);
-                            if (!mappedEnd) return otio_reject(error, @"Unrepresentable time warp");
-                            NSString *startValue = timeScalar < 0.0 ? mappedEnd : @"0s";
-                            NSString *endValue = timeScalar < 0.0 ? @"0s" : mappedEnd;
-                            [timeMapXml appendFormat:
-                                @"\n                        <timeMap>"
-                                @"\n                            <timept time=\"0s\" value=\"%@\" interp=\"linear\"/>"
-                                @"\n                            <timept time=\"%@\" value=\"%@\" interp=\"linear\"/>"
-                                @"\n                        </timeMap>",
-                                startValue, durationStr, endValue];
-                        }
+                    } else if (fcpxMeta[@"time_map"] || [eSchema hasPrefix:@"FreezeFrame."] ||
+                               [eSchema hasPrefix:@"LinearTimeWarp."]) {
+                        if (timeMapXml.length)
+                            return otio_reject(error, @"Multiple time maps require the external OTIO adapter");
+                        NSString *map = otio_timeMap(eff, child, &videoDuration, error);
+                        if (!map) return nil;
+                        [timeMapXml appendString:map];
                     } else if ([fcpxElement isEqualToString:@"filter-audio"] ||
                                [fcpxMeta[@"type"] isEqualToString:@"audio"]) {
                         // filter-audio goes inside <video> — skip if no valid ref
@@ -1446,11 +1486,11 @@ static NSString *otio_convert(NSString *otioPath, NSString **error) {
                     [cx appendFormat:
                         @"\n                        <video offset=\"%@\" start=\"%@\" ref=\"%@\" duration=\"%@\">%@"
                         @"\n                        </video>",
-                        sourceStr, sourceStr, aid, durationStr, filterXml];
+                        sourceStr, sourceStr, aid, videoDuration, filterXml];
                 } else {
                     [cx appendFormat:
                         @"\n                        <video offset=\"%@\" start=\"%@\" ref=\"%@\" duration=\"%@\"/>",
-                        sourceStr, sourceStr, aid, durationStr];
+                        sourceStr, sourceStr, aid, videoDuration];
                 }
 
                 // Anchor items must precede markers in the final clip.

@@ -58,7 +58,64 @@ static NSXMLElement *convertedSequence(NSArray *tracks) {
     return onlyElement(doc, @"/fcpxml/event/project/sequence");
 }
 
+static NSMutableDictionary *trimmedClip(NSString *file, double trim, double length, double available) {
+    return [@{@"OTIO_SCHEMA": @"Clip.1", @"name": file.lastPathComponent,
+              @"source_range": testRange((100 + trim) * 24, length * 24, 24),
+              @"media_reference": @{@"OTIO_SCHEMA": @"ExternalReference.1", @"target_url": file,
+                  @"available_range": testRange(2400, available * 24, 24)}} mutableCopy];
+}
+
+static void expectConversionError(NSArray *tracks) {
+    NSUInteger projects = imports, clips = clipImports;
+    NSDictionary *reply = SpliceKit_handleOTIOToFCPXML(@{@"otio_json": testTimelineJSON(tracks)});
+    CHECK(reply[@"error"] && !reply[@"fcpxml"] && imports == projects && clipImports == clips);
+    CHECK(![NSFileManager.defaultManager fileExistsAtPath:lastOTIOPath]);
+}
+
+static void checkTimeMaps(void) {
+    for (NSNumber *scalar in @[@2, @(-2), @0, @0.5]) {
+        NSMutableDictionary *clip = trimmedClip(@"/retime.mov", 2, 3, 8);
+        clip[@"effects"] = @[scalar.doubleValue ?
+            @{@"OTIO_SCHEMA": @"LinearTimeWarp.1", @"time_scalar": scalar} :
+            @{@"OTIO_SCHEMA": @"FreezeFrame.1"}];
+        NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[clip])]);
+        NSXMLElement *in = onlyElement(sequence, @"spine/clip/timeMap/timept[1]");
+        NSXMLElement *out = onlyElement(sequence, @"spine/clip/timeMap/timept[2]");
+        checkXMLTime(in, @"time", 2, 1);
+        checkXMLTime(out, @"time", 5, 1);
+        checkXMLTime(in, @"value", scalar.doubleValue < 0 ? 8 : 2, 1);
+        checkXMLTime(out, @"value", scalar.doubleValue > 0 ? 4 + 6 * scalar.doubleValue : 4, 2);
+        checkXMLTime(sequence, @"duration", 3, 1);
+        checkXMLTime(onlyElement(sequence, @"spine/clip/video"), @"duration", fabs(scalar.doubleValue) == 2 ? 6 : 3, 1);
+    }
+    for (NSArray *args in @[@[@0,@1,@1,@2], @[@0,@5,@10,@3], @[@2,@3,@7,@2], @[@2,@3,@7,@(-2)],
+                            @[@2,@3,@8,@0], @[@2,@3,@8,@YES], @[@2,@3,@8,@"2"]]) {
+        NSMutableDictionary *clip = trimmedClip(@"/retime.mov", [args[0] doubleValue],
+                                                  [args[1] doubleValue], [args[2] doubleValue]);
+        clip[@"effects"] = @[@{@"OTIO_SCHEMA": @"LinearTimeWarp.1", @"time_scalar": args[3]}];
+        expectConversionError(@[testTrack(@"Video", @[clip])]);
+    }
+    NSMutableDictionary *clip = trimmedClip(@"/retime.mov", 2, 3, 8);
+    NSString *valid = @"<timeMap><timept time='2s' value='2s' interp='linear'/>"
+                       "<timept time='5s' value='8s' interp='linear'/></timeMap>";
+    for (NSString *raw in @[valid, [valid stringByReplacingOccurrencesOfString:@"8s" withString:@"9s"],
+                            [valid stringByReplacingOccurrencesOfString:@"5s" withString:@"4s"],
+                            [valid stringByReplacingOccurrencesOfString:@"linear" withString:@"smooth2"],
+                            [valid stringByReplacingOccurrencesOfString:@"2s" withString:@"0s"]]) {
+        NSDictionary *effect = @{@"OTIO_SCHEMA": @"TimeEffect.1", @"metadata": @{@"fcpx": @{@"time_map": @[raw]}}};
+        clip[@"effects"] = @[effect];
+        if ([raw isEqual:valid]) {
+            NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[clip])]);
+            checkXMLTime(onlyElement(sequence, @"spine/clip/timeMap/timept[2]"), @"value", 8, 1);
+            clip[@"effects"] = @[effect, effect];
+        }
+        expectConversionError(@[testTrack(@"Video", @[clip])]);
+    }
+    puts("PASS trimmed forward, reverse, freeze and preserved maps stay within the referenced occurrence");
+}
+
 static void checkNativeOTIO(void) {
+    checkTimeMaps();
     NSXMLElement *sequence = convertedSequence(@[testTrack(@"Video", @[testGap(24,24), testGap(30,30)])]);
     checkXMLTime(sequence, @"duration", 2, 1);
     checkXMLTime(onlyElement(sequence, @"spine/gap[2]"), @"offset", 1, 1);
