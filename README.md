@@ -15,7 +15,7 @@ This is a **fork** of the official [SpliceKit repository](https://github.com/ell
 
 | 🎹 Command Palette | 🤖 MCP Server | 🧩 Plugin Framework |
 |---|---|---|
-| Hit `Cmd+Shift+P` and type what you want. Apple Intelligence runs it. | Connect an MCP client to edit your timeline and use tools from installed plugins. | Every built-in feature is just an example plugin. You (or an AI) can ship more. |
+| Hit `Cmd+Shift+P` to search commands or ask Apple Intelligence for an edit. | Connect an MCP client to edit your timeline and use tools from installed plugins. | Every built-in feature is just an example plugin. You (or an AI) can ship more. |
 
 > **Editor? Start here.** The [official SpliceKit site](https://splicekit.fcp.cafe) and the [FAQ](https://splicekit.fcp.cafe/faq/) are the friendliest way in. Questions, help, or feature requests? Join the SpliceKit channels on the [FCP Cafe Discord](https://discord.com/invite/HD3FPc4Azu). Bug reports: [open a GitHub issue](https://github.com/latenitefilms/SpliceKit/issues).
 >
@@ -41,7 +41,7 @@ Hit **Cmd+Shift+P** inside the patched FCP. Fuzzy-search 100+ built-in editing a
 - *"remove all the silences"*
 - *"add a cross dissolve"*
 
-> No more menu hunting. No more memorizing shortcuts. No cloud.
+If a sequence of edits stops, check the timeline and the reported progress before you continue. Earlier steps can already have taken effect. Repeating the whole request can apply them twice.
 
 ---
 
@@ -103,13 +103,13 @@ A color-coded section bar above the timeline that shows the shape of your edit a
 [![Sections Demo](https://img.youtube.com/vi/plirvqHe6o0/maxresdefault.jpg)](https://youtu.be/plirvqHe6o0)
 
 ### Silence Remover
-Point it at an interview or podcast recording and it finds and cuts every silent pause. Configurable threshold, minimum duration, and padding. Pure Apple-native AVFoundation + Accelerate under the hood.
+Find quiet passages in an interview or podcast recording. Adjust the threshold, minimum duration and padding before choosing **Remove**. Check the reported removals and any skipped clips before trying again.
 
 ### Social Media Captions
 Generate word-by-word highlighted, animated captions in 13 built-in styles (Bold Pop, Neon Glow, Karaoke, Typewriter, Bounce, and more). Captions land directly on your timeline as editable Motion titles.
 
 ### Scene Detection
-Finds every shot change in your footage using vImage histogram comparison. Add markers, blade the timeline, or both.
+Find likely shot changes using vImage histogram comparison. Add markers, blade the timeline, or both.
 
 ### Beat Detection & Song Cut
 Pulls BPM, beats, bars, and song sections from any music file. Hand **Song Cut** a music track and a folder of footage and get back a beat-synced music video on your timeline, with selectable pacing (natural, medium, fast, aggressive) or custom step weights.
@@ -148,7 +148,9 @@ The SpliceKit patcher requires a paid LateNite app, such as BRAW Toolbox or Mark
 3. Connect to the internet. Select your original Final Cut Pro or Final Cut Pro Creator Studio app and click **Continue**. Use **Browse for Final Cut Pro…** if necessary.
 4. If the patcher asks for [Command Line Tools](#apple-command-line-tools), follow the steps below. Once setup is complete and you’ve checked any [existing Lua scripts](#updating-lua-examples), click **Launch FCP**.
 
-SpliceKit creates a separate copy in `~/Applications/SpliceKit/`. You can also open that copy in Finder. Press **Cmd+Shift+P** in it to open the Command Palette.
+If the patcher finds startup Lua scripts or can’t check the folder, it opens a review before launch. Choose **Cancel** to keep the editor closed while you check the files. **Migration Guide…** shows where to find your scripts and the bundled replacements. The patcher checks filenames only. Opening the enhanced copy in `~/Applications/SpliceKit/` from Finder skips this review.
+
+Press **Cmd+Shift+P** in the enhanced editor to open the Command Palette.
 
 ### Apple Command Line Tools
 
@@ -166,18 +168,20 @@ If the installer is already open, finish it first. If no window appears or macOS
 
 [Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
 
-**Roles Based Mixer 1.1** requires macOS 14 or later and a native Apple silicon editor. The standalone SpliceKit Mixer ships separately inside the patcher. Use the following steps for a first install or an update from 1.0.
+**Roles Based Mixer 1.1** by [Brian Cassin](https://github.com/bcassin) of InnerParakeet requires macOS 14 or later and a native Apple silicon editor. The standalone SpliceKit Mixer ships separately inside the patcher. Use the following steps for a first install or an update from 1.0.
 
 1. Save your work and quit **all** original and enhanced copies of Final Cut Pro, including Creator Studio. Keep them closed until the installer reports success. Leave existing preferences, library settings and the mixer’s silent media in place.
 2. Download and expand the [full SpliceKit 4.1.0-build-3 source ZIP](https://github.com/latenitefilms/SpliceKit/archive/refs/tags/4.1.0-build-3.zip). Keep the folders together so the installer can find `Scripts/developer-tools.sh`.
 3. In Terminal, type `cd` followed by a space, drag the expanded source’s `Plugins/RolesBasedMixer` folder into the window and press Return. Run `tools/install.sh`. If prompted, follow the [Apple installer steps](#apple-command-line-tools), then rerun `tools/install.sh`.
 4. Wait for **installed in** and the destination path. After checking any [existing Lua scripts](#updating-lua-examples), open the enhanced editor natively and choose **Splices → Roles Based Mixer**. The latest launch entry in `~/Library/Logs/RolesBasedMixer/rb.log` identifies the loaded version.
 
+On first use, allow time for the mixer to verify its two-hour silent audio file. Keep `BusSilence.m4a` and `BusSilence.m4a.identity` together in `~/Library/Application Support/RoleBus/`.
+
 **Hide Role Mixes** leaves processing active. Turning the mixer off bypasses processing and saves verified mixes as you open each project. If cleanup is incomplete, leave remaining clips in place and check that the library is writable. **Convert to Native Mix** works on a duplicate. Keep the original, read the report and listen to the copy before sharing it. Do not deliver a copy marked **UNVERIFIED**.
 
 ### Updating or removing SpliceKit
 
-Quit the enhanced Final Cut Pro copies. [Check for old ducking scripts](#updating-lua-examples) before reopening them. Choose **SpliceKit → View Releases on GitHub**, open the new app ZIP from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases), quit the patcher and replace `SpliceKit.app` in Applications. Open it again. Allow space for a temporary app copy and for any new tools and scripts on their destination drives.
+Quit both enhanced Final Cut Pro editions and any running SpliceKit tools. [Check for old ducking scripts](#updating-lua-examples) before reopening them. Choose **SpliceKit → View Releases on GitHub**, open the new app ZIP from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases), quit the patcher and replace `SpliceKit.app` in Applications. Open it again. Allow space for a temporary app copy and for any new tools and scripts on their destination drives.
 
 - Choose **Update SpliceKit** or **Repair SpliceKit** to keep your existing enhanced editor, even if the original app has changed or its drive is disconnected. These actions work without a compiler.
 - Choose **Rebuild** to make a fresh copy from the changed original. This requires internet access and [Command Line Tools or Xcode](#apple-command-line-tools).
@@ -246,7 +250,11 @@ In the patcher, choose **Set Up MCP for a Project…** to create a `.mcp.json` p
 
 **Building in Xcode.** Build the `SpliceKit` scheme in `Patcher/SpliceKit.xcodeproj`. The build also writes `build/mcp/splicekit-mcp` in the checkout. The included `.mcp.json` uses that executable. For clients started elsewhere, set `command` to its absolute path. From Terminal, `make -f Scripts/Makefile mcp-setup` builds the same server and `make -f Scripts/Makefile mcp-doctor` checks the executable, client configuration, and bridge.
 
-**Optional OpenTimelineIO adapters.** FCPXML import and export and single-timeline OTIO JSON import run natively. Other interchange operations, including OTIO export, EDL, and AAF, use an external adapter. The checkout includes `MCP/otio-adapter`. Install OpenTimelineIO and the format adapters in `~/.venvs/splicekit-otio`, or set `SPLICEKIT_OTIO_PYTHON` to the interpreter for an existing environment. To use it from the installed app and Final Cut Pro’s menus, link the checkout executable at `~/.local/bin/splicekit-otio-adapter`. An MCP client can also set `SPLICEKIT_OTIO_ADAPTER` to the executable’s absolute path. Older MCP client configurations that point to `server.py` inside the app should use `splicekit-mcp` as shown above.
+**Editing with MCP.** Update the enhanced editor and client together. For transcript changes, read the current transcript and pass its `revision` as `expected_revision`. Read it again after every edit. For a batch, check the receipts for each action before retrying. Blade and marker times are offsets from project start. Seek and range times use the absolute timeline clock.
+
+**Import and export.** An `accepted` import has been handed off. Check the library before trying again. XML and FlexMusic exports create a new file by default. Replacing a supported existing file requires a compatible bridge and `replace_existing=true`. If a reply is missing or incomplete, inspect the destination first.
+
+**Optional OpenTimelineIO adapters.** FCPXML import and export and supported single-timeline OTIO JSON imports run natively with a matching bridge. Other interchange operations, including OTIO export, EDL, and AAF, use an external adapter. The checkout includes `MCP/otio-adapter`. Install OpenTimelineIO and the format adapters in `~/.venvs/splicekit-otio`, or set `SPLICEKIT_OTIO_PYTHON` to the interpreter for an existing environment. To use it from the installed app and Final Cut Pro’s menus, link the checkout executable at `~/.local/bin/splicekit-otio-adapter`. An MCP client can also set `SPLICEKIT_OTIO_ADAPTER` to the executable’s absolute path. Older MCP client configurations that point to `server.py` inside the app should use `splicekit-mcp` as shown above.
 
 **Optional Gemma engine.** Start a compatible local Gemma model server at `http://localhost:8080` before selecting Gemma in the command palette. SpliceKit connects over HTTP.
 
@@ -256,7 +264,7 @@ In the patcher, choose **Set Up MCP for a Project…** to create a `.mcp.json` p
 
 ## What the patcher changes
 
-The patched copy and the App Store copy of Final Cut Pro can open the same libraries. Timeline commands and plugins perform real edits in the library you have open. SpliceKit uses private Final Cut Pro APIs, so a Final Cut Pro update can require a compatible SpliceKit build.
+The enhanced copy keeps the original editor’s bundle ID and can share preferences and libraries with it. SpliceKit no longer sets the editor’s Cloud Content preferences during setup or startup. Existing settings stay in place. Both enhanced editions use the same SpliceKit tools, scripts, plug-ins and local bridge port. Run one enhanced editor at a time. Timeline commands and plug-ins perform real edits in the library you have open. SpliceKit uses private Final Cut Pro APIs, so a Final Cut Pro update can require a compatible SpliceKit build.
 
 SpliceKit writes its logs to `~/Library/Logs/SpliceKit/`. macOS keeps Final Cut Pro crash reports in `~/Library/Logs/DiagnosticReports/`. The patcher’s **Share Logs** button uploads the latest reports to filebin.net when you choose to share them.
 
@@ -341,6 +349,8 @@ open Patcher/SpliceKit.xcodeproj
 The first build resolves the Swift packages and downloads Lua 5.4.9. It verifies the Lua archive’s SHA-256 and links Lua into the universal SpliceKit dylib. Subsequent builds reuse the copy under `build/`. To build offline, cache the resolved Swift packages and supply a local Lua archive with the Xcode build setting `LUA_URL=file:///absolute/path/to/lua-5.4.9.tar.gz`.
 
 Build the **SpliceKit** scheme in Xcode. Both Debug and Release build without Python. Release builds the MCP server and both transcription helpers for Apple silicon and Intel. Xcode invokes `Scripts/Makefile` for the bridge and companion executables.
+
+Release builds omit any local `build/insert_dylib` helper, including on incremental builds. A Debug build for local development can still bundle it. New installations and rebuilds from the release app use the [on-demand setup helper](#apple-command-line-tools).
 
 From the checkout root, run the native bridge and standalone mixer client fixtures with `make -f Scripts/Makefile test-native`, the Swift MCP tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` with Lua 5.4 to check the example against a mock bridge. The optional [Roles Based Mixer has a separate test suite](Plugins/RolesBasedMixer/#test-the-mixer-locally).
 
