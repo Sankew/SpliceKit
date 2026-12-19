@@ -244,6 +244,8 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL rejectSave, rejectToggle, loseLevelOnSave;
 @property BOOL delayLanes, rejectComponents, rejectFocus, throwFocus;
 @property (copy) void (^afterSave)(void);
+@property (copy) void (^readingFocus)(void);
+@property BOOL missingManager;
 @property BOOL hideDedicatedRole;
 @property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
 @property NSInteger sortCalls, anchorCalls;
@@ -336,7 +338,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 // One lane, with actual mutable state for the Show/Hide paths.
 - (id)storyPresentation { return self; }
 - (id)timelineItemAppearanceTable { return self; }
-- (id)laneManager { return self; }
+- (id)laneManager { return self.missingManager ? nil : self; }
 - (id)storylineLaneFolderAudio { return @"folder"; }
 - (NSArray *)childLanesForOrganizedLane:(id)lane { return self.delayLanes || lane == self ? @[] : @[self]; }
 - (NSString *)laneID { return @"dialogue"; }
@@ -348,7 +350,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (void)setArrangedState:(BOOL)v forOrganizedLane:(id)lane { self.allAudioLanes = v; }
 - (BOOL)showsComponentsForOrganizedLane:(id)lane { return self.expanded; }
 - (void)setShowsComponents:(BOOL)v forOrganizedLane:(id)lane { if (!self.rejectComponents) self.expanded = v; }
-- (int)focusedStateForOrganizedLane:(id)lane { return (int)self.focus; }
+- (int)focusedStateForOrganizedLane:(id)lane { if (self.readingFocus) self.readingFocus(); return (int)self.focus; }
 - (void)setFocusedState:(int)v forOrganizedLane:(id)lane {
     if (self.throwFocus) [NSException raise:@"Fixture" format:@"lane unavailable"];
     if (!self.rejectFocus) self.focus = v;
