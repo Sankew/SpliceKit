@@ -199,8 +199,7 @@ static NSString *uidOfRole(id role) { return str(msg0(role, "uuid")); }         
 static BOOL isSubRoleObj(id role) { return bool0(role, "isSubRole"); }
 static NSString *nameOfRole(id role) { return str(msg0(role, "displayName")) ?: @"?"; }
 static BOOL isAudioRole(id role) {      // FFRole description starts "<FFRole: 0x…>: A: Music-1 (music) …"
-    if ([[role description] rangeOfString:@">: A: "].location == NSNotFound) return NO;
-    return ![mainNameOfRole(role) isEqual:kMasterMixName];        // v188: the Master Mix clip's own role is not a mixable role
+    return role && [[role description] rangeOfString:@">: A: "].location != NSNotFound;
 }
 
 // ---- bus clips in the timeline ----
@@ -1530,6 +1529,22 @@ static BOOL makeMixClass(void) {
 // For a bus clip we answer with the PROJECT's stream limited to that role, with the bus stack applied.
 static BOOL gWave;
 static _Thread_local int tWave;
+static NSSet *rb_peakRoles(id root, NSString *bus, BOOL sub) {
+    NSMutableSet *roles = [NSMutableSet set];
+    NSDictionary *used = nil;
+    for (id role in [msg0(root, "roles") copy]) {
+        if (!isAudioRole(role) || (![bus isEqual:kMasterUID] && !rbRoleInBus(role, bus, sub))) continue;
+        if (rbIsMixSubrole(role) || [mainNameOfRole(role) isEqual:kMasterMixName]) {
+            if (!used) used = rb_usage(root);
+            // Omit only confirmed silent-only assignments. A user may
+            // also put real audio under a dedicated role's spelling.
+            NSString *uid = uidOfRole(role);
+            if (used && uid && !used[uid]) continue;
+        }
+        [roles addObject:role];
+    }
+    return [roles copy];
+}
 static void *(*gOrigRender)(id, SEL, id);
 static void *rb_render(id self, SEL _cmd, id opts) {
     if (gWave && gEnabled && !tWave && !tChild) {
@@ -1541,8 +1556,7 @@ static void *rb_render(id self, SEL _cmd, id opts) {
                     id top = clip; for (int i = 0; i < 8 && msg0(top, "parentItem"); i++) top = msg0(top, "parentItem");
                     id root = msg0(msg0(top, "sequence"), "primaryObject") ?: top;
                     BOOL isSub = isSubMixClip(clip); NSString *u = busKeyOfClip(clip);
-                    NSMutableSet *roles = [NSMutableSet set];
-                    for (id r in [msg0(root, "roles") copy]) if (!rbIsMixSubrole(r) && ([u isEqual:kMasterUID] ? isAudioRole(r) : rbRoleInBus(r, u, isSub))) [roles addObject:r];   // Master Mix clip: all audio roles (full mix)
+                    NSSet *roles = rb_peakRoles(root, u, isSub);
                     id stack = msg0(clip, "localAudioEffects");
                     if (root != clip && roles.count) {
                         id popts = ((id(*)(id,SEL,long))objc_msgSend)(objc_getClass("FFAnchoredProviderOptions"), SEL_("optionsWithEffectCount:"), 0);
@@ -2329,6 +2343,10 @@ static NSString *doShowCore(void) {
     NSMutableDictionary *subRoleFor = [NSMutableDictionary dictionary];
     for (id r in [msg0(root, "roles") copy]) {
         NSString *u = mainUUIDOfRole(r);
+        if ([mainNameOfRole(r) isEqual:kMasterMixName]) {
+            if (u && rb_usage(root)[u]) return @"Master Mix already contains project audio. Rename the user role before Show.";
+            continue;
+        }
         if (u && isAudioRole(r) && !subRoleFor[u]) subRoleFor[u] = r;
     }
     NSMutableArray *missingRoles = [NSMutableArray array];

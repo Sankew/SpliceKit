@@ -1,25 +1,31 @@
 // RoleBusRoleGuard (v266): the library role "Master Mix" (the dedicated main audio role of the Master Mix clip) cannot be deleted or renamed,
 // and is recreated + re-applied to the Master Mix clip when it went missing (self-heal). Normal roles stay deletable/renamable.
-static BOOL rbrg_isActualMasterRole(id r) {
-    if (!r) return NO;
+// A vacant role can be reused by Show. Restricting the role editor
+// requires additional evidence of a current, exclusive mixer assignment.
+static BOOL rbrg_ownsRole(id r, BOOL master) {
     @try {
-        if ([r isKindOfClass:[NSString class]]) return NO;
-        id m = msg0(r, "mainRole") ?: r;
-        if ([mainNameOfRole(r) isEqual:kMasterMixName] && [[m description] rangeOfString:@">: A: "].location != NSNotFound) return YES;
-        return [str(msg0(m, "displayName")) isEqual:kMasterMixName];
+        if (!r || [r isKindOfClass:NSString.class] || !isAudioRole(r) ||
+            !(master ? [mainNameOfRole(r) isEqual:kMasterMixName] : rbIsMixSubrole(r))) return NO;
+        id root = rbm_root(), lib = msg0(activeSequence(), "library");
+        NSString *uid = master ? mainUUIDOfRole(r) : uidOfRole(r);
+        NSDictionary *used = rb_usage(root);
+        if (!uid.length || !used || used[uid] || !mainUUIDOfRole(r).length ||
+            ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), uidOfRole(r)) != r) return NO;
+        id clip = rb_liveByKey(scanBusClips(root))[master ? kMasterUID : mainUUIDOfRole(r)];
+        id assigned = rbFirstRole(clip);
+        return clip && root == rbm_root() && msg0(clip, "sequence") == activeSequence() &&
+            [(master ? mainUUIDOfRole(assigned) : uidOfRole(assigned)) isEqual:uid];
     } @catch (id e) { return NO; }
 }
-static BOOL rbrg_reservedSubrole(id r) {
-    if (!rbIsMixSubrole(r)) return NO;
-    id root = rbm_root();
-    NSDictionary *used = rb_usage(root);
-    NSString *uid = uidOfRole(r);
-    return used && uid.length && !used[uid] && root == rbm_root();
-}
+static BOOL rbrg_isActualMasterRole(id r) { return rbrg_ownsRole(r, YES); }
+static BOOL rbrg_reservedSubrole(id r) { return rbrg_ownsRole(r, NO); }
 static BOOL rbrg_isMasterRole(id r) {
     if (!r) return NO;
     @try { if ([r isKindOfClass:[NSString class]]) return NO; if (rbrg_reservedSubrole(r)) return YES;
         return rbrg_isActualMasterRole(r); } @catch (id e) { return NO; }
+}
+static BOOL rbrg_canRename(id role, id parent) {
+    return !gEnabled || (!rbrg_isMasterRole(role) && !rbrg_isMasterRole(parent));
 }
 static NSSet *rbrg_masterUIDs(id lib) {      // uids of the Master Mix role + its subroles + every "<Role> Mix" subrole
     NSMutableSet *s = [NSMutableSet set];
@@ -57,7 +63,7 @@ static void rbrg_install(void) {
         Method d = class_getInstanceMethod(ed, SEL_("_beginEditingOfNameForRole:")); if (d && !gO_beginEdit) { gO_beginEdit = method_getImplementation(d);
             method_setImplementation(d, imp_implementationWithBlock(^(id me, id r) { if (gEnabled && rbrg_isMasterRole(r)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id))gO_beginEdit)(me, SEL_("_beginEditingOfNameForRole:"), r); })); }
         Method e = class_getInstanceMethod(ed, SEL_("_renameRole:parentRole:toName:")); if (e && !gO_renameRole) { gO_renameRole = method_getImplementation(e);
-            method_setImplementation(e, imp_implementationWithBlock(^(id me, id r, id p, id n) { if (gEnabled && (rbrg_isMasterRole(r) || rbrg_isMasterRole(p))) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id,id,id))gO_renameRole)(me, SEL_("_renameRole:parentRole:toName:"), r, p, n); })); }
+            method_setImplementation(e, imp_implementationWithBlock(^(id me, id r, id p, id n) { if (!rbrg_canRename(r, p)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id,id,id))gO_renameRole)(me, SEL_("_renameRole:parentRole:toName:"), r, p, n); })); }
     }
     rbrg_installEditorButtons();
     rb_log(@"guard: Master Mix role guards installed (library action %d, editor %d)", m != NULL, ed != nil);
@@ -73,7 +79,8 @@ static id rbrg_mixSubrole(id lib, id mainRole, BOOL create) {
             id sr = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), x);
             if (!sr || ![x isEqual:uidOfRole(sr)]) return nil;
             if (![nameOfRole(sr) isEqual:want]) continue;
-            if (match || !rbrg_reservedSubrole(sr)) return nil;
+            NSDictionary *used = rb_usage(rbm_root());
+            if (match || !rbIsMixSubrole(sr) || !used || used[x] || lib != msg0(activeSequence(), "library")) return nil;
             match = sr;
         }
         if (match) return match;

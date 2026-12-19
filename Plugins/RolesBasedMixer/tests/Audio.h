@@ -110,6 +110,27 @@ static BOOL fixtureOnlyMusic(FixtureProject *source, FixtureProject *copy) {
     });
 }
 static void audioTests(void) {
+    test("peaks and role rename guards distinguish real Dialogue Mix and Master Mix assignments from silent owners", ^BOOL{
+        project(YES);
+        FixtureRoot *root = host.primaryObject;
+        FixtureRole *mix = host.roleMap[@"mix"], *master = host.roleMap[@"master"], *alice = host.roleMap[@"alice"];
+        root.roles = [NSSet setWithObjects:mix, master, alice, nil];
+        NSSet *onlyAlice = [NSSet setWithObject:alice];
+        if (![rb_peakRoles(root, kMasterUID, NO) isEqual:onlyAlice] ||
+            rbrg_canRename(mix, mix.mainRole) || rbrg_canRename(master, nil) ||
+            ![rbrg_masterUIDs(host) containsObject:@"master"] || ![rbrg_masterUIDs(host) containsObject:@"mix"]) return NO;
+        FFAnchoredClip *voice = makeClip(@"Voice", @"mix", 1), *bed = makeClip(@"Bed", @"master", 1);
+        voice.fileURL = [NSURL fileURLWithPath:@"/Rushes/voice.wav"]; bed.fileURL = [NSURL fileURLWithPath:@"/Rushes/bed.wav"];
+        root.containedItems = [root.containedItems arrayByAddingObjectsFromArray:@[voice, bed]]; ++gRBGen;
+        NSMutableDictionary *used = [NSMutableDictionary dictionary];
+        if (!rbn2_content(root, 0, used) || ![used[@"master"] isEqual:@"master"] || ![used[@"mix"] isEqual:@"dialogue"] ||
+            ![rb_peakRoles(root, kMasterUID, NO) isEqual:root.roles] ||
+            ![rb_peakRoles(root, @"dialogue", NO) isEqual:[NSSet setWithObjects:alice, mix, nil]] ||
+            rb_masterRole(host) || !rbrg_canRename(mix, mix.mainRole) || !rbrg_canRename(master, nil) ||
+            [rbrg_masterUIDs(host) containsObject:@"master"] || [rbrg_masterUIDs(host) containsObject:@"mix"]) return NO;
+        project(NO);
+        return rbrg_canRename(host.roleMap[@"master"], nil) && rbrg_canRename(host.roleMap[@"mix"], host.roleMap[@"dialogue"]);
+    });
     test("an unadvertised deep Alice mute cannot fall through to the dry source or a parent-only stem", ^BOOL{
         project(YES);
         dialogue().gain = 1;

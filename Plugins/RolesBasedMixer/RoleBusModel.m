@@ -90,8 +90,13 @@ static void rbf_closeEffectWindow(id fx);
 // -> ordered @[ @{uuid, name, role} ] of audio main roles used by the project
 static NSArray *rbm_roleList(id root) {
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
+    NSDictionary *used = nil;
     for (id r in [msg0(root, "roles") copy]) {
         NSString *u = mainUUIDOfRole(r);
+        if (u && [mainNameOfRole(r) isEqual:kMasterMixName]) {
+            if (!used) used = rb_usage(root);
+            if (!used[u]) continue;
+        }
         if (u && isAudioRole(r) && !m[u]) m[u] = @{ @"uuid": u, @"name": mainNameOfRole(r), @"role": r };
     }
     return [m.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) { return [a[@"name"] compare:b[@"name"]]; }];
