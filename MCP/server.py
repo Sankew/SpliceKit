@@ -856,6 +856,8 @@ def _call_or_error(method: str, /, **params) -> str:
     """
     if method == "timeline.action" and params.get("action") == "selectClipAtPlayhead" and not params.get("dry_run"):
         return _selection(**params)
+    if method == "timeline.action" and params.get("action") in _DEFAULT_TRANSITIONS and not params.get("dry_run"):
+        return _apply_transition(method, **params)
     r = bridge.call(method, **params)
     if _err(r):
         return f"Error: {r.get('error', r)}"
@@ -1924,8 +1926,49 @@ def _seek(seconds):
     return r
 
 
+_DEFAULT_TRANSITIONS = ("addTransition", "addTransitionToAll")
+
+
 def _guarded_timeline(method, **params):
-    return bridge.guarded_call(method, ["guardedTimelineActions"], **params)
+    required = ["guardedTimelineActions"]
+    if (method in ("command.ai", "command.aiGemma", "transitions.apply", "timeline.captureBladeTarget")
+            or "expectedPlanToken" in params or "expectedRevision" in params or params.get("action") in _DEFAULT_TRANSITIONS
+            or (method == "timeline.batchActions" and _needs_current_actions(params["actions"]))):
+        required.append("guardedTimelineActionsV2")
+    return bridge.guarded_call(method, required, **params)
+
+
+def _needs_current_actions(actions):
+    """V1 can use the selection left behind after moving the playhead."""
+    moved = False
+    for entry in actions:
+        kind, action = entry.get("type", "timeline"), entry.get("action")
+        if kind == "transition" or action in _DEFAULT_TRANSITIONS:
+            return True
+        if kind in ("seek", "playback") or action in ("blade", "nextEdit", "previousEdit", "nextMarker", "previousMarker",
+                                                       "nextKeyframe", "previousKeyframe"):
+            moved = True
+        elif moved and kind != "wait" and action not in ("selectClipAtPlayhead", "addMarker", "addTodoMarker", "addChapterMarker"):
+            return True
+    return False
+
+
+def _transition_verified(receipt, requested):
+    return (not _unconfirmed(receipt) and receipt.get("freezeExtendRequested") is requested
+            and type(receipt.get("freezeExtended")) is bool and (requested or not receipt["freezeExtended"])
+            and not receipt.get("promptObserved") and receipt.get("rippleTrimmed") is False and receipt.get("timingChanged") is False
+            and _finite(receipt.get("durationBefore")) and _finite(receipt.get("durationAfter"))
+            and receipt["durationBefore"] == receipt["durationAfter"])
+
+
+def _apply_transition(method="transitions.apply", /, **params):
+    requested = params.setdefault("freezeExtend", method == "transitions.apply")
+    if type(requested) is not bool or "freeze_extend" in params:
+        return "Error: freeze_extend must be a Boolean"
+    reply = _guarded_timeline(method, **params)
+    if not _transition_verified(reply, requested) or reply.get("status") != "ok":
+        return _edit_failure(reply)
+    return _fmt(reply)
 
 
 def _selection(**params):
@@ -1977,6 +2020,8 @@ def _planned_actions(entries):
             if not isinstance(entry, dict):
                 raise ValueError("Invalid action")
             kind = entry.get("type", "timeline")
+            if "freeze_extend" in entry or ("freezeExtend" in entry and type(entry["freezeExtend"]) is not bool):
+                raise ValueError("Use the Boolean freezeExtend field on transition steps")
             repeat = entry.get("repeat", 1)
             if type(repeat) is not int or repeat < 1 or repeat > 10000:
                 raise ValueError("Invalid action repeat")
@@ -1995,6 +2040,8 @@ def _planned_actions(entries):
                 if not isinstance(name, str) or not name.strip():
                     raise ValueError("Missing action name")
                 actions.append({"type": kind, "action": name, "repeat": repeat})
+                if name in _DEFAULT_TRANSITIONS and "freezeExtend" in entry:
+                    actions[-1]["freezeExtend"] = entry["freezeExtend"]
             elif kind in ("wait", "seek"):
                 seconds = entry.get("seconds", 0.5 if kind == "wait" else None)
                 if not _finite(seconds) or (kind == "wait" and seconds < 0) or (kind == "seek" and repeat != 1):
@@ -2008,7 +2055,10 @@ def _planned_actions(entries):
                 name = entry.get("name")
                 if not isinstance(name, str) or not name.strip():
                     raise ValueError("Missing effect or transition name")
-                actions.append({"type": kind, "name": name})
+                step = {"type": kind, "name": name}
+                if kind == "transition" and "freezeExtend" in entry:
+                    step["freezeExtend"] = entry["freezeExtend"]
+                actions.append(step)
             else:
                 raise ValueError("Unsupported action or repeat")
     append(entries)
@@ -2038,12 +2088,16 @@ def _action_report(r, actions, clip_count, *, token=None, raw=False):
             or not all(isinstance(item, str) for item in r["results"])):
         return _edit_failure(r)
     for i, receipt in enumerate(r["receipts"]):
-        expected = actions[i].get("repeat", 1) if clip_count is None else 1
+        step = actions[i] if clip_count is None else actions[0]
+        expected = step.get("repeat", 1) if clip_count is None else 1
+        named = step.get("type") == "transition"
+        if (named or step.get("action") in _DEFAULT_TRANSITIONS) and not _transition_verified(receipt, step.get("freezeExtend", named)):
+            return _edit_failure(r)
         if (_unconfirmed(receipt) or receipt.get("confirmed") is not True or receipt.get("uncertain") is not False
                 or any(type(receipt.get(k)) is not int or receipt[k] != v
                        for k, v in (("index", i), ("attempted", expected), ("completed", expected)))):
             return _edit_failure(r)
-    if raw:
+    if raw or any(a.get("type") == "transition" or a.get("action") in _DEFAULT_TRANSITIONS for a in actions):
         return _fmt(r)
     if clip_count is not None:
         entry = actions[0]
@@ -2909,6 +2963,17 @@ def raw_call(method: str, params: str = "{}") -> str:
         return _fmt(r)
     if method == "timeline.action" and p.get("action") == "selectClipAtPlayhead" and not p.get("dry_run"):
         return _selection(**p)
+    if method == "transitions.apply":
+        return _apply_transition(**p)
+    if (method in ("timeline.action", "command.execute") and p.get("type", "timeline") == "timeline"
+            and p.get("action") in _DEFAULT_TRANSITIONS and not p.get("dry_run")):
+        return _apply_transition("timeline.action", **p)
+    if method in ("command.ai", "command.aiGemma", "timeline.captureBladeTarget") or (
+            method == "scene.detect" and "expectedPlanToken" in p):
+        reply = _guarded_timeline(method, **p)
+        return _edit_failure(reply) if _unconfirmed(reply) else _fmt(reply)
+    if method == "timeline.batchExport":
+        return _batch_result(bridge.call(method, **p), "clips")
     if method == "timeline.batchActions":
         actions = p.get("actions")
         if not isinstance(actions, list) or not actions or any(not isinstance(a, dict) for a in actions):
@@ -3312,9 +3377,9 @@ def apply_transition(name: str = "", effectID: str = "", freeze_extend: bool = T
     Args:
         name: Display name of the transition (e.g. "Cross Dissolve", "Flow")
         effectID: The effect ID (e.g. "FxPlug:4731E73A-...")
-        freeze_extend: If True, automatically resolve missing-media transitions with freeze frames
-            when there isn't enough media for the transition. This avoids the
-            "not enough extra media" dialog and prevents ripple trimming.
+        freeze_extend: Request freeze frames if possible. Final Cut Pro leaves
+            insufficient-media and trim decisions to the editor. Inspect partial
+            results and both durations before continuing. Never replay a trim.
 
     The transition is applied at the selected edit point (between clips).
     Select an edit point first with timeline_action("nextEdit") or
@@ -3328,17 +3393,7 @@ def apply_transition(name: str = "", effectID: str = "", freeze_extend: bool = T
         params["effectID"] = effectID
     if name:
         params["name"] = name
-    if freeze_extend:
-        params["freezeExtend"] = True
-
-    r = bridge.call("transitions.apply", **params)
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-
-    msg = f"Applied transition: {r.get('transition', '?')} ({r.get('effectID', '')})"
-    if r.get("freezeExtended"):
-        msg += " (missing-media fixed with freeze frames)"
-    return msg
+    return _apply_transition(freezeExtend=freeze_extend, **params)
 
 
 @mcp.tool(annotations=_tool_annotations("apply_transition_to_all_clips"))
@@ -3350,10 +3405,7 @@ def apply_transition_to_all_clips() -> str:
 
     Use list_transitions() to see which transition is currently set as default.
     """
-    r = bridge.call("command.execute", action="addTransitionToAll", type="timeline")
-    if _err(r):
-        return f"Error: {r.get('error', r)}"
-    return _fmt(r)
+    return _apply_transition("timeline.action", action="addTransitionToAll")
 
 
 # ============================================================
@@ -3451,6 +3503,8 @@ def execute_command(action: str, type: str = "timeline") -> str:
     """
     if type == "timeline" and action == "selectClipAtPlayhead":
         return _selection(action=action)
+    if type == "timeline" and action in _DEFAULT_TRANSITIONS:
+        return _apply_transition("timeline.action", action=action)
     r = bridge.call("command.execute", action=action, type=type)
     if _err(r):
         return f"Error: {r.get('error', r)}"
@@ -3479,8 +3533,8 @@ def ai_command(query: str) -> str:
     if not actions:
         return "No actions determined from query."
     token = r.get("planToken")
-    if not isinstance(token, str) or not token.strip():
-        return "Error: Missing guarded AI plan token. No actions submitted."
+    if not isinstance(token, str) or not token.strip() or r.get("seekTimebase") != "project":
+        return "Error: Missing guarded AI plan token or project timebase. No actions submitted."
     if len(actions) == 1 and isinstance(actions[0], dict) and actions[0].get("type") in ("scene_detect", "scene_markers"):
         if type(actions[0].get("repeat", 1)) is not int or actions[0].get("repeat", 1) != 1:
             return "Error: Scene plans require one action."
@@ -3508,7 +3562,7 @@ def ai_command_gemma(query: str, model: str = "unsloth/gemma-4-E4B-it-UD-MLX-4bi
         query: Natural language editing instruction
         model: HuggingFace model ID (default: unsloth/gemma-4-E4B-it-UD-MLX-4bit)
     """
-    r = bridge.call("command.aiGemma", query=query, model=model)
+    r = _guarded_timeline("command.aiGemma", query=query, model=model)
     if _unconfirmed(r) or not isinstance(r.get("summary"), str) or not r["summary"].strip():
         return _edit_failure(r)
     return r["summary"]

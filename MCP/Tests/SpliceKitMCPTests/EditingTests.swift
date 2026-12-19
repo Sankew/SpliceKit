@@ -193,7 +193,7 @@ private func recordedRequests(replies: [Value], inspectWire: ((Data) throws -> V
     #expect(legacy.count == 1)
 }
 
-private let timelineReady: Value = ["capabilities": ["guardedTimelineActions": true]]
+private let timelineReady: Value = ["capabilities": ["guardedTimelineActions": true, "guardedTimelineActionsV2": true]]
 
 private func guardedResult(_ repeats: [Int]) -> Value {
     let receipts: [Value] = repeats.enumerated().map { i, count in
@@ -271,7 +271,7 @@ private func guardedResult(_ repeats: [Int]) -> Value {
 
 @Test func aiEffectPlanIsSingleUseAndGemmaIsExplicit() async throws {
     let effect: Value = ["type": "effect", "name": "Blur"]
-    let plan: Value = ["planToken": "once", "actions": [["type": "repeat_pattern", "count": 2, "actions": [effect]]]]
+    let plan: Value = ["seekTimebase": "project", "planToken": "once", "actions": [["type": "repeat_pattern", "count": 2, "actions": [effect]]]]
     let args = try arguments("ai_command", ["query": "blur"])
     for reason in ["selection ignored", "project changed", "token consumed"] {
         let replies: [Value] = [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady),
@@ -288,18 +288,97 @@ private func guardedResult(_ repeats: [Int]) -> Value {
         await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).call("ai_command", args) }
     }
     #expect(missing.count == 2)
-    let gemma = try await recordedRequests(replies: [reply(1, ["summary": "done"]), reply(2, ["status": "partial", "steps": [1]])]) { bridge in
+    let gemma = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, ["summary": "done"]),
+                                                     reply(3, timelineReady), reply(4, ["status": "partial", "steps": [1]])]) { bridge in
         let flow = EditingWorkflows(bridge: bridge)
         let explicit = try arguments("ai_command_gemma", ["query": "blur", "model": "model"])
         let success = try await flow.call("ai_command_gemma", explicit)
         #expect(success == "done")
         await #expect(throws: ToolFailure.self) { try await flow.call("ai_command_gemma", explicit) }
     }
-    #expect(gemma.map { $0["method"].text } == ["command.aiGemma", "command.aiGemma"])
+    #expect(gemma.map { $0["method"].text } == ["system.version", "command.aiGemma", "system.version", "command.aiGemma"])
+}
+
+@Test func projectSeekAndDependentNavigationRequireCurrentGuardsAndCompletePlans() async throws {
+    let steps: Value = [["type": "seek", "seconds": 3], ["type": "timeline", "action": "blade", "repeat": 1]]
+    let old: Value = ["capabilities": ["guardedTimelineActions": true]]
+    let legacy = try await recordedRequests(replies: (1...4).map { reply($0, old) }) { bridge in
+        let flow = EditingWorkflows(bridge: bridge)
+        await #expect(throws: ToolFailure.self) { try await flow.aiCommand("remove first 2s") }
+        let gemma = try arguments("ai_command_gemma", ["query": "cut"])
+        await #expect(throws: ToolFailure.self) { try await flow.call("ai_command_gemma", gemma) }
+        await #expect(throws: ToolFailure.self) { try await flow.guardedActions([["type": "seek", "seconds": 2], ["action": "delete"]]) }
+        let transition = try arguments("apply_transition", ["name": "Flow"])
+        await #expect(throws: ToolFailure.self) { try await flow.call("apply_transition", transition) }
+    }
+    #expect(legacy.map { $0["method"].text } == Array(repeating: "system.version", count: 4))
+    for bad: Value in [["actions": steps, "planToken": "one"],
+                       ["actions": steps, "planToken": "one", "seekTimebase": "absolute"],
+                       ["actions": [["type": "unknown"], ["action": "delete"]], "planToken": "one", "seekTimebase": "project"],
+                       ["error": "ambiguous removal"]] {
+        let refused = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, bad)]) { bridge in
+            await #expect(throws: ToolFailure.self) { try await EditingWorkflows(bridge: bridge).aiCommand("remove first 2s") }
+        }
+        #expect(refused.count == 2)
+    }
+    let plan: Value = ["actions": steps, "planToken": "one", "seekTimebase": "project"]
+    let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady),
+                                                        reply(4, guardedResult([1, 1]))]) { bridge in
+        let result = try await EditingWorkflows(bridge: bridge).aiCommand("cut at 3s")
+        #expect(result.contains("AI executed 2"))
+    }
+    #expect(requests.last?["params"] == ["actions": steps, "expectedPlanToken": "one"])
+}
+
+@Test func transitionRequestsKeepFalseAndReportTimingOrPromptFailures() async throws {
+    let good: Value = ["status": "ok", "freezeExtendRequested": false, "freezeExtended": false,
+                       "timingChanged": false, "rippleTrimmed": false, "durationBefore": 10, "durationAfter": 10]
+    let trim: Value = .object(good.fields.merging(["status": "partial", "lastError": "Trim", "timingChanged": true,
+                                                  "rippleTrimmed": true, "durationAfter": 9]) { _, new in new })
+    for choice: Value in [.null, false, true] {
+        var fields = good.fields
+        fields["freezeExtendRequested"] = choice.isNull ? true : choice
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, .object(fields))]) { bridge in
+            var input: [String: Value] = ["name": "Flow"]
+            if !choice.isNull { input["freeze_extend"] = choice }
+            let text = try await EditingWorkflows(bridge: bridge).call("apply_transition", arguments("apply_transition", input))
+            #expect(try Value.string(text).decodedJSON() == .object(fields))
+        }
+        #expect(requests.last?["params"]["freezeExtend"] == fields["freezeExtendRequested"])
+    }
+    for result in [trim, Value.object(good.fields.merging(["promptObserved": true]) { _, new in new })] {
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, result)]) { bridge in
+            let args = try arguments("apply_transition", ["name": "Flow", "freeze_extend": false])
+            do {
+                _ = try await EditingWorkflows(bridge: bridge).call("apply_transition", args)
+                Issue.record("Transition timing or prompt ignored")
+            } catch let failure as ToolFailure {
+                #expect(try Value.string(failure.message).decodedJSON() == result)
+            }
+        }
+        #expect(requests.count == 2)
+    }
+    let step: Value = ["type": "transition", "name": "Flow", "freezeExtend": false]
+    for receipt in [good, trim] {
+        let success = guardedResult([1])
+        var batch = success.fields
+        let first = try #require(success["receipts"].list.first)
+        batch["receipts"] = [.object(first.fields.merging(receipt.fields) { _, new in new })]
+        let requests = try await recordedRequests(replies: [reply(1, timelineReady), reply(2, .object(batch))]) { bridge in
+            let flow = EditingWorkflows(bridge: bridge)
+            if receipt == good {
+                let text = try await flow.guardedActions([step])
+                #expect(try Value.string(text).decodedJSON() == .object(batch))
+            } else {
+                await #expect(throws: ToolFailure.self) { try await flow.guardedActions([step]) }
+            }
+        }
+        #expect(requests.count == 2 && requests.last?["params"]["actions"] == [step])
+    }
 }
 
 @Test func aConsumedPlanStopsWithoutAnIndependentFallback() async throws {
-    let plan: Value = ["planToken": "once", "actions": [["type": "effect", "name": "Blur"]]]
+    let plan: Value = ["seekTimebase": "project", "planToken": "once", "actions": [["type": "effect", "name": "Blur"]]]
     let replies: [Value] = [reply(1, timelineReady), reply(2, plan), reply(3, timelineReady), reply(4, guardedResult([1])),
                             reply(5, timelineReady), reply(6, plan), reply(7, timelineReady),
                             ["id": 8, "error": ["message": "token consumed"]], reply(9, timelineReady), reply(10, ["status": "ok"])]
@@ -343,7 +422,7 @@ private func guardedResult(_ repeats: [Int]) -> Value {
                         "sceneChanges": [], "threshold": 0]
     var other = empty.fields
     other["threshold"] = 0.35
-    let plan: Value = ["actions": [["type": "scene_markers"]], "planToken": "scene"]
+    let plan: Value = ["actions": [["type": "scene_markers"]], "seekTimebase": "project", "planToken": "scene"]
     let replies = [reply(1, timelineReady), reply(2, empty), reply(3, timelineReady), reply(4, .object(other)),
                    reply(5, timelineReady), reply(6, plan), reply(7, timelineReady), reply(8, .object(other))]
     let requests = try await recordedRequests(replies: replies) { bridge in

@@ -2482,7 +2482,7 @@
     },
     {
       "name": "apply_transition",
-      "description": "Apply a specific transition at the current edit point.\n\nYou can specify the transition by display name or effectID.\nUse list_transitions() to see available transitions.\n\nArgs:\n    name: Display name of the transition (e.g. \"Cross Dissolve\", \"Flow\")\n    effectID: The effect ID (e.g. \"FxPlug:4731E73A-...\")\n    freeze_extend: If True, automatically resolve missing-media transitions with freeze frames\n        when there isn't enough media for the transition. This avoids the\n        \"not enough extra media\" dialog and prevents ripple trimming.\n\nThe transition is applied at the selected edit point (between clips).\nSelect an edit point first with timeline_action(\"nextEdit\") or\ntimeline_action(\"previousEdit\").\n",
+      "description": "Apply a specific transition at the current edit point.\n\nYou can specify the transition by display name or effectID.\nUse list_transitions() to see available transitions.\n\nArgs:\n    name: Display name of the transition (e.g. \"Cross Dissolve\", \"Flow\")\n    effectID: The effect ID (e.g. \"FxPlug:4731E73A-...\")\n    freeze_extend: Request freeze frames if possible. The editor must resolve any insufficient-media or trim prompts. Inspect partial results, rippleTrimmed, timingChanged and the before and after durations. Do not replay.\n\nThe transition is applied at the selected edit point (between clips).\nSelect an edit point first with timeline_action(\"nextEdit\") or\ntimeline_action(\"previousEdit\").\n",
       "inputSchema": {
         "properties": {
           "name": {

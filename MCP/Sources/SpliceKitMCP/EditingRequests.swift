@@ -239,12 +239,10 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
         if arguments["name"].truthy {
             parameters["name"] = arguments["name"]
         }
-        if arguments["freeze_extend"].truthy {
-            parameters["freezeExtend"] = .bool(true)
-        }
+        parameters["freezeExtend"] = arguments["freeze_extend"]
         return BridgeRequest("transitions.apply", parameters)
     case "apply_transition_to_all_clips":
-        return BridgeRequest("command.execute", ["action": .string("addTransitionToAll"), "type": .string("timeline")])
+        return BridgeRequest("timeline.action", ["action": "addTransitionToAll"])
     case "show_command_palette":
         return BridgeRequest("command.show")
     case "hide_command_palette":
@@ -258,7 +256,7 @@ func editingRequest(_ name: String, _ arguments: Arguments) throws -> BridgeRequ
     case "search_commands":
         return BridgeRequest("command.search", ["query": arguments["query"], "limit": arguments["limit"]])
     case "execute_command":
-        if arguments["type"] == "timeline", arguments["action"] == "selectClipAtPlayhead" {
+        if arguments["type"] == "timeline", arguments["action"] == "selectClipAtPlayhead" || arguments["action"].isDefaultTransition {
             return BridgeRequest("timeline.action", ["action": arguments["action"]])
         }
         return BridgeRequest("command.execute", ["action": arguments["action"], "type": arguments["type"]])
