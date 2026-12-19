@@ -4,6 +4,7 @@ static NSURL *timelineMedia;
 @interface FixtureAnchoredClip : TestClip
 @property double left, length, trim;
 @property BOOL retimed, reversed;
+@property BOOL selectedEffectsOff, allColorCorrectionOff;
 @property (copy) NSString *missingMetadata;
 @property (copy) NSArray *anchoredItems;
 @property (copy) NSURL *fileURL, *originalMediaURL;
@@ -46,6 +47,8 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
 @property int32_t fps;
 @property NSInteger changeCount;
 @property BOOL ignoreCopy, ignorePaste, ignoreRestore, replaceOnSelect;
+@property BOOL ignoreBypass, changeBypassSelection;
+@property NSUInteger skimmingChanges;
 @property (strong) id library;
 @property (copy) NSString *mediaIdentifier;
 @property (strong) FixtureAnchoredClip *copied;
@@ -114,8 +117,10 @@ static FixtureAnchoredClip *piece(double left, double length, double trim) {
     FixtureAnchoredClip *c = self.selectedItems.firstObject;
     CHECK(self.selectedItems.count == 1 && c.left < t && t < c.left + c.length);
     NSMutableArray *clips = [self.clips mutableCopy];
-    [clips insertObject:piece(t, c.left + c.length - t, c.trim + t - c.left)
-                atIndex:[clips indexOfObjectIdenticalTo:c] + 1];
+    FixtureAnchoredClip *right = piece(t, c.left + c.length - t, c.trim + t - c.left);
+    right.fileURL = c.fileURL;
+    right.originalMediaURL = c.originalMediaURL;
+    [clips insertObject:right atIndex:[clips indexOfObjectIdenticalTo:c] + 1];
     c.length = t - c.left;
     self.clips = clips;
     [self.splits addObject:@(t)];

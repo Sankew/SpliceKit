@@ -3252,11 +3252,23 @@ static NSDictionary *SpliceKit_timelineActions(void) {
     return map;
 }
 
+static NSString *SKSingleTimelineIssue(NSDictionary *params);
+
+static BOOL SKBypassAction(NSString *action) {
+    return [action isEqual:@"toggleSelectedEffectsOff"] || [action isEqual:@"toggleAllColorOff"];
+}
+
 NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
+    NSString *issue = SKSingleTimelineIssue(params);
+    if (issue) return @{@"error":issue};
     SpliceKit_installEffectDragSwizzlesNow();
 
     NSString *action = params[@"action"];
     if (!action) return @{@"error": @"action parameter required"};
+    // Raw selector aliases must use the same selection and readback checks.
+    if ([action isEqual:@"toggleSelectedEffectsOff:"]) action = @"toggleSelectedEffectsOff";
+    if ([action isEqual:@"toggleAllColorCorrectionOff:"] || [action isEqual:@"toggleAllColorCorrectionOff"])
+        action = @"toggleAllColorOff";
 
     // dry_run=true: report what would fire without firing. Returns the resolved
     // selector, safety classification, and whether a project/selection is present.
@@ -3272,7 +3284,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
                 hasSelection = (sel != nil);
             }
         });
-        BOOL needsSelection = ([action hasPrefix:@"addColor"]
+        BOOL needsSelection = (SKBypassAction(action) || [action hasPrefix:@"addColor"]
                                || [action hasPrefix:@"retime"]
                                || [action hasPrefix:@"detach"]
                                || [action hasPrefix:@"expand"]
@@ -3307,6 +3319,12 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     }
 
     NSDictionary *actionMap = SpliceKit_timelineActions();
+
+    if (SKBypassAction(action)) {
+        NSDictionary *batch = SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":action}]});
+        if (![batch[@"status"] isEqual:@"ok"]) return @{@"error":SKActionFailureSummary(batch)};
+        return @{@"action":actionMap[action], @"status":@"ok", @"verified":@YES};
+    }
 
     // Undo/redo are special — they don't go through the timeline module's responder chain.
     // Instead we need to find the document's undo manager directly. The path is:
@@ -3372,6 +3390,8 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         NSMutableDictionary *step = [params mutableCopy];
         step[@"type"] = @"timeline";
         [step removeObjectForKey:@"repeat"];
+        [step removeObjectForKey:@"dry_run"];
+        [step removeObjectForKey:@"async"];
         NSDictionary *batch = SpliceKit_handleBatchActions(@{@"actions":@[step]});
         if (batch[@"error"]) return batch;
         NSMutableDictionary *reply = [[batch[@"receipts"] firstObject] mutableCopy] ?: [NSMutableDictionary dictionary];
@@ -27452,8 +27472,18 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
     if ([method isEqualToString:@"system.version"])
         return @{@"result": SpliceKit_handleSystemVersion(params)};
 
+    if (([method isEqual:@"timeline.action"] || [method isEqual:@"timeline.batchActions"]) &&
+        !SKOnlyKeys(request, @[@"jsonrpc", @"id", @"method", @"params", @"agentToken"]))
+        return @{@"error":@{@"code":@(-32600), @"message":@"Unsupported fields outside action parameters"}};
+
     if (request[@"agentToken"])
         return SKAgentRequest(request[@"agentToken"], method, params, session);
+
+    // Validate before even dismissing a dialog or queueing async work.
+    if ([method isEqual:@"timeline.batchActions"] || [method isEqual:@"timeline.action"]) {
+        NSString *issue = [method isEqual:@"timeline.batchActions"] ? SKBatchIssue(params) : SKSingleTimelineIssue(params);
+        if (issue) return @{@"error":@{@"code":@(-32602), @"message":issue}};
+    }
 
     // Capture is read-only and must not dismiss a prompt during analysis setup.
     if ([method isEqual:@"timeline.captureBladeTarget"]) {
@@ -28066,6 +28096,11 @@ static NSDictionary *SpliceKit_readRequest(FILE *stream, NSDictionary **error) {
     }
     if (![request isKindOfClass:NSDictionary.class]) {
         *error = @{@"code": @(-32600), @"message": @"Expected a JSON-RPC request object"};
+        return nil;
+    }
+    if ((request[@"agentToken"] || [request[@"method"] isEqual:@"timeline.batchActions"] ||
+         [request[@"method"] isEqual:@"timeline.action"]) && !SKPlanMembersPreserved(data, request)) {
+        *error = @{@"code":@(-32600), @"message":@"Duplicate or ambiguous action request members"};
         return nil;
     }
     return request;

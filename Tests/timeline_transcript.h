@@ -15,6 +15,7 @@ static FixtureTranscriptPanel *fixturePanel;
 @implementation FixtureTranscriptPanel
 + (instancetype)sharedPanel { return fixturePanel; }
 - (void)rebuildTextView {}
+- (void)startPlayheadTimer {}
 - (void)updateStatusUI:(NSString *)message { self.notice = message; }
 @end
 
@@ -49,10 +50,131 @@ static NSDictionary *runPauseEdit(BOOL selected) {
     return SpliceKit_handleTranscriptDeleteSilences(@{@"minDuration":@0.3, @"expectedRevision":revision});
 }
 
+// Model the private result objects, including actual struct-return getters.
+// Exercise the production decoder and completion without starting a recognizer.
+@interface FixtureNativeEntry : NSObject
+@property (copy) NSArray *phrases;
+@property (strong) id words;
+@property (copy) NSString *text;
+@property CMTimeRange timeRange;
+@end
+@implementation FixtureNativeEntry @end
+
+@interface FixtureWrongTime : NSObject @end
+@implementation FixtureWrongTime
+- (NSString *)text { return @"hidden"; }
+- (double)timeRange { return 1; }
+@end
+
+@interface FixtureThrowingTime : FixtureNativeEntry @end
+@implementation FixtureThrowingTime
+- (CMTimeRange)timeRange { [NSException raise:@"Unreadable" format:@"missing timestamp"]; return kCMTimeRangeInvalid; }
+@end
+
+static FixtureNativeEntry *nativePhrase(id words) {
+    FixtureNativeEntry *phrase = [FixtureNativeEntry new];
+    phrase.words = words;
+    return phrase;
+}
+
+static FixtureNativeEntry *nativeWord(NSString *text, double start, double duration) {
+    FixtureNativeEntry *word = [FixtureNativeEntry new];
+    word.text = text;
+    word.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(start, 25), CMTimeMakeWithSeconds(duration, 25));
+    return word;
+}
+
+static FixtureTimeline *decodeNativeFixture(id middle, NSUInteger missing, BOOL repeat) {
+    FixtureTimeline *host = transcriptHost();
+    host.clips = repeat ? @[piece(0, 12, 0), piece(12, 0.4, 0)] : @[piece(0, 12, 0)];
+    for (FixtureAnchoredClip *clip in host.clips) clip.originalMediaURL = clip.fileURL;
+    host.selectedItems = @[];
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    fixturePanel.engine = SpliceKitTranscriptEngineFCPNative;
+    fixturePanel.silenceThreshold = 0.3;
+    NSArray *infos = [fixturePanel collectClipInfosForSequence:host primaryObject:host errorMessage:NULL];
+    CHECK(infos.count == host.clips.count);
+    FixtureNativeEntry *transcript = [FixtureNativeEntry new];
+    id left = nativePhrase(@[nativeWord(@"left", 100, 2)]), right = nativePhrase(@[nativeWord(@"right", 103, 9)]);
+    transcript.phrases = middle ? @[left, middle, right] : @[left, right];
+    id asset = [NSObject new];
+    NSMapTable *results = [NSMapTable strongToStrongObjectsMapTable], *byAsset = [NSMapTable strongToStrongObjectsMapTable];
+    [results setObject:transcript forKey:asset];
+    [byAsset setObject:@[infos.firstObject] forKey:asset];
+    NSArray *submitted = @[@[@(missing ? 101 : 100), @(missing == 2 ? 111 : 112)]];
+    __block NSUInteger completions = 0;
+    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+    id observation = [center addObserverForName:@"SpliceKitTranscriptDidComplete" object:fixturePanel
+        queue:nil usingBlock:^(NSNotification *note) { ++completions; }];
+    [fixturePanel processNativeResults:results occurrences:infos byAsset:byAsset byPath:@{timelineMedia.path:infos}
+        submittedRanges:@{timelineMedia.path:submitted} wholeSequence:NO started:[NSDate date]];
+    [center removeObserver:observation];
+    CHECK(completions == 1 && fixturePanel.status == SpliceKitTranscriptStatusReady);
+    CHECK([fixturePanel.words.firstObject.text isEqual:@"left"] && [fixturePanel.words[1].text isEqual:@"right"]);
+    CHECK(fixturePanel.words[1].wordIndex == 1 && fixturePanel.words[1].startTime == 3);
+    return host;
+}
+
 @interface FixtureLibraryIdentity : NSObject
 @property (copy) NSURL *URL;
 @end
 @implementation FixtureLibraryIdentity @end
+
+static void checkNativeCoverage(void) {
+    for (NSUInteger missing = 0; missing <= 2; ++missing) {
+        decodeNativeFixture(nil, missing, NO);
+        CHECK(fixturePanel.untranscribedRanges.count == missing && fixturePanel.silences.count == 1);
+    }
+    FixtureNativeEntry *invalid = nativeWord(@"hidden", 102, 1);
+    invalid.timeRange = CMTimeRangeMake(kCMTimeInvalid, CMTimeMake(1, 1));
+    FixtureThrowingTime *throwing = [FixtureThrowingTime new];
+    throwing.text = @"hidden";
+    for (NSNumber *selected in @[@NO, @YES]) {
+        for (id bad in @[NSNull.null, nativePhrase(nil), nativePhrase(@"unexpected"), nativePhrase(@[]),
+                         nativePhrase(@[[FixtureWrongTime new]]), nativePhrase(@[throwing]),
+                         nativePhrase(@[invalid]), nativePhrase(@[nativeWord(@"hidden", 102, 0)]),
+                         nativePhrase(@[nativeWord(nil, 102, 1)])]) {
+            FixtureTimeline *host = decodeNativeFixture(bad, 0, NO);
+            CHECK(fixturePanel.words.count == 2 && !fixturePanel.silences.count);
+            CHECK([fixturePanel.untranscribedRanges isEqual:@[@[@0, @12]]]);
+            CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@0]);
+            // The command must independently reject a stale proposal in the unknown interval.
+            SpliceKitTranscriptSilence *gap = [SpliceKitTranscriptSilence new];
+            gap.startTime = 2;
+            gap.endTime = 3;
+            gap.duration = 1;
+            gap.afterWordIndex = 0;
+            [fixturePanel.mutableSilences addObject:gap];
+            CHECK(runPauseEdit(selected.boolValue)[@"error"] && !host.blades && !host.deletions.count);
+        }
+        FixtureTimeline *host = decodeNativeFixture(nativePhrase(nil), 0, YES);
+        CHECK(fixturePanel.words.count == 3 && fixturePanel.untranscribedRanges.count == 2);
+        CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@0] && !host.blades);
+        host = decodeNativeFixture(nil, 0, NO);
+        CHECK([runPauseEdit(selected.boolValue)[@"deletedCount"] isEqual:@1]);
+        CHECK([host.deletions isEqual:@[@[@2, @3]]] && fixturePanel.words[1].startTime == 2);
+    }
+    FixtureTimeline *host = decodeNativeFixture(nativePhrase(nil), 0, NO);
+    FixtureLibraryIdentity *library = [FixtureLibraryIdentity new];
+    library.URL = timelineMedia.URLByDeletingLastPathComponent;
+    host.library = library;
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    NSMutableDictionary *section = [[fixturePanel transcriptPersistenceSection] mutableCopy];
+    transcriptCache = @{@"sequenceIdentity":SpliceKit_sequenceIdentity(host), @"transcript":section};
+    fixturePanel = [FixtureTranscriptPanel new];
+    [fixturePanel restorePersistedStateForCurrentSequenceIfNeeded];
+    CHECK([fixturePanel revisionForRead] && fixturePanel.words.count == 2 && !fixturePanel.silences.count);
+    section[@"formatVersion"] = @4;
+    [section removeObjectForKey:@"untranscribedRanges"];
+    [section removeObjectForKey:@"untranscribedClips"];
+    fixturePanel = [FixtureTranscriptPanel new];
+    [fixturePanel restorePersistedStateForCurrentSequenceIfNeeded];
+    CHECK(fixturePanel.words.count == 2 && ![fixturePanel revisionForRead]);
+    CHECK([fixturePanel deleteAllSilences][@"error"] && !host.blades);
+    puts("PASS native completion, malformed phrases and word timing, repeated short media and both pause commands");
+}
 
 // Simulate a volume returning identical whole-second fields for two writes.
 // Keep all normal clip, selection and revision checks in the production path.
@@ -302,7 +424,170 @@ static void checkOccurrenceProjection(void) {
     puts("PASS occurrence collection, repeated and short media, unknown spans and both trim edges");
 }
 
+@interface FixtureTranscriptSelection : NSObject
+@property NSRange selectedRange;
+@end
+@implementation FixtureTranscriptSelection @end
+
+static NSString *editTranscriptSelection(BOOL panel, NSUInteger start, NSUInteger count, NSNumber *destination) {
+    if (panel) {
+        if (destination) {
+            [fixturePanel handleDropOfWordStart:start count:count atCharIndex:destination.unsignedIntegerValue * 4];
+        } else {
+            FixtureTranscriptSelection *view = [FixtureTranscriptSelection new];
+            view.selectedRange = NSMakeRange(start * 4, count * 4);
+            fixturePanel.textView = (id)view;
+            [fixturePanel handleDeleteKeyInTextView];
+        }
+        return fixturePanel.notice;
+    }
+    NSString *revision = SpliceKit_handleTranscriptGetState(@{})[@"revision"];
+    CHECK(revision.length);
+    NSMutableDictionary *params = [@{@"startIndex":@(start), @"count":@(count), @"expectedRevision":revision} mutableCopy];
+    if (destination) params[@"destIndex"] = destination;
+    NSDictionary *result = destination ? SpliceKit_handleTranscriptMoveWords(params) :
+        SpliceKit_handleTranscriptDeleteWords(params);
+    return result[@"error"] ?: result[@"lastError"];
+}
+
+static FixtureTimeline *wordCoverageHost(NSString *kind) {
+    FixtureTimeline *host = transcriptHost();
+    host.clips = @[piece(0, 6, 0), piece(6, 6, 6)];
+    host.selectedItems = @[];
+    fixturePanel.editSession = [FixtureEdit capture];
+    fixturePanel.editRevision = fixturePanel.editSession.sourceRevision;
+    NSDictionary *clip = @{@"mediaURL":timelineMedia, @"timelineStart":@0, @"trimStart":@100,
+                           @"mediaOrigin":@100, @"duration":@6};
+    BOOL edge = [kind isEqual:@"edge"], anchor = [kind isEqual:@"anchor"];
+    NSMutableArray *raw = [NSMutableArray arrayWithObject:
+        @{@"word":@"before", @"startTime":edge ? @1.02 : @1, @"endTime":@1.5}];
+    if ([kind isEqual:@"missing"]) [raw addObject:@{@"word":@"unreadable", @"startTime":@2}];
+    [raw addObject:@{@"word":@"after", @"startTime":anchor ? @4.02 : @4, @"endTime":@4.5}];
+    NSMutableArray *unknown = [NSMutableArray array];
+    CHECK(SKProjectParakeetWords(raw, clip, fixturePanel.mutableWords, unknown) == 2);
+    if (edge || anchor || [kind isEqual:@"between"]) {
+        double left = edge ? 101.001 : anchor ? 104 : 102;
+        [unknown addObject:SpliceKitTranscript_untranscribedEntryForSourceRange(clip, left, left + 0.01)];
+    }
+    addSpokenWord(7, 0.4);
+    addSpokenWord(9, 0.4);
+    NSUInteger index = 0;
+    for (SpliceKitTranscriptWord *word in fixturePanel.mutableWords) {
+        word.wordIndex = index;
+        word.textRange = NSMakeRange(4 * index++, 2);
+    }
+    [fixturePanel applyUntranscribedClips:unknown];
+    [fixturePanel detectSilences];
+    return host;
+}
+
+static void checkUnknownWordEdits(void) {
+    for (NSNumber *panel in @[@YES, @NO]) {
+        for (NSString *kind in @[@"missing", @"between", @"edge", @"anchor"]) {
+            FixtureTimeline *host = wordCoverageHost(kind);
+            if (![kind isEqual:@"anchor"]) {
+                NSUInteger count = [kind isEqual:@"edge"] ? 1 : 2;
+                CHECK([editTranscriptSelection(panel.boolValue, 0, count, nil) containsString:@"untranscribed"]);
+                CHECK([editTranscriptSelection(panel.boolValue, 0, count, @3) containsString:@"untranscribed"]);
+            }
+            if ([kind isEqual:@"anchor"] || [kind isEqual:@"missing"])
+                CHECK([editTranscriptSelection(panel.boolValue, 2, 1, @1) containsString:@"untranscribed"]);
+            CHECK(!host.seeks && !host.blades && !host.copied && !host.deletions.count && host.clips.count == 2);
+            CHECK(fixturePanel.words.count == 4 && [fixturePanel.words[1].text isEqual:@"after"]);
+        }
+        FixtureTimeline *host = wordCoverageHost(@"known");
+        editTranscriptSelection(panel.boolValue, 0, 2, nil);
+        CHECK(host.deletions.count == 1 && fixturePanel.words.count == 2);
+        host = wordCoverageHost(@"missing");
+        [fixturePanel.searchResultRanges addObjectsFromArray:@[[NSValue valueWithRange:NSMakeRange(0, 2)],
+                                                               [NSValue valueWithRange:NSMakeRange(8, 2)]]];
+        [fixturePanel deleteResultsClicked:nil];
+        CHECK([fixturePanel.notice containsString:@"untranscribed"] && !host.seeks && !host.deletions.count);
+        editTranscriptSelection(panel.boolValue, 2, 1, nil);
+        CHECK(host.deletions.count == 1 && fixturePanel.words.count == 3);
+        CHECK([editTranscriptSelection(panel.boolValue, 0, 2, nil) containsString:@"untranscribed"]);
+        CHECK(host.deletions.count == 1);
+    }
+    puts("PASS panel and RPC honor undecoded speech, aligned word and drop edges, search and independent known rows");
+}
+
+// Two distinct, precise files. Keep the production asset track-count and
+// duration checks, including a change that becomes visible after one edit.
+@interface FixtureTrackEdit : FixtureCoarseEdit
+@property BOOL multipleTracks, changeAfterDelete;
+@end
+@implementation FixtureTrackEdit
+- (NSArray *)stampForPath:(NSString *)path {
+    return @[@1, @([path isEqual:timelineMedia.path] ? 2 : 3), @6, @12345, @0, @12345, @1, @YES];
+}
+- (AVAsset *)assetForPath:(NSString *)path {
+    FixtureTimeline *host = self.timeline;
+    if (![path isEqual:timelineMedia.path]) return (id)host;
+    FixtureTimeline *asset = [FixtureTimeline new];
+    asset.audioTracks = self.multipleTracks || (self.changeAfterDelete && host.deletions.count) ? 2 : 1;
+    return (id)asset;
+}
+@end
+
+static void checkTranscriptBatchPreflight(void) {
+    NSURL *other = [timelineMedia URLByAppendingPathExtension:@"second"];
+    CHECK([@"second" writeToURL:other atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    for (NSString *command in @[@"selected", @"filtered", @"search"]) {
+        for (NSString *mode in @[@"multiple", @"changed", @"ignored", @"ordinary"]) {
+            FixtureTimeline *host = transcriptHost();
+            host.clips = @[piece(0, 6, 0), piece(6, 6, 6)];
+            [(FixtureAnchoredClip *)host.clips.lastObject setFileURL:other];
+            host.selectedItems = @[host.clips.firstObject];
+            id selected = host.selectedItems.firstObject;
+            FixtureTrackEdit *edit = [FixtureTrackEdit capture];
+            edit.multipleTracks = [mode isEqual:@"multiple"];
+            edit.changeAfterDelete = [mode isEqual:@"changed"];
+            host.ignoreDeleteNumber = [mode isEqual:@"ignored"] ? 2 : 0;
+            fixturePanel.editSession = edit;
+            fixturePanel.editRevision = edit.sourceRevision;
+            mixedWord(0, 2);
+            mixedWord(3, 3).textRange = NSMakeRange(4, 2);
+            mixedWord(6, 2);
+            mixedWord(9, 3).textRange = NSMakeRange(12, 2);
+            [fixturePanel detectSilences];
+            CHECK(fixturePanel.silences.count == 2 && !edit.analysisIssue);
+            BOOL search = [command isEqual:@"search"], ordinary = [mode isEqual:@"ordinary"];
+            if (search) {
+                [fixturePanel.searchResultRanges addObjectsFromArray:@[[NSValue valueWithRange:NSMakeRange(4, 2)],
+                                                                       [NSValue valueWithRange:NSMakeRange(12, 2)]]];
+                [fixturePanel deleteResultsClicked:nil];
+                if (edit.multipleTracks) CHECK([fixturePanel.notice containsString:@"one aligned audio track"]);
+                else CHECK([fixturePanel.notice containsString:ordinary ? @"2 of 2 search results" : @"1 of 2 search results"]);
+                if (host.ignoreDeleteNumber) CHECK([fixturePanel.notice containsString:@"delete unconfirmed"]);
+            } else {
+                NSDictionary *response = runPauseEdit([command isEqual:@"selected"]);
+                if (edit.multipleTracks) CHECK([response[@"error"] containsString:@"one aligned audio track"]);
+                else if (ordinary) CHECK([response[@"deletedCount"] isEqual:@2]);
+                else {
+                    CHECK([response[@"status"] isEqual:@"partial"] && [response[@"deletedCount"] isEqual:@1]);
+                    CHECK([response[@"lastError"] containsString:@"1 of 2 pauses"]);
+                    CHECK([response[@"uncertain"] boolValue] == (host.ignoreDeleteNumber != 0));
+                }
+            }
+            if (edit.multipleTracks) {
+                CHECK(!host.blades && !host.seeks && !host.deletions.count && host.clips.count == 2);
+                CHECK(host.selectedItems.firstObject == selected && fixturePanel.words.count == 4);
+            } else if (ordinary) {
+                CHECK([host.deletions isEqual:search ? @[@[@9,@12], @[@3,@6]] : @[@[@8,@9], @[@2,@3]]]);
+            } else if (edit.changeAfterDelete) {
+                CHECK(host.deletions.count == 1 && [host.deletions.firstObject[0] isEqual:search ? @9 : @8]);
+                CHECK(host.blades == (search ? 1 : 2));
+            }
+        }
+    }
+    CHECK([NSFileManager.defaultManager removeItemAtURL:other error:nil]);
+    puts("PASS preflight two-track pauses and search, live track changes, partial deletes and eligible batches");
+}
+
 static void checkTranscriptPauses(void) {
+    checkTranscriptBatchPreflight();
+    checkUnknownWordEdits();
+    checkNativeCoverage();
     checkOccurrenceProjection();
     checkTranscriptRevisions();
     checkScanScopeAndProgress();

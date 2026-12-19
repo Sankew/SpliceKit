@@ -36,6 +36,20 @@ static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
 
 @interface FixtureTimeline (Corrections) @end
 @implementation FixtureTimeline (Corrections)
+- (void)toggleSkimming:(id)sender { ++self.skimmingChanges; }
+- (void)toggleSelectedEffectsOff:(id)sender {
+    FixtureAnchoredClip *clip = self.selectedItems.firstObject;
+    [self.targets addObject:clip];
+    if (!self.ignoreBypass) clip.selectedEffectsOff = !clip.selectedEffectsOff;
+    if (self.changeBypassSelection) self.selectedItems = @[];
+}
+- (BOOL)toggleAllColorCorrectionOff:(id)sender {
+    FixtureAnchoredClip *clip = self.selectedItems.firstObject;
+    [self.targets addObject:clip];
+    if (!self.ignoreBypass) clip.allColorCorrectionOff = !clip.allColorCorrectionOff;
+    if (self.changeBypassSelection) self.selectedItems = @[];
+    return YES;
+}
 - (BOOL)addColorBoardEffect:(id)sender {
     CHECK(self.selectedItems.count == 1);
     [self.targets addObject:self.selectedItems.firstObject];
@@ -199,6 +213,144 @@ static FixtureTimeline *twoTargets(void) {
     return host;
 }
 
+static void checkBatchFields(void) {
+    NSDictionary *remove = @{@"action":@"delete"}, *select = @{@"action":@"selectClipAtPlayhead"};
+    NSDictionary *ranged = @{@"type":@"timeline", @"action":@"delete", @"start":@2, @"end":@4};
+    NSDictionary *nested = @{@"type":@"repeat_pattern", @"count":@2, @"actions":@[remove, ranged]};
+    NSArray *badSteps = @[ranged, nested, @{@"action":@"delete", @"range":@[@2,@4]},
+        @{@"action":@"delete", @"actions":@[select]}, @{@"action":@"delete", @"seconds":@2},
+        @{@"action":@"delete", @"freezeExtend":@NO}, @{@"type":@"playback", @"action":@"nextFrame", @"start":@0},
+        @{@"type":@"wait", @"action":@"delete"}, @{@"type":@"seek", @"seconds":@1, @"action":@"delete"},
+        @{@"type":@"effect", @"name":@"Blur", @"effectID":@"other"},
+        @{@"type":@"transition", @"name":@"Flow", @"freeze_extend":@NO}];
+    FixtureTimeline *host = twoTargets();
+    host.clips = @[piece(0, 10, 0), piece(10, 3, 10)];
+    host.selectedItems = @[host.clips.firstObject];
+    id selected = host.selectedItems.firstObject;
+    CHECK(SpliceKit_handleTimelineAction(ranged)[@"error"]);
+    CHECK(SpliceKit_handleRequest(@{@"method":@"timeline.action", @"params":remove, @"end":@4})[@"error"]);
+    CHECK(SpliceKit_handleBatchActions(@{@"actions":@[remove], @"start":@1})[@"error"]);
+    for (NSDictionary *bad in badSteps) {
+        NSDictionary *params = @{@"actions":@[remove, bad]};
+        CHECK(SpliceKit_handleBatchActions(params)[@"error"]);
+        CHECK(SpliceKit_handleRequest(@{@"method":@"timeline.batchActions", @"params":params})[@"error"]);
+        CHECK(SKValidateStandardPlan(@[remove, bad]));
+        for (NSNumber *external in @[@NO, @YES]) {
+            NSString *token = SpliceKit_beginAgentActions();
+            CHECK(agentCall(external.boolValue, token, @"timeline.batchActions", params)[@"error"]);
+            CHECK(agentCall(external.boolValue, token, @"timeline.action", remove)[@"error"]);
+            CHECK(SpliceKit_endAgentActions(token));
+        }
+    }
+    CHECK(host.selectedItems.firstObject == selected && host.clips.count == 2 && !host.deletions.count && !host.seeks);
+    for (NSNumber *external in @[@NO, @YES]) {
+        for (id malformed in @[NSNull.null, @{@"start":@2, @"end":@4}]) {
+            NSString *token = SpliceKit_beginAgentActions();
+            NSDictionary *params = @{@"actions":@[remove], @"async":malformed};
+            CHECK(agentCall(external.boolValue, token, @"timeline.batchActions", params)[@"error"]);
+            CHECK(agentCall(external.boolValue, token, @"timeline.action", remove)[@"error"]);
+            CHECK(SpliceKit_endAgentActions(token) && !host.deletions.count && !host.seeks);
+        }
+        for (NSDictionary *step in @[ranged, @{@"type":@"seek", @"action":@"delete"}]) {
+            NSString *token = SpliceKit_beginAgentActions();
+            CHECK(agentCall(external.boolValue, token, @"timeline.action", step)[@"error"] && !host.deletions.count);
+            CHECK(SpliceKit_endAgentActions(token));
+        }
+    }
+    // Duplicates at the wire, the MLX arguments string and its nested
+    // action string must fail even when the last value alone would be valid.
+    NSDictionary *methods = @{@"batch":@"timeline.batchActions", @"single":@"timeline.action"};
+    NSDictionary *first = @{@"function":@{@"name":@"single", @"arguments":remove}};
+    for (NSString *bad in @[@"[{\"action\":\"cut\",\"action\":\"delete\"}]",
+            @"[{\"action\":\"cut\",\"\\u0061ction\":\"delete\"}]",
+            @"[{\"type\":\"seek\",\"type\":\"timeline\",\"action\":\"delete\"}]",
+            @"[{\"action\":\"delete\",\"repeat\":0,\"repeat\":1}]"]) {
+        NSDictionary *call = @{@"function":@{@"name":@"batch", @"arguments":@{@"actions":bad}}};
+        CHECK(!SKPreflightToolArguments(@[first, call], methods));
+        for (NSString *suffix in @[@"", @",\"agentToken\":\"fixture\""]) {
+            NSString *line = [NSString stringWithFormat:@"{\"method\":\"timeline.batchActions\",\"params\":{\"actions\":%@}%@}\n", bad, suffix];
+            FILE *stream = tmpfile();
+            CHECK(stream && fputs(line.UTF8String, stream) >= 0);
+            rewind(stream);
+            NSDictionary *error = nil;
+            CHECK(!SpliceKit_readRequest(stream, &error) && [error[@"code"] isEqual:@(-32600)]);
+            fclose(stream);
+        }
+    }
+    CHECK(!SKPreflightToolArguments(@[first, @{@"function":@{@"name":@"single", @"arguments":ranged}}], methods));
+    CHECK(!SKPreflightToolArguments(@[first, @{@"function":@{@"name":@"single",
+        @"arguments":@"{\"action\":\"cut\",\"action\":\"delete\"}"}}], methods));
+    CHECK(!SKParseActionJSON([@"{\"a\":{},\"a\":{}}" dataUsingEncoding:NSUTF8StringEncoding]));
+    CHECK(!SKValidateStandardPlan(@[@{@"type":@"effect", @"effectID":@"fx:1"}]));
+    CHECK(!SKValidateActions(@[@{@"action":@"addTransition", @"freezeExtend":@NO}], nil));
+    NSString *ordinary = @"[{\"action\":\"selectClipAtPlayhead\"},{\"action\":\"delete\"}]";
+    NSDictionary *call = @{@"function":@{@"name":@"batch", @"arguments":@{@"actions":ordinary}}};
+    NSArray *args = SKPreflightToolArguments(@[call], methods);
+    CHECK([args.firstObject[@"actions"] isEqual:@[select, remove]] && !host.deletions.count);
+    CHECK([SpliceKit_handleBatchActions(args.firstObject)[@"executed"] isEqual:@2]);
+    CHECK([host.deletions isEqual:@[@[@0,@10]]]);
+    for (NSNumber *external in @[@NO, @YES]) {
+        host = twoTargets();
+        NSString *token = SpliceKit_beginAgentActions();
+        CHECK([agentCall(external.boolValue, token, @"timeline.batchActions", args.firstObject)[@"result"][@"executed"] isEqual:@2]);
+        CHECK(!SpliceKit_endAgentActions(token) && [host.deletions isEqual:@[@[@0,@3]]]);
+    }
+    puts("PASS full action preflight, nested and duplicate fields, both agent transports and ordinary selection deletion");
+}
+
+static void checkBypassActions(void) {
+    NSDictionary *seek = @{@"type":@"seek", @"seconds":@4}, *skim = @{@"action":@"toggleSkimming"};
+    NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
+    for (NSString *action in @[@"toggleSelectedEffectsOff", @"toggleAllColorOff"]) {
+        NSDictionary *toggle = @{@"action":action};
+        BOOL color = [action isEqual:@"toggleAllColorOff"];
+        for (NSNumber *external in @[@NO, @YES]) {
+            for (NSString *mode in @[@"one", @"separate", @"single", @"select", @"ignored"]) {
+                FixtureTimeline *host = twoTargets();
+                FixtureAnchoredClip *a = host.clips.firstObject, *b = host.clips.lastObject;
+                NSString *token = SpliceKit_beginAgentActions();
+                BOOL ok = [mode isEqual:@"select"];
+                host.ignoreSelection = [mode isEqual:@"ignored"];
+                NSDictionary *reply;
+                if ([mode isEqual:@"one"]) {
+                    reply = agentCall(external.boolValue, token, @"timeline.batchActions", @{@"actions":@[seek, skim, toggle]});
+                } else {
+                    CHECK(agentCall(external.boolValue, token, @"playback.seekToTime", @{@"seconds":@4})[@"result"]);
+                    CHECK(agentCall(external.boolValue, token, @"timeline.action", skim)[@"result"]);
+                    if ([mode isEqual:@"single"]) reply = agentCall(external.boolValue, token, @"timeline.action", toggle);
+                    else reply = agentCall(external.boolValue, token, @"timeline.batchActions",
+                        @{@"actions":ok || host.ignoreSelection ? @[select, toggle] : @[toggle]});
+                }
+                CHECK((reply[@"error"] == nil) == ok && (SpliceKit_endAgentActions(token) == nil) == ok);
+                CHECK(host.skimmingChanges == 1 && !a.selectedEffectsOff && !a.allColorCorrectionOff);
+                CHECK(host.targets.count == (ok ? 1 : 0) && (!ok || host.targets.firstObject == b));
+                CHECK(b.selectedEffectsOff == (ok && !color) && b.allColorCorrectionOff == (ok && color));
+            }
+        }
+        FixtureTimeline *host = twoTargets();
+        NSDictionary *result = SpliceKit_handleBatchActions(@{@"actions":@[seek, skim, toggle]});
+        CHECK([result[@"failedIndex"] isEqual:@2] && [result[@"completedIndices"] isEqual:@[@0, @1]]);
+        CHECK(!host.targets.count && host.skimmingChanges == 1);
+        host = twoTargets();
+        host.selectedItems = @[];
+        CHECK(SpliceKit_handleTimelineAction(toggle)[@"error"] && !host.targets.count);
+        host = twoTargets();
+        FixtureAnchoredClip *a = host.clips.firstObject;
+        a.missingMetadata = color ? @"allColorCorrectionOff" : @"selectedEffectsOff";
+        CHECK(SpliceKit_handleTimelineAction(toggle)[@"error"] && !host.targets.count);
+        a.missingMetadata = nil;
+        CHECK([SpliceKit_handleTimelineAction(toggle)[@"verified"] boolValue] && host.targets.firstObject == a);
+        for (NSString *fault in @[@"ignoreBypass", @"changeBypassSelection"]) {
+            host = twoTargets();
+            [host setValue:@YES forKey:fault];
+            result = SpliceKit_handleBatchActions(@{@"actions":@[toggle, @{@"action":@"delete"}]});
+            CHECK([result[@"status"] isEqual:@"partial"] && [result[@"receipts"][0][@"uncertain"] boolValue]);
+            CHECK(host.targets.count == 1 && !host.deletions.count);
+        }
+    }
+    puts("PASS effect and color bypass require renewed selection and readback, skimming remains independent");
+}
+
 static void checkNavigationBeforeWrite(void) {
     NSDictionary *seek = @{@"type":@"seek", @"seconds":@4};
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"}, *remove = @{@"action":@"delete"};
@@ -283,39 +435,144 @@ static void checkStandardPlans(void) {
     puts("PASS full inference parser, invalid prerequisites, exact trim plan and project-relative cuts");
 }
 
+// Use the actual Tab, cancellation and Return handlers, with a value
+// object in place of each window control. Stop at model submission.
+@interface FixturePaletteControl : NSObject
+@property BOOL isVisible;
+@property (copy) NSString *stringValue;
+@property NSInteger selectedRow;
+@end
+@implementation FixturePaletteControl
+- (void)reloadData {}
+- (void)deselectAll:(id)sender { self.selectedRow = -1; }
+@end
+
+static void FCPSelectSingleTableRow(FixturePaletteControl *table, NSInteger row) { table.selectedRow = row; }
+
+@interface FixturePreviewPalette : NSObject
+@property (strong) FixturePaletteControl *panel, *searchField, *tableView;
+@property (copy) NSString *aiPlanToken, *paletteRun, *paletteAgentToken, *aiCompletedQuery, *aiError, *submittedToken;
+@property (copy) NSArray *aiResults;
+@property SpliceKitAIEngine aiEngine;
+@property BOOL aiLoading;
+@property NSUInteger submissions;
+@end
+@implementation FixturePreviewPalette
+- (void)updateStatusLabel {}
+- (void)updateHeroStageAnimated:(BOOL)animated {}
+- (void)startPaletteAI:(NSString *)query token:(NSString *)token {
+    CHECK([query isEqual:self.searchField.stringValue]);
+    self.submittedToken = token;
+    ++self.submissions;
+}
+#import "../Sources/SpliceKitPalettePreview.h"
+@end
+
+static FixturePreviewPalette *previewPalette(NSInteger engine, NSString *query) {
+    FixturePreviewPalette *palette = [FixturePreviewPalette new];
+    palette.aiEngine = engine;
+    palette.panel = [FixturePaletteControl new];
+    palette.panel.isVisible = YES;
+    palette.tableView = [FixturePaletteControl new];
+    palette.tableView.selectedRow = -1;
+    palette.searchField = [FixturePaletteControl new];
+    palette.searchField.stringValue = query;
+    [palette triggerAI:query];
+    return palette;
+}
+
 static void checkIntervalConfirmation(void) {
-    for (NSString *event in @[@"question", @"negative", @"editing", @"hidden", @"switched", @"ok"]) {
-        FixtureTimeline *host = editFixture();
-        host.clips = @[piece(0, 6, 0)];
-        host.selectedItems = @[];
-        NSString *query = [event isEqual:@"question"] ? @"How do I cut every 2 seconds?" :
-                          [event isEqual:@"negative"] ? @"Do not cut every 2 seconds" : @"Cut every 2 seconds";
-        NSDictionary *interval = SKIntervalRequest(query);
-        CHECK(interval && !host.blades);
-        for (NSNumber *engine in @[@0, @1, @2]) {
-            NSDictionary *preview = SKPalettePreview(query, engine.boolValue, engine.integerValue);
-            if (interval[@"error"]) CHECK(preview[@"error"]);
-            else CHECK([preview[@"type"] isEqual:@"run"] && [preview[@"name"] isEqual:query]);
-            CHECK(!host.blades && !host.seeks);
+    NSString *cut = @"Cut every 2 seconds", *agent = @"Remove the first clip";
+    for (NSInteger engine = 0; engine <= 2; ++engine) {
+        for (NSString *query in @[@"How do I cut every 2 seconds?", @"Do not cut every 2 seconds"]) {
+            FixtureTimeline *host = twoTargets();
+            FixturePreviewPalette *palette = previewPalette(engine, query);
+            CHECK(palette.aiError && !palette.aiResults.count && !palette.submissions && !host.blades);
         }
+        for (NSString *query in (engine ? @[cut, agent] : @[cut])) {
+            for (NSString *event in @[@"project", @"selection", @"playhead", @"layout", @"hidden", @"edited",
+                                      @"dismissed", @"engine", @"expired", @"afterReturn", @"ok"]) {
+                FixtureTimeline *host = twoTargets();
+                FixturePreviewPalette *palette = previewPalette(engine, query);
+                NSDictionary *row = palette.aiResults.firstObject;
+                SKPaletteBinding *binding = row[@"binding"];
+                SKTimelineTarget *original = binding.target;
+                CHECK(original && palette.tableView.selectedRow == 0 && !palette.submissions);
+                CHECK(!host.blades && !host.deletions.count && !host.seeks);
+                if ([event isEqual:@"project"]) host.otherSequence = [NSObject new];
+                if ([event isEqual:@"selection"]) host.selectedItems = @[host.clips.lastObject];
+                if ([event isEqual:@"playhead"]) host.playhead = (SpliceKit_CMTime){2, 1, 1, 0};
+                if ([event isEqual:@"layout"]) [(FixtureAnchoredClip *)host.clips.firstObject setTrim:1];
+                if ([event isEqual:@"hidden"]) palette.panel.isVisible = NO;
+                if ([event isEqual:@"edited"]) palette.searchField.stringValue = @"Different query";
+                if ([event isEqual:@"dismissed"]) [palette cancelPaletteRun];
+                if ([event isEqual:@"engine"]) palette.aiEngine = (engine + 1) % 3;
+                if ([event isEqual:@"expired"]) binding.expires = 0;
+                CHECK([palette confirmRunPreviewAtRow:palette.tableView.selectedRow]);
+                CHECK(![palette confirmRunPreviewAtRow:0] && !SKConfirmPalettePreview(row, query, engine, YES));
+                BOOL ok = [event isEqual:@"ok"];
+                if (!ok && ![event isEqual:@"afterReturn"]) {
+                    CHECK(palette.aiError && !palette.submissions && !host.blades && !host.seeks && !host.deletions.count);
+                    continue;
+                }
+                NSString *token = palette.submittedToken;
+                CHECK(palette.submissions == 1 && token.length);
+                if (!ok) host.otherSequence = [NSObject new];
+                if ([query isEqual:cut]) {
+                    CHECK(SKPendingPlans()[token] == original);
+                    NSDictionary *interval = SKIntervalRequest(query);
+                    NSDictionary *reply = SKConfirmedInterval(token, interval, ^BOOL{ return YES; });
+                    CHECK(SKConfirmedInterval(token, interval, nil)[@"error"]);
+                    if (ok) CHECK([reply[@"applied"] isEqual:@2] && [host.splits isEqual:@[@2,@4]]);
+                    else CHECK(reply[@"error"] && !host.blades && !host.seeks);
+                } else {
+                    CHECK(SKAgents()[token].target == original && !original.projectOffsets);
+                    NSDictionary *reply = agentCall(engine == 2, token, @"timeline.action", @{@"action":@"delete"});
+                    CHECK((reply[@"error"] == nil) == ok && host.deletions.count == (ok ? 1 : 0));
+                    CHECK((SpliceKit_endAgentActions(token) == nil) == ok);
+                }
+            }
+        }
+    }
+    for (NSNumber *changed in @[@NO, @YES]) {
+        FixtureTimeline *host = twoTargets();
+        FixturePreviewPalette *palette = previewPalette(0, agent);
+        CHECK(palette.submissions == 1 && !host.deletions.count && !palette.aiResults);
+        if (changed.boolValue) host.selectedItems = @[host.clips.lastObject];
+        NSDictionary *reply = SpliceKit_executePalettePlan(palette.submittedToken, @[@{@"action":@"delete"}]);
+        CHECK((reply[@"error"] != nil) == changed.boolValue && host.deletions.count == (changed.boolValue ? 0 : 1));
+        host = twoTargets();
+        palette = previewPalette(1, cut);
+        CHECK([palette confirmRunPreviewAtRow:0]);
+        NSDictionary *interval = SKIntervalRequest(cut);
+        CHECK(SKConfirmedInterval(palette.submittedToken, interval, ^BOOL{ return NO; })[@"error"] && !host.blades);
         CHECK(!SKConfirmedInterval(nil, interval, nil)[@"applied"] && !host.blades);
-        NSString *token = SpliceKit_capturePalettePlan();
-        if ([event isEqual:@"switched"]) host.otherSequence = [NSObject new];
-        BOOL current = ![event isEqual:@"editing"] && ![event isEqual:@"hidden"];
-        NSDictionary *reply = SKConfirmedInterval(token, interval, ^BOOL{ return current; });
-        CHECK(SKConfirmedInterval(token, interval, nil)[@"error"]);
-        if ([event isEqual:@"ok"]) CHECK([reply[@"applied"] isEqual:@2] && [host.splits isEqual:@[@2,@4]]);
-        else CHECK(reply[@"error"] && !host.blades);
     }
     CHECK([SKIntervalRequest(@"Add chapter markers every 3s")[@"action"] isEqual:@"addChapterMarker"]);
-    CHECK([SKPalettePreview(@"remove the opening clip", YES, 1)[@"type"] isEqual:@"run"]);
-    CHECK(!SKPalettePreview(@"remove the opening clip", NO, 0));
-    puts("PASS interval confirmation, questions, negation, stale and dismissed requests and single dispatch");
+    for (NSInteger engine = 1; engine <= 2; ++engine) {
+        FixtureTimeline *host = twoTargets();
+        host.missing = @"sequence";
+        FixturePreviewPalette *palette = previewPalette(engine, agent);
+        CHECK([palette confirmRunPreviewAtRow:0] && palette.submittedToken);
+        NSString *token = palette.submittedToken;
+        CHECK(!SKAgents()[token].target);
+        host.missing = nil;
+        CHECK(agentCall(engine == 2, token, @"playback.getPosition", @{})[@"result"]);
+        CHECK(agentCall(engine == 2, token, @"timeline.action", @{@"action":@"delete"})[@"error"]);
+        CHECK(!host.deletions.count && SpliceKit_endAgentActions(token));
+        host.missing = @"sequence";
+        palette = previewPalette(engine, agent);
+        host.missing = nil;
+        CHECK([palette confirmRunPreviewAtRow:0] && palette.aiError && !palette.submissions);
+    }
+    puts("PASS real Tab and Return handlers bind all engines before project, selection, layout or playhead changes");
 }
 
 #import "timeline_transitions.h"
 
 static void checkAgentActions(void) {
+    checkBatchFields();
+    checkBypassActions();
     checkTransitionDecisions();
     checkNavigationBeforeWrite();
     checkStandardPlans();

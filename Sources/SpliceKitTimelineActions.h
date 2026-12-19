@@ -101,6 +101,42 @@ static BOOL SKActionName(id value) {
         [value stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length;
 }
 
+static BOOL SKOnlyKeys(NSDictionary *object, NSArray *keys) {
+    if (![object isKindOfClass:NSDictionary.class]) return NO;
+    for (id key in object) if (![keys containsObject:key]) return NO;
+    return YES;
+}
+
+static BOOL SKTimelineTransition(NSString *action) {
+    return [action isEqual:@"addTransition"] || [action isEqual:@"addTransitionToAll"];
+}
+
+// An unrecognized range, nested plan or target must never be discarded
+// on the way to a selector that operates on the entire current selection.
+static NSString *SKSingleTimelineIssue(NSDictionary *params) {
+    if (!SKOnlyKeys(params, @[@"action", @"type", @"repeat", @"dry_run", @"async", @"freezeExtend"]) ||
+        !SKActionName(params[@"action"]) || (params[@"type"] && ![params[@"type"] isEqual:@"timeline"]) ||
+        (params[@"repeat"] && (!SpliceKit_validSeconds(params[@"repeat"]) || ![params[@"repeat"] isEqual:@1])) ||
+        !SKFreezeOption(params[@"dry_run"]) || !SKFreezeOption(params[@"async"]) ||
+        (params[@"freezeExtend"] && (!SKTimelineTransition(params[@"action"]) || !SKFreezeOption(params[@"freezeExtend"]))))
+        return @"Unsupported timeline action fields. No action submitted";
+    return nil;
+}
+
+static BOOL SKStepFields(NSDictionary *step, NSString *type) {
+    if ([type isEqual:@"timeline"] && SKTimelineTransition(step[@"action"]))
+        return SKOnlyKeys(step, @[@"type", @"action", @"repeat", @"freezeExtend"]);
+    if ([type isEqual:@"timeline"] || [type isEqual:@"playback"])
+        return SKOnlyKeys(step, @[@"type", @"action", @"repeat"]);
+    if ([type isEqual:@"wait"] || [type isEqual:@"seek"])
+        return SKOnlyKeys(step, @[@"type", @"seconds", @"repeat"]);
+    if ([type isEqual:@"effect"] || [type isEqual:@"transition"])
+        return !!step[@"name"] != !!step[@"effectID"] &&
+            SKOnlyKeys(step, [type isEqual:@"effect"] ? @[@"type", @"name", @"effectID", @"repeat"] :
+                @[@"type", @"name", @"effectID", @"repeat", @"freezeExtend"]);
+    return NO;
+}
+
 static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
     if (![actions isKindOfClass:NSArray.class] || !actions.count || actions.count > 1000)
         return @"Provide 1–1000 actions";
@@ -110,8 +146,8 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
         if (![step isKindOfClass:NSDictionary.class]) return @"Expected action objects";
         NSString *type = step[@"type"] ?: @"timeline", *action = step[@"action"];
         NSNumber *repeat = step[@"repeat"] ?: @1;
-        if (!SKFreezeOption(step[@"freezeExtend"]) || step[@"freeze_extend"])
-            return @"freezeExtend must be a Boolean";
+        if (!SKStepFields(step, type)) return @"Unexpected or conflicting action fields. No actions submitted";
+        if (!SKFreezeOption(step[@"freezeExtend"])) return @"freezeExtend must be a Boolean";
         if (!SpliceKit_validSeconds(repeat) || repeat.doubleValue != repeat.integerValue ||
             repeat.integerValue < 1 || repeat.integerValue > 10000 || (total += repeat.integerValue) > 10000)
             return @"Use positive integer repeats, at most 10000 in total";
@@ -127,8 +163,7 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
         } else if ([type isEqual:@"playback"]) {
             if (!SKActionName(action) || !SpliceKit_playbackActions()[action]) return @"Unknown playback action in batch";
         } else if ([type isEqual:@"effect"] || [type isEqual:@"transition"]) {
-            if ((!step[@"name"] && !step[@"effectID"]) || (step[@"name"] && !SKActionName(step[@"name"])) ||
-                (step[@"effectID"] && !SKActionName(step[@"effectID"]))) return @"Supply an effect or transition name or ID";
+            if (!SKActionName(step[@"name"] ?: step[@"effectID"])) return @"Supply an effect or transition name or ID";
         } else return @"Unknown action type in batch";
         if (clipCount && (actions.count != 1 || repeat.integerValue != 1 ||
             !([type isEqual:@"effect"] || ([type isEqual:@"timeline"] && SKColorAction(action))) ||
@@ -137,6 +172,14 @@ static NSString *SKValidateActions(NSArray *actions, NSNumber *clipCount) {
             return @"clipCount requires one effect or color correction and a count of 0–1000";
     }
     return nil;
+}
+
+static NSString *SKBatchIssue(NSDictionary *params) {
+    if (!SKOnlyKeys(params, @[@"actions", @"clipCount", @"expectedPlanToken", @"async"]) ||
+        !SKFreezeOption(params[@"async"]) ||
+        (params[@"expectedPlanToken"] && !SKActionName(params[@"expectedPlanToken"])))
+        return @"Unsupported batch fields. No actions submitted";
+    return SKValidateActions(params[@"actions"], params[@"clipCount"]);
 }
 
 // Immutable snapshots also serve as timeout receipts. The caller can observe
@@ -200,6 +243,61 @@ static NSInteger SKFrameStep(NSString *name) {
 static NSArray *SKVisibleEffects(id clip) {
     id effects = SKEditObject(SKEditObject(clip, @"effectStack"), @"visibleEffects") ?: SKEditObject(clip, @"effects");
     return [effects isKindOfClass:NSArray.class] ? [effects copy] : nil;
+}
+
+// Only known display controls may follow navigation without selecting
+// again. The toggle prefix also includes changes to the selected clip.
+static BOOL SKViewAction(NSString *name) {
+    return [@[@"zoomToFit", @"zoomIn", @"zoomOut", @"verticalZoomToFit", @"zoomToSamples",
+              @"toggleSnapping", @"toggleSkimming", @"toggleClipSkimming", @"toggleAudioSkimming",
+              @"toggleInspector", @"toggleTimeline", @"toggleTimelineIndex", @"toggleInspectorHeight",
+              @"toggleDuplicateDetection", @"togglePrecisionEditor", @"toggleVerifyObjectAlignment",
+              @"showPrecisionEditor", @"showAudioLanes", @"showVideoAnimation", @"showAudioAnimation",
+              @"showTrackingEditor", @"showCinematicEditor", @"showMagneticMaskEditor",
+              @"showDuplicateRanges", @"showKeywordEditor", @"showPreferences",
+              @"beatDetectionGrid", @"timelineScrolling", @"enterFullScreen"] containsObject:name];
+}
+
+static NSNumber *SKReadToggleFlag(id owner, NSString *key) {
+    SEL getter = NSSelectorFromString(key);
+    if (![owner respondsToSelector:getter]) return nil;
+    NSMethodSignature *sig = [owner methodSignatureForSelector:getter];
+    if (!sig || sig.numberOfArguments != 2 || !strchr("Bc", sig.methodReturnType[0])) return nil;
+    return @(((BOOL (*)(id, SEL))objc_msgSend)(owner, getter));
+}
+
+// Require evidence on the actual selected clips. Global viewer state and
+// a successful IBAction return cannot establish an effect's bypass state.
+static NSArray *SKBypassSnapshot(NSArray *clips, NSString *action) {
+    if (!clips.count) return nil;
+    BOOL color = [action isEqual:@"toggleAllColorOff"];
+    NSMutableArray *snapshot = [NSMutableArray array];
+    for (id clip in clips) {
+        id stack = SKEditObject(clip, @"effectStack") ?: clip;
+        NSNumber *flag = SKReadToggleFlag(stack, color ? @"allColorCorrectionOff" : @"selectedEffectsOff");
+        if (flag) {
+            [snapshot addObject:@[stack, flag]];
+            continue;
+        }
+        NSArray *effects = SKEditObject(stack, color ? @"colorCorrectionEffects" : @"selectedEffects");
+        NSArray *visible = SKVisibleEffects(clip);
+        if (![effects isKindOfClass:NSArray.class] || !effects.count || !visible) return nil;
+        for (id effect in effects) {
+            if ([visible indexOfObjectIdenticalTo:effect] == NSNotFound) return nil;
+            NSNumber *enabled = SKReadToggleFlag(effect, @"enabled");
+            if (!enabled) return nil;
+            [snapshot addObject:@[effect, enabled]];
+        }
+    }
+    return snapshot;
+}
+
+static BOOL SKBypassChanged(NSArray *before, NSArray *after) {
+    if (!before.count || before.count != after.count) return NO;
+    for (NSUInteger i = 0; i < before.count; ++i) {
+        if (before[i][0] != after[i][0] || [before[i][1] isEqual:after[i][1]]) return NO;
+    }
+    return YES;
 }
 
 static NSString *SKApplyCorrection(SKTimelineTarget *target, NSString *action, BOOL *uncertain) {
@@ -297,7 +395,8 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         return nil;
     }
     BOOL navigation = [@[@"nextMarker", @"previousMarker", @"nextKeyframe", @"previousKeyframe"] containsObject:name];
-    BOOL independent = navigation || [name hasPrefix:@"zoom"] || [name hasPrefix:@"show"] || [name hasPrefix:@"toggle"] ||
+    BOOL view = SKViewAction(name);
+    BOOL independent = navigation || view ||
         [@[@"selectAll", @"deselectAll", @"addTransitionToAll", @"undo", @"redo", @"blade",
            @"addMarker", @"addTodoMarker", @"addChapterMarker", @"setRangeStart", @"setRangeEnd",
            @"clearRange", @"insertGap", @"insertPlaceholder", @"paste", @"pasteAsConnected",
@@ -373,16 +472,24 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
     if (([name hasPrefix:@"retime"] || [@[@"copy", @"cut", @"disable", @"removeEffects", @"pasteEffects",
            @"liftFromPrimaryStoryline", @"detachAudio", @"freezeFrame"] containsObject:name]) && !target.items.count)
         return @"This action requires a verified clip selection";
+    BOOL bypass = SKBypassAction(name);
+    NSArray *before = bypass ? SKBypassSnapshot(target.items, name) : nil;
+    if (bypass && !before) return @"Select clips with a readable effect bypass state before toggling";
     if (![target matches] || !request.active) return @"Target changed before action";
     *uncertain = YES;
     if (returnsBool) {
         BOOL ok = noArgs ? ((BOOL (*)(id, SEL))objc_msgSend)(host, selector)
                          : ((BOOL (*)(id, SEL, id))objc_msgSend)(host, selector, nil);
         if (!ok) return @"Timeline action was refused";
-        if (!navigation) return nil;
+        if (!navigation && !bypass) return nil;
     } else if (noArgs) ((void (*)(id, SEL))objc_msgSend)(host, selector);
     else ((void (*)(id, SEL, id))objc_msgSend)(host, selector, nil);
     if (![edit active]) return @"Original project lost during action";
+    if (bypass) {
+        if (![target matches] || !SKBypassChanged(before, SKBypassSnapshot(target.items, name)) ||
+            ![target matches]) return @"Effect bypass change unconfirmed. Inspect the selected clips before retrying";
+        return nil;
+    }
     if ([name isEqual:@"selectToPlayhead"]) return @"Range selection unconfirmed. Inspect before continuing";
     if (![edit matches]) return nil; // A structural edit is observable in the captured spine.
     if (navigation) {
@@ -392,8 +499,7 @@ static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, S
         target.playhead = live;
         return nil;
     }
-    if ([name hasPrefix:@"zoom"] || [name hasPrefix:@"show"] || [name hasPrefix:@"toggle"])
-        return nil; // A view command has no dependent timeline mutation.
+    if (view) return nil;
     return @"Action dispatched without a verifiable result. Inspect before retrying";
 }
 
@@ -433,7 +539,7 @@ static BOOL SKCanRebind(SKTimelineTarget *before, SKTimelineTarget *after, NSStr
 static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target, SKTimelineRequest *request) {
     NSArray *actions = params[@"actions"];
     NSNumber *clipCount = params[@"clipCount"];
-    NSString *failure = SKValidateActions(actions, clipCount);
+    NSString *failure = SKBatchIssue(params);
     if (failure) return @{@"error":failure};
     if (!request.active || ![target matches]) return @{@"error":@"No current project with a verifiable selection and playhead"};
     SpliceKitEditSession *original = target.edit;
@@ -511,6 +617,8 @@ static NSDictionary *SKRunActions(NSDictionary *params, SKTimelineTarget *target
 }
 
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params) {
+    NSString *issue = SKBatchIssue(params);
+    if (issue) return @{@"error":issue};
     SKTimelineRequest *request = [SKTimelineRequest new];
     SpliceKit_executeOnMainThread(^{
         @try {

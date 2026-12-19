@@ -40,6 +40,8 @@ NSDictionary *SKBatchSummary(NSArray *entries, NSUInteger count, NSString *succe
 - (NSString *)analysisIssueFrom:(double)start to:(double)end moveTo:(NSNumber *)destination;
 - (double)timelineTimeForFileTime:(double)time inRow:(NSDictionary *)row;
 - (BOOL)hasSingleAudioSource:(NSDictionary *)row;
+// Read-only eligibility for each original interval, repeated live in editFrom:.
+- (NSString *)preflightFrom:(double)start to:(double)end moveTo:(NSNumber *)destination;
 - (NSDictionary *)applySilenceScan:(NSArray *)ranges inventory:(NSArray *)inventory
                          revision:(NSArray *)revision analyzed:(NSUInteger)analyzed skipped:(NSUInteger)skipped;
 - (NSDictionary *)removePauses:(NSArray<NSDictionary *> *)ranges;
@@ -55,9 +57,13 @@ NSArray *SKEditPausePlan(NSArray<NSDictionary *> *ranges);
 NSDictionary *SpliceKit_handleBatchActions(NSDictionary *params);
 NSString *SKActionFailureSummary(NSDictionary *result);
 NSArray *SKParseStandardPlan(NSData *output, NSString *query, NSString **failure);
+id SKParseActionJSON(NSData *output);
+NSArray *SKPreflightToolArguments(NSArray *calls, NSDictionary *methods);
 NSString *SKValidateStandardPlan(NSArray *actions);
 NSDictionary *SKIntervalRequest(NSString *query);
 NSDictionary *SKPalettePreview(NSString *query, BOOL agent, NSInteger engine);
+void SKDiscardPalettePreview(NSDictionary *preview);
+NSString *SKConfirmPalettePreview(NSDictionary *preview, NSString *query, NSInteger engine, BOOL visible);
 NSDictionary *SKConfirmedInterval(NSString *token, NSDictionary *interval, BOOL (^current)(void));
 NSString *SpliceKit_beginAgentActions(void);
 NSString *SpliceKit_endAgentActions(NSString *token);

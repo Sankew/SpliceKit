@@ -513,6 +513,63 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     return (t.timescale > 0) ? (double)t.value / t.timescale : 0;
 }
 
+// FFTranscript is private. A missing or throwing getter cannot prove an
+// interval is silent. Keep decoding its siblings for display.
+static id SKNativeTranscriptField(id object, SEL getter) {
+    @try {
+        NSMethodSignature *sig = [object methodSignatureForSelector:getter];
+        if (!sig || sig.numberOfArguments != 2 || sig.methodReturnType[0] != '@') return nil;
+        return ((id (*)(id, SEL))objc_msgSend)(object, getter);
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSDictionary *SKNativeTranscriptWord(id word) {
+    @try {
+        NSString *text = SKNativeTranscriptField(word, NSSelectorFromString(@"text"));
+        if (![text isKindOfClass:NSString.class] || !text.length) return nil;
+        SEL getter = NSSelectorFromString(@"timeRange");
+        NSMethodSignature *sig = [word methodSignatureForSelector:getter];
+        if (!sig || sig.numberOfArguments != 2 || sig.methodReturnLength != sizeof(CMTimeRange) ||
+            (strcmp(sig.methodReturnType, @encode(CMTimeRange)) &&
+             strcmp(sig.methodReturnType, @encode(SpliceKitTranscript_CMTimeRange)))) return nil;
+        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+        inv.selector = getter;
+        [inv invokeWithTarget:word];
+        CMTimeRange range;
+        [inv getReturnValue:&range];
+        if (!CMTIME_IS_NUMERIC(range.start) || !CMTIME_IS_NUMERIC(range.duration) ||
+            range.start.epoch || range.duration.epoch || range.start.timescale <= 0 ||
+            range.duration.timescale <= 0 || range.duration.value <= 0) return nil;
+        double start = CMTimeGetSeconds(range.start), duration = CMTimeGetSeconds(range.duration);
+        if (!isfinite(start) || !isfinite(duration) || !(start + duration > start)) return nil;
+        return @{@"text":text, @"startTime":@(start), @"duration":@(duration)};
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
+    NSArray *phrases = SKNativeTranscriptField(transcript, NSSelectorFromString(@"phrases"));
+    *complete = [phrases isKindOfClass:NSArray.class];
+    if (!*complete) return @[];
+    NSMutableArray *words = [NSMutableArray array];
+    for (id phrase in phrases) {
+        NSArray *entries = SKNativeTranscriptField(phrase, NSSelectorFromString(@"words"));
+        if (![entries isKindOfClass:NSArray.class] || !entries.count) {
+            *complete = NO;
+            continue;
+        }
+        for (id entry in entries) {
+            NSDictionary *word = SKNativeTranscriptWord(entry);
+            if (word) [words addObject:word];
+            else *complete = NO;
+        }
+    }
+    return words;
+}
+
 @interface SpliceKitTranscriptPanel () <NSTextViewDelegate, NSWindowDelegate, NSSearchFieldDelegate>
 @property (nonatomic, strong) NSPanel *panel;
 @property (nonatomic, strong) SpliceKitTranscriptTextView *textView;
@@ -1083,7 +1140,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
 
     NSMutableDictionary *section = [@{
         @"status": @"ready",
-        @"formatVersion": @4,
+        @"formatVersion": @5,
         @"sourceRevision": self.editRevision ?: @[],
         @"sourceLibrary": self.editSession.libraryIdentity ?: @[],
         @"sourceSequenceID": SpliceKit_sequenceIdentity(self.editSession.sequence)[@"mediaIdentifier"] ?: @"",
@@ -1209,8 +1266,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     // Persistence keys can be shared by same-named projects. A name alone
     // cannot rebind a cached transcript for destructive edits.
     NSString *liveID = SpliceKit_sequenceIdentity(sequence)[@"mediaIdentifier"];
-    // Earlier caches may have dropped repeated occurrences or partial words.
-    self.editRevision = formatVersion == 4 && liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
+    // Earlier caches can omit native words without recording unknown spans.
+    // The saved engine is a switchable UI preference, not proof of provenance.
+    self.editRevision = formatVersion == 5 && liveID.length && [transcript[@"sourceSequenceID"] isEqual:liveID] &&
         [self.editSession.libraryIdentity isEqual:transcript[@"sourceLibrary"]] &&
         [transcript[@"sourceRevision"] isKindOfClass:NSArray.class] ? transcript[@"sourceRevision"] : nil;
     @synchronized (self.mutableWords) {
@@ -1417,48 +1475,65 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
         return;
     }
 
-    // Delete selected search result words
-    // Collect word indices from search results (reverse order for safe deletion)
-    NSMutableArray<NSNumber *> *wordIndicesToDelete = [NSMutableArray array];
-    @synchronized (self.mutableWords) {
-        for (NSValue *rangeVal in self.searchResultRanges) {
-            NSRange range = rangeVal.rangeValue;
-            for (SpliceKitTranscriptWord *word in self.mutableWords) {
-                NSRange intersection = NSIntersectionRange(range, word.textRange);
-                if (intersection.length > 0) {
-                    [wordIndicesToDelete addObject:@(word.wordIndex)];
-                }
+    // Freeze the original hits. A phrase can span several words and two
+    // matches can refer to the same word. Delete each word just once.
+    NSArray *original = self.words;
+    SpliceKitEditSession *session = self.editSession;
+    NSMutableArray<NSIndexSet *> *hits = [NSMutableArray array];
+    NSMutableIndexSet *requested = [NSMutableIndexSet indexSet];
+    for (NSValue *rangeVal in self.searchResultRanges) {
+        NSMutableIndexSet *words = [NSMutableIndexSet indexSet];
+        NSRange range = rangeVal.rangeValue;
+        for (NSUInteger i = 0; i < original.count; ++i) {
+            SpliceKitTranscriptWord *word = original[i];
+            if (word.wordIndex != i) {
+                [self updateStatusUI:@"Search results changed. Refresh before deleting"];
+                return;
             }
+            if (NSIntersectionRange(range, word.textRange).length) [words addIndex:i];
         }
-    }
-
-    if (wordIndicesToDelete.count == 0) return;
-
-    // Sort descending so we delete from end first
-    [wordIndicesToDelete sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
-        return [b compare:a];
-    }];
-
-    // Preflight every hit before removing a later one. A refusal on an
-    // earlier clip must leave the original search result set intact.
-    NSOrderedSet *hits = [NSOrderedSet orderedSetWithArray:wordIndicesToDelete];
-    for (NSNumber *idx in hits) {
-        if (idx.unsignedIntegerValue >= self.mutableWords.count) {
-            [self updateStatusUI:@"Search results changed. Refresh the transcript"];
+        if (!words.count) {
+            [self updateStatusUI:@"A search result has no matching words. Refresh before deleting"];
             return;
         }
-        SpliceKitTranscriptWord *word = self.mutableWords[idx.unsignedIntegerValue];
-        double start = [self.editSession align:word.startTime direction:-1];
-        double end = [self.editSession align:word.endTime direction:1];
-        NSString *issue = [self.editSession analysisIssueFrom:start to:end moveTo:nil];
+        [hits addObject:words];
+        [requested addIndexes:words];
+    }
+
+    NSMutableDictionary *ranges = [NSMutableDictionary dictionary];
+    for (NSUInteger i = requested.lastIndex; i != NSNotFound; i = [requested indexLessThanIndex:i]) {
+        NSDictionary *range = [self prepareWordEdit:i count:1 destination:nil];
+        NSString *issue = range[@"error"] ?: [session preflightFrom:[range[@"start"] doubleValue]
+            to:[range[@"end"] doubleValue] moveTo:nil];
         if (issue) { [self updateStatusUI:issue]; return; }
+        ranges[@(i)] = range;
     }
+
     [self updateStatusUI:@"Deleting search results..."];
-    for (NSNumber *idx in hits) {
-        NSDictionary *step = [self deleteWordsFromIndex:idx.unsignedIntegerValue count:1];
-        if (![step[@"status"] isEqual:@"ok"]) return;
+    NSMutableIndexSet *deleted = [NSMutableIndexSet indexSet];
+    NSString *failure = nil;
+    for (NSUInteger i = requested.lastIndex; i != NSNotFound; i = [requested indexLessThanIndex:i]) {
+        SpliceKitTranscriptWord *word = original[i];
+        NSDictionary *range = ranges[@(i)];
+        if (self.editSession != session || i >= self.mutableWords.count || self.mutableWords[i] != word ||
+            word.wordIndex != i || [session align:word.startTime direction:-1] != [range[@"start"] doubleValue] ||
+            [session align:word.endTime direction:1] != [range[@"end"] doubleValue]) {
+            failure = @"Search results changed. Refresh before continuing";
+            break;
+        }
+        NSDictionary *step = [self deleteWordsFromIndex:i count:1];
+        BOOL ok = [step[@"status"] isEqual:@"ok"];
+        // A verified deletion can precede a refresh or selection failure.
+        if (ok || [step[@"lastVerifiedStage"] isEqual:@"delete"]) [deleted addIndex:i];
+        if (!ok) {
+            failure = step[@"error"] ?: step[@"lastError"] ?: @"Deletion unconfirmed. Inspect the timeline";
+            break;
+        }
     }
-    [self updateStatusUI:@"Deleted search results"];
+    NSUInteger completed = 0;
+    for (NSIndexSet *hit in hits) if ([deleted containsIndexes:hit]) ++completed;
+    [self updateStatusUI:[NSString stringWithFormat:@"Deleted %lu of %lu search results (%lu words). %@",
+        (unsigned long)completed, (unsigned long)hits.count, (unsigned long)deleted.count, failure ?: @""]];
 }
 
 - (void)deleteSilencesClicked:(id)sender {
@@ -2351,11 +2426,24 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             self.progressBar.doubleValue = 0.5;
         });
 
-        // Extract words from the FFTranscript objects in the result map
-        // resultMap is an NSMapTable: FFAsset -> FFTranscript
+        [self processNativeResults:resultMap occurrences:occurrences byAsset:clipInfosByAsset
+                            byPath:clipInfosByPath submittedRanges:submittedSourceRanges
+                     wholeSequence:submittedWholeSequence started:diagStartTime];
+    } @catch (NSException *e) {
+        [self setErrorState:[NSString stringWithFormat:@"FCP Native error: %@. Try Apple Speech engine.", e.reason]];
+    }
+}
+
+- (void)processNativeResults:(NSMapTable *)resultMap occurrences:(NSArray *)occurrences
+                     byAsset:(NSMapTable *)clipInfosByAsset byPath:(NSDictionary *)clipInfosByPath
+             submittedRanges:(NSDictionary *)submittedSourceRanges wholeSequence:(BOOL)submittedWholeSequence
+                     started:(NSDate *)diagStartTime {
+    @try {
+        // Projection deduplication and safe coverage are separate. A decoded
+        // neighbor cannot locate a missing phrase in a trimmed or reused file.
         NSUInteger totalWords = 0;
-        // Clip infos whose asset came back with a transcript (identity-based).
         NSHashTable *coveredClipInfos = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+        NSHashTable *incomplete = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
         NSMutableArray<NSDictionary *> *partiallyUntranscribed = [NSMutableArray array];
 
         @try {
@@ -2396,20 +2484,20 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                                   NSStringFromClass([asset class]));
                     continue;
                 }
-                // Produce words for every clip that uses this media, each within its own
-                // in/out range (as the Parakeet path does). The shared-asset dedup above
-                // leaves later clips of the same file out of clipInfosByAsset, so add them
-                // back by path. Skip clips that already got words from an earlier
-                // transcript so each clip is filled exactly once, and only mark the clips
-                // that actually get words as covered.
+                BOOL complete;
+                NSArray *assetWords = SKDecodeNativeWords(transcript, &complete);
+                // Include every occurrence of a shared asset, even those
+                // skipped during request deduplication.
                 NSMutableArray<NSDictionary *> *targetClipInfos = [NSMutableArray array];
                 for (NSDictionary *matched in matchingClipInfos) {
                     NSString *matchedPath = ((NSURL *)matched[@"mediaURL"]).path;
                     NSArray *siblings = matchedPath.length > 0 ? clipInfosByPath[matchedPath] : nil;
                     for (NSDictionary *candidate in [@[matched] arrayByAddingObjectsFromArray:siblings ?: @[]]) {
-                        if ([coveredClipInfos containsObject:candidate]) continue;
+                        if (!complete) [incomplete addObject:candidate];
+                        if ([coveredClipInfos containsObject:candidate] || (!complete && !assetWords.count)) continue;
                         [coveredClipInfos addObject:candidate];
                         [targetClipInfos addObject:candidate];
+                        if (!complete) continue; // The entire occurrence is already unknown.
 
                         // Any part of this clip's source range outside what was submitted
                         // was never transcribed: keep it out of silence detection.
@@ -2434,51 +2522,6 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                             [partiallyUntranscribed addObject:SpliceKitTranscript_untranscribedEntryForSourceRange(
                                 candidate, piece[0].doubleValue, piece[1].doubleValue)];
                         }
-                    }
-                }
-
-                // Get phrases from transcript
-                id phrases = ((id (*)(id, SEL))objc_msgSend)(transcript,
-                    NSSelectorFromString(@"phrases"));
-                if (![phrases isKindOfClass:NSArray.class]) {
-                    for (NSDictionary *clip in targetClipInfos) [coveredClipInfos removeObject:clip];
-                    continue;
-                }
-
-                NSMutableArray<NSDictionary *> *assetWords = [NSMutableArray array];
-
-                for (id phrase in (NSArray *)phrases) {
-                    // Get words from phrase
-                    id phraseWords = ((id (*)(id, SEL))objc_msgSend)(phrase,
-                        NSSelectorFromString(@"words"));
-                    if (!phraseWords || ![phraseWords isKindOfClass:[NSArray class]]) continue;
-
-                    for (id fcpWord in (NSArray *)phraseWords) {
-                        NSString *text = ((id (*)(id, SEL))objc_msgSend)(fcpWord,
-                            NSSelectorFromString(@"text"));
-                        if (!text || text.length == 0) continue;
-
-                        // Get timeRange (CMTimeRange struct)
-                        SEL trSel = NSSelectorFromString(@"timeRange");
-                        NSMethodSignature *sig = [fcpWord methodSignatureForSelector:trSel];
-                        if (!sig || [sig methodReturnLength] != sizeof(SpliceKitTranscript_CMTimeRange)) continue;
-
-                        SpliceKitTranscript_CMTimeRange timeRange;
-                        NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
-                        [inv setTarget:fcpWord];
-                        [inv setSelector:trSel];
-                        [inv invoke];
-                        [inv getReturnValue:&timeRange];
-
-                        double startTime = CMTimeToSeconds(timeRange.start);
-                        double duration = CMTimeToSeconds(timeRange.duration);
-
-                        if (duration <= 0) continue;
-                        [assetWords addObject:@{
-                            @"text": text,
-                            @"startTime": @(startTime),
-                            @"duration": @(duration),
-                        }];
                     }
                 }
 
@@ -2527,13 +2570,13 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             SpliceKit_log(@"[Transcript] %@ source %.2f-%.2fs was not submitted for transcription; "
                           "excluding it from silence detection", partial[@"name"],
                           [partial[@"sourceStart"] doubleValue], [partial[@"sourceEnd"] doubleValue]);
+        }
         for (NSDictionary *clipInfo in occurrences) {
-            if (![coveredClipInfos containsObject:clipInfo])
+            if (![coveredClipInfos containsObject:clipInfo] || [incomplete containsObject:clipInfo])
                 [failedClips addObject:SpliceKitTranscript_untranscribedEntry(clipInfo)];
         }
 
-        // Finalize on main thread
-        dispatch_async(dispatch_get_main_queue(), ^{
+        dispatch_block_t finalize = ^{
             @synchronized (self.mutableWords) {
                 [self.mutableWords sortUsingComparator:^NSComparisonResult(SpliceKitTranscriptWord *a, SpliceKitTranscriptWord *b) {
                     if (a.startTime < b.startTime) return NSOrderedAscending;
@@ -2572,8 +2615,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
                 self.mutableWords.count, silenceCount, 0,
                 self.errorMessage);
             [[NSNotificationCenter defaultCenter] postNotificationName:@"SpliceKitTranscriptDidComplete" object:self];
-        });
-
+        };
+        if (NSThread.isMainThread) finalize();
+        else dispatch_async(dispatch_get_main_queue(), finalize);
     } @catch (NSException *e) {
         [self setErrorState:[NSString stringWithFormat:@"FCP Native error: %@. Try Apple Speech engine.", e.reason]];
     }
@@ -3509,7 +3553,7 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             double clipEnd = clipTrimStart + [clip[@"duration"] doubleValue];
             double overlapStart = MAX(srcStart, clipTrimStart);
             double overlapEnd = MIN(srcEnd, clipEnd);
-            if (overlapEnd - overlapStart <= 0.001) continue;
+            if (overlapEnd <= overlapStart) continue;
             double clipTimelineStart = [clip[@"timelineStart"] doubleValue];
             [ranges addObject:@[@(clipTimelineStart + (overlapStart - clipTrimStart)),
                                 @(clipTimelineStart + (overlapEnd - clipTrimStart))]];
@@ -4662,7 +4706,24 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     return YES;
 }
 
-- (NSDictionary *)editWords:(NSUInteger)startIndex count:(NSUInteger)count destination:(NSNumber *)destination {
+// Work in project coordinates after frame alignment. An unknown interval
+// can sit between two valid words or just inside the extra frame margin.
+- (NSString *)coverageIssueFrom:(double)start to:(double)end moveTo:(NSNumber *)destination {
+    for (NSArray *range in self.untranscribedRanges) {
+        if (![range isKindOfClass:NSArray.class] || range.count != 2 ||
+            ![range[0] isKindOfClass:NSNumber.class] || ![range[1] isKindOfClass:NSNumber.class])
+            return @"Unverified transcript coverage. Refresh before editing";
+        double left = [range[0] doubleValue], right = [range[1] doubleValue];
+        if (!isfinite(left) || !isfinite(right) || right <= left)
+            return @"Unverified transcript coverage. Refresh before editing";
+        if (start < right && end > left) return @"Edit overlaps untranscribed media";
+        if (destination && destination.doubleValue >= left && destination.doubleValue < right)
+            return @"Move destination falls in untranscribed media";
+    }
+    return nil;
+}
+
+- (NSDictionary *)prepareWordEdit:(NSUInteger)startIndex count:(NSUInteger)count destination:(NSNumber *)destination {
     NSString *failure = [self editReadiness];
     if (failure) return @{@"error":failure};
     NSUInteger n = self.mutableWords.count, destIndex = destination.unsignedIntegerValue;
@@ -4675,13 +4736,16 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     double dest = destIndex == 0 ? self.editSession.origin :
         (destIndex == n ? self.mutableWords.lastObject.endTime : self.mutableWords[destIndex].startTime);
     dest = [self.editSession align:dest direction:destIndex == n ? 1 : -1];
-    failure = [self.editSession analysisIssueFrom:start to:end moveTo:destination ? @(dest) : nil];
+    NSNumber *moveTo = destination ? @(dest) : nil;
+    failure = [self coverageIssueFrom:start to:end moveTo:moveTo] ?:
+              [self.editSession analysisIssueFrom:start to:end moveTo:moveTo];
     if (!failure && destination && destIndex) {
         // Index zero uses the project origin. Otherwise the destination
         // word can end exactly where the incoming clip starts, so verify
         // both the word that supplied the time and the cut.
         SpliceKitTranscriptWord *anchor = self.mutableWords[MIN(destIndex, n - 1)];
-        failure = [self.editSession analysisIssueForRow:[self.editSession rowAt:anchor.startTime]];
+        failure = [self coverageIssueFrom:anchor.startTime to:anchor.endTime moveTo:nil] ?:
+                  [self.editSession analysisIssueForRow:[self.editSession rowAt:anchor.startTime]];
     }
     if (failure) return @{@"error":failure};
     for (SpliceKitTranscriptWord *word in self.mutableWords) {
@@ -4692,8 +4756,16 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
             (destination && word.startTime < dest - 1e-6 && word.endTime > dest + 1e-6))
             return @{@"error":@"Unmapped source or the frame boundary would cut another word"};
     }
+    return @{@"start":@(start), @"end":@(end), @"dest":@(dest)};
+}
+
+- (NSDictionary *)editWords:(NSUInteger)startIndex count:(NSUInteger)count destination:(NSNumber *)destination {
+    NSDictionary *plan = [self prepareWordEdit:startIndex count:count destination:destination];
+    if (plan[@"error"]) return plan;
+    double start = [plan[@"start"] doubleValue], end = [plan[@"end"] doubleValue], dest = [plan[@"dest"] doubleValue];
+    NSUInteger destIndex = destination.unsignedIntegerValue;
     self.readRevision = nil;
-    failure = [self.editSession editFrom:start to:end moveTo:destination ? @(dest) : nil];
+    NSString *failure = [self.editSession editFrom:start to:end moveTo:destination ? @(dest) : nil];
     if (failure) {
         self.editRevision = nil;
         return [self.editSession mutationFailure:failure];
@@ -4766,12 +4838,9 @@ static double CMTimeToSeconds(SpliceKitTranscript_CMTime t) {
     for (SpliceKitTranscriptWord *word in self.mutableWords) {
         if (![self wordMatchesSource:word]) return @{@"error":@"Cannot match words to the current primary media"};
     }
-    for (NSArray *unknown in self.untranscribedRanges) {
-        if (unknown.count != 2) return @{@"error":@"Unverified transcript coverage"};
-        for (NSDictionary *range in ranges)
-            if ([range[@"start"] doubleValue] < [unknown[1] doubleValue] &&
-                [range[@"end"] doubleValue] > [unknown[0] doubleValue])
-                return @{@"error":@"Pause overlaps untranscribed media"};
+    for (NSDictionary *range in ranges) {
+        failure = [self coverageIssueFrom:[range[@"start"] doubleValue] to:[range[@"end"] doubleValue] moveTo:nil];
+        if (failure) return @{@"error":failure};
     }
     self.readRevision = nil;
     NSMutableDictionary *response = [[self.editSession removePauses:ranges] mutableCopy];
