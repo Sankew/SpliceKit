@@ -328,6 +328,72 @@ static void checkMenuGenerators(void) {
     puts("PASS a marked generator cannot reach a lossy menu adapter while an unmarked gap and a native title import once");
 }
 
+static void checkFreshMenuExports(NSDictionary *capture, NSString *folder, NSString *(^writer)(NSString *, NSString *)) {
+    NSFileManager *files = NSFileManager.defaultManager;
+    for (NSString *name in @[@"New.otio", @"New.edl", @"New.aaf", @"New.otioz"]) {
+        NSString *path = [folder stringByAppendingPathComponent:name];
+        refuseExportLink = ENOTSUP;
+        NSUInteger count = refusedLinks;
+        NSDictionary *fresh = SpliceKit_publishAdapterExport(capture, path, nil, writer);
+        refuseExportLink = 0;
+        CHECK([fresh[@"status"] isEqual:@"ok"] && refusedLinks == count && !fresh[@"recoveryPath"]);
+        CHECK([fresh[@"fileIdentity"] isEqual:existingOutput(path)] && [readExport(path) isEqual:@"converted"]);
+        if ([name hasSuffix:@".otioz"]) {
+            CHECK(SpliceKit_publishAdapterExport(capture, path, fresh[@"fileIdentity"], writer)[@"error"]);
+            CHECK([fresh[@"fileIdentity"] isEqual:existingOutput(path)]);
+        }
+    }
+    puts("PASS fresh menu OTIO, EDL, AAF and OTIOZ files publish by exclusive rename without hard links");
+
+    NSString *path = [folder stringByAppendingPathComponent:@"Fallback.edl"];
+    refuseExportExclusive = YES;
+    for (NSNumber *code in @[@(ENOTSUP), @(EPERM)]) {
+        refuseExportLink = code.intValue;
+        NSUInteger count = refusedLinks;
+        NSDictionary *failure = SpliceKit_publishAdapterExport(capture, path, nil, writer);
+        CHECK([failure[@"error"] containsString:@"volume"] && refusedLinks == count + 1);
+        CHECK(![files fileExistsAtPath:path]);
+    }
+    refuseExportLink = 0;
+    NSDictionary *fallback = SpliceKit_publishAdapterExport(capture, path, nil, writer);
+    CHECK([fallback[@"status"] isEqual:@"ok"] && [fallback[@"fileIdentity"] isEqual:existingOutput(path)]);
+    CHECK([readExport(path) isEqual:@"converted"]);
+    refuseExportExclusive = NO;
+    for (NSNumber *linkOnly in @[@NO, @YES]) {
+        CHECK([files removeItemAtPath:path error:nil]);
+        refuseExportExclusive = linkOnly.boolValue;
+        beforeExportRename = ^(unsigned int flags) {
+            CHECK(flags == RENAME_EXCL);
+            CHECK([@"late file" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]);
+        };
+        CHECK(SpliceKit_publishAdapterExport(capture, path, nil, writer)[@"error"]);
+        beforeExportRename = nil;
+        CHECK([readExport(path) isEqual:@"late file"]);
+    }
+    refuseExportExclusive = NO;
+    puts("PASS fresh menu saves preserve late files with either primitive and explain unsupported volumes");
+
+    NSString *bundle = [folder stringByAppendingPathComponent:@"New.otiod"];
+    __block NSString *unowned = nil;
+    __block BOOL failing = YES;
+    NSString *(^bundleWriter)(NSString *, NSString *) = ^NSString *(NSString *source, NSString *stage) {
+        CHECK([files createDirectoryAtPath:stage withIntermediateDirectories:NO attributes:nil error:nil]);
+        NSString *member = [stage stringByAppendingPathComponent:@"content.otio"];
+        CHECK([@"converted" writeToFile:member atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        if (!failing) return nil;
+        unowned = [stage.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"another writer"];
+        CHECK([@"untouched" writeToFile:unowned atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        return @"adapter stopped";
+    };
+    CHECK(SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"error"]);
+    CHECK([readExport(unowned) isEqual:@"untouched"] && ![files fileExistsAtPath:bundle]);
+    failing = NO;
+    CHECK([SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"status"] isEqual:@"ok"]);
+    CHECK(SpliceKit_publishAdapterExport(capture, bundle, nil, bundleWriter)[@"error"]);
+    CHECK([readExport([bundle stringByAppendingPathComponent:@"content.otio"]) isEqual:@"converted"]);
+    puts("PASS menu bundles remain exclusive and a failed adapter cannot erase unowned files");
+}
+
 static void checkNativeOTIO(void) {
     checkTimeMaps();
     checkReferencedMedia();
@@ -510,20 +576,41 @@ static void checkNativeOTIO(void) {
         }
         return nil;
     };
-    CHECK(SpliceKit_publishAdapterExport(capture, output, nil, writer));
+    CHECK(SpliceKit_publishAdapterExport(capture, output, nil, writer)[@"error"]);
     CHECK([readExport(output) isEqual:@"new edit"] && [winner isEqual:SpliceKit_XMLApprovedDestination(output)]);
-    CHECK(SpliceKit_publishAdapterExport(capture, output, nil, writer) && conversions == 1);
-    CHECK(SpliceKit_publishAdapterExport(capture, output, winner, writer) && conversions == 2);
+    CHECK(SpliceKit_publishAdapterExport(capture, output, nil, writer)[@"error"] && conversions == 1);
+    CHECK(SpliceKit_publishAdapterExport(capture, output, winner, writer)[@"error"] && conversions == 2);
     CHECK([readExport(output) isEqual:@"new edit"] && [winner isEqual:SpliceKit_XMLApprovedDestination(output)]);
     competing = NO;
-    CHECK(!SpliceKit_publishAdapterExport(capture, output, winner, writer));
+    NSDictionary *replaced = SpliceKit_publishAdapterExport(capture, output, winner, writer);
+    CHECK([replaced[@"status"] isEqual:@"ok"] && [replaced[@"fileExchangeVerified"] isEqual:@YES]);
+    CHECK([readExport(replaced[@"recoveryPath"]) isEqual:@"new edit"]);
+    CHECK([replaced[@"fileIdentity"] isEqual:existingOutput(output)]);
     CHECK([readExport(output) isEqual:@"converted"] && [readExport(captured) isEqual:projectXML]);
     CHECK([NSFileManager.defaultManager removeItemAtPath:output error:nil]);
-    CHECK(!SpliceKit_publishAdapterExport(capture, output, nil, writer));
+    CHECK([SpliceKit_publishAdapterExport(capture, output, nil, writer)[@"status"] isEqual:@"ok"]);
     CHECK([readExport(output) isEqual:@"converted"] && conversions == 4);
-    CHECK([NSFileManager.defaultManager contentsOfDirectoryAtPath:saveFolder error:nil].count == 2);
-    CHECK([NSFileManager.defaultManager removeItemAtPath:saveFolder error:nil]);
+    CHECK([NSFileManager.defaultManager contentsOfDirectoryAtPath:saveFolder error:nil].count == 3);
     puts("PASS adapter save panel protects competing edits and publishes fresh and approved files");
+
+    beforeExportRename = ^(unsigned int flags) {
+        CHECK(flags == RENAME_SWAP);
+        CHECK([@"last save" writeToFile:output atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+        winner = existingOutput(output);
+    };
+    NSDictionary *race = SpliceKit_publishAdapterExport(capture, output, existingOutput(output), writer);
+    beforeExportRename = nil;
+    NSString *displaced = checkExchangeConflict(race, output);
+    CHECK([readExport(displaced) isEqual:@"last save"] && [existingOutput(displaced)[@"inode"] isEqual:winner[@"inode"]]);
+    CHECK([readExport(output) isEqual:@"converted"] && [readExport(captured) isEqual:projectXML]);
+    refuseExportSwap = YES;
+    NSDictionary *unchanged = existingOutput(output);
+    CHECK([SpliceKit_publishAdapterExport(capture, output, unchanged, writer)[@"error"] containsString:@"fresh filename"]);
+    refuseExportSwap = NO;
+    CHECK([existingOutput(output) isEqual:unchanged] && [readExport(displaced) isEqual:@"last save"]);
+    puts("PASS a menu OTIO save between comparison and exchange remains recoverable without unsafe replacement fallback");
+    checkFreshMenuExports(capture, saveFolder, writer);
+    CHECK([NSFileManager.defaultManager removeItemAtPath:saveFolder error:nil]);
 
     NSString *importFolder = testExportFolder();
     NSString *adapterInput = [importFolder stringByAppendingPathComponent:@"unsupported.otio"];
