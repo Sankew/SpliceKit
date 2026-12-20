@@ -2837,7 +2837,7 @@ static NSDictionary *SpliceKit_sendRangeAction(NSString *selectorName) {
             SEL sel = NSSelectorFromString(selectorName);
             NSMethodSignature *sig = [timeline respondsToSelector:sel] ? [timeline methodSignatureForSelector:sel] : nil;
             if (!sig || sig.numberOfArguments != 3 || strcmp(sig.methodReturnType, @encode(void)) ||
-                [sig getArgumentTypeAtIndex:2][0] != '@') {
+                strcmp([sig getArgumentTypeAtIndex:2], @encode(id))) {
                 result = @{@"error":[NSString stringWithFormat:@"No active timeline handles %@", selectorName]};
                 return;
             }
@@ -6419,7 +6419,7 @@ static BOOL SpliceKit_isRangeType(const char *type) {
 static BOOL SpliceKit_convertsRanges(id item, SEL convert) {
     NSMethodSignature *sig = [item respondsToSelector:convert] ? [item methodSignatureForSelector:convert] : nil;
     return sig.numberOfArguments == 4 && SpliceKit_isRangeType(sig.methodReturnType) &&
-           SpliceKit_isRangeType([sig getArgumentTypeAtIndex:2]) && [sig getArgumentTypeAtIndex:3][0] == '@';
+           SpliceKit_isRangeType([sig getArgumentTypeAtIndex:2]) && !strcmp([sig getArgumentTypeAtIndex:3], @encode(id));
 }
 
 // TLKSelectionManager in 12.4 and 13 takes a writable CMTimeRange pointer,
@@ -6429,8 +6429,26 @@ static BOOL SpliceKit_selectsRanges(id manager, SEL select) {
     NSMethodSignature *sig = [manager respondsToSelector:select] ? [manager methodSignatureForSelector:select] : nil;
     const char *range = sig.numberOfArguments == 5 ? [sig getArgumentTypeAtIndex:2] : NULL;
     return range && range[0] == '^' && SpliceKit_isRangeType(range + 1) &&
-           [sig getArgumentTypeAtIndex:3][0] == '@' && !strcmp([sig getArgumentTypeAtIndex:4], @encode(BOOL)) &&
+           !strcmp([sig getArgumentTypeAtIndex:3], @encode(id)) && !strcmp([sig getArgumentTypeAtIndex:4], @encode(BOOL)) &&
            !strcmp(sig.methodReturnType, @encode(BOOL));
+}
+
+// Only clips are range pieces. A gap or transition may report no entry or an
+// entry of its own, so a range that overlaps one is refused before any send.
+static BOOL SpliceKit_rangeRowSupported(NSDictionary *row) {
+    NSString *type = row[@"source"][@"class"];
+    return [type isKindOfClass:NSString.class] && ![type containsString:@"Gap"] &&
+           ![type containsString:@"Transition"];
+}
+
+static BOOL SpliceKit_rangeCrossesUnsupported(SpliceKitEditSession *edit, CMTimeRange range) {
+    CMTime end = CMTimeRangeGetEnd(range);
+    for (NSDictionary *row in edit.rows) {
+        CMTimeRange r = [row[@"range"] CMTimeRangeValue];
+        if (CMTimeCompare(r.start, end) < 0 && CMTimeCompare(CMTimeRangeGetEnd(r), range.start) > 0 &&
+            !SpliceKit_rangeRowSupported(row)) return YES;
+    }
+    return NO;
 }
 
 static NSComparisonResult SpliceKit_compareIndex(NSDictionary *a, NSDictionary *b) {
@@ -6454,7 +6472,7 @@ static NSArray *SpliceKit_rangePieces(SpliceKitEditSession *edit, NSArray *entri
             return row[@"item"] == item;
         }];
         CMTimeRange local = SKEditRange(entry, @"range");
-        if (!item || index == NSNotFound || [seen containsIndex:index] ||
+        if (!item || index == NSNotFound || [seen containsIndex:index] || !SpliceKit_rangeRowSupported(edit.rows[index]) ||
             SKEditObject(item, @"container") != edit.primary || !SpliceKit_convertsRanges(item, convert) ||
             !SpliceKit_exactRange(local)) return nil;
         CMTimeRange r = ((CMTimeRange (*)(id, SEL, CMTimeRange, id))STRET_MSG)(item, convert, local, edit.primary);
@@ -6504,7 +6522,7 @@ static NSArray *SpliceKit_expectedPieces(SpliceKitEditSession *edit, CMTimeRange
         CMTimeRange r = [edit.rows[i][@"range"] CMTimeRangeValue];
         if (CMTimeCompare(r.start, end) >= 0 || CMTimeCompare(CMTimeRangeGetEnd(r), range.start) <= 0) continue;
         CMTimeRange overlap = CMTimeRangeGetIntersection(r, range);
-        if (!SpliceKit_exactRange(overlap)) return nil;
+        if (!SpliceKit_rangeRowSupported(edit.rows[i]) || !SpliceKit_exactRange(overlap)) return nil;
         [pieces addObject:@{@"index":@(i), @"item":edit.rows[i][@"item"],
                             @"range":[NSValue valueWithCMTimeRange:overlap]}];
     }
@@ -6553,7 +6571,7 @@ static BOOL SpliceKit_selectRange(SpliceKitEditSession *edit, CMTimeRange range,
     CMTimeRange request = range;
     if (sent) *sent = YES;
     ((BOOL (*)(id, SEL, CMTimeRange *, id, BOOL))objc_msgSend)(manager, select, &request, objects, NO);
-    if (!CMTimeRangeEqual(request, range) || !SpliceKit_rangeRoot(edit) ||
+    if (!SpliceKit_exactRange(request) || !CMTimeRangeEqual(request, range) || !SpliceKit_rangeRoot(edit) ||
         CMTimeCompare(SKEditTime(timeline, @"playheadTime"), playhead)) return NO;
     NSDictionary *live = SpliceKit_selectionState(edit);
     return live && SpliceKit_samePieces(live[@"pieces"], expected) &&
@@ -6619,6 +6637,10 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
             previous = SKEditTime(edit.timeline, @"playheadTime");
             CMTimeRange desired = edit ? SpliceKit_frameRange(edit, startSec.doubleValue, endSec.doubleValue)
                                        : kCMTimeRangeInvalid;
+            if (state && CMTIMERANGE_IS_VALID(desired) && SpliceKit_rangeCrossesUnsupported(edit, desired)) {
+                result = @{@"error":@"A range that includes a gap or transition is not supported. Nothing changed"};
+                return;
+            }
             NSArray *expected = CMTIMERANGE_IS_VALID(desired) ? SpliceKit_expectedPieces(edit, desired) : nil;
             if (!state || !CMTIME_IS_NUMERIC(previous) || !expected.count ||
                 ![edit.timeline respondsToSelector:@selector(setSelectedItems:)]) {

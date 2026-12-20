@@ -150,7 +150,9 @@ static CMTimeRange fixtureRange(SpliceKit_CMTimeRange r) {
     return c;
 }
 
-@interface FixtureRangeClip : FixtureAnchoredClip @end
+@interface FixtureRangeClip : FixtureAnchoredClip
+@property BOOL silent; // Reports no range entry, as a gap or transition may.
+@end
 @implementation FixtureRangeClip
 - (id)container { return timeline; }
 - (CMTime)localOffset:(int32_t)scale {
@@ -165,8 +167,14 @@ static CMTimeRange fixtureRange(SpliceKit_CMTimeRange r) {
 }
 @end
 
-static FixtureRangeClip *rangePiece(double left, double length, double trim) {
-    FixtureRangeClip *clip = [FixtureRangeClip new];
+// Primary rows that are not clips. The bridge recognises them by class name.
+@interface FixtureRangeGap : FixtureRangeClip @end
+@implementation FixtureRangeGap @end
+@interface FixtureRangeTransition : FixtureRangeClip @end
+@implementation FixtureRangeTransition @end
+
+static FixtureRangeClip *rangeRow(Class kind, double left, double length, double trim) {
+    FixtureRangeClip *clip = [kind new];
     clip.left = left;
     clip.length = length;
     clip.trim = trim;
@@ -175,8 +183,12 @@ static FixtureRangeClip *rangePiece(double left, double length, double trim) {
     return clip;
 }
 
+static FixtureRangeClip *rangePiece(double left, double length, double trim) {
+    return rangeRow(FixtureRangeClip.class, left, length, trim);
+}
+
 // Earlier fixture signatures that must never be sent: a by-value range with no
-// result, and a pointer with a non-BOOL flag.
+// result, a pointer with a non-BOOL flag, and a block instead of the object array.
 @interface FixtureCountingManager : NSObject
 @property NSUInteger calls;
 @end
@@ -184,6 +196,13 @@ static FixtureRangeClip *rangePiece(double left, double length, double trim) {
 @interface FixtureByValueManager : FixtureCountingManager @end
 @implementation FixtureByValueManager
 - (void)selectTimeRange:(CMTimeRange)range withObjects:(NSArray *)objects byExtendingSelection:(BOOL)extend { self.calls++; }
+@end
+@interface FixtureBlockObjectsManager : FixtureCountingManager @end
+@implementation FixtureBlockObjectsManager
+- (BOOL)selectTimeRange:(CMTimeRange *)range withObjects:(void (^)(void))objects byExtendingSelection:(BOOL)extend {
+    self.calls++;
+    return NO;
+}
 @end
 @interface FixtureIntFlagManager : FixtureCountingManager @end
 @implementation FixtureIntFlagManager
@@ -203,7 +222,7 @@ static FixtureRangeClip *rangePiece(double left, double length, double trim) {
 @property (strong) NSValue *markRange;
 @property (copy) NSArray *markObjects, *foreign;
 @property BOOL ignoreMark, refuseMark, fullPieces, lonePiece, swapPieces, noManager, ignoreItems, lastReturn;
-@property NSUInteger clampCalls;
+@property NSUInteger clampCalls, flagCalls;
 @property int32_t scale;
 @property SpliceKit_CMTime frame;
 @property (strong) id otherRoot, manager;
@@ -223,7 +242,7 @@ static FixtureRangeClip *rangePiece(double left, double length, double trim) {
     for (FixtureRangeClip *clip in self.markObjects) {
         CMTimeRange row = fixtureRange([self effectiveRangeOfObject:clip]);
         CMTimeRange piece = self.fullPieces ? row : CMTimeRangeGetIntersection(row, range);
-        if (CMTIMERANGE_IS_EMPTY(piece)) continue;
+        if (clip.silent || CMTIMERANGE_IS_EMPTY(piece)) continue;
         FigTimeRangeAndObject *entry = [FigTimeRangeAndObject new];
         entry.object = clip;
         entry.range = [clip containerToLocal:self.lonePiece ? range : piece];
@@ -264,11 +283,18 @@ static FixtureRangeClip *rangePiece(double left, double length, double trim) {
         self.clampCalls--;
         range->duration = CMTimeSubtract(range->duration, CMTimeMake(1, range->duration.timescale ?: 1));
     }
-    if (self.markRange && CMTimeRangeEqual(self.markRange.CMTimeRangeValue, *range) &&
-        SKEditSameItems(self.markObjects, objects)) return self.lastReturn = NO;
-    self.markRange = [NSValue valueWithCMTimeRange:*range];
-    self.markObjects = objects;
-    return self.lastReturn = YES;
+    BOOL same = self.markRange && CMTimeRangeEqual(self.markRange.CMTimeRangeValue, *range) &&
+        SKEditSameItems(self.markObjects, objects);
+    if (!same) {
+        self.markRange = [NSValue valueWithCMTimeRange:*range];
+        self.markObjects = objects;
+    }
+    // Keep the exact range but write back a copy flagged as rounded.
+    if (self.flagCalls) {
+        self.flagCalls--;
+        range->start.flags |= kCMTimeFlags_HasBeenRounded;
+    }
+    return self.lastReturn = !same;
 }
 - (void)setSelectedItems:(NSArray *)items {
     self.itemSets++;
@@ -367,9 +393,19 @@ static void checkRangeSelection(void) {
     NSArray *originalObjects = host.markObjects;
     NSUInteger blades = host.blades, calls = host.managerCalls;
     NSDictionary *batch = SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":@"selectClipAtPlayhead"}, @{@"action":@"addMarker"}]});
-    CHECK(![batch[@"status"] isEqual:@"ok"] && ![batch[@"completedIndices"] count] && ![batch[@"attemptedIndices"] count]);
+    CHECK([batch isEqual:@{@"error":@"No current project with a verifiable selection and playhead"}]);
     NSDictionary *cut = SpliceKit_handleBladeAtTimes(@{@"times":@[@11.5]});
-    CHECK((cut[@"error"] || cut[@"cuts"][0][@"error"]) && ![cut[@"applied"] integerValue]);
+    NSString *bladeRefusal = @"Cannot confirm blade position on the original timeline";
+    CHECK(!cut[@"error"] && !cut[@"attempted"] && !cut[@"attemptedChange"] && !cut[@"warning"] && !cut[@"selectionWarning"]);
+    CHECK([cut[@"status"] isEqual:@"error"] && [cut[@"count"] isEqual:@1] && [cut[@"applied"] isEqual:@0]);
+    CHECK([cut[@"completedIndices"] isEqual:@[]] && [cut[@"attemptedIndices"] isEqual:@[]] &&
+          [cut[@"uncertainIndices"] isEqual:@[]] && [cut[@"skippedIndices"] isEqual:@[]] && [cut[@"failedIndex"] isEqual:@0]);
+    CHECK([cut[@"lastError"] isEqual:bladeRefusal] && [cut[@"verifiedChanges"] isEqual:@[]] &&
+          [cut[@"uncertain"] isEqual:@NO] && [cut[@"lastVerifiedStage"] isEqual:@"none"] && [cut[@"cuts"] count] == 1);
+    NSDictionary *only = [cut[@"cuts"] firstObject];
+    CHECK([only[@"index"] isEqual:@0] && [only[@"time"] isEqual:@11.5] && fabs([only[@"timelineTime"] doubleValue] - 11.5) < 1e-9 &&
+          [only[@"success"] isEqual:@NO] && [only[@"uncertain"] isEqual:@NO] && [only[@"error"] isEqual:bladeRefusal] &&
+          !only[@"attempted"] && !only[@"attemptedChange"] && !only[@"warning"]);
     CHECK(host.blades == blades && !host.targets.count && !host.selectedItems.count && sameMark(host, original, originalObjects));
     CHECK(host.managerCalls == calls && !host.itemSets);
 
@@ -423,6 +459,13 @@ static void checkRangeSelection(void) {
            isEqual:@"Range not confirmed. Prior selection restored"]);
     CHECK(host.itemSets == 1 && !host.markRange && host.selectedItems.firstObject == b);
 
+    // A written-back range that is numerically equal but flagged as rounded is not exact.
+    host.itemSets = 0;
+    host.flagCalls = 1;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range not confirmed. Prior selection restored"]);
+    CHECK(host.itemSets == 1 && !host.flagCalls && !host.markRange && host.selectedItems.firstObject == b);
+
     // Whole-clip entries, or one entry spanning two clips, do not confirm a range.
     host.fullPieces = YES;
     CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
@@ -437,7 +480,8 @@ static void checkRangeSelection(void) {
 
     // An incompatible selection manager is never sent.
     calls = host.managerCalls;
-    for (FixtureCountingManager *manager in @[[FixtureByValueManager new], [FixtureIntFlagManager new]]) {
+    for (FixtureCountingManager *manager in @[[FixtureByValueManager new], [FixtureIntFlagManager new],
+                                              [FixtureBlockObjectsManager new]]) {
         host.manager = manager;
         CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
                isEqual:@"Range selection is unavailable in this timeline"]);
@@ -484,6 +528,35 @@ static void checkRangeSelection(void) {
         CHECK([SpliceKit_handleTimelineAction(@{@"action":action})[@"error"] hasPrefix:@"No active timeline handles "]);
     timeline = host;
     CHECK(host.clears == 1 && host.starts == 1 && host.ends == 2 && !host.legacyMarks);
+
+    // A range over a gap or transition is refused before anything is sent, whether
+    // that row would report no entry or a valid one. An existing range over one
+    // cannot be verified, so setRange changes nothing either.
+    for (Class kind in @[FixtureRangeGap.class, FixtureRangeTransition.class]) {
+        for (NSNumber *silent in @[@YES, @NO]) {
+            FixtureRangeClip *middle = rangeRow(kind, 12, 3, 0);
+            middle.silent = silent.boolValue;
+            host = rangeHost(@[rangePiece(0, 12, 0), middle, rangePiece(15, 5, 0)]);
+            CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"verified"] boolValue]);
+            NSValue *kept = host.markRange;
+            NSArray *keptObjects = host.markObjects;
+            calls = host.managerCalls;
+            for (NSArray *span in @[@[@11, @16], @[@12, @15], @[@13, @14], @[@14, @16], @[@11, @13]]) {
+                CHECK([SpliceKit_handleSetRange(@{@"startSeconds":span[0], @"endSeconds":span[1]})[@"error"]
+                       isEqual:@"A range that includes a gap or transition is not supported. Nothing changed"]);
+            }
+            CHECK(host.managerCalls == calls && sameMark(host, kept, keptObjects) && !host.seeks && !host.itemSets);
+            // Touching it only at an edge is an ordinary clip range.
+            CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@15, @"endSeconds":@16})[@"verified"] boolValue]);
+            CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@11, @"endSeconds":@12})[@"verified"] boolValue]);
+            host.markRange = [NSValue valueWithCMTimeRange:CMTimeRangeMake(CMTimeMake(11, 1), CMTimeMake(5, 1))];
+            host.markObjects = host.clips;
+            CHECK(host.selectedRangesOrItems.count == (silent.boolValue ? 2 : 3));
+            calls = host.managerCalls;
+            CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+                   isEqual:@"Cannot verify selection or range within this timeline"] && host.managerCalls == calls);
+        }
+    }
 
     // Endpoints snap to whole frames counted from the first clip and compare in
     // exact time: three 1001/30000 frames end exactly at 0.1001 seconds.
