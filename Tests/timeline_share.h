@@ -134,21 +134,34 @@ static id fixtureDestination;
 }
 @end
 
-// Final Cut Pro 12.4 and 13 report a range as one entry per primary storyline
-// item, with -range in that item's own time (clippedRange starts at 100 + trim).
-@interface FixtureRangeEntry : NSObject
-@property SpliceKit_CMTimeRange range;
+// Final Cut Pro 12.4 and 13 report a range as one FigTimeRangeAndObject per
+// primary storyline item, built afresh on every read, with -range being the
+// part of the selection inside the item in its own time (clippedRange starts
+// at 100 + trim).
+@interface FigTimeRangeAndObject : NSObject
+@property CMTimeRange range;
 @property (strong) id object;
 @end
-@implementation FixtureRangeEntry @end
+@implementation FigTimeRangeAndObject @end
+
+static CMTimeRange fixtureRange(SpliceKit_CMTimeRange r) {
+    CMTimeRange c;
+    memcpy(&c, &r, sizeof c);
+    return c;
+}
 
 @interface FixtureRangeClip : FixtureAnchoredClip @end
 @implementation FixtureRangeClip
 - (id)container { return timeline; }
-- (SpliceKit_CMTimeRange)localToContainerTimeRange:(SpliceKit_CMTimeRange)local container:(id)container {
-    CHECK(container == timeline && local.start.timescale == 24000);
-    local.start.value += llround((self.left - 100 - self.trim) * 24000);
-    return local;
+- (CMTime)localOffset:(int32_t)scale {
+    return CMTimeMake(llround((self.left - 100 - self.trim) * scale), scale);
+}
+- (CMTimeRange)localToContainerTimeRange:(CMTimeRange)local container:(id)container {
+    CHECK(container == timeline && local.start.timescale > 0);
+    return CMTimeRangeMake(CMTimeAdd(local.start, [self localOffset:local.start.timescale]), local.duration);
+}
+- (CMTimeRange)containerToLocal:(CMTimeRange)range {
+    return CMTimeRangeMake(CMTimeSubtract(range.start, [self localOffset:range.start.timescale]), range.duration);
 }
 @end
 
@@ -162,59 +175,119 @@ static FixtureRangeClip *rangePiece(double left, double length, double trim) {
     return clip;
 }
 
-// The timeline view's selection manager. Like Final Cut Pro 13.0.1, it keeps no
-// range when given the primary storyline itself, and the module has no
-// setRangeStart:, setRangeEnd: or clearRange: responder.
+// Earlier fixture signatures that must never be sent: a by-value range with no
+// result, and a pointer with a non-BOOL flag.
+@interface FixtureCountingManager : NSObject
+@property NSUInteger calls;
+@end
+@implementation FixtureCountingManager @end
+@interface FixtureByValueManager : FixtureCountingManager @end
+@implementation FixtureByValueManager
+- (void)selectTimeRange:(CMTimeRange)range withObjects:(NSArray *)objects byExtendingSelection:(BOOL)extend { self.calls++; }
+@end
+@interface FixtureIntFlagManager : FixtureCountingManager @end
+@implementation FixtureIntFlagManager
+- (BOOL)selectTimeRange:(CMTimeRange *)range withObjects:(NSArray *)objects byExtendingSelection:(int)extend {
+    self.calls++;
+    return NO;
+}
+@end
+
+// The timeline view's selection manager. Like TLKSelectionManager in 12.4 and
+// 13.0.1, it takes the range by pointer, may write an adjusted range back,
+// returns NO when nothing changed, keeps nothing for the storyline itself, and
+// the module has no setRangeStart:, setRangeEnd: or clearRange: responder.
+@class FixtureShareTimeline;
 @interface FixtureShareTimeline : FixtureTimeline
 @property (strong) id shareHelper;
-@property (copy) NSArray *marked;
-@property BOOL ignoreMark, noManager;
-@property (strong) id otherRoot;
-@property NSUInteger legacyMarks, managerCalls, starts, ends, clears;
+@property (strong) NSValue *markRange;
+@property (copy) NSArray *markObjects, *foreign;
+@property BOOL ignoreMark, refuseMark, fullPieces, lonePiece, swapPieces, noManager, ignoreItems, lastReturn;
+@property NSUInteger clampCalls;
+@property int32_t scale;
+@property SpliceKit_CMTime frame;
+@property (strong) id otherRoot, manager;
+@property (copy) void (^during)(FixtureShareTimeline *host);
+@property NSUInteger legacyMarks, managerCalls, itemSets, starts, ends, clears;
 @end
 @implementation FixtureShareTimeline
-- (NSArray *)selectedRangesOrItems { return self.marked.count ? self.marked : self.selectedItems; }
-- (id)timelineView { return self.noManager ? nil : self; }
-- (id)selectionManager { return self; }
-- (id)rootItem { return self.otherRoot ?: self; }
-- (void)selectTimeRange:(SpliceKit_CMTimeRange)range withObjects:(NSArray *)objects byExtendingSelection:(BOOL)extend {
-    CHECK(!extend);
-    self.managerCalls++;
-    if (self.ignoreMark || [objects indexOfObjectIdenticalTo:self] != NSNotFound) return;
-    double start = SpliceKit_secondsFromTime(range.start);
-    double end = start + SpliceKit_secondsFromTime(range.duration);
+- (SpliceKit_CMTime)frameDuration { return self.frame.value ? self.frame : [super frameDuration]; }
+- (SpliceKit_CMTimeRange)effectiveRangeOfObject:(TestClip *)item {
+    if (!self.scale) return [super effectiveRangeOfObject:item];
+    FixtureAnchoredClip *c = (id)item;
+    return (SpliceKit_CMTimeRange){{llround(c.left * self.scale), self.scale, 1, 0}, {llround(c.length * self.scale), self.scale, 1, 0}};
+}
+- (NSArray *)rangeEntries {
     NSMutableArray *entries = [NSMutableArray array];
-    for (FixtureAnchoredClip *clip in objects) {
-        double from = MAX(start, clip.left), to = MIN(end, clip.left + clip.length);
-        CHECK(from < to);
-        FixtureRangeEntry *entry = [FixtureRangeEntry new];
+    CMTimeRange range = self.markRange.CMTimeRangeValue;
+    for (FixtureRangeClip *clip in self.markObjects) {
+        CMTimeRange row = fixtureRange([self effectiveRangeOfObject:clip]);
+        CMTimeRange piece = self.fullPieces ? row : CMTimeRangeGetIntersection(row, range);
+        if (CMTIMERANGE_IS_EMPTY(piece)) continue;
+        FigTimeRangeAndObject *entry = [FigTimeRangeAndObject new];
         entry.object = clip;
-        entry.range = (SpliceKit_CMTimeRange){{llround((from - clip.left + 100 + clip.trim) * 24000), 24000, 1, 0},
-                                              {llround((to - from) * 24000), 24000, 1, 0}};
+        entry.range = [clip containerToLocal:self.lonePiece ? range : piece];
         [entries addObject:entry];
+        if (self.lonePiece) break;
     }
-    self.marked = entries;
+    if (self.swapPieces && entries.count == 3) [entries exchangeObjectAtIndex:1 withObjectAtIndex:2];
+    return entries;
+}
+- (NSArray *)selectedRangesOrItems {
+    if (self.foreign) {
+        NSMutableArray *copies = [NSMutableArray array];
+        for (FigTimeRangeAndObject *old in self.foreign) {
+            FigTimeRangeAndObject *entry = [FigTimeRangeAndObject new];
+            entry.object = old.object;
+            entry.range = old.range;
+            [copies addObject:entry];
+        }
+        return copies;
+    }
+    NSArray *entries = self.markObjects.count ? [self rangeEntries] : @[];
+    return entries.count ? entries : self.selectedItems;
+}
+- (id)timelineView { return self.noManager ? nil : self; }
+- (id)selectionManager { return self.manager ?: self; }
+- (id)rootItem { return self.otherRoot ?: self; }
+- (BOOL)selectTimeRange:(CMTimeRange *)range withObjects:(NSArray *)objects byExtendingSelection:(BOOL)extend {
+    CHECK(range && !extend && objects.count);
+    self.managerCalls++;
+    if (self.during) {
+        void (^during)(FixtureShareTimeline *) = self.during;
+        self.during = nil;
+        during(self);
+    }
+    if (self.refuseMark || [objects indexOfObjectIdenticalTo:self] != NSNotFound) return self.lastReturn = NO;
+    if (self.ignoreMark) return self.lastReturn = YES;
+    if (self.clampCalls) {
+        self.clampCalls--;
+        range->duration = CMTimeSubtract(range->duration, CMTimeMake(1, range->duration.timescale ?: 1));
+    }
+    if (self.markRange && CMTimeRangeEqual(self.markRange.CMTimeRangeValue, *range) &&
+        SKEditSameItems(self.markObjects, objects)) return self.lastReturn = NO;
+    self.markRange = [NSValue valueWithCMTimeRange:*range];
+    self.markObjects = objects;
+    return self.lastReturn = YES;
+}
+- (void)setSelectedItems:(NSArray *)items {
+    self.itemSets++;
+    if (self.ignoreItems) return;
+    self.markRange = nil;
+    self.markObjects = nil;
+    [super setSelectedItems:items];
 }
 // Present in both editors, but its selected item must be a clip, not the storyline.
 - (void)_selectRange:(SpliceKit_CMTimeRange)range extendRange:(BOOL)extend selectedItem:(id)item { self.legacyMarks++; }
 - (void)setSelectionStart:(id)sender { self.starts++; }
 - (void)setSelectionEnd:(id)sender { self.ends++; }
-- (void)clearSelection:(id)sender { self.clears++; self.marked = nil; }
+- (void)clearSelection:(id)sender { self.clears++; self.markRange = nil; self.markObjects = nil; }
 @end
 
-static FixtureRangeEntry *onlyRange(FixtureShareTimeline *host) {
-    CHECK(host.marked.count == 1);
-    return host.marked.firstObject;
-}
-
-static void checkRangeSelection(void) {
-    // Mark In, Mark Out and Clear Selection reach the timeline module directly.
-    NSDictionary *actions = SpliceKit_timelineActions();
-    CHECK([actions[@"setRangeStart"] isEqual:@"setSelectionStart:"] && [actions[@"setRangeEnd"] isEqual:@"setSelectionEnd:"]);
-    CHECK([actions[@"clearRange"] isEqual:@"clearSelection:"]);
+static FixtureShareTimeline *rangeHost(NSArray *clips) {
     FixtureShareTimeline *host = [FixtureShareTimeline new];
     timeline = host;
-    host.clips = @[rangePiece(0, 12, 0), rangePiece(12, 3, 20)];
+    host.clips = clips;
     host.selectedItems = @[];
     host.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
     host.targets = [NSMutableArray array];
@@ -222,68 +295,222 @@ static void checkRangeSelection(void) {
     host.splits = [NSMutableArray array];
     host.deletions = [NSMutableArray array];
     host.audioTracks = 1;
+    host.itemSets = 0;
+    return host;
+}
+
+static FigTimeRangeAndObject *onlyRange(FixtureShareTimeline *host) {
+    NSArray *entries = host.selectedRangesOrItems;
+    CHECK(entries.count == 1 && [entries.firstObject isKindOfClass:FigTimeRangeAndObject.class]);
+    return entries.firstObject;
+}
+
+static BOOL sameMark(FixtureShareTimeline *host, NSValue *range, NSArray *objects) {
+    return (host.markRange != nil) == (range != nil) &&
+           (!range || CMTimeRangeEqual(host.markRange.CMTimeRangeValue, range.CMTimeRangeValue)) &&
+           (host.markObjects == objects || SKEditSameItems(host.markObjects, objects));
+}
+
+static BOOL samePlayhead(FixtureShareTimeline *host, int64_t seconds) {
+    return host.playhead.value == seconds && host.playhead.timescale == 1;
+}
+
+static void checkRangeSelection(void) {
+    // Mark In, Mark Out and Clear Selection reach the timeline module directly.
+    NSDictionary *actions = SpliceKit_timelineActions();
+    CHECK([actions[@"setRangeStart"] isEqual:@"setSelectionStart:"] && [actions[@"setRangeEnd"] isEqual:@"setSelectionEnd:"]);
+    CHECK([actions[@"clearRange"] isEqual:@"clearSelection:"]);
+    FixtureShareTimeline *host = rangeHost(@[rangePiece(0, 12, 0), rangePiece(12, 3, 20), rangePiece(15, 5, 0)]);
+    id a = host.clips[0], b = host.clips[1], c = host.clips[2];
     for (NSString *old in @[@"setRangeStart:", @"setRangeEnd:", @"clearRange:"])
         CHECK(![host respondsToSelector:NSSelectorFromString(old)]);
 
     // A partial range inside one clip, in clip time on the entry and project time in the reply.
     NSDictionary *partial = SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2});
     CHECK([partial[@"verified"] boolValue] && [partial[@"startSeconds"] isEqual:@1] && [partial[@"endSeconds"] isEqual:@2]);
-    FixtureRangeEntry *entry = onlyRange(host);
-    CHECK(entry.object == host.clips.firstObject && entry.range.start.value == 101 * 24000 && entry.range.duration.value == 24000);
-    CHECK(!host.legacyMarks && host.managerCalls == 1 && !host.seeks);
+    CHECK([partial[@"endTime"][@"value"] longLongValue] == 48 && [partial[@"endTime"][@"timescale"] intValue] == 24);
+    FigTimeRangeAndObject *entry = onlyRange(host);
+    CHECK(entry != onlyRange(host) && entry.object == a);
+    CHECK(CMTimeRangeEqual(entry.range, CMTimeRangeMake(CMTimeMake(101, 1), CMTimeMake(1, 1))));
+    CHECK(!host.legacyMarks && host.managerCalls == 1 && host.lastReturn && !host.seeks && samePlayhead(host, 3));
+
+    // The same range again changes nothing, so the manager returns NO and the exact state confirms it.
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"verified"] boolValue]);
+    CHECK(host.managerCalls == 2 && !host.lastReturn);
 
     // A whole clip selects only that clip; touching neighbours stay out.
     NSDictionary *whole = SpliceKit_handleSetRange(@{@"startSeconds":@12, @"endSeconds":@15});
     CHECK([whole[@"verified"] boolValue] && [whole[@"endSeconds"] isEqual:@15]);
     entry = onlyRange(host);
-    CHECK(entry.object == host.clips.lastObject && entry.range.start.value == 120 * 24000 && entry.range.duration.value == 3 * 24000);
+    CHECK(entry.object == b && CMTimeRangeEqual(entry.range, CMTimeRangeMake(CMTimeMake(120, 1), CMTimeMake(3, 1))));
+    CHECK(SKEditSameItems(host.markObjects, @[b]));
 
-    // A range across an edit has one entry per clip and reads back as one range.
+    // A range across edits has one clipped entry per clip, in any order, and reads back as one range.
+    host.swapPieces = YES;
+    NSDictionary *three = SpliceKit_handleSetRange(@{@"startSeconds":@11, @"endSeconds":@16});
+    CHECK([three[@"verified"] boolValue] && [three[@"startSeconds"] isEqual:@11] && [three[@"endSeconds"] isEqual:@16]);
+    NSArray *entries = host.selectedRangesOrItems;
+    CHECK(entries.count == 3 && ((FigTimeRangeAndObject *)entries[1]).object == c &&
+          ((FigTimeRangeAndObject *)entries[2]).object == b);
+    CHECK([host.markObjects isEqual:@[a, b, c]]);
+    host.swapPieces = NO;
     NSDictionary *across = SpliceKit_handleSetRange(@{@"startSeconds":@11, @"endSeconds":@13});
     CHECK([across[@"verified"] boolValue] && [across[@"startSeconds"] isEqual:@11] && [across[@"endSeconds"] isEqual:@13]);
-    CHECK(host.marked.count == 2 && ((FixtureRangeEntry *)host.marked[0]).object == host.clips[0] && ((FixtureRangeEntry *)host.marked[1]).object == host.clips[1]);
+    entries = host.selectedRangesOrItems;
+    FigTimeRangeAndObject *first = entries.firstObject, *second = entries.lastObject;
+    CHECK(entries.count == 2 && first.object == a && second.object == b);
+    CHECK(CMTimeRangeEqual(first.range, CMTimeRangeMake(CMTimeMake(111, 1), CMTimeMake(1, 1))));
+    CHECK(CMTimeRangeEqual(second.range, CMTimeRangeMake(CMTimeMake(120, 1), CMTimeMake(1, 1))));
 
     // Guarded edits refuse the range before dispatch.
-    NSArray *original = host.marked;
-    NSUInteger blades = host.blades;
+    NSValue *original = host.markRange;
+    NSArray *originalObjects = host.markObjects;
+    NSUInteger blades = host.blades, calls = host.managerCalls;
     NSDictionary *batch = SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":@"selectClipAtPlayhead"}, @{@"action":@"addMarker"}]});
     CHECK(![batch[@"status"] isEqual:@"ok"] && ![batch[@"completedIndices"] count] && ![batch[@"attemptedIndices"] count]);
     NSDictionary *cut = SpliceKit_handleBladeAtTimes(@{@"times":@[@11.5]});
     CHECK((cut[@"error"] || cut[@"cuts"][0][@"error"]) && ![cut[@"applied"] integerValue]);
-    CHECK(host.blades == blades && !host.targets.count && !host.selectedItems.count && host.marked == original);
+    CHECK(host.blades == blades && !host.targets.count && !host.selectedItems.count && sameMark(host, original, originalObjects));
+    CHECK(host.managerCalls == calls && !host.itemSets);
 
-    // An unconfirmed range restores the earlier range with its original clips.
-    host.ignoreMark = YES;
-    NSDictionary *ignored = SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2});
-    CHECK([ignored[@"error"] isEqual:@"Range not confirmed. Prior selection restored"] && host.marked == original);
-    host.ignoreMark = NO;
+    // An adjusted range, with the playhead moved during the call, restores the earlier range and playhead.
+    host.clampCalls = 1;
+    host.during = ^(FixtureShareTimeline *h) { h.playhead = (SpliceKit_CMTime){7, 1, 1, 0}; };
+    NSDictionary *clamped = SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2});
+    CHECK([clamped[@"error"] isEqual:@"Range not confirmed. Prior selection restored"]);
+    CHECK(host.managerCalls == calls + 2 && sameMark(host, original, originalObjects) && samePlayhead(host, 3) && host.seeks == 1);
 
-    // No selection manager, or a compound clip open in the timeline, is refused unchanged.
-    host.noManager = YES;
-    CHECK(SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"] && host.marked == original);
-    host.noManager = NO;
-    host.otherRoot = [NSObject new];
-    CHECK(SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"] && host.marked == original);
+    // A moved playhead alone also fails the request and is restored.
+    host.during = ^(FixtureShareTimeline *h) { h.playhead = (SpliceKit_CMTime){8, 1, 1, 0}; };
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range not confirmed. Prior selection restored"]);
+    CHECK(host.managerCalls == calls + 4 && sameMark(host, original, originalObjects) && samePlayhead(host, 3));
+
+    // A refusal leaves the earlier range, which needs no second call.
+    host.refuseMark = YES;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range not confirmed. Prior selection restored"]);
+    CHECK(host.managerCalls == calls + 5 && sameMark(host, original, originalObjects));
+    host.refuseMark = NO;
+
+    // When restoration is adjusted too, the reply says so.
+    host.clampCalls = 2;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range and restoration unconfirmed. Inspect the original project"]);
+    CHECK(host.managerCalls == calls + 7 && !sameMark(host, original, originalObjects));
+
+    // A compound clip opened during the call is never restored into.
+    host.markRange = original;
+    host.markObjects = originalObjects;
+    host.during = ^(FixtureShareTimeline *h) { h.otherRoot = [NSObject new]; };
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range and restoration unconfirmed. Inspect the original project"]);
+    CHECK(host.managerCalls == calls + 8 && !host.itemSets && SKEditSameItems(host.markObjects, @[a]));
     host.otherRoot = nil;
 
+    // With selected clips and no range, a failed range restores those clips, unless the root changed.
+    host.selectedItems = @[b];
+    host.itemSets = 0;
+    host.during = ^(FixtureShareTimeline *h) { h.otherRoot = [NSObject new]; };
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range and restoration unconfirmed. Inspect the original project"]);
+    CHECK(!host.itemSets && host.markObjects.count);
+    host.otherRoot = nil;
+    host.selectedItems = @[b];
+    host.itemSets = 0;
+    host.clampCalls = 1;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range not confirmed. Prior selection restored"]);
+    CHECK(host.itemSets == 1 && !host.markRange && host.selectedItems.firstObject == b);
+
+    // Whole-clip entries, or one entry spanning two clips, do not confirm a range.
+    host.fullPieces = YES;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range not confirmed. Prior selection restored"]);
+    host.fullPieces = NO;
+    host.lonePiece = YES;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@11, @"endSeconds":@13})[@"error"]
+           isEqual:@"Range not confirmed. Prior selection restored"]);
+    host.lonePiece = NO;
+    CHECK(host.itemSets == 3 && !host.markRange && host.selectedItems.firstObject == b);
+    host.selectedItems = @[];
+
+    // An incompatible selection manager is never sent.
+    calls = host.managerCalls;
+    for (FixtureCountingManager *manager in @[[FixtureByValueManager new], [FixtureIntFlagManager new]]) {
+        host.manager = manager;
+        CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+               isEqual:@"Range selection is unavailable in this timeline"]);
+        CHECK(!manager.calls && !host.markRange);
+    }
+    host.manager = nil;
+
+    // No selection manager, or a compound clip open in the timeline, is refused unchanged.
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@11, @"endSeconds":@13})[@"verified"] boolValue]);
+    original = host.markRange;
+    originalObjects = host.markObjects;
+    calls = host.managerCalls;
+    host.noManager = YES;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range selection is unavailable in this timeline"] && sameMark(host, original, originalObjects));
+    host.noManager = NO;
+    host.otherRoot = [NSObject new];
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
+           isEqual:@"Range selection is unavailable in this timeline"] && sameMark(host, original, originalObjects));
+    host.otherRoot = nil;
+    CHECK(host.managerCalls == calls);
+
     // A range on an object outside the primary storyline cannot be verified, so nothing changes.
-    FixtureRangeEntry *foreign = [FixtureRangeEntry new];
+    FigTimeRangeAndObject *foreign = [FigTimeRangeAndObject new];
     foreign.object = rangePiece(0, 12, 0);
-    foreign.range = (SpliceKit_CMTimeRange){{100 * 24000, 24000, 1, 0}, {24000, 24000, 1, 0}};
-    host.marked = @[foreign];
-    NSUInteger calls = host.managerCalls;
+    foreign.range = CMTimeRangeMake(CMTimeMake(100, 1), CMTimeMake(1, 1));
+    host.foreign = @[foreign];
     CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
            isEqual:@"Cannot verify selection or range within this timeline"]);
-    CHECK(host.managerCalls == calls && host.marked.firstObject == foreign);
+    CHECK(host.managerCalls == calls);
+    host.foreign = nil;
 
-    // Clear Range clears it through clearSelection:.
-    host.marked = original;
+    // Clear Range clears it through clearSelection:, only on the active timeline.
     NSDictionary *clear = SpliceKit_handleTimelineAction(@{@"action":@"clearRange"});
-    CHECK(!clear[@"error"] && host.clears == 1 && !host.marked.count);
+    CHECK(!clear[@"error"] && host.clears == 1 && !host.markRange);
     CHECK(!SpliceKit_handleTimelineAction(@{@"action":@"setRangeStart"})[@"error"] && host.starts == 1);
     CHECK(!SpliceKit_handleTimelineAction(@{@"action":@"setRangeEnd"})[@"error"] && host.ends == 1);
-    CHECK(!host.legacyMarks);
-    puts("PASS ranges select primary clips through the selection manager, read back in project time, refuse edits and clear");
+    CHECK(!SpliceKit_handleTimelineAction(@{@"action":@"setSelectionEnd"})[@"error"] && host.ends == 2);
+    host.missing = @"clearSelection:";
+    CHECK([SpliceKit_handleTimelineAction(@{@"action":@"clearRange"})[@"error"] isEqual:@"No active timeline handles clearSelection:"]);
+    host.missing = nil;
+    timeline = nil;
+    for (NSString *action in @[@"clearRange", @"setRangeStart", @"setRangeEnd", @"clearSelection"])
+        CHECK([SpliceKit_handleTimelineAction(@{@"action":action})[@"error"] hasPrefix:@"No active timeline handles "]);
+    timeline = host;
+    CHECK(host.clears == 1 && host.starts == 1 && host.ends == 2 && !host.legacyMarks);
+
+    // Endpoints snap to whole frames counted from the first clip and compare in
+    // exact time: three 1001/30000 frames end exactly at 0.1001 seconds.
+    host = rangeHost(@[rangePiece(0, 0.1001, 0), rangePiece(0.1001, 0.1001, 0)]);
+    host.scale = 30000;
+    host.frame = (SpliceKit_CMTime){1001, 30000, 1, 0};
+    for (NSNumber *end in @[@0.1001, @(3 * (1001.0 / 30000)), @0.2002]) {
+        NSDictionary *ntsc = SpliceKit_handleSetRange(@{@"startSeconds":@0, @"endSeconds":end});
+        CHECK([ntsc[@"verified"] boolValue] && [ntsc[@"endTime"][@"timescale"] intValue] == 30000);
+        CHECK([ntsc[@"endTime"][@"value"] longLongValue] == llround(end.doubleValue / (1001.0 / 30000)) * 1001);
+    }
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@0, @"endSeconds":@(0.2002 + 0.4 * 1001 / 30000)})[@"verified"] boolValue]);
+    calls = host.managerCalls;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@0, @"endSeconds":@(0.2002 + 0.6 * 1001 / 30000)})[@"error"]
+           isEqual:@"Cannot verify selection or range within this timeline"] && host.managerCalls == calls);
+
+    // A project that starts at one hour keeps its timecode.
+    host = rangeHost(@[rangePiece(3600, 0.1001, 0), rangePiece(3600.1001, 0.1001, 0)]);
+    host.scale = 30000;
+    host.frame = (SpliceKit_CMTime){1001, 30000, 1, 0};
+    NSDictionary *hour = SpliceKit_handleSetRange(@{@"startSeconds":@(3600 + 1001.0 / 30000), @"endSeconds":@3600.2002});
+    CHECK([hour[@"verified"] boolValue] && [hour[@"startTime"][@"value"] longLongValue] == 3600LL * 30000 + 1001);
+    CHECK([hour[@"endTime"][@"value"] longLongValue] == 3600LL * 30000 + 6006 && host.markObjects.count == 2);
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(3600 - 0.4 * 1001 / 30000), @"endSeconds":@3600.1001})[@"verified"] boolValue]);
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(3600 - 0.6 * 1001 / 30000), @"endSeconds":@3600.1001})[@"error"]
+           isEqual:@"Cannot verify selection or range within this timeline"]);
+    puts("PASS ranges select primary clips through the selection manager's pointer and BOOL, read back exact pieces in project time, refuse edits, restore and clear");
 }
 
 static void checkExportCleanup(void) {
@@ -302,11 +529,15 @@ static void checkExportCleanup(void) {
     host.shareHelper = [FFSequenceExporter new];
     host.mediaIdentifier = @"same";
     host.ignoreMark = YES;
-    CHECK(SpliceKit_handleSetRange(mark)[@"error"] && !host.marked);
+    CHECK(SpliceKit_handleSetRange(mark)[@"error"] && !host.markRange);
     host.ignoreMark = NO;
+    host.selectedItems = @[host.clips.lastObject];
     CHECK([SpliceKit_handleSetRange(mark)[@"verified"] boolValue]);
-    NSArray *range = host.marked;
-    CHECK(onlyRange(host).object == host.clips.firstObject && onlyRange(host).range.start.value == 101 * 24000);
+    NSValue *range = host.markRange;
+    NSArray *rangeObjects = host.markObjects;
+    CHECK(onlyRange(host).object == host.clips.firstObject && onlyRange(host) != onlyRange(host));
+    CHECK(CMTimeRangeEqual(onlyRange(host).range, CMTimeRangeMake(CMTimeMake(101, 1), CMTimeMake(1, 1))));
+    CHECK(host.selectedItems.firstObject == host.clips.lastObject);
 
     FFShareDestination *destination = [FFShareDestination new];
     destination.action = @"original";
@@ -330,7 +561,7 @@ static void checkExportCleanup(void) {
         if (queueCalls) CHECK([result[@"clips"][0][@"files"][0] hasSuffix:@"/Untitled 2.mp4"]);
         if (partial) CHECK([result[@"failedIndex"] isEqual:@1] && [result[@"completedIndices"] isEqual:@[@0]]);
         CHECK(!sBatchShare && [destination.action isEqual:@"original"] && [host.shareHelper methodForSelector:panel] == original);
-        CHECK(host.marked == range && host.selectedItems.firstObject == host.clips.lastObject && !host.seeks);
+        CHECK(sameMark(host, range, rangeObjects) && host.selectedItems.firstObject == host.clips.lastObject && !host.seeks);
     }
     for (NSString *mode in @[@"cancel", @"late", @"expiredPanel", @"expireAfterFirst", @"expireAfterSecond", @"lostReceipt", @"ok"]) {
         shareMode = mode;
@@ -361,7 +592,7 @@ static void checkExportCleanup(void) {
     timeoutMain = NO;
     deferredMain();
     deferredMain = nil;
-    CHECK(!queueCalls && !sBatchShare && host.marked == range);
+    CHECK(!queueCalls && !sBatchShare && sameMark(host, range, rangeObjects));
     CHECK([[NSString stringWithContentsOfFile:existing encoding:NSUTF8StringEncoding error:nil] isEqual:@"protected"]);
     CHECK([NSFileManager.defaultManager removeItemAtPath:folder error:nil]);
     puts("PASS verified ranges, mixed-rate ends, selection, all target URLs, MP4 collision and partial submission");
