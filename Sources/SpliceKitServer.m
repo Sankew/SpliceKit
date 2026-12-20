@@ -6610,15 +6610,77 @@ static BOOL SpliceKit_sameSelection(SpliceKitEditSession *edit, NSDictionary *st
                                CMTimeRangeEqual([live[@"range"] CMTimeRangeValue], [state[@"range"] CMTimeRangeValue])));
 }
 
-// A manager that can both select a range and report what it holds.
+// Final Cut Pro's timeline snapping switch. In 12.4 and 13, on arm64 and
+// x86_64, -[FFAnchoredTimelineModule snappingEnabled] (B16@0:8 or c16@0:8)
+// reads bit 15 of _editorFlags and -setSnappingEnabled: (v20@0:8B16 or
+// v20@0:8c16) only stores that bit. The module's
+// -selectionManager:willSelectTimeRange:withObjects: tests the same bit before
+// it moves the requested range with -[FFSnappingCalculation snapTimeRange:],
+// so with snapping on a range a frame inside a clip becomes the whole clip.
+static BOOL SpliceKit_controlsSnapping(id timeline) {
+    SEL setter = NSSelectorFromString(@"setSnappingEnabled:");
+    if (!SpliceKit_hasGetter(timeline, NSSelectorFromString(@"snappingEnabled"), @encode(BOOL)) ||
+        ![timeline respondsToSelector:setter]) return NO;
+    NSMethodSignature *sig = [timeline methodSignatureForSelector:setter];
+    return sig.numberOfArguments == 3 && !strcmp(sig.methodReturnType, @encode(void)) &&
+           !strcmp([sig getArgumentTypeAtIndex:2], @encode(BOOL));
+}
+
+static BOOL SpliceKit_snapping(id timeline) {
+    return ((BOOL (*)(id, SEL))objc_msgSend)(timeline, NSSelectorFromString(@"snappingEnabled"));
+}
+
+static void SpliceKit_setSnapping(id timeline, BOOL on) {
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(timeline, NSSelectorFromString(@"setSnappingEnabled:"), on);
+}
+
+// TLKSelection's mask for a range mark. Clear Selected Range
+// (-[FFAnchoredTimelineModule clearSelection:] in 12.4 and 13, both
+// architectures) passes the manager's selectedObjectsForSelectionMask:16
+// (@24@0:8Q16) to deselectObjects:selectionMask: (B32@0:8@16Q24 or
+// c32@0:8@16Q24) with the same mask. Setting the timeline's selected items
+// leaves such a mark in place.
+static const NSUInteger SpliceKitRangeSelectionMask = 16;
+
+static BOOL SpliceKit_clearsRanges(id manager) {
+    SEL list = NSSelectorFromString(@"selectedObjectsForSelectionMask:");
+    SEL clear = NSSelectorFromString(@"deselectObjects:selectionMask:");
+    if (![manager respondsToSelector:list] || ![manager respondsToSelector:clear]) return NO;
+    NSMethodSignature *a = [manager methodSignatureForSelector:list], *b = [manager methodSignatureForSelector:clear];
+    return a.numberOfArguments == 3 && !strcmp(a.methodReturnType, @encode(id)) &&
+           !strcmp([a getArgumentTypeAtIndex:2], @encode(NSUInteger)) &&
+           b.numberOfArguments == 4 && !strcmp(b.methodReturnType, @encode(BOOL)) &&
+           !strcmp([b getArgumentTypeAtIndex:2], @encode(id)) && !strcmp([b getArgumentTypeAtIndex:3], @encode(NSUInteger));
+}
+
+// A manager that can select a range, report what it holds and clear it, on a
+// timeline whose snapping can be held off around the call.
 static BOOL SpliceKit_rangeManagerUsable(SpliceKitEditSession *edit) {
     id manager = SpliceKit_rangeManager(edit);
     return SpliceKit_selectsRanges(manager, NSSelectorFromString(@"selectTimeRange:withObjects:byExtendingSelection:")) &&
-           SpliceKit_hasGetter(manager, NSSelectorFromString(@"selectedTimeRangesAndObjects"), @encode(id));
+           SpliceKit_hasGetter(manager, NSSelectorFromString(@"selectedTimeRangesAndObjects"), @encode(id)) &&
+           SpliceKit_clearsRanges(manager) && SpliceKit_controlsSnapping(edit.timeline);
 }
 
 static BOOL SpliceKit_rangeRoot(SpliceKitEditSession *edit) {
     return [edit matches] && SKEditObject(edit.timeline, @"rootItem") == edit.primary;
+}
+
+// Remove every range mark as Clear Selected Range does, then confirm from the
+// manager's own record that none remains.
+static BOOL SpliceKit_clearRangeMarks(SpliceKitEditSession *edit) {
+    id manager = SpliceKit_rangeManager(edit);
+    NSArray *marks = SpliceKit_managerMarks(edit);
+    if (!marks || !SpliceKit_clearsRanges(manager) || !SpliceKit_rangeRoot(edit)) return NO;
+    if (marks.count) {
+        id objects = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(
+            manager, NSSelectorFromString(@"selectedObjectsForSelectionMask:"), SpliceKitRangeSelectionMask);
+        if (![objects isKindOfClass:NSArray.class] || ![objects count]) return NO;
+        ((BOOL (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+            manager, NSSelectorFromString(@"deselectObjects:selectionMask:"), objects, SpliceKitRangeSelectionMask);
+    }
+    NSArray *left = SpliceKit_managerMarks(edit);
+    return left && !left.count && SpliceKit_rangeRoot(edit);
 }
 
 // Select a range as Final Cut Pro's Mark In and Mark Out do: give the timeline
@@ -6626,7 +6688,8 @@ static BOOL SpliceKit_rangeRoot(SpliceKitEditSession *edit) {
 // storyline items it overlaps. The storyline itself is not a selectable object.
 // The manager may adjust the range through the pointer, refuse it, or return NO
 // for a selection that is already identical, so the request is kept separately
-// and the result must read back as exactly the expected pieces.
+// and the result must read back as exactly the expected pieces. The caller
+// holds snapping off, so nothing is sent while it is on.
 static BOOL SpliceKit_selectRange(SpliceKitEditSession *edit, CMTimeRange range, NSArray *expected, BOOL *sent) {
     SEL select = NSSelectorFromString(@"selectTimeRange:withObjects:byExtendingSelection:");
     id timeline = edit.timeline;
@@ -6635,7 +6698,7 @@ static BOOL SpliceKit_selectRange(SpliceKitEditSession *edit, CMTimeRange range,
     if (!SpliceKit_exactRange(range) || !objects.count || !CMTIME_IS_NUMERIC(playhead) || !SpliceKit_rangeRoot(edit))
         return NO;
     id manager = SpliceKit_rangeManager(edit);
-    if (!SpliceKit_rangeManagerUsable(edit)) return NO;
+    if (!SpliceKit_rangeManagerUsable(edit) || SpliceKit_snapping(timeline)) return NO;
     CMTimeRange request = range;
     if (sent) *sent = YES;
     ((BOOL (*)(id, SEL, CMTimeRange *, id, BOOL))objc_msgSend)(manager, select, &request, objects, NO);
@@ -6652,7 +6715,9 @@ static BOOL SpliceKit_restoreSelection(SpliceKitEditSession *edit, NSDictionary 
         if (state[@"pieces"]) {
             if (!SpliceKit_selectRange(edit, [state[@"range"] CMTimeRangeValue], state[@"pieces"], NULL)) return NO;
         } else {
-            if (![edit.timeline respondsToSelector:@selector(setSelectedItems:)] || !SpliceKit_rangeRoot(edit)) return NO;
+            // Without a prior range, clear any mark first: selecting items does not.
+            if (![edit.timeline respondsToSelector:@selector(setSelectedItems:)] || !SpliceKit_clearRangeMarks(edit) ||
+                !SpliceKit_rangeRoot(edit)) return NO;
             ((void (*)(id, SEL, id))objc_msgSend)(edit.timeline, @selector(setSelectedItems:), state[@"items"]);
         }
     }
@@ -6699,7 +6764,7 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
         SpliceKitEditSession *edit = [SpliceKitEditSession capture];
         NSDictionary *state = nil;
         CMTime previous = kCMTimeInvalid;
-        BOOL sent = NO;
+        BOOL sent = NO, held = NO, snapping = NO;
         @try {
             if (edit && (!SpliceKit_rangeManagerUsable(edit) || !SpliceKit_rangeRoot(edit))) {
                 result = @{@"error":@"Range selection is unavailable in this timeline"};
@@ -6717,6 +6782,15 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
             if (!state || !CMTIME_IS_NUMERIC(previous) || !expected.count ||
                 ![edit.timeline respondsToSelector:@selector(setSelectedItems:)]) {
                 result = @{@"error":@"Cannot verify selection or range within this timeline"};
+                return;
+            }
+            // Hold snapping off for the range and any restoration. The prior
+            // state goes back in @finally whatever happens.
+            snapping = SpliceKit_snapping(edit.timeline);
+            held = YES;
+            if (snapping) SpliceKit_setSnapping(edit.timeline, NO);
+            if (SpliceKit_snapping(edit.timeline)) {
+                result = @{@"error":@"Range selection is unavailable in this timeline"};
                 return;
             }
             if (!SpliceKit_selectRange(edit, desired, expected, &sent) ||
@@ -6737,6 +6811,15 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
                 @try { restored = SpliceKit_restoreSelection(edit, state, previous); } @catch (NSException *e) {}
                 result = @{@"error":restored ? @"Range not confirmed. Prior selection restored" :
                     @"Range and restoration unconfirmed. Inspect the original project"};
+            }
+            if (held) {
+                BOOL back = NO;
+                @try {
+                    if (SpliceKit_snapping(edit.timeline) != snapping) SpliceKit_setSnapping(edit.timeline, snapping);
+                    back = SpliceKit_snapping(edit.timeline) == snapping;
+                } @catch (NSException *e) {}
+                if (!back) result = @{@"error":sent ? @"Snapping not restored. Inspect snapping and the range in the original project" :
+                    @"Snapping not restored. Inspect snapping in the original project"};
             }
         }
     });

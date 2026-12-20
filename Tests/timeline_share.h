@@ -233,6 +233,15 @@ static FixtureSelection *selectionMark(double start, double length, NSArray *obj
 @implementation FixtureCountMarksManager
 - (NSUInteger)selectedTimeRangesAndObjects { return 0; }
 @end
+@interface FixtureNoClearManager : FixtureNoMarksManager @end
+@implementation FixtureNoClearManager
+- (NSArray *)selectedTimeRangesAndObjects { return @[]; }
+- (NSArray *)selectedObjectsForSelectionMask:(NSUInteger)mask { return @[]; }
+@end
+@interface FixtureIntMaskManager : FixtureNoClearManager @end
+@implementation FixtureIntMaskManager
+- (BOOL)deselectObjects:(NSArray *)objects selectionMask:(int)mask { return NO; }
+@end
 @interface FixtureIntFlagManager : FixtureCountingManager @end
 @implementation FixtureIntFlagManager
 - (BOOL)selectTimeRange:(CMTimeRange *)range withObjects:(NSArray *)objects byExtendingSelection:(int)extend {
@@ -245,18 +254,25 @@ static FixtureSelection *selectionMark(double start, double length, NSArray *obj
 // 13.0.1, it takes the range by pointer, may write an adjusted range back,
 // returns NO when nothing changed, keeps nothing for the storyline itself, and
 // the module has no setRangeStart:, setRangeEnd: or clearRange: responder.
+// Like FFAnchoredTimelineModule, with snapping on (the default) a range that
+// starts or ends near a clip edge moves to that edge (snapToEdges), and
+// setting selected items leaves a range mark in place (keepMarkOnItems).
 @class FixtureShareTimeline;
 @interface FixtureShareTimeline : FixtureTimeline
 @property (strong) id shareHelper;
 @property (strong) NSValue *markRange;
 @property (copy) NSArray *markObjects, *foreign, *extraMarks;
 @property BOOL ignoreMark, refuseMark, fullPieces, lonePiece, swapPieces, noManager, ignoreItems, lastReturn;
+@property BOOL snapping, snapToEdges, stuckSnapping, keepMarkOnItems, ignoreClear;
+@property NSUInteger snapWrites, snappedSends, rangeClears;
+@property (copy) void (^afterSend)(FixtureShareTimeline *host);
 @property NSUInteger clampCalls, flagCalls;
 @property int32_t scale;
 @property SpliceKit_CMTime frame;
 @property (strong) id otherRoot, manager;
 @property (copy) void (^during)(FixtureShareTimeline *host);
 @property NSUInteger legacyMarks, managerCalls, itemSets, starts, ends, clears;
+- (BOOL)selectTimeRange:(CMTimeRange *)range withObjects:(NSArray *)objects byExtendingSelection:(BOOL)extend;
 @end
 @implementation FixtureShareTimeline
 - (SpliceKit_CMTime)frameDuration { return self.frame.value ? self.frame : [super frameDuration]; }
@@ -309,9 +325,36 @@ static FixtureSelection *selectionMark(double start, double length, NSArray *obj
 }
 - (id)selectionManager { return self.manager ?: self; }
 - (id)rootItem { return self.otherRoot ?: self; }
+- (BOOL)snappingEnabled { return self.snapping; }
+- (void)setSnappingEnabled:(BOOL)on {
+    self.snapWrites++;
+    if (!self.stuckSnapping) self.snapping = on;
+}
+- (NSArray *)selectedObjectsForSelectionMask:(NSUInteger)mask {
+    CHECK(mask == 16);
+    NSMutableArray *objects = [NSMutableArray arrayWithArray:self.markRange ? self.markObjects ?: @[] : @[]];
+    for (FixtureSelection *mark in self.extraMarks ?: @[]) [objects addObjectsFromArray:mark.objects];
+    return objects;
+}
+- (BOOL)deselectObjects:(NSArray *)objects selectionMask:(NSUInteger)mask {
+    CHECK(mask == 16 && objects.count);
+    self.rangeClears++;
+    if (self.ignoreClear) return NO;
+    self.markRange = nil;
+    self.markObjects = nil;
+    self.extraMarks = nil;
+    return YES;
+}
 - (BOOL)selectTimeRange:(CMTimeRange *)range withObjects:(NSArray *)objects byExtendingSelection:(BOOL)extend {
     CHECK(range && !extend && objects.count);
     self.managerCalls++;
+    if (self.snapping) self.snappedSends++;
+    // Snapping moves each end to the nearest edge of the clips selected.
+    if (self.snapping && self.snapToEdges) {
+        CMTimeRange first = fixtureRange([self effectiveRangeOfObject:objects.firstObject]);
+        CMTimeRange last = fixtureRange([self effectiveRangeOfObject:objects.lastObject]);
+        *range = CMTimeRangeFromTimeToTime(first.start, CMTimeRangeGetEnd(last));
+    }
     if (self.during) {
         void (^during)(FixtureShareTimeline *) = self.during;
         self.during = nil;
@@ -334,13 +377,20 @@ static FixtureSelection *selectionMark(double start, double length, NSArray *obj
         self.flagCalls--;
         range->start.flags |= kCMTimeFlags_HasBeenRounded;
     }
+    if (self.afterSend) {
+        void (^after)(FixtureShareTimeline *) = self.afterSend;
+        self.afterSend = nil;
+        after(self);
+    }
     return self.lastReturn = !same;
 }
 - (void)setSelectedItems:(NSArray *)items {
     self.itemSets++;
     if (self.ignoreItems) return;
-    self.markRange = nil;
-    self.markObjects = nil;
+    if (!self.keepMarkOnItems) {
+        self.markRange = nil;
+        self.markObjects = nil;
+    }
     [super setSelectedItems:items];
 }
 // Present in both editors, but its selected item must be a clip, not the storyline.
@@ -362,6 +412,8 @@ static FixtureShareTimeline *rangeHost(NSArray *clips) {
     host.deletions = [NSMutableArray array];
     host.audioTracks = 1;
     host.itemSets = 0;
+    host.snapping = YES;
+    host.snapToEdges = YES;
     return host;
 }
 
@@ -547,7 +599,8 @@ static void checkRangeSelection(void) {
     calls = host.managerCalls;
     for (FixtureCountingManager *manager in @[[FixtureByValueManager new], [FixtureIntFlagManager new],
                                               [FixtureBlockObjectsManager new], [FixtureNoMarksManager new],
-                                              [FixtureCountMarksManager new]]) {
+                                              [FixtureCountMarksManager new], [FixtureNoClearManager new],
+                                              [FixtureIntMaskManager new]]) {
         host.manager = manager;
         CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@1, @"endSeconds":@2})[@"error"]
                isEqual:@"Range selection is unavailable in this timeline"]);
@@ -594,6 +647,9 @@ static void checkRangeSelection(void) {
         CHECK([SpliceKit_handleTimelineAction(@{@"action":action})[@"error"] hasPrefix:@"No active timeline handles "]);
     timeline = host;
     CHECK(host.clears == 1 && host.starts == 1 && host.ends == 2 && !host.legacyMarks);
+
+    // Snapping was on throughout and never on while a range was sent.
+    CHECK(host.snapping && !host.snappedSends);
 
     // A range over a gap or transition is refused before anything is sent, whether
     // that row would report no entry or a valid one. An existing range over one
@@ -688,7 +744,102 @@ static void checkRangeSelection(void) {
     CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(3600 - 0.4 * 1001 / 30000), @"endSeconds":@3600.1001})[@"verified"] boolValue]);
     CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(3600 - 0.6 * 1001 / 30000), @"endSeconds":@3600.1001})[@"error"]
            isEqual:@"Cannot verify selection or range within this timeline"]);
+    CHECK(host.snapping && !host.snappedSends);
     puts("PASS ranges select primary clips through the selection manager's pointer and BOOL, read back exact pieces in project time, refuse edits, restore and clear");
+}
+
+// Final Cut Pro snaps a range a frame inside a clip to the clip's edges while
+// snapping is on, and selecting items leaves a range mark behind (13.0.1, 461052).
+static void checkRangeSnapping(void) {
+    FixtureShareTimeline *host = rangeHost(@[rangePiece(0, 2, 0), rangePiece(2, 6, 0), rangePiece(8, 2, 0)]);
+    id middle = host.clips[1];
+    host.keepMarkOnItems = YES;
+    CMTimeRange inset = CMTimeRangeMake(CMTimeMake(49, 24), CMTimeMake(142, 24));
+
+    // The fixture snaps as Final Cut Pro does when a range is sent with snapping on.
+    CMTimeRange sentRange = inset;
+    [host selectTimeRange:&sentRange withObjects:@[middle] byExtendingSelection:NO];
+    CHECK(CMTimeRangeEqual(sentRange, CMTimeRangeMake(CMTimeMake(2, 1), CMTimeMake(6, 1))) && host.snappedSends == 1);
+    host.markRange = nil;
+    host.markObjects = nil;
+    host.snappedSends = 0;
+    host.managerCalls = 0;
+
+    // setRange holds snapping off for the call, so the inset range is kept, and turns it back on.
+    NSDictionary *kept = SpliceKit_handleSetRange(@{@"startSeconds":@(2 + 1.0 / 24), @"endSeconds":@(8 - 1.0 / 24)});
+    CHECK([kept[@"verified"] boolValue] && [kept[@"startTime"][@"value"] longLongValue] == 49 &&
+          [kept[@"endTime"][@"value"] longLongValue] == 191 && [kept[@"endTime"][@"timescale"] intValue] == 24);
+    CHECK(sameMark(host, [NSValue valueWithCMTimeRange:inset], @[middle]) && host.managerCalls == 1);
+    CHECK(host.snapping && !host.snappedSends && host.snapWrites == 2 && !host.rangeClears && !host.seeks);
+
+    // With snapping already off nothing is written.
+    host.snapping = NO;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@3, @"endSeconds":@4})[@"verified"] boolValue]);
+    CHECK(!host.snapping && host.snapWrites == 2 && host.managerCalls == 2);
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(2 + 1.0 / 24), @"endSeconds":@(8 - 1.0 / 24)})[@"verified"] boolValue]);
+    host.snapping = YES;
+
+    // A failed range restores the earlier range with snapping still off, then snapping.
+    host.clampCalls = 1;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@3, @"endSeconds":@4})[@"error"]
+           isEqual:@"Range not confirmed. Prior selection restored"]);
+    CHECK(sameMark(host, [NSValue valueWithCMTimeRange:inset], @[middle]) && host.managerCalls == 5);
+    CHECK(host.snapping && !host.snappedSends && host.snapWrites == 4 && !host.rangeClears);
+
+    // Snapping that cannot be turned off is restored, and nothing is sent.
+    host.stuckSnapping = YES;
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@3, @"endSeconds":@4})[@"error"]
+           isEqual:@"Range selection is unavailable in this timeline"]);
+    CHECK(host.snapping && host.managerCalls == 5 && host.snapWrites == 5 &&
+          sameMark(host, [NSValue valueWithCMTimeRange:inset], @[middle]));
+    host.stuckSnapping = NO;
+
+    // Snapping that cannot be turned back on is reported, even after a confirmed range.
+    host.afterSend = ^(FixtureShareTimeline *h) { h.stuckSnapping = YES; };
+    CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@3, @"endSeconds":@4})
+           isEqual:@{@"error":@"Snapping not restored. Inspect snapping and the range in the original project"}]);
+    CHECK(!host.snapping && host.managerCalls == 6 && host.snapWrites == 7);
+    host.stuckSnapping = NO;
+    host.snapping = YES;
+
+    // Without exact snapping accessors, or a way to clear a range, nothing is sent.
+    for (NSString *missing in @[@"snappingEnabled", @"setSnappingEnabled:", @"selectedObjectsForSelectionMask:",
+                                @"deselectObjects:selectionMask:"]) {
+        host.missing = missing;
+        NSUInteger writes = host.snapWrites;
+        CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(2 + 1.0 / 24), @"endSeconds":@(8 - 1.0 / 24)})[@"error"]
+               isEqual:@"Range selection is unavailable in this timeline"]);
+        CHECK(host.managerCalls == 6 && host.snapWrites == writes && host.snapping);
+    }
+    host.missing = nil;
+
+    // With no earlier range, a failed range is cleared through the manager before
+    // the items come back. Selecting the items alone would leave the mark.
+    for (NSArray *items in @[@[], @[middle]]) {
+        host.markRange = nil;
+        host.markObjects = nil;
+        host.keepMarkOnItems = NO;
+        host.selectedItems = items;
+        host.keepMarkOnItems = YES;
+        NSUInteger clears = host.rangeClears, sets = host.itemSets;
+        host.clampCalls = 1;
+        CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(2 + 1.0 / 24), @"endSeconds":@(8 - 1.0 / 24)})[@"error"]
+               isEqual:@"Range not confirmed. Prior selection restored"]);
+        CHECK(!host.markRange && !host.markObjects && host.rangeClears == clears + 1 && host.itemSets == sets + 1);
+        CHECK(SKEditSameItems(host.selectedItems, items) && host.snapping && !host.snappedSends);
+
+        // A mark the manager will not clear is reported, never "restored".
+        host.ignoreClear = YES;
+        host.clampCalls = 1;
+        CHECK([SpliceKit_handleSetRange(@{@"startSeconds":@(2 + 1.0 / 24), @"endSeconds":@(8 - 1.0 / 24)})[@"error"]
+               isEqual:@"Range and restoration unconfirmed. Inspect the original project"]);
+        CHECK(host.markRange && host.rangeClears == clears + 2 && host.itemSets == sets + 1 && host.snapping);
+        host.ignoreClear = NO;
+        host.markRange = nil;
+        host.markObjects = nil;
+    }
+    CHECK(host.snapping && !host.snappedSends && !host.seeks);
+    puts("PASS setRange holds snapping off and restores it, and clears a range mark before restoring a selection without one");
 }
 
 static void checkExportCleanup(void) {
@@ -698,6 +849,7 @@ static void checkExportCleanup(void) {
     CHECK([times[@"endTime"][@"value"] longLongValue] == 121001 && [times[@"endTime"][@"timescale"] intValue] == 24000);
 
     checkRangeSelection();
+    checkRangeSnapping();
     NSDictionary *mark = @{@"startSeconds":@1, @"endSeconds":@2};
     FixtureShareTimeline *host = [FixtureShareTimeline new];
     timeline = host;
