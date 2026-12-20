@@ -6433,12 +6433,28 @@ static BOOL SpliceKit_selectsRanges(id manager, SEL select) {
            !strcmp(sig.methodReturnType, @encode(BOOL));
 }
 
+// NO only for a getter that takes no arguments, returns the platform BOOL
+// (B16@0:8 on arm64, c16@0:8 on x86_64 for FFAnchoredObject, FFAnchoredStack,
+// FFAnchoredSequence and FFAnchoredTransition in 12.4 and 13) and answers NO.
+// An item without the getter has no such signal.
+static BOOL SpliceKit_flagOff(id item, NSString *name) {
+    SEL getter = NSSelectorFromString(name);
+    if (![item respondsToSelector:getter]) return YES;
+    NSMethodSignature *sig = [item methodSignatureForSelector:getter];
+    if (sig.numberOfArguments != 2 || strcmp(sig.methodReturnType, @encode(BOOL))) return NO;
+    return !((BOOL (*)(id, SEL))objc_msgSend)(item, getter);
+}
+
 // Only clips are range pieces. A gap or transition may report no entry or an
 // entry of its own, so a range that overlaps one is refused before any send.
+// The class name catches the named rows. isGap and isTransition also catch an
+// item such as a stack (audition) whose active variant is a gap.
 static BOOL SpliceKit_rangeRowSupported(NSDictionary *row) {
     NSString *type = row[@"source"][@"class"];
+    id item = row[@"item"];
     return [type isKindOfClass:NSString.class] && ![type containsString:@"Gap"] &&
-           ![type containsString:@"Transition"];
+           ![type containsString:@"Transition"] && item &&
+           SpliceKit_flagOff(item, @"isGap") && SpliceKit_flagOff(item, @"isTransition");
 }
 
 static BOOL SpliceKit_rangeCrossesUnsupported(SpliceKitEditSession *edit, CMTimeRange range) {
@@ -6529,15 +6545,59 @@ static NSArray *SpliceKit_expectedPieces(SpliceKitEditSession *edit, CMTimeRange
     return CMTimeRangeEqual(SpliceKit_rangeUnion(pieces), range) ? pieces : nil;
 }
 
+static id SpliceKit_rangeManager(SpliceKitEditSession *edit) {
+    return SKEditObject(SKEditObject(edit.timeline, @"timelineView"), @"selectionManager");
+}
+
+static BOOL SpliceKit_hasGetter(id object, SEL getter, const char *type) {
+    NSMethodSignature *sig = [object respondsToSelector:getter] ? [object methodSignatureForSelector:getter] : nil;
+    return sig.numberOfArguments == 2 && !strcmp(sig.methodReturnType, type);
+}
+
+// The selection manager's own record of range selections. In 12.4 and 13
+// -[TLKSelectionManager selectedTimeRangesAndObjects] (@16@0:8) lists
+// TLKSelection objects with -timeRange (by value, in primary storyline time)
+// and -objects (@16@0:8). Unlike the media entries, which leave out any part
+// in a gap or transition, it keeps the whole range. Each mark must be an exact
+// range over a non-empty object array. nil if anything cannot be read.
+static NSArray *SpliceKit_managerMarks(SpliceKitEditSession *edit) {
+    id manager = SpliceKit_rangeManager(edit);
+    SEL list = NSSelectorFromString(@"selectedTimeRangesAndObjects");
+    SEL timeRange = NSSelectorFromString(@"timeRange"), objects = NSSelectorFromString(@"objects");
+    if (!SpliceKit_hasGetter(manager, list, @encode(id))) return nil;
+    id value = ((id (*)(id, SEL))objc_msgSend)(manager, list);
+    NSArray *selections = !value ? @[] : [value isKindOfClass:NSArray.class] ? value :
+        [value isKindOfClass:NSSet.class] ? [value allObjects] :
+        [value isKindOfClass:NSOrderedSet.class] ? [value array] : nil;
+    if (!selections) return nil;
+    NSMutableArray *marks = [NSMutableArray array];
+    for (id selection in selections) {
+        if (!SpliceKit_hasGetter(selection, timeRange, @encode(CMTimeRange)) ||
+            !SpliceKit_hasGetter(selection, objects, @encode(id))) return nil;
+        CMTimeRange range = ((CMTimeRange (*)(id, SEL))STRET_MSG)(selection, timeRange);
+        id items = ((id (*)(id, SEL))objc_msgSend)(selection, objects);
+        if (!SpliceKit_exactRange(range) || ![items isKindOfClass:NSArray.class] || ![items count]) return nil;
+        [marks addObject:@{@"range":[NSValue valueWithCMTimeRange:range], @"objects":[items copy]}];
+    }
+    return marks;
+}
+
+// The visible selection, confirmed by the manager's record. Plain items need
+// no range mark. A range needs exactly one mark with the same range over the
+// same objects as its pieces, so a part hidden in a gap or transition, or a
+// mark with no visible entry at all, makes the selection unverifiable.
 static NSDictionary *SpliceKit_selectionState(SpliceKitEditSession *edit) {
     if (![edit matches]) return nil;
     NSArray *items = SKEditSelection(edit.timeline);
     NSArray *all = [edit selectedRanges];
-    if (!items || !all) return nil;
-    if (SKEditSameItems(items, all)) return @{@"items":items};
+    NSArray *marks = SpliceKit_managerMarks(edit);
+    if (!items || !all || !marks) return nil;
+    if (SKEditSameItems(items, all)) return marks.count ? nil : @{@"items":items};
     NSArray *pieces = SpliceKit_rangePieces(edit, all);
     CMTimeRange range = pieces.count ? SpliceKit_rangeUnion(pieces) : kCMTimeRangeInvalid;
-    if (!CMTIMERANGE_IS_VALID(range)) return nil;
+    if (!CMTIMERANGE_IS_VALID(range) || marks.count != 1 ||
+        !CMTimeRangeEqual([marks[0][@"range"] CMTimeRangeValue], range) ||
+        !SKEditSameItems(marks[0][@"objects"], [pieces valueForKey:@"item"])) return nil;
     return @{@"items":items, @"pieces":pieces, @"objects":[pieces valueForKey:@"item"],
              @"range":[NSValue valueWithCMTimeRange:range]};
 }
@@ -6546,7 +6606,15 @@ static BOOL SpliceKit_sameSelection(SpliceKitEditSession *edit, NSDictionary *st
     NSDictionary *live = SpliceKit_selectionState(edit);
     return live && SKEditSameItems(live[@"items"], state[@"items"]) &&
         (live[@"pieces"] != nil) == (state[@"pieces"] != nil) &&
-        (!state[@"pieces"] || SpliceKit_samePieces(live[@"pieces"], state[@"pieces"]));
+        (!state[@"pieces"] || (SpliceKit_samePieces(live[@"pieces"], state[@"pieces"]) &&
+                               CMTimeRangeEqual([live[@"range"] CMTimeRangeValue], [state[@"range"] CMTimeRangeValue])));
+}
+
+// A manager that can both select a range and report what it holds.
+static BOOL SpliceKit_rangeManagerUsable(SpliceKitEditSession *edit) {
+    id manager = SpliceKit_rangeManager(edit);
+    return SpliceKit_selectsRanges(manager, NSSelectorFromString(@"selectTimeRange:withObjects:byExtendingSelection:")) &&
+           SpliceKit_hasGetter(manager, NSSelectorFromString(@"selectedTimeRangesAndObjects"), @encode(id));
 }
 
 static BOOL SpliceKit_rangeRoot(SpliceKitEditSession *edit) {
@@ -6566,8 +6634,8 @@ static BOOL SpliceKit_selectRange(SpliceKitEditSession *edit, CMTimeRange range,
     CMTime playhead = SKEditTime(timeline, @"playheadTime");
     if (!SpliceKit_exactRange(range) || !objects.count || !CMTIME_IS_NUMERIC(playhead) || !SpliceKit_rangeRoot(edit))
         return NO;
-    id manager = SKEditObject(SKEditObject(timeline, @"timelineView"), @"selectionManager");
-    if (!SpliceKit_selectsRanges(manager, select)) return NO;
+    id manager = SpliceKit_rangeManager(edit);
+    if (!SpliceKit_rangeManagerUsable(edit)) return NO;
     CMTimeRange request = range;
     if (sent) *sent = YES;
     ((BOOL (*)(id, SEL, CMTimeRange *, id, BOOL))objc_msgSend)(manager, select, &request, objects, NO);
@@ -6633,6 +6701,10 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
         CMTime previous = kCMTimeInvalid;
         BOOL sent = NO;
         @try {
+            if (edit && (!SpliceKit_rangeManagerUsable(edit) || !SpliceKit_rangeRoot(edit))) {
+                result = @{@"error":@"Range selection is unavailable in this timeline"};
+                return;
+            }
             state = SpliceKit_selectionState(edit);
             previous = SKEditTime(edit.timeline, @"playheadTime");
             CMTimeRange desired = edit ? SpliceKit_frameRange(edit, startSec.doubleValue, endSec.doubleValue)
