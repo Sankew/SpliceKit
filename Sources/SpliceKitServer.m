@@ -2949,9 +2949,11 @@ static NSDictionary *SpliceKit_timelineActions(void) {
         @"shareSelection":   @"shareSelection:",
 
         // Range selection (in/out points)
-        @"setRangeStart":    @"setRangeStart:",
-        @"setRangeEnd":      @"setRangeEnd:",
-        @"clearRange":       @"clearRange:",
+        // Final Cut Pro 12.4 and 13 name Mark In, Mark Out and Clear Selection
+        // (I, O and Option-X) setSelectionStart:, setSelectionEnd: and clearSelection:.
+        @"setRangeStart":    @"setSelectionStart:",
+        @"setRangeEnd":      @"setSelectionEnd:",
+        @"clearRange":       @"clearSelection:",
 
         // Keyframes
         @"addKeyframe":      @"addKeyframe:",
@@ -6340,6 +6342,38 @@ static NSArray *SpliceKit_rangeItems(id timeline) {
     return [value isKindOfClass:NSArray.class] ? [value copy] : nil;
 }
 
+// Final Cut Pro 12.4 and 13 report a range as one entry per primary storyline
+// item. Each entry's -object is the item and its -range is in that item's own
+// time, so convert it to primary storyline time before comparing. Only one
+// contiguous range on the primary storyline is verifiable.
+static NSDictionary *SpliceKit_rangeSelection(SpliceKitEditSession *edit, NSArray *entries) {
+    SEL convert = NSSelectorFromString(@"localToContainerTimeRange:container:");
+    NSMutableArray *objects = [NSMutableArray array];
+    CMTimeRange total = kCMTimeRangeInvalid;
+    for (id entry in entries) {
+        id item = SKEditObject(entry, @"object");
+        CMTimeRange local = SKEditRange(entry, @"range");
+        BOOL row = NO;
+        for (NSDictionary *candidate in edit.rows) if (candidate[@"item"] == item) row = YES;
+        NSMethodSignature *sig = [item respondsToSelector:convert] ? [item methodSignatureForSelector:convert] : nil;
+        if (!row || [objects indexOfObjectIdenticalTo:item] != NSNotFound ||
+            SKEditObject(item, @"container") != edit.primary || sig.numberOfArguments != 4 ||
+            sig.methodReturnLength != sizeof(CMTimeRange) || [sig getArgumentTypeAtIndex:2][0] != '{' ||
+            [sig getArgumentTypeAtIndex:3][0] != '@' || !CMTIME_IS_NUMERIC(local.start) ||
+            !CMTIME_IS_NUMERIC(local.duration) || local.start.epoch || local.duration.epoch ||
+            local.duration.value <= 0) return nil;
+        CMTimeRange r = ((CMTimeRange (*)(id, SEL, CMTimeRange, id))STRET_MSG)(item, convert, local, edit.primary);
+        if (!CMTIME_IS_NUMERIC(r.start) || !CMTIME_IS_NUMERIC(r.duration) || r.start.epoch ||
+            r.duration.epoch || r.duration.value <= 0) return nil;
+        if (objects.count && (CMTimeCompare(r.start, CMTimeRangeGetEnd(total)) > 0 ||
+                              CMTimeCompare(CMTimeRangeGetEnd(r), total.start) < 0)) return nil;
+        total = objects.count ? CMTimeRangeGetUnion(total, r) : r;
+        [objects addObject:item];
+    }
+    if (!objects.count) return nil;
+    return @{@"range":[NSValue valueWithCMTimeRange:total], @"objects":objects};
+}
+
 static NSDictionary *SpliceKit_selectionState(SpliceKitEditSession *edit) {
     if (![edit matches]) return nil;
     NSArray *items = SKEditSelection(edit.timeline);
@@ -6347,45 +6381,45 @@ static NSDictionary *SpliceKit_selectionState(SpliceKitEditSession *edit) {
     if (!items || !all) return nil;
     NSMutableDictionary *state = [@{@"items":items} mutableCopy];
     if (SKEditSameItems(items, all)) return state;
-    if (all.count != 1) return nil;
-    id selected = all.firstObject;
-    CMTimeRange r = SKEditRange(selected, @"timeRange");
-    if (!CMTIMERANGE_IS_VALID(r)) r = SKEditRange(selected, @"range");
-    if (!CMTIMERANGE_IS_VALID(r)) r = SKEditRange(selected, @"CMTimeRangeValue");
-    if (!CMTIME_IS_NUMERIC(r.start) || !CMTIME_IS_NUMERIC(r.duration) || r.start.epoch ||
-        r.duration.epoch || r.duration.value <= 0) return nil;
-    state[@"range"] = [NSValue valueWithCMTimeRange:r];
-    state[@"anchor"] = SKEditObject(selected, @"anchoredObject") ?: SKEditObject(selected, @"item") ?: edit.primary;
+    NSDictionary *range = SpliceKit_rangeSelection(edit, all);
+    if (!range) return nil;
+    [state addEntriesFromDictionary:range];
     return state;
 }
 
 static BOOL SpliceKit_sameSelection(SpliceKitEditSession *edit, NSDictionary *state) {
     NSDictionary *live = SpliceKit_selectionState(edit);
-    return live && SKEditSameItems(live[@"items"], state[@"items"]) && live[@"anchor"] == state[@"anchor"] &&
+    return live && SKEditSameItems(live[@"items"], state[@"items"]) &&
+        (live[@"objects"] == state[@"objects"] || SKEditSameItems(live[@"objects"], state[@"objects"])) &&
         (live[@"range"] == state[@"range"] || [live[@"range"] isEqual:state[@"range"]]);
 }
 
-static BOOL SpliceKit_selectRange(SpliceKitEditSession *edit, CMTimeRange range, id item) {
-    SEL set = NSSelectorFromString(@"_selectRange:extendRange:selectedItem:");
+// Select a range as Final Cut Pro's Mark In and Mark Out do: give the timeline
+// view's selection manager the range in primary storyline time with the primary
+// storyline items it overlaps. The storyline itself is not a selectable object,
+// and the responder actions use the skimmer position. Pass the original objects
+// to restore an earlier range exactly.
+static BOOL SpliceKit_selectRange(SpliceKitEditSession *edit, CMTimeRange range, NSArray *objects) {
+    SEL select = NSSelectorFromString(@"selectTimeRange:withObjects:byExtendingSelection:");
     id timeline = edit.timeline;
     CMTime end = CMTimeRangeGetEnd(range);
-    if (![edit matches] || !CMTIME_IS_NUMERIC(end) || range.duration.value <= 0) return NO;
-    if ([timeline respondsToSelector:set]) {
-        NSMethodSignature *sig = [timeline methodSignatureForSelector:set];
-        if (sig.numberOfArguments != 5 || [sig getArgumentTypeAtIndex:2][0] != '{') return NO;
-        ((void (*)(id, SEL, CMTimeRange, BOOL, id))objc_msgSend)(timeline, set, range, NO, item);
-    } else {
-        SEL markIn = @selector(setRangeStart:), markOut = @selector(setRangeEnd:);
-        // The mark-out command includes its current frame.
-        CMTime last = CMTimeSubtract(end, edit.frame);
-        if (![timeline respondsToSelector:markIn] || ![timeline respondsToSelector:markOut] ||
-            CMTimeCompare(last, range.start) < 0 || !SKEditSeek(timeline, edit.sequence, range.start, NULL)) return NO;
-        ((void (*)(id, SEL, id))objc_msgSend)(timeline, markIn, nil);
-        NSDictionary *inState = SpliceKit_selectionState(edit);
-        if (!inState[@"range"] || CMTimeCompare([inState[@"range"] CMTimeRangeValue].start, range.start) ||
-            !SKEditSeek(timeline, edit.sequence, last, NULL)) return NO;
-        ((void (*)(id, SEL, id))objc_msgSend)(timeline, markOut, nil);
+    if (![edit matches] || !CMTIME_IS_NUMERIC(end) || range.duration.value <= 0 ||
+        SKEditObject(timeline, @"rootItem") != edit.primary) return NO;
+    id manager = SKEditObject(SKEditObject(timeline, @"timelineView"), @"selectionManager");
+    NSMethodSignature *sig = [manager respondsToSelector:select] ? [manager methodSignatureForSelector:select] : nil;
+    if (sig.numberOfArguments != 5 || [sig getArgumentTypeAtIndex:2][0] != '{' ||
+        [sig getArgumentTypeAtIndex:3][0] != '@') return NO;
+    if (!objects) {
+        NSMutableArray *overlapping = [NSMutableArray array];
+        for (NSDictionary *row in edit.rows) {
+            CMTimeRange r = [row[@"range"] CMTimeRangeValue];
+            if (CMTimeCompare(r.start, end) < 0 && CMTimeCompare(CMTimeRangeGetEnd(r), range.start) > 0)
+                [overlapping addObject:row[@"item"]];
+        }
+        objects = overlapping;
     }
+    if (!objects.count) return NO;
+    ((void (*)(id, SEL, CMTimeRange, id, BOOL))objc_msgSend)(manager, select, range, objects, NO);
     NSValue *live = SpliceKit_selectionState(edit)[@"range"];
     return live && CMTimeRangeEqual(live.CMTimeRangeValue, range);
 }
@@ -6394,7 +6428,7 @@ static BOOL SpliceKit_restoreSelection(SpliceKitEditSession *edit, NSDictionary 
     if (![edit matches]) return NO;
     if (!SpliceKit_sameSelection(edit, state)) {
         if (state[@"range"]) {
-            if (!SpliceKit_selectRange(edit, [state[@"range"] CMTimeRangeValue], state[@"anchor"])) return NO;
+            if (!SpliceKit_selectRange(edit, [state[@"range"] CMTimeRangeValue], state[@"objects"])) return NO;
         } else {
             if (![edit matches] || ![edit.timeline respondsToSelector:@selector(setSelectedItems:)]) return NO;
             ((void (*)(id, SEL, id))objc_msgSend)(edit.timeline, @selector(setSelectedItems:), state[@"items"]);
@@ -6431,7 +6465,7 @@ static NSDictionary *SpliceKit_handleSetRange(NSDictionary *params) {
             CMTimeRange desired = CMTimeRangeFromTimeToTime(CMTimeMakeWithSeconds(a, edit.frame.timescale),
                                                              CMTimeMakeWithSeconds(b, edit.frame.timescale));
             attempted = YES;
-            if (!SpliceKit_selectRange(edit, desired, edit.primary)) return;
+            if (!SpliceKit_selectRange(edit, desired, nil)) return;
             NSValue *readback = SpliceKit_selectionState(edit)[@"range"];
             if (!readback || !CMTimeRangeEqual(readback.CMTimeRangeValue, desired)) return;
             result = @{@"status":@"ok", @"verified":@YES, @"rangeStartSet":@YES, @"rangeEndSet":@YES,
