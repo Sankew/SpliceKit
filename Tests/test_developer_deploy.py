@@ -60,10 +60,14 @@ class DeveloperDeploymentTests(unittest.TestCase):
         self.args = argparse.Namespace(
             app=str(self.app), expected=json.dumps(self.saved), launch=False,
             framework=build / "SpliceKit", license=build / "Lua-LICENSE.txt", info=build / "SpliceKit-Info.plist",
+            mixer_resources=build / "RolesBasedMixer",
             vp9=build / "vp9/Codecs/SpliceKitVP9Decoder.bundle",
             mkv=build / "mkv/FormatReaders/SpliceKitMKVImport.bundle",
             tool=[build / "beat-detector"], entitlements=build / "entitlements.plist")
         self.args.framework.write_bytes(universal(6))
+        (self.args.mixer_resources / "manual").mkdir(parents=True)
+        (self.args.mixer_resources / "manual/index.html").write_text("mixer help")
+        (self.args.mixer_resources / "LICENSE").write_text("mixer license")
         for file in [self.args.info, self.args.license, self.args.entitlements, *self.args.tool]:
             file.write_text("new payload")
             file.chmod(0o700)
@@ -726,6 +730,9 @@ with patch.object(subprocess, 'run', side_effect=run):
     def test_direct_deploy_rechecks_the_desired_copy_and_does_not_launch(self):
         result = self.run_make("deploy")
         self.assertEqual(result.returncode, 0, result.stderr)
+        mixer = self.app / deploy.FRAMEWORK / "Resources/RolesBasedMixer"
+        self.assertEqual((mixer / "LICENSE").read_text(), "mixer license")
+        self.assertEqual((mixer / "manual/index.html").read_text(), "mixer help")
         self.assertFalse((self.root / "opened").exists())
         self.assertEqual(self.tool.read_text(), "new payload")
         result = self.run_make("launch", {"SPLICEKIT_DEPLOY_APP": str(self.app),

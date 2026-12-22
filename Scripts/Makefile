@@ -11,7 +11,7 @@ CC = clang
 ARCHS = -arch arm64 -arch x86_64
 MACOSX_DEPLOYMENT_TARGET = 14.0
 MIN_VERSION = -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
-FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -framework CoreMedia -framework Speech -framework CoreServices -framework CoreImage -framework Metal -framework MetalKit -framework QuartzCore -framework Vision -framework ScreenCaptureKit
+FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework Speech -framework CoreServices -framework CoreImage -framework Metal -framework MetalKit -framework QuartzCore -framework Vision -framework ScreenCaptureKit
 MODULE_CACHE_DIR = $(BUILD_DIR)/ModuleCache
 OBJC_FLAGS = -fobjc-arc -fmodules -fmodules-cache-path="$(abspath $(MODULE_CACHE_DIR))"
 OBJCXX_FLAGS = $(OBJC_FLAGS) -std=c++17
@@ -39,7 +39,9 @@ READ_PROJECT_VERSION = $(call READ_BUILD_SETTING,CURRENT_PROJECT_VERSION)
 endif
 DSYM = $(OUTPUT).dSYM
 
-OBJC_SOURCES = $(wildcard Sources/*.m)
+# RoleBus.m includes the other mixer implementation files in one translation unit.
+ROLE_MIXER = Sources/RolesBasedMixer
+OBJC_SOURCES = $(wildcard Sources/*.m) $(ROLE_MIXER)/RoleBus.m
 OBJCXX_SOURCES = $(wildcard Sources/*.mm)
 OBJS = $(patsubst Sources/%.m,$(BUILD_DIR)/obj/%.o,$(OBJC_SOURCES)) \
 	$(patsubst Sources/%.mm,$(BUILD_DIR)/obj/%.o,$(OBJCXX_SOURCES))
@@ -106,10 +108,23 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 
 .PHONY: all clean deploy launch recover-deploy tools url-import-tools audio-bus-probe install-audio-bus-probe uninstall-audio-bus-probe symbols vp9-prototype mkv-prototype mcp-setup mcp-doctor
 
-all: $(OUTPUT) $(LUA_LICENSE)
+all: $(OUTPUT) $(LUA_LICENSE) mixer-resources
 
-.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge
-test-native: test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge
+.PHONY: mixer-resources
+mixer-resources: $(ROLE_MIXER)/LICENSE $(ROLE_MIXER)/manual/index.html | $(BUILD_DIR)
+	@rsync -rt --delete --delete-excluded --include='/LICENSE' --include='/manual/' \
+		--include='/manual/index.html' --include='/manual/img/' --include='/manual/img/*.jpg' \
+		--exclude='*' "$(ROLE_MIXER)/" "$(BUILD_DIR)/RolesBasedMixer/"
+
+.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge test-roles-based-mixer
+test-native: test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge test-roles-based-mixer
+
+test-roles-based-mixer:
+	@if /usr/bin/arch -arm64 /usr/bin/true 2>/dev/null; then \
+		bash $(ROLE_MIXER)/tests/run.sh; \
+	else \
+		echo "Skipping Roles Based Mixer tests (Apple silicon required)"; \
+	fi
 
 test-mixer-bridge: $(MIXER_BRIDGE_TEST)
 	$(TEST_RUNNER) "$(MIXER_BRIDGE_TEST)"
@@ -228,8 +243,8 @@ url-import-tools:
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(BUILD_DIR)/obj: | $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/obj
+$(BUILD_DIR)/obj $(BUILD_DIR)/obj/RolesBasedMixer: | $(BUILD_DIR)
+	@mkdir -p "$@"
 
 $(SILENCE_DETECTOR): Tools/silence-detector.swift
 $(STRUCTURE_ANALYZER): Tools/structure-analyzer.swift
@@ -277,6 +292,8 @@ $(LUA_LICENSE): $(LUA_DIR)/lua.h
 		mv "$$tmp" "$@"
 
 $(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/SpliceKitServer.o $(BUILD_DIR)/obj/SpliceKitDebugUI.o: Sources/SpliceKitMenuResolver.h
+$(BUILD_DIR)/obj/SpliceKit.o $(BUILD_DIR)/obj/RolesBasedMixer/RoleBus.o: $(ROLE_MIXER)/RoleBus.h
+$(BUILD_DIR)/obj/RolesBasedMixer/RoleBus.o: $(wildcard $(ROLE_MIXER)/RoleBus*.m) | $(BUILD_DIR)/obj/RolesBasedMixer
 $(BUILD_DIR)/obj/SpliceKitLua.o: $(LUA_DIR)/lua.h
 $(BUILD_DIR)/obj/SpliceKitTimelineEdits.o $(BUILD_DIR)/obj/SpliceKitServer.o \
 $(BUILD_DIR)/obj/SpliceKitCommandPalette.o $(BUILD_DIR)/obj/SpliceKitTranscriptPanel.o: Sources/SpliceKitTimelineEdits.h
@@ -351,10 +368,11 @@ $(FRAMEWORK_INFO): $(VERSION_FILE) FORCE
 		plutil -insert CFBundleExecutable -string SpliceKit "$$tmp"; \
 		mv "$$tmp" "$@"
 
-DEPLOY_INPUTS = $(OUTPUT) $(LUA_LICENSE) $(FRAMEWORK_INFO) tools vp9-prototype mkv-prototype
+DEPLOY_INPUTS = $(OUTPUT) $(LUA_LICENSE) $(FRAMEWORK_INFO) mixer-resources tools vp9-prototype mkv-prototype
 deploy: $(DEPLOY_INPUTS)
 	@"$(DEPLOY_PYTHON)" Scripts/deploy.py deploy $(DEPLOY_LAUNCH) \
 		--framework "$(OUTPUT)" --license "$(LUA_LICENSE)" --info "$(FRAMEWORK_INFO)" \
+		--mixer-resources "$(BUILD_DIR)/RolesBasedMixer" \
 		--vp9 "$(VP9_DECODER_BUNDLE)" --mkv "$(MKV_IMPORT_BUNDLE)" --entitlements "$(ENTITLEMENTS)" \
 		$(foreach tool,$(SWIFT_TOOLS),--tool "$(tool)")
 

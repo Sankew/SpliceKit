@@ -1,5 +1,5 @@
 // RBBusModel (phase 0): the single model behind every bus view (mixer pane, roles-index rows, timeline lane).
-// #included into RoleBus.m (uses its statics: msg0, savedBusses, gStore, writeStore, archive, ...). Call rbm_install(meta) from rb_init.
+// #included into RoleBus.m (uses its statics: msg0, savedBusses, gStore, writeStore, archive, ...).
 //
 // A bus = one per AUDIO MAIN ROLE of the open project. State = an FFEffectStack (effects + audioLevelChannel).
 //   shown bus clip  -> its live localAudioEffects (legacy, wins)
@@ -842,32 +842,46 @@ static NSArray *rbm_presetEffects(NSString *effectID) {
         return [fxs isKindOfClass:[NSArray class]] ? fxs : @[];
     } @catch (id e) { rb_log(@"preset: exception %@", e); return @[]; }
 }
+// Final Cut fills in an audio unit's parameters when it joins the stack, so
+// only its identity and switch can match the state from before. Any other
+// effect must arrive unchanged, and so must everything already in the stack.
+static BOOL rbm_effectsJoined(id st, NSArray *before, NSArray *added, NSArray *states) {
+    NSArray *now = rbm_stackState(st)[@"effects"];
+    if (now.count != before.count + added.count ||
+        ![[now subarrayWithRange:NSMakeRange(0, before.count)] isEqual:before]) return NO;
+    Class unit = objc_getClass("FFAudioUnitEffect");
+    for (NSUInteger i = 0; i < added.count; i++) {
+        NSArray *state = states[i], *joined = now[before.count + i];
+        if ([joined isEqual:state]) continue;
+        if (!unit || ![added[i] isKindOfClass:unit] ||
+            ![joined[0] isEqual:state[0]] || ![joined[1] isEqual:state[1]]) return NO;
+    }
+    return YES;
+}
 static NSString *rbm_addEffect(id st, NSString *effectID) {
-    NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
-    if (!expected) return @"could not read the effect stack";
+    NSArray *before = rbm_stackState(st)[@"effects"];
+    if (!before) return @"could not read the effect stack";
     Class ek = objc_getClass("FFEffect");
     NSArray *pfx = rbm_presetEffects(effectID);
     if (pfx) {
         if (!pfx.count) return @"effects preset holds no audio effects (or could not be read)";
+        NSMutableArray *added = [NSMutableArray array], *states = [NSMutableArray array];
         for (id f in pfx) {
             id c = [f copy];
             NSArray *state = rbm_effectState(f);
             if (!c || !state) return @"could not copy every preset effect";
-            [expected addObject:state];
+            [added addObject:c]; [states addObject:state];
             ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), c);
         }
-        if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"the applied preset differs";
-        return nil;
+        return rbm_effectsJoined(st, before, added, states) ? nil : @"the applied preset differs";
     }
     id fx = nil;
     if ([ek respondsToSelector:SEL_("newEffectWithID:")]) fx = (__bridge_transfer id)((void *(*)(id,SEL,id))objc_msgSend)(ek, SEL_("newEffectWithID:"), effectID);
     if (!fx) return [NSString stringWithFormat:@"unknown effect ID '%@'", effectID];
     NSArray *state = rbm_effectState(fx);
     if (!state || ![state.firstObject isEqual:effectID]) return @"could not identify the new effect";
-    [expected addObject:state];
     ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), fx);
-    if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"the added effect differs";
-    return nil;
+    return rbm_effectsJoined(st, before, @[fx], @[state]) ? nil : @"the added effect differs";
 }
 static NSString *rbm_removeEffect(id st, NSUInteger i) {
     NSArray *fx = [msg0(st, "effects") copy];
@@ -885,8 +899,15 @@ static NSString *rbm_enableEffect(id st, NSUInteger i, BOOL on) {
     if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
     NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
     if (i >= expected.count) return @"could not read the effect stack";
-    NSMutableArray *effect = [expected[i] mutableCopy];
-    effect[1] = @(on); expected[i] = effect;
+    // Final Cut also keeps on/off inside the effect's channel state. Read the
+    // expected state from a private copy with the same switch.
+    id copy = [fx[i] copy];
+    if (!copy) return @"could not copy the effect";
+    if (![rbm_effectState(copy) isEqual:expected[i]]) return @"the copied effect differs from the one in the stack";
+    ((void(*)(id,SEL,BOOL))objc_msgSend)(copy, SEL_("setEnabled:"), on);
+    NSArray *effect = rbm_effectState(copy);
+    if (!effect || [effect[1] boolValue] != on) return @"could not read the effect state";
+    expected[i] = effect;
     ((void(*)(id,SEL,BOOL))objc_msgSend)(fx[i], SEL_("setEnabled:"), on);
     return [expected isEqual:rbm_stackState(st)[@"effects"]] ? nil : @"could not confirm effect bypass";
 }

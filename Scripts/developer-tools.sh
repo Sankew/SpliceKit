@@ -1,5 +1,5 @@
 #!/bin/bash
-# Shared by the two source installers and the patcher. 'patcher' only checks
+# Shared by the Editor Toolkit installer and the patcher. 'patcher' only checks
 # readiness. Its Install button owns the request to macOS. The patcher
 # reserves 10 for installable missing tools, 2 for repair, 3 for temporary
 # storage and 4 for a moved or missing Xcode selection.
@@ -8,7 +8,7 @@ set -eo pipefail
 client=$1
 case "$client" in
     patcher) target=() ;;
-    mixer|toolkit) target=(-arch arm64 -mmacosx-version-min=14.0) ;;
+    toolkit) target=(-arch arm64 -mmacosx-version-min=14.0) ;;
     *) exit 2 ;;
 esac
 
@@ -81,9 +81,6 @@ if ! /usr/bin/xcrun --no-cache --sdk macosx clang "${target[@]}" -framework Foun
     # Some upgrades leave clang but remove the selected xcrun. Only use
     # that clue after a failed build, so a working selection always wins.
     if [[ "$provider" == clt && ! -x "$selected/usr/bin/xcrun" ]]; then unavailable missing; fi
-    unavailable repair
-fi
-if [[ "$1" == mixer ]] && ! /usr/bin/xcrun --no-cache --sdk macosx nm -gU "$work/check" >/dev/null; then
     unavailable repair
 fi
 echo "Developer tools ready ($selected)"

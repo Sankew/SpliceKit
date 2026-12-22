@@ -23,6 +23,7 @@
 #import "SpliceKitMenuResolver.h"
 #import "SpliceKitLua.h"
 #import "SpliceKitPlugins.h"
+#import "RolesBasedMixer/RoleBus.h"
 #import "SpliceKitCommandPalette.h"
 #import "SpliceKitDebugUI.h"
 #import "SpliceKitLiveCam.h"
@@ -2622,6 +2623,14 @@ static void SpliceKit_installMenu(void) {
     mixerItem.target = [SpliceKitMenuController shared];
     [bridgeMenu addItem:mixerItem];
 
+#if defined(__arm64__)
+    SpliceKit_safeInstall("RolesBasedMixer", ^{
+        if (!SpliceKit_installRolesBasedMixer(bridgeMenu)) {
+            SpliceKit_log(@"Roles Based Mixer unavailable. Check ~/Library/Logs/RolesBasedMixer/rb.log");
+        }
+    });
+#endif
+
     [bridgeMenu addItem:[NSMenuItem separatorItem]];
 
     NSMenuItem *muteAudioItem = [[NSMenuItem alloc]
@@ -2896,6 +2905,11 @@ static IMP sOriginalToolbarItemForIdentifier = NULL;
 // return our buttons. Everything else passes through to the original handler.
 static id SpliceKit_toolbar_itemForItemIdentifier(id self, SEL _cmd, NSToolbar *toolbar,
                                                    NSString *identifier, BOOL willInsert) {
+#if defined(__arm64__)
+    if ([identifier isEqualToString:SpliceKitRolesBasedMixerToolbarID]) {
+        return SpliceKit_rolesBasedMixerToolbarItem();
+    }
+#endif
     if ([identifier isEqualToString:kSpliceKitLiveCamToolbarID]) {
         NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:kSpliceKitLiveCamToolbarID];
         item.label = @"LiveCam";
@@ -3081,11 +3095,6 @@ static id SpliceKit_toolbar_itemForItemIdentifier(id self, SEL _cmd, NSToolbar *
                 }
             }
         }
-        if (hasLiveCam && hasTranscript && hasPalette) {
-            SpliceKit_log(@"All toolbar buttons already present — skipping");
-            return;
-        }
-
         // Insert our buttons just before the flexible space — that's where
         // they look most natural, grouped with FCP's own tool buttons.
         NSUInteger insertIdx = toolbar.items.count;
@@ -3110,6 +3119,9 @@ static id SpliceKit_toolbar_itemForItemIdentifier(id self, SEL _cmd, NSToolbar *
             [toolbar insertItemWithItemIdentifier:kSpliceKitTranscriptToolbarID atIndex:insertIdx];
             SpliceKit_log(@"Transcript toolbar button inserted at index %lu", (unsigned long)insertIdx);
         }
+#if defined(__arm64__)
+        SpliceKit_updateRolesBasedMixerToolbar(toolbar, kSpliceKitTranscriptToolbarID);
+#endif
 
     } @catch (NSException *e) {
         SpliceKit_log(@"Failed to install toolbar button: %@", e.reason);

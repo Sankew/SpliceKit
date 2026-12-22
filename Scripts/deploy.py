@@ -808,6 +808,7 @@ def prepare_app(app, args):
     resources.mkdir(parents=True)
     shutil.copy2(args.framework, resources.parent / "SpliceKit")
     shutil.copy2(args.license, resources / "Lua-LICENSE.txt")
+    shutil.copytree(args.mixer_resources, resources / "RolesBasedMixer")
     shutil.copy2(args.info, resources / "Info.plist")
     (framework / "Versions/Current").symlink_to("A")
     (framework / "Resources").symlink_to("Versions/Current/Resources")
@@ -925,7 +926,7 @@ def main():
     publish.add_argument("--launch", action="store_true")
     publish.add_argument("--app", default=os.environ.get("SPLICEKIT_DEPLOY_APP") or os.environ.get("MODDED_APP"))
     publish.add_argument("--expected", default=os.environ.get("SPLICEKIT_DEPLOY_EXPECTED"))
-    for name in ("framework", "license", "info", "vp9", "mkv", "entitlements"):
+    for name in ("framework", "license", "mixer-resources", "info", "vp9", "mkv", "entitlements"):
         publish.add_argument("--" + name, type=Path, required=True)
     publish.add_argument("--tool", action="append", type=Path, required=True)
     args = parser.parse_args()

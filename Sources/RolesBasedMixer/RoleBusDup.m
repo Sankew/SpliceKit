@@ -154,6 +154,15 @@ static NSDictionary *rbdup_projects(id lib) {
     }
     return [projects copy];
 }
+// FCP hands Duplicate, and its result map, a browser stand-in: an
+// FFAnchoredSequence with a dummy media ID that is the same for every
+// project. Its targetSequenceRecord names the project it stands for.
+static id rbdup_projectOf(id item) {
+    id seq = rbdup_seqOf(item);
+    id record = [seq respondsToSelector:SEL_("targetSequenceRecord")] ? msg0(seq, "targetSequenceRecord") : nil;
+    id real = [record respondsToSelector:SEL_("sequence")] ? msg0(record, "sequence") : nil;
+    return real && bool0(real, "isProject") ? real : seq;
+}
 static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
     id lib = rbdup_library(to);
     NSString *path = [msg0(lib, "URL") path];
@@ -166,7 +175,7 @@ static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
     NSMutableDictionary *sources = [NSMutableDictionary dictionary], *pids = [NSMutableDictionary dictionary];
     NSMutableDictionary *snapshots = [NSMutableDictionary dictionary];
     for (id item in old) {
-        id seq = rbdup_seqOf(item);
+        id seq = rbdup_projectOf(item);
         if (!bool0(seq, "isProject")) continue;
         NSString *src = rbdup_storeFile(seq);
         if (!src || [libPathOfSeq(seq).lastPathComponent hasPrefix:@"com.apple.flexo-tmp"] ||
@@ -202,10 +211,13 @@ static NSDictionary *rbdup_capture(id move, id to, BOOL copy) {
 }
 // Map a request to actual newly resident project objects. The task map may
 // contain unrelated media. Every project being transferred must match exactly.
+// FFLibraryTask itself reports neither state. Honour them where they exist.
+// Otherwise a complete map to projects resident in the library is the proof.
+static BOOL rbdup_cancelled(id task) { return [task respondsToSelector:SEL_("isCancelled")] && bool0(task, "isCancelled"); }
 static NSDictionary *rbdup_completed(NSDictionary *ticket) {
     id task = ticket[@"task"], lib = ticket[@"lib"];
-    if (!bool0(task, "isFinished") || ![task respondsToSelector:SEL_("isCancelled")] ||
-        bool0(task, "isCancelled") || msg0(task, "error") ||
+    if (!task || ([task respondsToSelector:SEL_("isFinished")] && !bool0(task, "isFinished")) ||
+        rbdup_cancelled(task) || msg0(task, "error") ||
         ![ticket[@"path"] isEqual:[msg0(lib, "URL") path]]) return nil;
     id map = msg0(task, "oldMediaPersistentIDToNewClipMap");
     if (![map isKindOfClass:NSMapTable.class] && ![map isKindOfClass:NSDictionary.class]) return nil;
@@ -216,7 +228,7 @@ static NSDictionary *rbdup_completed(NSDictionary *ticket) {
         id item = [map objectForKey:pid];
         if (!item) continue;
         NSString *src = ticket[@"pids"][pid];
-        id seq = rbdup_seqOf(item);
+        id seq = rbdup_projectOf(item);
         NSString *dst = rbdup_storeFile(seq);
         if (!dst || !projects[dst] || [dst isEqual:src] || ticket[@"before"][dst] || ticket[@"sources"][dst] ||
             [ticket[@"seqs"] indexOfObjectIdenticalTo:seq] != NSNotFound ||
@@ -237,8 +249,7 @@ static void rbdup_finishTransfer(NSDictionary *ticket, NSUInteger attempt) {
         id task = ticket[@"task"];
         if (!pairs) {
             static const int delays[] = {1, 2, 4, 8, 16, 32, 64};
-            if (attempt < sizeof delays / sizeof delays[0] && [task respondsToSelector:SEL_("isFinished")] &&
-                [task respondsToSelector:SEL_("isCancelled")] && !bool0(task, "isCancelled")) {
+            if (attempt < sizeof delays / sizeof delays[0] && task && !rbdup_cancelled(task)) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays[attempt] * (int64_t)NSEC_PER_SEC), dispatch_get_main_queue(), ^{
                     rbdup_finishTransfer(ticket, attempt + 1);
                 });

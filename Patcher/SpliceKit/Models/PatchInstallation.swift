@@ -842,7 +842,9 @@ struct PatchInstallation: Sendable {
         let info = versionFolder.appendingPathComponent("Resources")
         try files.createDirectory(at: info, withIntermediateDirectories: true)
         try files.copyItem(at: resources.appendingPathComponent("SpliceKit"), to: versionFolder.appendingPathComponent("SpliceKit"))
-        try files.copyItem(at: resources.appendingPathComponent("Lua-LICENSE.txt"), to: info.appendingPathComponent("Lua-LICENSE.txt"))
+        for name in ["Lua-LICENSE.txt", "RolesBasedMixer"] {
+            try files.copyItem(at: resources.appendingPathComponent(name), to: info.appendingPathComponent(name))
+        }
         for (name, target) in [("Versions/Current", "A"), ("SpliceKit", "Versions/Current/SpliceKit"),
                                ("Resources", "Versions/Current/Resources")] {
             try files.createSymbolicLink(atPath: root.appendingPathComponent(name).path, withDestinationPath: target)

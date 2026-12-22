@@ -75,6 +75,13 @@ static BOOL SpliceKitPlugins_validateManifest(NSDictionary *manifest, NSString *
         }
     }
 
+    // Older RoleBus builds install hooks in a dylib constructor. Skip them
+    // before dlopen, even if the user renamed the installation directory.
+    if ([manifest[@"id"] isEqualToString:@"com.innerparakeet.rolebus"]) {
+        SpliceKit_log(@"[Plugin] Skipping %@. Roles Based Mixer is built into SpliceKit.", pluginDir);
+        return NO;
+    }
+
     id apiVersion = manifest[@"apiVersion"];
     NSNumber *supported = @(kPluginAPIVersion);
     if (apiVersion && (apiVersion == (__bridge id)kCFBooleanTrue ||

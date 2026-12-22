@@ -63,6 +63,10 @@ int main(int argc, const char **argv) {
 
         support = [support stringByAppendingPathComponent:@"second"];
         [loaded removeAllObjects];
+        NSString *oldMixer = fixture(@"renamed-mixer", @{@"id": @"com.innerparakeet.rolebus",
+            @"entry": @{@"native": @"RoleBus.dylib", @"lua": @"init.lua"}});
+        NSString *oldBinary = [oldMixer stringByAppendingPathComponent:@"RoleBus.dylib"];
+        CHECK([NSFileManager.defaultManager copyItemAtPath:dylib toPath:oldBinary error:nil]);
         fixture(@"bad-api", @{@"apiVersion": NSNull.null});
         fixture(@"bad-entry", @{@"entry": @[]});
         fixture(@"bad-path", @{@"entry": @{@"native": @1}});
@@ -76,6 +80,10 @@ int main(int argc, const char **argv) {
             toPath:[good stringByAppendingPathComponent:@"probe.dylib"] error:nil]);
         SpliceKitPlugins_loadAll();
         CHECK([loaded isEqual:@[@"valid"]]);
+        CHECK(![NSFileManager.defaultManager fileExistsAtPath:[oldMixer stringByAppendingPathComponent:@"data"]]);
+        CHECK([NSFileManager.defaultManager fileExistsAtPath:oldBinary]);
+        CHECK(SpliceKitPlugins_reloadPlugin(@"com.innerparakeet.rolebus")[@"error"]);
+        puts("PASS legacy mixer skipped before loading without touching installed files");
         CHECK(![NSFileManager.defaultManager fileExistsAtPath:[dependent stringByAppendingPathComponent:@"data"]]);
         puts("PASS malformed manifests and failed dependencies");
     }

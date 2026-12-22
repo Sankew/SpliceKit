@@ -10,7 +10,6 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MIXER = Path("Plugins/RolesBasedMixer/tools/install.sh")
 TOOLKIT = Path("Plugins/EditorToolkit/install.sh")
 CHECK = Path("Scripts/developer-tools.sh")
 
@@ -26,7 +25,7 @@ class InstallerToolsTests(unittest.TestCase):
                         TMPDIR=str(self.root), EVENTS=str(self.events))
         # Only the disposable copies can call the fixtures. Never issue an
         # installer request on the host, even if it happens to have no CLT.
-        for path in (CHECK, MIXER, TOOLKIT):
+        for path in (CHECK, TOOLKIT):
             script = (ROOT / path).read_text()
             for name in ("xcode-select", "xcrun"):
                 # Replace command invocations, keeping the selected provider's
@@ -49,7 +48,6 @@ case " $* " in
         if [ -n "$CLANG_ERROR" ]; then echo "$CLANG_ERROR" >&2; exit 1; fi
         while [ "$1" != -o ]; do shift || exit 2; done
         touch "$2" ;;
-    *" nm "*) [ -z "$NM_ERROR" ] || exit 1 ;;
     *) exit 64 ;;
 esac
 """)
@@ -93,29 +91,26 @@ esac
     def calls(self):
         return self.events.read_text() if self.events.exists() else ""
 
-    def test_clt_mixer_checks_compiler_and_nm_without_installing(self):
+    def test_clt_toolkit_checks_compiler_without_installing(self):
         self.developer()
-        status, output = self.run_script(MIXER, "--check-tools")
+        status, output = self.run_script(TOOLKIT, "--check-tools")
         self.assertEqual(status, 0, output)
         self.assertIn("Developer tools ready", output)
         self.assertIn("clang -arch arm64", self.calls())
-        self.assertIn("nm -gU", self.calls())
         self.assertNotIn("--install", self.calls())
-        self.assertFalse((self.root / "Plugins/RolesBasedMixer/build").exists())
+        self.assertFalse((self.root / "Plugins/EditorToolkit/build").exists())
 
-    def test_xcode_toolkit_and_patcher_do_not_require_nm(self):
+    def test_xcode_toolkit_and_patcher_check_selected_compiler(self):
         self.developer(xcode=True)
-        self.env["NM_ERROR"] = "yes"
         for command in [(TOOLKIT, "--check-tools"), (CHECK, "patcher")]:
             status, output = self.run_script(*command)
             self.assertEqual(status, 0, output)
         self.assertIn("My Xcode.app", output)
-        self.assertNotIn("nm -gU", self.calls())
         self.assertNotIn("--install", self.calls())
 
     def test_broken_selection_never_invokes_a_stub(self):
         self.env["DEV"] = str(self.root)
-        status, output = self.run_script(MIXER, "build")
+        status, output = self.run_script(TOOLKIT, "flip")
         self.assertNotEqual(status, 0)
         self.assertIn("Locations", output)
         self.assertEqual(self.calls(), "select --print-path\n")
@@ -137,8 +132,7 @@ esac
         for exists in (False, True):
             if exists:
                 directory.mkdir()
-            for command, expected in [((CHECK, "patcher"), 10), ((MIXER, "--check-tools"), 1),
-                                      ((TOOLKIT, "--check-tools"), 1)]:
+            for command, expected in [((CHECK, "patcher"), 10), ((TOOLKIT, "--check-tools"), 1)]:
                 with self.subTest(directory=exists, command=command):
                     status, output = self.run_script(*command, answer="yes")
                     self.assertEqual(status, expected, output)
@@ -152,7 +146,7 @@ esac
         directory = self.root / "CommandLineTools"
         directory.mkdir()
         self.env.update(DEV=str(directory), INSTALL_RESULT="0")
-        status, output = self.run_script(MIXER, "build", answer="n")
+        status, output = self.run_script(TOOLKIT, "flip", answer="n")
         self.assertEqual(status, 1, output)
         self.assertIn("[y/N]", output)
         self.assertNotIn("--install", self.calls())
@@ -164,19 +158,19 @@ esac
         self.assertEqual(self.calls().count("--install"), 1)
         self.assertNotIn("xcrun", self.calls())
         self.developer()
-        self.assertEqual(self.run_script(MIXER, "--check-tools")[0], 0)
+        self.assertEqual(self.run_script(TOOLKIT, "--check-tools")[0], 0)
         self.assertEqual(self.run_script(CHECK, "patcher")[0], 0)
 
     def test_clt_missing_dispatcher_and_broken_sdk_have_different_recovery_paths(self):
         self.developer()
         self.env["CLANG_ERROR"] = "fixture compiler unavailable"
-        status, output = self.run_script(MIXER, "build", answer="y")
+        status, output = self.run_script(TOOLKIT, "flip", answer="y")
         self.assertEqual(status, 2, output)
         self.assertIn("SDK", output)
         self.assertNotIn("[y/N]", output)
         self.assertEqual(self.run_script(CHECK, "patcher")[0], 2)
         (Path(self.env["DEV"]) / "usr/bin/xcrun").unlink()
-        status, output = self.run_script(MIXER, "build", answer="n")
+        status, output = self.run_script(TOOLKIT, "flip", answer="n")
         self.assertEqual(status, 1, output)
         self.assertIn("[y/N]", output)
         self.assertEqual(self.run_script(CHECK, "patcher")[0], 10)
@@ -186,7 +180,7 @@ esac
 
     def test_deleted_xcode_selection_never_installs_or_resets_and_can_be_retried(self):
         self.env["DEV"] = str(self.root / "My Xcode.app/Contents/Developer")
-        for command in [(MIXER, "build"), (TOOLKIT, "flip"), (CHECK, "patcher")]:
+        for command in [(TOOLKIT, "flip"), (CHECK, "patcher")]:
             status, output = self.run_script(*command, answer="yes")
             self.assertEqual(status, 4, output)
             self.assertIn(self.env["DEV"], output)
@@ -195,7 +189,7 @@ esac
                 self.assertIn("--reset", output)
             self.assertNotIn("[y/N]", output)
             self.assertNotIn("--install", output)
-        self.assertEqual(self.calls(), "select --print-path\n" * 3)
+        self.assertEqual(self.calls(), "select --print-path\n" * 2)
         self.developer(xcode=True)
         self.assertEqual(self.run_script(CHECK, "patcher")[0], 0)
 
@@ -204,7 +198,7 @@ esac
         blocked = self.root / "not a directory"
         blocked.write_text("keep")
         self.env["TMPDIR"] = str(blocked)
-        for command in [(CHECK, "patcher"), (MIXER, "--check-tools"), (TOOLKIT, "--check-tools")]:
+        for command in [(CHECK, "patcher"), (TOOLKIT, "--check-tools")]:
             with self.subTest(command=command):
                 status, output = self.run_script(*command)
                 self.assertEqual(status, 3, output)
@@ -225,7 +219,7 @@ mkdir -p "$HOME/private scratch/check.m" || exit 1
 printf '%s\\n' "$HOME/private scratch"
 """)
         self.env["PATH"] = str(self.root / "bin") + ":" + self.env["PATH"]
-        status, output = self.run_script(MIXER, "build", answer="yes")
+        status, output = self.run_script(TOOLKIT, "flip", answer="yes")
         self.assertEqual(status, 3, output)
         self.assertIn("check.m", output)
         self.assertIn("free space and write access", output)
@@ -233,7 +227,7 @@ printf '%s\\n' "$HOME/private scratch"
         self.assertNotIn("xcrun", self.calls())
         self.assertFalse((self.root / "private scratch").exists())
         (self.root / "bin/mktemp").unlink()
-        self.assertEqual(self.run_script(MIXER, "--check-tools")[0], 0)
+        self.assertEqual(self.run_script(TOOLKIT, "--check-tools")[0], 0)
 
     def test_broken_compiler_or_sdk_with_license_message(self):
         self.developer(xcode=True)
@@ -245,14 +239,8 @@ printf '%s\\n' "$HOME/private scratch"
         self.assertNotIn("--install", self.calls())
         self.assertFalse((self.root / "Plugins/EditorToolkit/build").exists())
 
-    def test_missing_nm_stops_before_mixer_build(self):
-        self.developer()
-        self.env["NM_ERROR"] = "yes"
-        self.assertNotEqual(self.run_script(MIXER, "build")[0], 0)
-        self.assertFalse((self.root / "Plugins/RolesBasedMixer/build").exists())
-
     def test_noninteractive_users_get_manual_help_without_prompt(self):
-        for command in [(MIXER, "build"), (TOOLKIT, "flip"), (CHECK, "patcher")]:
+        for command in [(TOOLKIT, "flip"), (CHECK, "patcher")]:
             status, output = self.run_script(*command)
             self.assertNotEqual(status, 0)
             self.assertIn("xcode-select", output)
@@ -260,22 +248,22 @@ printf '%s\\n' "$HOME/private scratch"
         self.assertNotIn("--install", self.calls())
         self.assertNotIn("xcrun", self.calls())
 
-    def test_decline_leaves_mixer_untouched(self):
-        status, output = self.run_script(MIXER, "build", answer="")
+    def test_decline_leaves_toolkit_untouched(self):
+        status, output = self.run_script(TOOLKIT, "flip", answer="")
         self.assertNotEqual(status, 0)
         self.assertIn("[y/N]", output)
         self.assertNotIn("--install", self.calls())
 
     def test_request_pending_cancel_then_retry_with_installed_tools(self):
         self.env["INSTALL_RESULT"] = "0"
-        status, output = self.run_script(MIXER, "build", answer="y")
+        status, output = self.run_script(TOOLKIT, "flip", answer="y")
         self.assertNotEqual(status, 0)
         self.assertIn("Installation requested", output)
         self.assertIn("Done", output)
-        self.assertNotEqual(self.run_script(MIXER, "build", answer="n")[0], 0)
-        self.assertFalse((self.root / "Plugins/RolesBasedMixer/build").exists())
+        self.assertNotEqual(self.run_script(TOOLKIT, "flip", answer="n")[0], 0)
+        self.assertFalse((self.root / "Plugins/EditorToolkit/build").exists())
         self.developer()
-        self.assertEqual(self.run_script(MIXER, "--check-tools")[0], 0)
+        self.assertEqual(self.run_script(TOOLKIT, "--check-tools")[0], 0)
         self.assertEqual(self.calls().count("--install"), 1)
 
     def test_unavailable_installer_never_reports_success(self):

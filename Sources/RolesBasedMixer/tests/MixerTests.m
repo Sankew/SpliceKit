@@ -200,6 +200,12 @@ static void switchTests(void) {
         return rbfm_finishPending(rbm_root(), YES) && !file()[@"focus"][@"restorePending"] &&
                !file()[@"focus"][@"lanesBefore"] && !file()[@"focus"][@"focusBefore"];
     });
+    test("a deleted role retires while another main role has no subroles at all", ^BOOL{
+        project(NO); host.nilForNoSubroles = YES;
+        NSDictionary *removed = @{@"restorePending":@YES, @"focusBefore":@{@"gone":@2}};
+        return rbfm_write(rbm_root(), @{}, removed) && rbfm_finishPending(rbm_root(), YES) &&
+            !file()[@"focus"][@"restorePending"] && !file()[@"focus"][@"focusBefore"];
+    });
     test("Single Window Option-Show follows the original project and requires a committed edit", ^BOOL{
         gSWOn = 1;
         FixtureProject *other = project(YES);
@@ -222,12 +228,31 @@ static void switchTests(void) {
         return [doShowSubsOnlyUser() hasPrefix:@"shown:"] && intact(0.5) &&
             [file()[@"ui"][@"swShown"] containsObject:@"alice"];
     });
-    test("the installed plug-in identity and logged version match the release manifest", ^BOOL{
-        NSData *data = [NSData dataWithContentsOfFile:@"plugin-release.json"];
-        if (!data) return FAILED;
-        NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        return [manifest[@"version"] isEqual:kRBPluginVersion] && [manifest[@"id"] isEqual:@"com.innerparakeet.rolebus"] &&
-            [manifest[@"apiVersion"] isEqual:@1] && [manifest[@"entry"][@"native"] isEqual:@"RoleBus.dylib"];
+    test("Splices and the toolbar share the same mixer switch", ^BOOL{
+        NSMenu *splices = [[NSMenu alloc] initWithTitle:@"Splices"];
+        rb_buildMenu(splices);
+        NSMenu *mixer = [splices itemWithTitle:@"Roles Based Mixer"].submenu;
+        NSMenuItem *enabled = [mixer itemWithTitle:@"Roles Based Mixer Enabled"];
+        NSToolbarItem *item = SpliceKit_rolesBasedMixerToolbarItem();
+        NSButton *button = (NSButton *)item.view;
+        if (!enabled.target || button.target != enabled.target || button.action != enabled.action ||
+            ![item.itemIdentifier isEqual:@"RoleBusMixerItemID"] || button.state != NSControlStateValueOn ||
+            ![mixer itemWithTitle:@"Show Role Mixes"] || ![mixer itemWithTitle:@"Show Role Mixer"] ||
+            ![mixer itemWithTitle:@"Roles Based Mixer Help"]) return FAILED;
+        toggle();
+        return button.state == NSControlStateValueOff && !rb_enabledAtLaunch();
+    });
+    test("the built-in mixer defaults on and respects an earlier toolbar choice", ^BOOL{
+        if (!rb_enabledAtLaunch()) return FAILED;
+        prefs[@"RBEnabled"] = @NO;
+        return !rb_enabledAtLaunch();
+    });
+    test("a disabled standalone mixer stays off until the user turns it on", ^BOOL{
+        prefs[@"SpliceKitPlugin.com.innerparakeet.rolebus.disabled"] = @YES;
+        prefs[@"RBEnabled"] = @YES;
+        if (rb_enabledAtLaunch()) return FAILED;
+        prefs[@"RBEnabled"] = @YES;
+        return rb_enabledAtLaunch();
     });
     test("toolbar/menu off persists every bus before removal and restores without undo", ^BOOL{
         project(YES);
@@ -619,6 +644,85 @@ static void switchTests(void) {
         host.focus = 0; host.expanded = YES; doHideUser();
         return !countMixes() && host.focus == 2 && !host.expanded;
     });
+    test("Undo that brings back second copies leaves the set that was already there", ^BOOL{
+        project(YES); gSettledMixes = nil; showFixture(0.5);
+        if (countMixes() != 6 || rb_routingClips(rbm_root())) return FAILED;
+        rbg_enforceNow();
+        if (!intact(0.5) || !rb_routingClips(rbm_root()) || host.undoManager.canUndo) return FAILED;
+        showFixture(0.6); rbg_enforceNow();
+        if (countMixes() != 6) return FAILED; // no evidence which one is current
+        project(YES); rbg_noteSettled(rbm_root()); showFixture(0.6); rbg_enforceNow();
+        return intact(0.5) && rb_routingClips(rbm_root());
+    });
+    test("a mix with an unreadable effect stack is no evidence for removing a second copy", ^BOOL{
+        project(YES); gSettledMixes = nil;
+        FFAnchoredClip *old = rb_routingClips(rbm_root())[@"alice"];
+        [(FixtureStack *)old.localAudioEffects setNoState:YES];
+        rbg_noteSettled(rbm_root());
+        if (gSettledMixes.count) return FAILED;
+        showFixture(0.6); rbg_enforceNow();
+        return countMixes() == 6 && !host.removeCalls;
+    });
+    test("a settled mix that becomes unreadable preserves both copies until it recovers", ^BOOL{
+        project(YES); rbg_noteSettled(rbm_root());
+        FFAnchoredClip *old = rb_routingClips(rbm_root())[@"alice"];
+        [(FixtureStack *)old.localAudioEffects setNoState:YES];
+        showFixture(0.6); rbg_enforceNow();
+        if (countMixes() != 6 || host.removeCalls) return FAILED;
+        [(FixtureStack *)old.localAudioEffects setNoState:NO];
+        rbg_enforceNow();
+        return intact(0.5) && host.removeCalls == 1;
+    });
+    test("duplicate removal waits for the project undo manager and for undo and redo to finish", ^BOOL{
+        project(YES); rbg_noteSettled(rbm_root()); showFixture(0.6);
+        NSUndoManager *manager = host.undoManager;
+        host.undoManager = nil;
+        if (rbg_dropTwins(rbm_root()) || host.removeCalls) return FAILED;
+        host.undoManager = manager;
+        manager.groupsByEvent = NO;
+        [manager beginUndoGrouping];
+        [manager registerUndoWithTarget:host handler:^(id p) {
+            rbg_dropTwins([p primaryObject]);
+            [[p undoManager] registerUndoWithTarget:p handler:^(id q) {
+                rbg_dropTwins([q primaryObject]);
+            }];
+        }];
+        [manager endUndoGrouping];
+        [manager undo];
+        [manager redo];
+        if (countMixes() != 6 || host.removeCalls) return FAILED;
+        return rbg_dropTwins(rbm_root()) && intact(0.5) && !host.editsWithUndo && manager.undoRegistrationEnabled;
+    });
+    test("a missing child getter is unreadable while a nil answer is an empty list", ^BOOL{
+        return !rb_children([NSObject new], "anchoredItems") && !rb_componentAnchorsSafe([NSObject new], NO) &&
+            [rb_children([FFAnchoredClip new], "anchoredItems") isEqual:@[]];
+    });
+    test("an added audio unit may gain parameters, any other effect must arrive unchanged", ^BOOL{
+        for (Class kind in @[FFAudioUnitEffect.class, FixtureEffect.class]) {
+            BOOL unit = kind == FFAudioUnitEffect.class;
+            FixtureEffect *(^make)(NSNumber *) = ^(NSNumber *value) {
+                FixtureEffect *e = [kind new]; e.effectID = @"fx"; e.parameter = value; e.enabled = YES; return e;
+            };
+            libraryEffect = ^{ return make(@1); };
+            for (NSNumber *preset in @[@NO, @YES]) for (NSNumber *fills in @[@NO, @YES]) {
+                libraryPreset = nil;
+                if (preset.boolValue) {
+                    FixturePreset *bundle = [FixturePreset new];
+                    bundle.userEffects = [FixtureStack new]; bundle.userEffects.effects = @[make(@2), make(@3)];
+                    NSKeyedArchiver *a = [[NSKeyedArchiver alloc] initRequiringSecureCoding:NO];
+                    [a encodeObject:bundle forKey:@"audioEffectsObjectBundle"];
+                    libraryPreset = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"fx.effectsPreset"]];
+                    [a.encodedData writeToURL:libraryPreset atomically:YES];
+                }
+                FixtureStack *stack = [FixtureStack new];
+                stack.effects = @[make(@7)]; stack.fillsParameters = fills.boolValue;
+                NSString *error = rbm_addEffect(stack, @"fx");
+                libraryPreset = nil;
+                if (stack.effects.count != (preset.boolValue ? 3 : 2) || !error != (unit || !fills.boolValue)) return FAILED;
+            }
+        }
+        return YES;
+    });
     test("same filename and Mix title cannot classify user media as silence", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);
@@ -739,7 +843,7 @@ static void switchTests(void) {
 
 int main(void) {
     @autoreleasepool {
-        if (!getenv("RB_TEST_HOME") || !getenv("ROLEBUS_LOADED_FROM")) return 2;
+        if (!getenv("RB_TEST_HOME")) return 2;
         rb_makeSilence();
         if (!rb_verifiedSilence(YES)) { fprintf(stderr, "Could not verify fixture media\n"); return 2; }
         switchTests();

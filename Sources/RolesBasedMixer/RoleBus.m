@@ -1,3 +1,7 @@
+#if defined(__arm64__)
+#import "RoleBus.h"
+#import "../SpliceKit.h"
+
 // RoleBus v1: per-role summed effect busses on a plain Final Cut project, with show/hide bus clips.
 //
 // Engine (from RoleBusMix.m): -[FFAnchoredSequenceAudioSource newStream:options:] for a project root returns
@@ -10,8 +14,7 @@
 //            <library>.fcpbundle/__RoleBus/<project id>.plist and the saved stack is the bus.
 // Bus clips are made from a silent file without ever being added to an event (not in the browser).
 //
-// Control (class methods on FFAnchoredSequenceAudioSource): rb_show, rb_hide, rb_toggle, rb_status,
-//   rb_setEnabled:(BOOL), rb_setMeter:(BOOL), rb_setLogAll:(BOOL).  Menu: View > Role Busses (ctrl-opt-B).
+// Menu: Splices > Roles Based Mixer.
 // Log: ~/Library/Logs/RolesBasedMixer/rb.log
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
@@ -19,7 +22,6 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <objc/objc-exception.h>
 #import <os/lock.h>
 #import <CommonCrypto/CommonDigest.h>
 #include <errno.h>
@@ -31,8 +33,7 @@
 #include <stdatomic.h>
 #include <unistd.h>
 
-// 2026-12-17: class names get a suffix even when the build passes no -D renames (e.g. a plain clang build inside SpliceKit's
-// Plugins folder), so this copy never shares ObjC class names with another installed copy (tools/install.sh uses _rel).
+// Keep the built-in Objective-C classes distinct from earlier standalone builds.
 #ifndef RBBus
 #define RBBus RBBus_sk
 #endif
@@ -82,7 +83,6 @@
 #define RBPassView RBPassView_sk
 #endif
 
-static NSString *const kRBPluginVersion = @"1.1"; // plugin-release.json
 static NSString *const kBusPrefix = @"BUS · ";
 static NSString *const kMasterUID = @"__master__";
 static NSString *const kRoleMixSuffix = @" Role Mix";      // v188: "<Role> Role Mix" clips (the old "BUS · " prefix is still recognised)
@@ -153,6 +153,16 @@ static id msg0(id o, const char *sel) {
     SEL s = SEL_(sel);
     if (!o || ![o respondsToSelector:s]) return nil;
     return ((id(*)(id,SEL))objc_msgSend)(o, s);
+}
+// Final Cut returns nil, not an empty list, for an item without children,
+// roles or sublanes. A nil result here means unreadable: there is no such
+// getter, or it answered with something that is not a list.
+static id rb_children(id item, const char *name) {
+    if (![item respondsToSelector:SEL_(name)]) return nil;
+    id list = [msg0(item, name) copy];
+    if (!list) return @[];
+    return [list isKindOfClass:NSArray.class] || [list isKindOfClass:NSSet.class] ||
+        [list isKindOfClass:NSOrderedSet.class] ? list : nil;
 }
 static void *ptr0(id o, const char *sel) { return ((void *(*)(id,SEL))objc_msgSend)(o, SEL_(sel)); }
 static BOOL bool0(id o, const char *sel) {
@@ -265,13 +275,12 @@ static NSArray *scanBusClips(id root) {
     if (!root) return out;      // v359: no open project (arrayWithObject:nil used to throw "attempt to insert nil object", a caught exception that makes FCP abort at quit)
     @try {
         NSMutableArray *parents = [NSMutableArray arrayWithObject:root];
-        id items = msg0(root, "containedItems");
+        id items = rb_children(root, "containedItems");
         if (![items isKindOfClass:NSArray.class]) return nil;
-        [parents addObjectsFromArray:[items copy]];
+        [parents addObjectsFromArray:items];
         for (id p in parents) {
-            id anch = [msg0(p, "anchoredItems") copy];
-            if (![anch isKindOfClass:NSArray.class] && ![anch isKindOfClass:NSSet.class] &&
-                ![anch isKindOfClass:NSOrderedSet.class]) return nil;
+            id anch = rb_children(p, "anchoredItems");
+            if (!anch) return nil;
             for (id a in anch) {
                 if (isBusClip(a)) [out addObject:@{ @"clip": a, @"parent": p }];
                 else if (rb_sourceConflict(a)) [out addObject:@{ @"clip":a, @"parent":p, @"conflict":@YES }];
@@ -748,8 +757,8 @@ static NSDictionary *rb_usageWithAssignments(id root, NSMutableDictionary *assig
 }
 static NSDictionary *rb_usage(id root) { return rb_usageWithAssignments(root, nil); }
 static NSDictionary *rb_audioParents(id root) {
-    id roles = [msg0(root, "roles") copy];
-    if (![roles conformsToProtocol:@protocol(NSFastEnumeration)]) return nil;
+    id roles = rb_children(root, "roles");
+    if (!roles) return nil;
     NSMutableDictionary *parents = [NSMutableDictionary dictionary];
     for (id r in roles) {
         if (!isAudioRole(r)) continue;
@@ -762,8 +771,8 @@ static NSDictionary *rb_audioParents(id root) {
 }
 static NSDictionary *subRoleMapRaw(id root) {
     NSDictionary *used = rb_usage(root);
-    id advertised = [msg0(root, "roles") copy];
-    if (!used || ![advertised conformsToProtocol:@protocol(NSFastEnumeration)]) return nil;
+    id advertised = rb_children(root, "roles");
+    if (!used || !advertised) return nil;
     NSMutableDictionary *m = [NSMutableDictionary dictionary];
     for (id r in advertised) {
         if (!isSubRoleObj(r) || !isAudioRole(r) || rbIsMixSubrole(r) || !rbsm_subMixMain(r)) continue;
@@ -1482,7 +1491,12 @@ static void *rb_newStream(id self, SEL _cmd, void *ctx, id opts) {
             id obj = msg0(self, "anchoredObject");
             if (bool0(obj, "isPrimaryObjectForSequence")) {
                 NSDictionary *plan = gIgnoreStacks ? @{} : rbPlanForRequest(obj, !bool0(opts, "isForPlayback"));
-                if (!plan) return NULL;
+                if (!plan) {
+                    static CFAbsoluteTime said;
+                    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+                    if (now - said > 5) { said = now; rb_log(@"stream refused: cannot read the mixes of this project"); }
+                    return NULL;
+                }
                 BOOL fromClips = [plan[@"shown"] boolValue];
                 NSArray *busses = plan[@"busses"] ?: @[];
                 id master = nil; NSSet *masterRoles = nil;
@@ -1767,10 +1781,43 @@ static RBMD5 rb_audioMD5(id self, SEL _cmd, int opts) {
 // and drops the asset, which leaves saved bus clips offline. We answer "still referenced" for that media.
 static NSMutableSet *gSilenceIDs;
 static NSString *silenceFile(void);
+static os_unfair_lock gSilenceLock = OS_UNFAIR_LOCK_INIT;
+static NSArray *gSilenceProof;
+static BOOL rb_decodeSilence(NSString *path);
+// Final Cut stores imported media in the library, often behind a link to an
+// external media folder. A copy qualifies by content: the same bytes as our
+// verified file, or (a library from another Mac) the template's format and
+// length with every sample zero. Decoding takes seconds, so ask only once
+// per file version.
+static BOOL rb_silentCopy(NSString *path) {
+    struct stat s;
+    if (!path.length || stat(path.fileSystemRepresentation, &s) || !S_ISREG(s.st_mode) ||
+        s.st_size <= 0 || s.st_size > 32 * 1024 * 1024) return NO;
+    NSArray *version = @[@(s.st_dev), @(s.st_ino), @(s.st_size), @(s.st_mtimespec.tv_sec),
+        @(s.st_mtimespec.tv_nsec), @(s.st_ctimespec.tv_sec), @(s.st_ctimespec.tv_nsec)];
+    static NSMutableDictionary *seen;
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    os_unfair_lock_lock(&lock);
+    if (!seen) seen = [NSMutableDictionary dictionary];
+    NSNumber *known = seen[version];
+    os_unfair_lock_unlock(&lock);
+    if (known) return known.boolValue;
+    os_unfair_lock_lock(&gSilenceLock);
+    NSArray *proof = gSilenceProof;
+    os_unfair_lock_unlock(&gSilenceLock);
+    NSData *bytes = proof ? [NSData dataWithContentsOfFile:path] : nil;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    BOOL silent = (bytes.length && CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, digest) &&
+        [[NSData dataWithBytes:digest length:sizeof digest] isEqual:proof.lastObject]) || rb_decodeSilence(path);
+    os_unfair_lock_lock(&lock);
+    seen[version] = @(silent);
+    os_unfair_lock_unlock(&lock);
+    return silent;
+}
 static BOOL rb_silentURL(NSURL *url) {
     return [url isKindOfClass:[NSURL class]] && url.isFileURL &&
         (!url.host.length || [url.host isEqual:@"localhost"]) &&
-        [url.path isEqual:silenceFile()];
+        ([url.path isEqual:silenceFile()] || rb_silentCopy(url.path));
 }
 // The old silence.ids included all references in any matching collection.
 // Never import that list. Only a single resolved reference to our own file
@@ -1813,13 +1860,17 @@ static BOOL rb_sourceConflict(id clip) {
 }
 static BOOL rb_emptyIfPresent(id item, const char *name) {
     if (![item respondsToSelector:SEL_(name)]) return YES;
-    id list = [msg0(item, name) copy];
-    return list && [list respondsToSelector:@selector(count)] && ![list count];
+    id list = rb_children(item, name);
+    return list && ![list count];
 }
 // Final Cut can also enumerate an annotation as a lane-zero anchor.
 // Ignore it for routing only when the marker list identifies that exact
 // object. A zero lane by itself never identifies an annotation.
 static BOOL rb_routingMarker(id parent, id child) {
+    // Final Cut has no separate marker list. Its markers and keyword ranges
+    // are FFAnchoredMarker objects among the anchored items.
+    if ([child isKindOfClass:objc_getClass("FFAnchoredMarker")])
+        return ((long(*)(id,SEL))objc_msgSend)(child, SEL_("actualAnchoredLane")) == 0;
     for (id marker in [msg0(parent, "markers") copy]) {
         if (marker != child) continue;
         return [marker respondsToSelector:SEL_("actualAnchoredLane")] &&
@@ -1830,8 +1881,8 @@ static BOOL rb_routingMarker(id parent, id child) {
     return NO;
 }
 static BOOL rb_componentAnchorsSafe(id component, BOOL removing) {
-    id anchors = [msg0(component, "anchoredItems") copy];
-    if (![anchors conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+    id anchors = rb_children(component, "anchoredItems");
+    if (!anchors) return NO;
     for (id child in anchors) if (removing || !rb_routingMarker(component, child)) return NO;
     return YES;
 }
@@ -1846,12 +1897,10 @@ static BOOL rb_busTemplate(id item, BOOL removing) {
         // The only possible child of our single-file template is its own
         // lane-zero audio component. Preserve markers and connected edits,
         // including silent ones and anything we cannot inspect.
-        id anchors = [msg0(item, "anchoredItems") copy], children = [msg0(item, "containedItems") copy];
-        if (!anchors || (!children && ([cn isEqual:@"FFAnchoredCollection"] ||
-            [item respondsToSelector:SEL_("containedItems")])) ||
-            (removing && !rb_emptyIfPresent(item, "markers"))) return NO;
+        id anchors = rb_children(item, "anchoredItems"), children = rb_children(item, "containedItems");
+        if (!anchors || !children || (removing && !rb_emptyIfPresent(item, "markers"))) return NO;
         NSUInteger components = 0;
-        for (id list in @[anchors, children ?: @[]]) for (id child in list) {
+        for (id list in @[anchors, children]) for (id child in list) {
             if (!removing && list == anchors && rb_routingMarker(item, child)) continue;
             if (++components > 1 || ![NSStringFromClass([child class]) isEqual:@"FFAnchoredMediaComponent"] ||
                 ![child respondsToSelector:SEL_("actualAnchoredLane")] ||
@@ -1890,8 +1939,7 @@ static BOOL rb_refsExist(id self, SEL _cmd, id mediaID, id item) {
 
 // ---- show / hide ----
 static id activeTimeline(void) {
-    id (*getTL)(void) = dlsym(RTLD_DEFAULT, "SpliceKit_getActiveTimelineModule");
-    return getTL ? getTL() : nil;
+    return SpliceKit_getActiveTimelineModule();
 }
 static id activeSequence(void) { return msg0(activeTimeline(), "sequence"); }
 
@@ -1966,8 +2014,6 @@ static const SInt64 kRBTemplateFrames = 7200LL * 48000;
 static dispatch_queue_t gSilQ;
 static NSString *silenceFile(void) { return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/RoleBus/BusSilence.m4a"]; }
 static NSString *rb_receiptPath(void) { return [silenceFile() stringByAppendingString:@".identity"]; }
-static os_unfair_lock gSilenceLock = OS_UNFAIR_LOCK_INIT;
-static NSArray *gSilenceProof;
 static NSArray *rb_silenceIdentity(struct stat s) {
     if (!S_ISREG(s.st_mode) || s.st_nlink != 1 || s.st_size <= 0 || s.st_size > 32 * 1024 * 1024) return nil;
     return @[@(s.st_ino), @(s.st_birthtimespec.tv_sec), @(s.st_birthtimespec.tv_nsec), @(s.st_size),
@@ -2111,8 +2157,8 @@ static BOOL rb_extendEnd(id parent, BOOL spine, unsigned depth, CMTime *end) {
             if (!depth) return NO;
             continue;
         }
-        id children = [msg0(parent, key.UTF8String) copy];
-        if (![children conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+        id children = rb_children(parent, key.UTF8String);
+        if (!children) return NO;
         for (id child in children) {
             if (connected) {
                 if (isBusClip(child)) continue;
@@ -2126,8 +2172,9 @@ static BOOL rb_extendEnd(id parent, BOOL spine, unsigned depth, CMTime *end) {
             CMTime last = CMTimeRangeGetEnd(range);
             if (!CMTIME_IS_NUMERIC(last)) return NO;
             if (CMTimeCompare(last, *end) > 0) *end = last;
-            BOOL collection = [child isKindOfClass:objc_getClass("FFAnchoredCollection")];
-            if (!rb_extendEnd(child, collection, depth + 1, end)) return NO;
+            // What a clip or storyline contains is within its own range, and
+            // can report its whole source. Only connected edits reach further.
+            if (!rb_extendEnd(child, NO, depth + 1, end)) return NO;
         }
     }
     return YES;
@@ -2259,6 +2306,12 @@ static BOOL rb_trackAnchor(id root, id clip, id role, NSString *uid, NSDictionar
     objc_setAssociatedObject(clip, &rbPendingBusUID, uid, OBJC_ASSOCIATION_COPY);
     return YES;
 }
+// A main role created a moment ago has no subrole to ask for. FCP then puts
+// its own default subrole of that main role on the clip.
+static BOOL rb_roleTaken(id clip, NSString *wanted) {
+    id role = rbFirstRole(clip);
+    return wanted.length && ([uidOfRole(role) isEqual:wanted] || [mainUUIDOfRole(role) isEqual:wanted]);
+}
 static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NSDictionary *entry) {
     BOOL ok = rbHasRole(clip, role);
     @try {
@@ -2271,7 +2324,7 @@ static BOOL rb_finishAnchor(id seq, id root, id clip, id role, NSString *uid, NS
         NSNumber *on = rb_playback(clip);
         if (ok && on && on.boolValue != entryOn(entry)) rbsm_setClipOn(seq, clip, entryOn(entry));
         if (ok && rb_clipFits(clip, root, rb_projectEnd(root)) && rb_busRoleMatchesTitle(clip) && [busKeyOfClip(clip) isEqual:uid] && [rb_playback(clip) isEqual:@(entryOn(entry))] &&
-            [uidOfRole(rbFirstRole(clip)) isEqual:uidOfRole(role)] &&
+            rb_roleTaken(clip, uidOfRole(role)) &&
             (!entry || rbm_channelsMatch(msg0(clip, "localAudioEffects"), entry[@"stack"]))) return YES;
     } @catch (id e) { rb_log(@"anchor setup exception %@", e); }
     // Only roll back the object created by this attempt. Leaving it on the
@@ -2309,7 +2362,7 @@ static BOOL rb_recordProgress(id root) {
     for (NSString *uid in progress[@"confirmed"]) {
         NSDictionary *want = progress[@"confirmed"][uid];
         if (live[uid] == want[@"clip"]) {
-            if (![left containsObject:uid] || ![uidOfRole(rbFirstRole(live[uid])) isEqual:want[@"role"]] ||
+            if (![left containsObject:uid] || !rb_roleTaken(live[uid], want[@"role"]) ||
                 !rb_clipFits(live[uid], root, rb_projectEnd(root))) return NO;
             [left removeObject:uid];
         }
@@ -2372,7 +2425,7 @@ static BOOL rb_endShow(id seq, id root, NSString *title) {
     for (NSString *uid in attempt) {
         NSDictionary *want = attempt[uid];
         id clip = after[uid];
-        if (!saved || err || clip != want[@"clip"] || ![uidOfRole(rbFirstRole(clip)) isEqual:want[@"role"]] ||
+        if (!saved || err || clip != want[@"clip"] || !rb_roleTaken(clip, want[@"role"]) ||
             CMTimeCompare(CMTimeMakeFromDictionary((__bridge CFDictionaryRef)want[@"duration"]), actual) ||
             !rb_clipFits(clip, root, actual) ||
             ![rb_playback(clip) isEqual:want[@"on"]] ||
@@ -2648,8 +2701,10 @@ static NSString *rb_hideClips(NSArray *clips, BOOL switchingOff) {
         NSData *sd = archive(stack), *cd = archive([clip copy]);
         id restored = unarchive(sd);
         NSNumber *on = rb_playback(clip);
+        // Final Cut omits the clip's level from its archive. Show puts the
+        // saved stack back on the reopened clip, so check that result.
         if (!on || !rbm_channelsMatch(restored, stack) ||
-            !rbm_channelsMatch(msg0(unarchive(cd), "localAudioEffects"), stack))
+            !rbm_syncStack(msg0(unarchive(cd), "localAudioEffects"), restored))
             return [NSString stringWithFormat:@"could not save the bus '%@'", msg0(clip, "displayName")];
         NSMutableDictionary *e = [@{ @"stackData": sd, @"clipData": cd, @"stack": restored,
                                      @"name": str(msg0(clip, "displayName")) ?: @"", @"enabled": on } mutableCopy];
@@ -2829,8 +2884,6 @@ static NSString *c_busSrc(id s, SEL c) {
 }
 static void c_setNoPlayCopy(id s, SEL c, BOOL v) { rb_log(@"private saved playback copies are required"); }
 static void c_setNoOwnerFix(id s, SEL c, BOOL v) { gRBNoOwnerFix = v; rb_log(@"noOwnerFix=%d", v); }
-
-static void installMenu(void);     // RoleBusMenu.m
 
 #define MAINRET(expr) { __block NSString *rr = nil; void (^blk)(void) = ^{ rr = (expr); }; if ([NSThread isMainThread]) blk(); else dispatch_sync(dispatch_get_main_queue(), blk); return rr; }
 // ---- v16 test accessors: bus level channel (keyframes), notifications, undo, save ----
@@ -3070,39 +3123,33 @@ static void rb_startWantPoll(void) {
         } @catch (id e) {}
     }];
 }
-static void rb_boot(void);
-// Entry for SpliceKit's plugin loader. The constructor below boots as soon as the dylib is mapped (hand-loaded test builds only call dlopen); rb_boot runs once whichever comes first.
-__attribute__((visibility("default"))) void SpliceKitPlugin_init(void *api) { rb_boot(); }
-__attribute__((constructor)) static void rb_init(void) { rb_boot(); }
-// v628 (2026-11-28): log thrown Objective-C exceptions (name, reason, top of stack) to ~/Library/Logs/RolesBasedMixer/rb.log, at most 50 per session.
-// FCP aborts on some caught exceptions (FFApplicationHandleExceptionThatShouldNotBeIgnored) without saying why; this records it.
-static objc_exception_preprocessor gRBPrevExPre; static int gRBExLogged;
-static id rb_exPre(id ex) {
-    @try {
-        if (gRBExLogged < 200 && [ex isKindOfClass:[NSException class]] && ![[(NSException *)ex reason] hasPrefix:@"layout constraints are not satisfiable"]) { gRBExLogged++;
-            NSArray *cs = [NSThread callStackSymbols]; NSMutableString *st = [NSMutableString string];
-            for (NSUInteger i = 1; i < cs.count && i < 22; i++) [st appendFormat:@"\n      %@", cs[i]];
-            rb_log(@"EXCEPTION %@: %@ (main=%d)%@", [(NSException *)ex name], [(NSException *)ex reason], [NSThread isMainThread], st); }
-    } @catch (id x) {}
-    return gRBPrevExPre ? gRBPrevExPre(ex) : ex;
+static BOOL rb_enabledAtLaunch(void) {
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    // The loader could disable the whole plug-in independently of its toolbar
+    // switch. Import that choice once, leaving the old setting intact.
+    if ([defaults boolForKey:@"SpliceKitPlugin.com.innerparakeet.rolebus.disabled"] &&
+        ![defaults boolForKey:@"RBImportedDisabledPlugin"]) {
+        [defaults setBool:NO forKey:@"RBEnabled"];
+        [defaults setBool:YES forKey:@"RBImportedDisabledPlugin"];
+    }
+    id enabled = [defaults objectForKey:@"RBEnabled"];
+    return !enabled || [enabled boolValue];
 }
-static void rb_boot(void) {
-    static BOOL booted; if (booted) return;
-    // 2026-12-17: only one copy may run (e.g. the standalone plugin AND the copy built with SpliceKit). Process-wide marker:
-    // the first copy to boot wins, a later copy logs and stays off (no hooks, no menu).
-    { Dl_info di; const char *me = dladdr((const void *)&rb_boot, &di) && di.dli_fname ? di.dli_fname : "?";
-      const char *other = getenv("ROLEBUS_LOADED_FROM");
-      if (other && strcmp(other, me) != 0) { booted = YES; rb_log(@"another copy is already running (%s); this copy (%s) stays off", other, me); return; }
-      setenv("ROLEBUS_LOADED_FROM", me, 1); }
-    if (!gSilQ) { gSilQ = dispatch_queue_create("rb.silence", DISPATCH_QUEUE_SERIAL); dispatch_async(gSilQ, ^{ rb_makeSilence(); }); }
-    { static BOOL exInst; if (!exInst) { exInst = YES; gRBPrevExPre = objc_setExceptionPreprocessor(rb_exPre); } }      // set only after the hooks are in: an early return (Flexo not ready) lets SpliceKitPlugin_init retry
-    { id e = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBEnabled"]; gEnabled = e ? [e boolValue] : YES; }   // "Role Bus Enabled" menu item
-    gWave = YES;       // role mix clips draw their role waveform (was set by hand after every load)
+
+BOOL SpliceKit_installRolesBasedMixer(NSMenu *menu) {
+    static BOOL installed;
+    if (installed) return YES;
+    if (!menu || ![NSThread isMainThread]) return NO;
     Class c = objc_getClass("FFAnchoredSequenceAudioSource");
     Method ma = c ? class_getInstanceMethod(c, SEL_("_adjustAudioStreamOptions:")) : NULL;
     Method mn = c ? class_getInstanceMethod(c, SEL_("newStream:options:")) : NULL;
-    if (!ma || !mn) { rb_log(@"class or methods missing"); return; }
-    if (!resolveSyms() || !makeMixClass()) { rb_log(@"setup failed, not hooking"); return; }
+    if (!ma || !mn) { rb_log(@"class or methods missing"); return NO; }
+    if (!resolveSyms() || !makeMixClass()) { rb_log(@"setup failed, not hooking"); return NO; }
+
+    gEnabled = rb_enabledAtLaunch();
+    gWave = YES;
+    gSilQ = dispatch_queue_create("rb.silence", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(gSilQ, ^{ rb_makeSilence(); });
     gStore = [NSMutableDictionary dictionary]; gStartRec = [NSMutableDictionary dictionary];
     gSilenceIDs = [NSMutableSet set];
     Method mr = class_getInstanceMethod(objc_getClass("FFLibrary"), SEL_("referencesExistForMediaIdentifier:excludingThisLibraryItem:"));
@@ -3162,7 +3209,12 @@ static void rb_boot(void) {
     if (mm) { gOrigMD5 = (RBMD5(*)(id,SEL,int))method_getImplementation(mm); method_setImplementation(mm, (IMP)rb_audioMD5); }
     gOrigNew = (void *(*)(id, SEL, void *, id))method_getImplementation(mn);
     method_setImplementation(mn, (IMP)rb_newStream);
-    dispatch_async(dispatch_get_main_queue(), ^{ installMenu(); installWaveObserver(); rb_startWantPoll(); rb_restoreMixerSoon(); });
-    booted = YES;
-    rb_log(@"RoleBus loaded: hooks installed, mix class %@, Role Bus %@ (SpliceKit 4.1.0-build-3)", gMixClass, kRBPluginVersion);
+    rb_buildMenu(menu);
+    installWaveObserver();
+    rb_startWantPoll();
+    rb_restoreMixerSoon();
+    installed = YES;
+    rb_log(@"Built-in Roles Based Mixer loaded, mix class %@ (SpliceKit %s)", gMixClass, SPLICEKIT_VERSION);
+    return YES;
 }
+#endif // __arm64__

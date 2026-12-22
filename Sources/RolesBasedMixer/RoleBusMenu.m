@@ -1,4 +1,4 @@
-// ---- menu: SpliceKit's "Splices" menu > Role Bus (v264+) ----
+// Splices > Roles Based Mixer
 // Items: Show/Hide Role Mixes (ctrl-opt-B), Show/Hide Role Mixer, [x] Role Bus Enabled (NSUserDefaults RBEnabled, default ON).
 static NSString *doToggleUser(void);
 static BOOL rbfm_masterOnly(void); static int rbfm_put(NSDictionary *m);
@@ -14,16 +14,15 @@ static void menuMasterRight(id self, SEL _cmd, id sender) {      // v617: Master
     BOOL v = !rbx_masterRight(); [[NSUserDefaults standardUserDefaults] setBool:v forKey:kRBXMasterRightKey]; rb_log(@"menu: Master Strip on Right=%d", v);
     RBMixerView *mv = gRBXMixView; [mv layoutAll]; mv.needsDisplay = YES; }
 // 2026-12-13: Vertical Layout menu item removed (Brian); the mixer header's View menu still switches Beside / Below the Viewer.
-// Help: opens manual/index.html next to the installed dylib (plugin folder), else the README.
+// Resolve Help relative to the loaded framework, even when Final Cut was renamed.
 static void menuHelp(id self, SEL _cmd, id sender) {
-    Dl_info di; NSString *dir = nil;
-    if (dladdr((const void *)&menuHelp, &di) && di.dli_fname) dir = [[NSString stringWithUTF8String:di.dli_fname] stringByDeletingLastPathComponent];
-    NSString *man = [dir stringByAppendingPathComponent:@"manual/index.html"], *readme = [dir stringByAppendingPathComponent:@"README.md"];
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSString *open = [fm fileExistsAtPath:man] ? man : ([fm fileExistsAtPath:readme] ? readme : nil);
-    rb_log(@"menu: Help -> %@", open ?: @"(no manual found)");
-    if (open) [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:open]];
-    else [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://github.com/InnerParakeet/roles-based-mixer#readme"]];      // built without the manual folder (e.g. inside SpliceKit)
+    NSBundle *framework = [NSBundle bundleForClass:RBMixerCtl.class];
+    NSURL *manual = [framework URLForResource:@"index" withExtension:@"html"
+                                 subdirectory:@"RolesBasedMixer/manual"];
+    if (manual && [[NSWorkspace sharedWorkspace] openURL:manual]) return;
+    rb_log(@"Roles Based Mixer manual unavailable at %@", framework.resourceURL);
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:
+        @"https://github.com/latenitefilms/SpliceKit/tree/main/Sources/RolesBasedMixer#readme"]];
 }
 static void menuStyle(id self, SEL _cmd, NSMenuItem *sender) { BOOL single = sender.tag == 1; dispatch_async(dispatch_get_main_queue(), ^{ rbsw_setStyle(single); }); }      // 2026-11-30: Mixing Style (RoleBusSingle.m)
 static void menuNative(id self, SEL _cmd, id sender) { rbn_menuAction(); }
@@ -208,13 +207,20 @@ static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s wh
     @try { if (rbm_root() && !rbm_rebuild()) rb_log(@"rebuild: stopped, next play builds a fresh stream"); } @catch (id e) {}
 }
 static void rbui_onEnabledChanged(BOOL on); static void rbmn_syncButton(void);
+static __weak NSButton *gRBTBButton;
+static id gRBMenuTarget;
 static void menuEnable(id self, SEL _cmd, id sender) {
-    if (gRBNBusy || gSwitchBusy || gOwnEdit) { NSBeep(); return; }
+    if (gRBNBusy || gSwitchBusy || gOwnEdit) {
+        gRBTBButton.state = gEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+        NSBeep();
+        return;
+    }
     BOOL v = !gEnabled; [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"RBEnabled"];
     rb_log(@"menu: Role Bus Enabled=%d", v);
     if (!v) @try { rbx_beforeHide(); rbx_linkClose(@"Role Bus off"); }
         @catch (id e) { rb_log(@"off: editor cleanup exception %@", e); }
     rbSetEngineEnabled(v);
+    gRBTBButton.state = v ? NSControlStateValueOn : NSControlStateValueOff;
     gRBGen++;
     gRestoreKey = nil;
     rbl2_enabledChanged(v); rbx_enabledChanged(v);
@@ -237,9 +243,7 @@ static void rb_buildMenu(NSMenu *host) {
         tc = objc_allocateClassPair([NSObject class], cn.UTF8String, 0);
         class_addMethod(tc, SEL_("rbToggle:"), (IMP)menuAction, "v@:@"); class_addMethod(tc, SEL_("rbClips:"), (IMP)menuClips, "v@:@"); class_addMethod(tc, SEL_("rbxToggle:"), (IMP)menuMixer, "v@:@"); class_addMethod(tc, SEL_("rbEnable:"), (IMP)menuEnable, "v@:@"); class_addMethod(tc, SEL_("rbShowClipsPref:"), (IMP)menuShowClipsPref, "v@:@"); class_addMethod(tc, SEL_("rbMasterRight:"), (IMP)menuMasterRight, "v@:@"); class_addMethod(tc, SEL_("rbHelp:"), (IMP)menuHelp, "v@:@"); class_addMethod(tc, SEL_("rbStyle:"), (IMP)menuStyle, "v@:@"); class_addMethod(tc, SEL_("rbNative:"), (IMP)menuNative, "v@:@");
         class_addMethod(tc, @selector(validateMenuItem:), (IMP)menuValidate, "B@:@"); objc_registerClassPair(tc); target = [tc new]; }
-    // remove every earlier item of ours (older builds: View items; Splices submenu)
-    NSMenu *view = [[[NSApp mainMenu] itemWithTitle:@"View"] submenu];
-    for (NSMenu *m in @[view ?: [NSNull null], host]) { if (![m isKindOfClass:[NSMenu class]]) continue; for (NSMenuItem *it in [m.itemArray copy]) if (it.tag == 0x52427573 || it.tag == 0x52425853) [m removeItem:it]; }
+    gRBMenuTarget = target;
     NSMenu *sub = [[NSMenu alloc] initWithTitle:@"Roles Based Mixer"]; sub.autoenablesItems = YES;
     NSMenuItem *i1 = [[NSMenuItem alloc] initWithTitle:@"Show Role Mixes" action:SEL_("rbToggle:") keyEquivalent:@"b"]; i1.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagOption; i1.target = target; [sub addItem:i1];
     NSMenuItem *i1b = [[NSMenuItem alloc] initWithTitle:@"Hide Clips" action:SEL_("rbClips:") keyEquivalent:@""]; i1b.target = target; [sub addItem:i1b];
@@ -262,76 +266,59 @@ static void rb_buildMenu(NSMenu *host) {
     { NSMenuItem *nv = [[NSMenuItem alloc] initWithTitle:@"Convert to Native Mix…" action:SEL_("rbNative:") keyEquivalent:@""]; nv.target = target; nv.toolTip = @"Transfers the mix to compound clip components in a duplicate project. Check the conversion report and listen to the copy before sharing."; [sub addItem:[NSMenuItem separatorItem]]; [sub addItem:nv]; }
     [sub addItem:[NSMenuItem separatorItem]];
     NSMenuItem *ih = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer Help" action:SEL_("rbHelp:") keyEquivalent:@""]; ih.target = target; ih.toolTip = @"Opens the Roles Based Mixer manual."; [sub addItem:ih];
-    NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer" action:nil keyEquivalent:@""]; top.submenu = sub; top.tag = 0x52427573;
-    [host addItem:[NSMenuItem separatorItem]]; [[host.itemArray lastObject] setTag:0x52427573]; [host addItem:top];
-    rb_log(@"menu installed in '%@' > Role Bus", host.title);
+    NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:sub.title action:nil keyEquivalent:@""];
+    top.submenu = sub;
+    [host addItem:top];
 }
-// 2026-11-22 (Brian): button in FCP's window toolbar, right after SpliceKit's Transcript button. Since 2026-12-12 it is the plugin's on/off switch (same as the menu's Roles Based Mixer Enabled, lit = on); the mixer pane keeps Command-8 and its menu item.
-// Same mechanism as SpliceKit: chain the toolbar delegate's itemForItemIdentifier: for our id. NSUserDefaults RBMixerToolbarButton = NO turns it off.
-static NSString * const kRBMixerToolbarID = @"RoleBusMixerItemID";
-static IMP gRBTBPrev; static id gRBTBTarget; static __weak NSButton *gRBTBButton;
-static void rbtb_wire(NSButton *b) {
-    if (!gRBTBTarget) { NSString *cn = rb_uniq(@"RBToolbarTarget"); Class tc = objc_allocateClassPair([NSObject class], cn.UTF8String, 0);
-        class_addMethod(tc, SEL_("rbEnable:"), (IMP)menuEnable, "v@:@"); objc_registerClassPair(tc); gRBTBTarget = [tc new]; }
-    b.target = gRBTBTarget; b.action = SEL_("rbEnable:"); b.toolTip = kRBTBTip; gRBTBButton = b;
+
+// Share SpliceKit's toolbar delegate and insertion pass. Keep the existing
+// identifier so saved workspaces can reuse their button after an upgrade.
+NSToolbarItemIdentifier const SpliceKitRolesBasedMixerToolbarID = @"RoleBusMixerItemID";
+
+static void rbtb_wire(NSButton *button) {
+    button.target = gRBMenuTarget;
+    button.action = SEL_("rbEnable:");
+    button.toolTip = kRBTBTip;
+    button.state = gEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+    gRBTBButton = button;
 }
-static NSButton *rbtb_newButton(void) {
+
+NSToolbarItem *SpliceKit_rolesBasedMixerToolbarItem(void) {
+    if (!gRBMenuTarget) return nil;
     NSImage *icon = [NSImage imageWithSystemSymbolName:@"slider.vertical.3" accessibilityDescription:@"Roles Based Mixer"];
     icon = [icon imageWithSymbolConfiguration:[NSImageSymbolConfiguration configurationWithPointSize:13 weight:NSFontWeightMedium]];
-    NSButton *b = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 32, 25)];
-    [b setButtonType:NSButtonTypePushOnPushOff]; b.bezelStyle = NSBezelStyleTexturedRounded; b.bordered = YES;
-    b.image = icon; b.alternateImage = icon; b.imagePosition = NSImageOnly;
-    rbtb_wire(b); return b;
+    NSButton *button = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, 32, 25)];
+    [button setButtonType:NSButtonTypePushOnPushOff];
+    button.bezelStyle = NSBezelStyleTexturedRounded;
+    button.image = icon;
+    button.alternateImage = icon;
+    button.imagePosition = NSImageOnly;
+    rbtb_wire(button);
+    NSToolbarItem *item = [[NSToolbarItem alloc] initWithItemIdentifier:SpliceKitRolesBasedMixerToolbarID];
+    item.label = item.paletteLabel = @"Roles Based Mixer";
+    item.toolTip = kRBTBTip;
+    item.view = button;
+    return item;
 }
-static id rbtb_item(id self, SEL _cmd, NSToolbar *tb, NSString *ident, BOOL ins) {
-    if ([ident isEqualToString:kRBMixerToolbarID]) {
-        NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:kRBMixerToolbarID];
-        it.label = @"Roles Based Mixer"; it.paletteLabel = @"Roles Based Mixer"; it.toolTip = kRBTBTip; it.view = rbtb_newButton(); return it;
-    }
-    return gRBTBPrev ? ((id(*)(id,SEL,NSToolbar*,NSString*,BOOL))gRBTBPrev)(self, _cmd, tb, ident, ins) : nil;
-}
-static BOOL rbtb_install(void) {      // YES once the button is in (or turned off)
-    id pref = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBMixerToolbarButton"]; BOOL want = !pref || [pref boolValue];
-    @try {
-        for (NSWindow *w in [NSApp windows]) { NSToolbar *tb = w.toolbar; if (!tb || !tb.delegate) continue;
-            NSUInteger tIdx = NSNotFound, mIdx = NSNotFound;
-            for (NSInteger i = (NSInteger)tb.items.count - 1; i >= 0; i--) { NSToolbarItem *ti = tb.items[(NSUInteger)i];
-                if ([ti.itemIdentifier isEqualToString:kRBMixerToolbarID]) { if (!want || !ti.view) { [tb removeItemAtIndex:(NSUInteger)i]; continue; } mIdx = (NSUInteger)i; if ([ti.view isKindOfClass:[NSButton class]]) rbtb_wire((NSButton *)ti.view); }
-            }
-            if (!want) return YES;
-            for (NSUInteger i = 0; i < tb.items.count; i++) if ([tb.items[i].itemIdentifier isEqualToString:@"SpliceKitTranscriptItemID"]) tIdx = i;
-            if (mIdx != NSNotFound) return YES;
-            if (tIdx == NSNotFound) continue;      // wait for SpliceKit's Transcript button
-            static Class hooked; Class dc = [tb.delegate class];
-            if (hooked != dc) { Method m = class_getInstanceMethod(dc, @selector(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:)); if (!m) continue;
-                gRBTBPrev = method_getImplementation(m); method_setImplementation(m, (IMP)rbtb_item); hooked = dc; }
-            [tb insertItemWithItemIdentifier:kRBMixerToolbarID atIndex:tIdx + 1];
-            rb_log(@"toolbar: Role Mixer button inserted at %lu (after Transcript)", (unsigned long)(tIdx + 1)); return YES;
+
+void SpliceKit_updateRolesBasedMixerToolbar(NSToolbar *toolbar, NSToolbarItemIdentifier afterItem) {
+    id pref = [[NSUserDefaults standardUserDefaults] objectForKey:@"RBMixerToolbarButton"];
+    BOOL insert = gRBMenuTarget && (!pref || [pref boolValue]);
+    for (NSInteger i = (NSInteger)toolbar.items.count - 1; i >= 0; i--) {
+        NSToolbarItem *item = toolbar.items[i];
+        if (![item.itemIdentifier isEqual:SpliceKitRolesBasedMixerToolbarID]) continue;
+        if (insert && [item.view isKindOfClass:NSButton.class]) {
+            rbtb_wire((NSButton *)item.view);
+            insert = NO;
+        } else {
+            [toolbar removeItemAtIndex:i];
         }
-    } @catch (id e) { rb_log(@"toolbar: %@", e); return YES; }
-    return NO;
-}
-static NSString *rbtb_shot(id s, SEL c, NSString *path) { __block NSString *r = @"no button"; void (^blk)(void) = ^{
-    NSButton *b = gRBTBButton; if (!b) return; NSView *v = b; NSView *best = nil;
-    for (; v; v = v.superview) if ([NSStringFromClass([v class]) containsString:@"Titlebar"] || [NSStringFromClass([v class]) containsString:@"Toolbar"]) best = v;
-    if (!best) best = b.superview; NSBitmapImageRep *rep = [best bitmapImageRepForCachingDisplayInRect:best.bounds]; [best cacheDisplayInRect:best.bounds toBitmapImageRep:rep];
-    [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:path atomically:YES];
-    r = [NSString stringWithFormat:@"%@ %@ btn state=%ld", NSStringFromClass([best class]), NSStringFromRect(best.bounds), (long)b.state]; }; if ([NSThread isMainThread]) blk(); else dispatch_sync(dispatch_get_main_queue(), blk); return r; }
-static void rbtb_start(void) {
-#ifdef ROLEBUS_TEST_ACCESSORS
-    class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_tb_shot:"), (IMP)rbtb_shot, "@@:@");
-#endif
-    static NSTimer *t; if (t) return; static int tries;
-    t = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *tm) {
-        static BOOL done; if (!done && (++tries % 2 == 0)) done = rbtb_install() || tries > 240;
-        NSButton *b = gRBTBButton; if (b) { NSControlStateValue st = (gEnabled || gRBNBusy) ? NSControlStateValueOn : NSControlStateValueOff; if (b.state != st) b.state = st; }
-    }];
-}
-static void installMenu(void) {
-    static int tries; static NSTimer *t; if (t) return;
-    t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm) {
-        NSMenu *host = [[[NSApp mainMenu] itemWithTitle:@"Splices"] submenu]; tries++;
-        if (!host && tries > 90) host = [[[NSApp mainMenu] itemWithTitle:@"View"] submenu];     // SpliceKit menu never appeared: fall back to View
-        if (host) { [tm invalidate]; rb_buildMenu(host); rbtb_start(); } else if (tries % 30 == 0) rb_log(@"menu: waiting for the Splices menu (%d s)", tries);
-    }];
+    }
+    if (!insert) return;
+    for (NSUInteger i = 0; i < toolbar.items.count; i++) {
+        if ([toolbar.items[i].itemIdentifier isEqual:afterItem]) {
+            [toolbar insertItemWithItemIdentifier:SpliceKitRolesBasedMixerToolbarID atIndex:i + 1];
+            break;
+        }
+    }
 }

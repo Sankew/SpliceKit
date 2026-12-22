@@ -11,12 +11,22 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class PatcherResourceTests(unittest.TestCase):
+    def test_default_build_links_the_mixer_as_one_translation_unit(self):
+        build = subprocess.check_output(["make", "-f", "Scripts/Makefile", "-Bn", "all"],
+                                        cwd=ROOT, text=True)
+        self.assertEqual(build.count(" -c Sources/RolesBasedMixer/"), 1)
+        self.assertIn(" -c Sources/RolesBasedMixer/RoleBus.m ", build)
+        link = next(line for line in build.splitlines() if line.endswith(" -o build/SpliceKit"))
+        self.assertIn(" build/obj/RolesBasedMixer/RoleBus.o ", link)
+
     def test_incremental_build_replaces_transcriber_sources_and_signs_the_bundled_binaries(self):
         with tempfile.TemporaryDirectory(prefix="SpliceKit resources ") as temp:
             checkout = Path(temp) / "checkout"
             checkout.mkdir()
             (checkout / "Lua Scripts").symlink_to(ROOT / "Lua Scripts", target_is_directory=True)
             (checkout / "Scripts").symlink_to(ROOT / "Scripts", target_is_directory=True)
+            (checkout / "Sources").symlink_to(ROOT / "Sources", target_is_directory=True)
+            subprocess.run(["make", "-f", "Scripts/Makefile", "mixer-resources"], cwd=checkout, check=True)
             project = checkout / "Patcher"
             project.mkdir()
             (project / "SpliceKit").symlink_to(ROOT / "Patcher/SpliceKit", target_is_directory=True)
@@ -79,7 +89,16 @@ class PatcherResourceTests(unittest.TestCase):
             stale_helper.parent.mkdir()
             stale_helper.write_text("old build")
             (prebuilt / "insert_dylib").write_text("old build")
+            mixer = resources / "RolesBasedMixer"
+            mixer.mkdir()
+            (mixer / "stale").write_text("old build")
             bundle("NO")
+            source = ROOT / "Sources/RolesBasedMixer"
+            expected = {source / "LICENSE", source / "manual/index.html", *(source / "manual/img").glob("*.jpg")}
+            self.assertEqual({f.relative_to(mixer) for f in mixer.rglob("*") if f.is_file()},
+                             {f.relative_to(source) for f in expected})
+            for item in expected:
+                self.assertEqual((mixer / item.relative_to(source)).read_bytes(), item.read_bytes())
             self.assertFalse(stale_helper.exists())
             self.assertEqual((resources / "developer-tools.sh").read_bytes(),
                              (ROOT / "Scripts/developer-tools.sh").read_bytes())
@@ -104,7 +123,6 @@ class PatcherResourceTests(unittest.TestCase):
             assets = checkout / "Tools/whisper-transcriber/.build/release/Tokenizer.bundle"
             assets.mkdir()
             (assets / "tokens.json").write_text("[]")
-            (checkout / "build").mkdir()
             local_helper = checkout / "build/insert_dylib"
             shutil.copy2(executable, local_helper)
             bundled_tools = resources / "tools"

@@ -15,7 +15,7 @@ This is a **fork** of the official [SpliceKit repository](https://github.com/ell
 
 | 🎹 Command Palette | 🤖 MCP Server | 🧩 Plugin Framework |
 |---|---|---|
-| Hit `Cmd+Shift+P` to search commands or ask Apple Intelligence for an edit. | Connect an MCP client to edit your timeline and use tools from installed plugins. | Every built-in feature is just an example plugin. You (or an AI) can ship more. |
+| Hit `Cmd+Shift+P` to search commands or ask Apple Intelligence for an edit. | Connect an MCP client to edit your timeline and use tools from installed plugins. | Extend the built-in features with your own Lua scripts and native plugins. |
 
 > **Editor? Start here.** The [official SpliceKit site](https://splicekit.fcp.cafe) and the [FAQ](https://splicekit.fcp.cafe/faq/) are the friendliest way in. Questions, help, or feature requests? Join the SpliceKit channels on the [FCP Cafe Discord](https://discord.com/invite/HD3FPc4Azu). Bug reports: [open a GitHub issue](https://github.com/latenitefilms/SpliceKit/issues).
 >
@@ -63,9 +63,7 @@ A plugin can register a named editing command with SpliceKit. The Swift server d
 
 ### 🧩 3. The Plugin Framework
 
-*Everything is a plugin.*
-
-SpliceKit isn't a feature list — it's a platform. Once the SpliceKit dylib is loaded into Final Cut Pro, the entire ObjC runtime (78,000+ classes, including all private APIs) is open for plugins to use.
+Once SpliceKit loads inside Final Cut Pro, plugins can use the editor’s Objective-C runtime, including more than 78,000 classes and private APIs.
 
 #### What a plugin can do
 
@@ -100,9 +98,19 @@ Choose **Splices → Transcript Editor** to transcribe timeline clips. Click a w
 [![Text-Based Editor Demo](https://img.youtube.com/vi/JxxDSH4Ly0I/maxresdefault.jpg)](https://www.youtube.com/watch?v=JxxDSH4Ly0I)
 
 ### Audio Mixer
-Open the built-in **Audio Mixer** to adjust levels, solo and mute by role. The [Roles Based Mixer](Plugins/RolesBasedMixer/) adds a separate workflow with role, subrole and master effect busses. It requires an [optional plug-in install](#optional-plug-ins).
+Open the built-in **Audio Mixer** to adjust levels, solo and mute by role.
 
 [![Audio Mixer Demo](https://img.youtube.com/vi/k_HL35lXFOA/maxresdefault.jpg)](https://www.youtube.com/watch?v=k_HL35lXFOA)
+
+### Roles Based Mixer
+
+[Roles Based Mixer](Sources/RolesBasedMixer/) by [Brian Cassin](https://github.com/bcassin) of InnerParakeet is built into SpliceKit and enabled by default on Apple silicon. It lets you apply effects and automate levels for roles, subroles and the master mix directly in the timeline. If you used the previous plug-in, SpliceKit skips that copy and keeps your on/off setting and saved mixes.
+
+Open a project in the enhanced editor and choose **Splices → Roles Based Mixer → Show Role Mixes** (Control-Option-B). Press **Command-8** to open the mixer beside the viewer. While the mixer is enabled, this shortcut takes over from Final Cut Pro’s Audio Enhancements command.
+
+**Hide Role Mixes** keeps the mix active during playback and export. To bypass it, uncheck **Splices → Roles Based Mixer → Roles Based Mixer Enabled** or click the sliders button in the toolbar. The mixer saves and hides verified mixes as you open each project.
+
+Back up the library with its `__RoleBus` folder. To share a project with someone who doesn’t use SpliceKit, choose **Convert to Native Mix…**. Keep the original, check the report and listen to the duplicate before delivery. [Read about saved mixes and conversion](Sources/RolesBasedMixer/#copying-and-sharing-projects).
 
 ### Sections
 A color-coded section bar above the timeline that shows the shape of your edit at a glance. Name sections, color them, jump between them in one click — perfect for long-form edits, podcasts, multi-chapter projects, or anywhere you want to see structure without scrubbing.
@@ -194,20 +202,7 @@ If the check can’t create temporary files, check free space and write access t
 
 ### Optional plug-ins
 
-[Roles Based Mixer](Plugins/RolesBasedMixer/#build-and-install-from-source) and [Editor Toolkit](Plugins/EditorToolkit/#install) are separate source installs for Apple silicon. Each installer supports `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
-
-**Roles Based Mixer 1.1** by [Brian Cassin](https://github.com/bcassin) of InnerParakeet requires macOS 14 or later and a native Apple silicon editor. The standalone SpliceKit Mixer ships separately inside the patcher. Use the following steps for a first install or an update from 1.0.
-
-1. Save your work and quit **all** original and enhanced copies of Final Cut Pro, including Creator Studio. Keep them closed until the installer reports success. Leave existing preferences, library settings and the mixer’s silent media in place.
-2. Download and expand the [full SpliceKit 4.1.0-build-3 source ZIP](https://github.com/latenitefilms/SpliceKit/archive/refs/tags/4.1.0-build-3.zip). Keep the folders together so the installer can find `Scripts/developer-tools.sh`.
-3. In Terminal, type `cd` followed by a space, drag the expanded source’s `Plugins/RolesBasedMixer` folder into the window and press Return. Run `tools/install.sh`. If prompted, follow the [Apple installer steps](#apple-command-line-tools), then rerun `tools/install.sh`.
-4. Wait for **installed in** and the destination path. After checking any [existing Lua scripts](#updating-lua-examples), open the enhanced editor natively and choose **Splices → Roles Based Mixer**. The latest launch entry in `~/Library/Logs/RolesBasedMixer/rb.log` identifies the loaded version.
-
-On first use, allow time for the mixer to verify its two-hour silent audio file. Keep `BusSilence.m4a` and `BusSilence.m4a.identity` together in `~/Library/Application Support/RoleBus/`.
-
-**Hide Role Mixes** leaves processing active. Turning the mixer off bypasses processing and saves verified mixes as you open each project. If cleanup is incomplete, leave remaining clips in place and check that the library is writable. **Convert to Native Mix** works on a duplicate. Keep the original, read the report and listen to the copy before sharing it. Do not deliver a copy marked **UNVERIFIED**.
-
-Back up the library with its `__RoleBus` folder. Playback or Share can stop if a saved mix becomes unavailable. After a restart, a deleted hidden mix with no recovery record can look like a new project. [Check the saved settings](Plugins/RolesBasedMixer/README.md) and listen to the exported file, especially any roles you muted.
+[Editor Toolkit](Plugins/EditorToolkit/#install) is available as a separate source install for Apple silicon. Run its installer with `--check-tools` to check readiness without installing a plug-in. Automated runs with no interactive terminal print instructions and exit if tools are unavailable.
 
 ### Updating or removing SpliceKit
 
@@ -388,7 +383,9 @@ Build the **SpliceKit** scheme in Xcode. Both Debug and Release build without Py
 
 Release builds omit any local `build/insert_dylib` helper, including on incremental builds. A Debug build for local development can still bundle it. New installations and rebuilds from the release app use the [on-demand setup helper](#apple-command-line-tools).
 
-From the checkout root, run the native bridge and standalone mixer client fixtures with `make -f Scripts/Makefile test-native`, the Swift MCP tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` with Lua 5.4 to check the example against a mock bridge. The optional [Roles Based Mixer has a separate test suite](Plugins/RolesBasedMixer/#test-the-mixer-locally).
+From the checkout root, run `make -f Scripts/Makefile test-native` for the native bridge and standalone mixer client tests. On Apple silicon this also runs the [Roles Based Mixer tests](Sources/RolesBasedMixer/#test-the-mixer-locally). Run just that suite with `bash Sources/RolesBasedMixer/tests/run.sh`.
+
+Run the Swift MCP tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` with Lua 5.4 to check the example against a mock bridge.
 
 The programs in `Tests/live/` require a running Final Cut Pro and can change projects and settings. Use a disposable setup. The AI suite requests action plans from the standard engine. A single query using `--engine agentic` or `--engine gemma` requires `--execute` because those engines can perform edits.
 

@@ -203,6 +203,9 @@ int main(int argc, char **argv) {
         (self.payload / "Scripts/lua").mkdir(parents=True)
         (self.payload / "Scripts/lua/example.lua").write_text("example")
         (self.payload / "Lua-LICENSE.txt").write_text("license fixture")
+        (self.payload / "RolesBasedMixer/manual").mkdir(parents=True)
+        (self.payload / "RolesBasedMixer/LICENSE").write_text("mixer license")
+        (self.payload / "RolesBasedMixer/manual/index.html").write_text("mixer help")
         shutil.copy2(ROOT / "Patcher/SpliceKit/Resources/entitlements.plist", self.payload)
         shutil.copy2(self.library, self.payload / "SpliceKit")
         shutil.copy2(self.linked, self.root / "linked")
@@ -249,6 +252,8 @@ int main(int argc, char **argv) {
         self.assertEqual((tools / "ffmpeg").read_text(), "custom")
         framework = self.destination / "Contents/Frameworks/SpliceKit.framework"
         self.assertEqual((framework / "Resources/Lua-LICENSE.txt").read_text(), "license fixture")
+        self.assertEqual((framework / "Resources/RolesBasedMixer/LICENSE").read_text(), "mixer license")
+        self.assertEqual((framework / "Resources/RolesBasedMixer/manual/index.html").read_text(), "mixer help")
         info = plistlib.loads((framework / "Resources/Info.plist").read_bytes())
         self.assertEqual((info["CFBundleShortVersionString"], info["CFBundleVersion"]), ("1.2.3", "7"))
         subprocess.run(["/usr/bin/codesign", "--verify", self.destination], check=True)
