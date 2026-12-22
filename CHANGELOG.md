@@ -2,10 +2,10 @@
 
 Download signed, notarized SpliceKit ZIPs from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases).
 
-## Unreleased
+## [4.2.0] — 2026-12-23
 
-- **Roles Based Mixer is built into SpliceKit on Apple silicon.** Open [Splices → Roles Based Mixer](README.md#roles-based-mixer) to get started. The mixer is enabled by default and respects your previous on/off setting. SpliceKit skips older installations of the plug-in.
-- **Hardware faders through CommandPost 3.** The built-in mixer includes [control surface support](Sources/RolesBasedMixer/#hardware-faders) adapted from [InnerParakeet’s Roles Based Mixer 1.2.2](https://github.com/InnerParakeet/roles-based-mixer/tree/v1.2.2). Hardware control is off by default. InnerParakeet tested with CommandPost 3.2.3 and simulated surfaces. Physical hardware remains unverified.
+- **Roles Based Mixer is built in on Apple silicon.** Choose [Splices → Roles Based Mixer → Show Role Mixes](README.md#roles-based-mixer), then press **Command-8** to open the mixer. The mixer is enabled by default. SpliceKit skips older copies of the plug-in and keeps your saved mixes and on/off setting. The illustrated manual is available offline from the mixer menu.
+- **Hardware faders through CommandPost 3.** Use up to eight strips at a time to adjust levels, pan, solo and mute. Arm a strip to record automation in the current project. Hardware control is off by default. Choose **CommandPost Setup Help** in the mixer menu for [setup and control mappings](Sources/RolesBasedMixer/#hardware-faders). We adapted this feature from [InnerParakeet’s Roles Based Mixer 1.2.2](https://github.com/InnerParakeet/roles-based-mixer/tree/v1.2.2) and tested with simulated controls and CommandPost 3.2.3’s DAW Bridge code. Physical hardware remains unverified.
 - **Roles Based Mixer fixes.** Thanks to [Brian Cassin](https://github.com/bcassin) of InnerParakeet for [#7](https://github.com/latenitefilms/SpliceKit/pull/7). Projects with gaps or custom roles can play again. Show Role Mixes keeps the project’s duration, and Hide and effect bypass recognize saved settings correctly. Duplicate, Snapshot and Convert to Native Mix now follow Final Cut Pro’s copy operation to the new project.
 
 ## [4.1.0] — 2026-12-20
