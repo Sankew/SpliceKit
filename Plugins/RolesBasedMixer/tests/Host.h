@@ -78,9 +78,15 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 }
 @end
 
+// Audio units get their parameters from the stack they join.
+@interface FFAudioUnitEffect : FixtureEffect
+@end
+@implementation FFAudioUnitEffect
+@end
+
 @interface FixtureStack : NSObject <NSCoding>
 @property double gain;
-@property BOOL dirty, refuseGain, refuseRemoval, throwOnInsert, noState, truncate;
+@property BOOL fillsParameters, dirty, refuseGain, refuseRemoval, throwOnInsert, noState, truncate;
 @property NSInteger dropInsert;
 @property NSArray *effects;
 @property NSMutableArray<NSArray<NSNumber *> *> *points;
@@ -155,8 +161,35 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     [self.points insertObject:@[@(t.value), @(t.timescale), @(v)] atIndex:index];
 }
 - (void)removeAllEffects { self.effects = @[]; }
-- (void)addEffect:(id)effect { self.effects = [self.effects arrayByAddingObject:effect]; }
+- (void)addEffect:(id)effect {
+    if (self.fillsParameters) [effect setParameter:@99];
+    self.effects = [self.effects arrayByAddingObject:effect];
+}
 - (void)markAsDirty:(id)sender { self.dirty = YES; }
+@end
+
+// The effect library: one new effect per ID, or a saved preset file.
+static id (^libraryEffect)(void);
+static NSURL *libraryPreset;
+@interface FFEffect : NSObject
+@property NSURL *presetURL;
+@end
+@implementation FFEffect
++ (BOOL)isEffectPreset:(NSString *)uid { return libraryPreset != nil; }
++ (id)newEffectWithID:(NSString *)uid {
+    if (!libraryPreset) return libraryEffect();
+    FFEffect *e = [self new]; e.presetURL = libraryPreset; return e;
+}
+@end
+@interface FixturePreset : NSObject <NSCoding>
+@property FixtureStack *userEffects;
+@end
+@implementation FixturePreset
+- (void)encodeWithCoder:(NSCoder *)c { [c encodeObject:self.userEffects forKey:@"fx"]; }
+- (instancetype)initWithCoder:(NSCoder *)c {
+    if ((self = [super init])) self.userEffects = [c decodeObjectForKey:@"fx"];
+    return self;
+}
 @end
 
 // A lane-zero annotation carries source time, without media or audio roles.
@@ -299,7 +332,7 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property FixtureProject *childLane;
 @property BOOL delayChild;
 @property NSString *laneUID;
-@property BOOL hideDedicatedRole;
+@property BOOL hideDedicatedRole, nilForNoSubroles;
 @property BOOL rejectBegin, rejectSort, throwSort, changeRoleOnSort, lastSave;
 @property NSInteger sortCalls, anchorCalls;
 @property NSArray *previousRoles, *previousLanes;
@@ -316,7 +349,8 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (NSString *)displayName { return @"Same project name"; }
 - (NSArray *)mainRoles { return @[self.roleMap[@"dialogue"], self.roleMap[@"master"]]; }
 - (NSArray *)orderedSubRoleUIDsForMainRoleUID:(NSString *)uid {
-    return [uid isEqual:@"dialogue"] ? @[@"mix", @"alice"] : @[];
+    return [uid isEqual:@"dialogue"] ? @[@"mix", @"alice"] :
+        self.nilForNoSubroles ? nil : @[];
 }
 - (id)findRoleWithUID:(NSString *)uid { return self.hideDedicatedRole && [uid isEqual:@"mix"] ? nil : self.roleMap[uid]; }
 - (void)recordEdit {

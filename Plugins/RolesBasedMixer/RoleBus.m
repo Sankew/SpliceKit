@@ -155,9 +155,10 @@ static id msg0(id o, const char *sel) {
     return ((id(*)(id,SEL))objc_msgSend)(o, s);
 }
 // Final Cut returns nil, not an empty list, for an item without children,
-// roles or sublanes. A nil result here means unreadable: the getter answered
-// with something that is not a list.
+// roles or sublanes. A nil result here means unreadable: there is no such
+// getter, or it answered with something that is not a list.
 static id rb_children(id item, const char *name) {
+    if (![item respondsToSelector:SEL_(name)]) return nil;
     id list = [msg0(item, name) copy];
     if (!list) return @[];
     return [list isKindOfClass:NSArray.class] || [list isKindOfClass:NSSet.class] ||

@@ -200,6 +200,12 @@ static void switchTests(void) {
         return rbfm_finishPending(rbm_root(), YES) && !file()[@"focus"][@"restorePending"] &&
                !file()[@"focus"][@"lanesBefore"] && !file()[@"focus"][@"focusBefore"];
     });
+    test("a deleted role retires while another main role has no subroles at all", ^BOOL{
+        project(NO); host.nilForNoSubroles = YES;
+        NSDictionary *removed = @{@"restorePending":@YES, @"focusBefore":@{@"gone":@2}};
+        return rbfm_write(rbm_root(), @{}, removed) && rbfm_finishPending(rbm_root(), YES) &&
+            !file()[@"focus"][@"restorePending"] && !file()[@"focus"][@"focusBefore"];
+    });
     test("Single Window Option-Show follows the original project and requires a committed edit", ^BOOL{
         gSWOn = 1;
         FixtureProject *other = project(YES);
@@ -628,6 +634,45 @@ static void switchTests(void) {
         if (countMixes() != 6) return FAILED; // no evidence which one is current
         project(YES); rbg_noteSettled(rbm_root()); showFixture(0.6); rbg_enforceNow();
         return intact(0.5) && rb_routingClips(rbm_root());
+    });
+    test("a mix with an unreadable effect stack is no evidence for removing a second copy", ^BOOL{
+        project(YES); gSettledMixes = nil;
+        FFAnchoredClip *old = rb_routingClips(rbm_root())[@"alice"];
+        [(FixtureStack *)old.localAudioEffects setNoState:YES];
+        rbg_noteSettled(rbm_root());
+        if (gSettledMixes.count) return FAILED;
+        showFixture(0.6); rbg_enforceNow();
+        return countMixes() == 6 && !host.removeCalls;
+    });
+    test("a missing child getter is unreadable while a nil answer is an empty list", ^BOOL{
+        return !rb_children([NSObject new], "anchoredItems") && !rb_componentAnchorsSafe([NSObject new], NO) &&
+            [rb_children([FFAnchoredClip new], "anchoredItems") isEqual:@[]];
+    });
+    test("an added audio unit may gain parameters, any other effect must arrive unchanged", ^BOOL{
+        for (Class kind in @[FFAudioUnitEffect.class, FixtureEffect.class]) {
+            BOOL unit = kind == FFAudioUnitEffect.class;
+            FixtureEffect *(^make)(NSNumber *) = ^(NSNumber *value) {
+                FixtureEffect *e = [kind new]; e.effectID = @"fx"; e.parameter = value; e.enabled = YES; return e;
+            };
+            libraryEffect = ^{ return make(@1); };
+            for (NSNumber *preset in @[@NO, @YES]) for (NSNumber *fills in @[@NO, @YES]) {
+                libraryPreset = nil;
+                if (preset.boolValue) {
+                    FixturePreset *bundle = [FixturePreset new];
+                    bundle.userEffects = [FixtureStack new]; bundle.userEffects.effects = @[make(@2), make(@3)];
+                    NSKeyedArchiver *a = [[NSKeyedArchiver alloc] initRequiringSecureCoding:NO];
+                    [a encodeObject:bundle forKey:@"audioEffectsObjectBundle"];
+                    libraryPreset = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"fx.effectsPreset"]];
+                    [a.encodedData writeToURL:libraryPreset atomically:YES];
+                }
+                FixtureStack *stack = [FixtureStack new];
+                stack.effects = @[make(@7)]; stack.fillsParameters = fills.boolValue;
+                NSString *error = rbm_addEffect(stack, @"fx");
+                libraryPreset = nil;
+                if (stack.effects.count != (preset.boolValue ? 3 : 2) || !error != (unit || !fills.boolValue)) return FAILED;
+            }
+        }
+        return YES;
     });
     test("same filename and Mix title cannot classify user media as silence", ^BOOL{
         project(NO);

@@ -237,7 +237,8 @@ static BOOL rbg_extendInPlace(id root) {
 // a copy only if its settings are identical.
 static NSHashTable *gSettledMixes;
 static void rbg_noteSettled(id root) {
-    NSDictionary *live = rb_routingClips(root);
+    // Only complete, readable stacks count as evidence.
+    NSDictionary *live = rb_liveByKey(scanBusClips(root));
     if (!live.count) return;
     gSettledMixes = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
     for (id clip in live.allValues) [gSettledMixes addObject:clip];
