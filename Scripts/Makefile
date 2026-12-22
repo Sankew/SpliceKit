@@ -11,7 +11,7 @@ CC = clang
 ARCHS = -arch arm64 -arch x86_64
 MACOSX_DEPLOYMENT_TARGET = 14.0
 MIN_VERSION = -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
-FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework Speech -framework CoreServices -framework CoreImage -framework Metal -framework MetalKit -framework QuartzCore -framework Vision -framework ScreenCaptureKit
+FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreMIDI -framework Speech -framework CoreServices -framework CoreImage -framework Metal -framework MetalKit -framework QuartzCore -framework Vision -framework ScreenCaptureKit
 MODULE_CACHE_DIR = $(BUILD_DIR)/ModuleCache
 OBJC_FLAGS = -fobjc-arc -fmodules -fmodules-cache-path="$(abspath $(MODULE_CACHE_DIR))"
 OBJCXX_FLAGS = $(OBJC_FLAGS) -std=c++17
@@ -111,9 +111,10 @@ MKV_LDFLAGS = -bundle $(CPP_LIBS)
 all: $(OUTPUT) $(LUA_LICENSE) mixer-resources
 
 .PHONY: mixer-resources
-mixer-resources: $(ROLE_MIXER)/LICENSE $(ROLE_MIXER)/manual/index.html | $(BUILD_DIR)
+mixer-resources: $(ROLE_MIXER)/LICENSE $(ROLE_MIXER)/manual/index.html $(ROLE_MIXER)/manual/hardware.html | $(BUILD_DIR)
 	@rsync -rt --delete --delete-excluded --include='/LICENSE' --include='/manual/' \
-		--include='/manual/index.html' --include='/manual/img/' --include='/manual/img/*.jpg' \
+		--include='/manual/index.html' --include='/manual/hardware.html' \
+		--include='/manual/img/' --include='/manual/img/*.jpg' \
 		--exclude='*' "$(ROLE_MIXER)/" "$(BUILD_DIR)/RolesBasedMixer/"
 
 .PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge test-roles-based-mixer

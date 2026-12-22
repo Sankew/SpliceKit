@@ -371,8 +371,10 @@ static void rbg_installDeleteGuard(void) {
 }
 
 // ---- fader / pan rules (v214): absolute level unless the strip is armed ----
-static NSMutableSet *gArmed;
-static NSString *rbg_armKey(NSString *role) { id root = rbm_root(); NSString *u = root ? rbm_resolve(root, role) : nil; return u ?: role; }
+// Role identifiers can be shared by different projects, especially Master.
+// Keep automation arm state with the open project that owns the gesture.
+static char rbArmedRoles;
+static NSMutableSet *rbg_armedRoles(id root) { return objc_getAssociatedObject(root, &rbArmedRoles); }
 static BOOL rbg_playing(void) { @try { return bool0(activeTimeline(), "isPlaying"); } @catch (id e) { return NO; } }
 static NSString *rbg_shiftCurve(id ch, double (^map)(double)) {
     NSArray *before = rbm_points(ch);
@@ -446,10 +448,21 @@ static void rbg_liveKeysSoon(NSString *role) {      // coalesced: one redraw per
 }
 static NSString *rbg_lkProbe(id s, SEL c, int mode) { return RBM_ON_MAIN(({ if (mode >= 0) gLKMode = mode; [NSString stringWithFormat:@"liveKeys mode=%d runs=%ld layerCalls=%ld", gLKMode, gLKRuns, gLKLayers]; })); }
 @implementation RBBusModel (RBGuard)
-+ (BOOL)isArmedForRole:(NSString *)role { return [gArmed containsObject:rbg_armKey(role)]; }
++ (BOOL)isArmedForRole:(NSString *)role {
+    id root = rbm_root();
+    NSSet *armed = rbg_armedRoles(root);
+    return armed.count && [armed containsObject:rbm_resolve(root, role) ?: role];
+}
 + (void)setArmed:(BOOL)on forRole:(NSString *)role {
-    if (!gArmed) gArmed = [NSMutableSet set];
-    if (on) [gArmed addObject:rbg_armKey(role)]; else [gArmed removeObject:rbg_armKey(role)];
+    id root = rbm_root();
+    if (!root || !role.length) return;
+    NSString *uid = rbm_resolve(root, role) ?: role;
+    NSMutableSet *armed = rbg_armedRoles(root);
+    if (on && !armed) {
+        armed = [NSMutableSet set];
+        objc_setAssociatedObject(root, &rbArmedRoles, armed, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (on) [armed addObject:uid]; else [armed removeObject:uid];
     [[NSNotificationCenter defaultCenter] postNotificationName:@"RBBusModelDidChangeNotification" object:nil];
 }
 + (NSString *)faderSetDB:(double)dB currentDB:(double)cur forRole:(NSString *)role {

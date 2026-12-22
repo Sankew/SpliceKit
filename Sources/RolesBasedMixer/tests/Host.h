@@ -314,6 +314,8 @@ static NSURL *libraryPreset;
 @property NSDictionary<NSString *, FixtureRole *> *roleMap;
 @property NSUndoManager *undoManager;
 @property NSArray *selectedItems;
+@property NSSet *soloedObjects;
+@property NSInteger playbackCalls;
 @property CMTime start, playheadTime;
 @property BOOL isProject, allAudioLanes, expanded, throwOnRemove, isPlaying;
 @property NSInteger removalLimit, editsWithUndo, selectionDeletes, openEdits, focus, removeCalls;
@@ -339,6 +341,14 @@ static NSURL *libraryPreset;
 @end
 static FixtureProject *host;
 id SpliceKit_getActiveTimelineModule(void) { return host; }
+NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
+    host.playbackCalls++;
+    NSString *action = params[@"action"];
+    if ([action isEqual:@"stopPlaying"]) host.isPlaying = NO;
+    else if ([action isEqual:@"playRate1X"]) host.isPlaying = YES;
+    else return @{@"error": @"Unknown playback action"};
+    return @{@"success": @YES};
+}
 @implementation FixtureProject
 - (NSDictionary *)startTimeDict {
     return CMTIME_IS_NUMERIC(self.start) ? CFBridgingRelease(CMTimeCopyAsDictionary(self.start, kCFAllocatorDefault)) : nil;
@@ -443,6 +453,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     return self.extraLane ? @[self, self.extraLane] : @[self];
 }
 - (NSString *)laneID { return self.laneUID ?: @"dialogue"; }
+- (id)findLaneByID:(NSString *)uid { return [uid isEqual:self.laneID] ? self : nil; }
 - (void)beginTransaction {}
 - (void)endTransaction {}
 - (void)persistLaneStatesToSequence {}

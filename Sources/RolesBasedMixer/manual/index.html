@@ -29,7 +29,7 @@ footer{margin-top:60px;color:var(--dim);font-size:13px}
 <a href="#what">What it does</a><a href="#start">Getting started</a><a href="#mixes">Role mixes in the timeline</a>
 <a href="#roles">Controls in the Roles list</a><a href="#subroles">Subrole mixes</a><a href="#mixer">The Role Mixer</a>
 <a href="#strip">A channel strip</a><a href="#auto">Writing level automation</a><a href="#effects">Effects</a>
-<a href="#layout">Mixer layout</a><a href="#styles">Mixing styles</a><a href="#export">Export, duplicates and where settings live</a>
+<a href="#layout">Mixer layout</a><a href="#styles">Mixing styles</a><a href="#hardware">Hardware faders</a><a href="#export">Export, duplicates and where settings live</a>
 <a href="#native">Convert to Native Mix</a><a href="#off">Switching it off</a><a href="#keys">Shortcuts</a><a href="#notes">Good to know</a></nav>
 
 <h2 id="what">What it does</h2>
@@ -60,10 +60,12 @@ footer{margin-top:60px;color:var(--dim);font-size:13px}
 <tr><td>Hide / Show Clips</td><td>Hides every clip so only the mixes are left (view only, nothing is edited).</td></tr>
 <tr><td>Show / Hide Role Mixer <span class="k">⌘8</span></td><td>Opens or closes the mixer pane.</td></tr>
 <tr><td>Mixing Style</td><td>Parakeet Mode or Marcus Mode, see <a href="#styles">Mixing styles</a>.</td></tr>
+<tr><td>Control Surface</td><td>Choose CommandPost for <a href="#hardware">hardware faders</a>. Off by default.</td></tr>
 <tr><td>Show Clips with Role Mixes</td><td>On: Show Role Mixes keeps your clips visible. Off: it shows only the mixes.</td></tr>
 <tr><td>Roles Based Mixer Enabled</td><td>Turns the mixer on or off (same as the toolbar button).</td></tr>
 <tr><td>Convert to Native Mix…</td><td>Copies your project and transfers the mix to native compound clip components for playback without SpliceKit.</td></tr>
 <tr><td>Roles Based Mixer Help</td><td>Opens this manual.</td></tr>
+<tr><td>CommandPost Setup Help</td><td>Opens the <a href="#hardware">hardware setup instructions</a>.</td></tr>
 </table>
 
 <h2 id="mixes">Role mixes in the timeline</h2>
@@ -119,7 +121,7 @@ footer{margin-top:60px;color:var(--dim);font-size:13px}
 
 <h2 id="auto">Writing level automation</h2>
 <ol>
-<li>Click the <b>record</b> button on a strip (it turns red).</li>
+<li>Click the <b>record</b> button on a strip (it turns red). This arms the strip for level and pan automation in the current project only.</li>
 <li>Play, and move that strip's fader. Volume keyframes are written on the mix component at the playhead. A second move at the same time replaces that point. Points on adjacent frames stay separate.</li>
 <li>Stop, and click record again to disarm. Undo removes a ride in one step. If the bus, its clip or its timing has changed elsewhere, the mixer can refuse Undo or Redo to protect newer work. Check the current curve before continuing.</li>
 </ol>
@@ -145,6 +147,30 @@ footer{margin-top:60px;color:var(--dim);font-size:13px}
 <li><b>Parakeet Mode</b> (default). Follows the compound clip mixing paradigm. Mix components behave like clips here: Focus and Minimize work on them too. Option-click Show Role Mixes switches between role mixes and subrole mixes.</li>
 <li><b>Marcus Mode</b>, after Marcus Moore's "Roles Redux". Show Role Mixes focuses the Master Mix; role mixes always stay full height while their clips shrink; Focus on a role opens its clips. Subrole mixes are turned on per subrole with the mix button in the Roles list, or all at once with Option-click.</li>
 </ul>
+
+<h2 id="hardware">Hardware faders</h2>
+<p>Hardware control is <b>off by default</b>. The built-in mixer on Apple silicon connects only through the DAW Bridge in <b>CommandPost 3</b>, a separate paid app. You can use the on-screen mixer without CommandPost.</p>
+<p>SpliceKit adapts this feature from InnerParakeet’s Roles Based Mixer 1.2.2. InnerParakeet tested with CommandPost 3.2.3 and simulated surfaces. Physical hardware remains unverified. Try your assignments in a disposable project first.</p>
+<ol>
+<li>Quit Logic Pro so it won’t share the bridge. Open CommandPost and add your device.</li>
+<li>In <b>Settings &gt; Control Surfaces &gt; DAW Bridge</b>, turn on the bridge and set <b>Protocol</b> to <b>Mackie Control</b>. In versions that call this <b>MCU</b>, choose <b>Logic Pro</b> as the MCU host. Either <b>Logic Control</b> or <b>Mackie Control</b> works for <b>Logic Pro Unit</b>.</li>
+<li>On your device’s page in CommandPost, assign <b>DAW Bridge</b> actions such as <b>Set Track Fader</b>, <b>Toggle Track Mute</b> and <b>Next Track</b> under <b>Final Cut Pro</b> or <b>All Applications</b>. The Starter Layout covers Logic Pro and Pro Tools.</li>
+<li>In the enhanced Final Cut Pro, choose <b>Splices &gt; Roles Based Mixer &gt; Control Surface &gt; CommandPost</b>.</li>
+</ol>
+<table>
+<tr><th>CommandPost 3.2.3 DAW Bridge action</th><th>Mixer control</th></tr>
+<tr><td>Set Track Fader</td><td>Adjust one of eight role or subrole strips in mixer order.</td></tr>
+<tr><td>Adjust Track Pan, Press Strip Encoder</td><td>Turn the knob to pan and press it to centre.</td></tr>
+<tr><td>Toggle Track Record Arm</td><td>Arm the strip for level and pan automation in the current project only.</td></tr>
+<tr><td>Toggle Track Solo, Toggle Track Mute</td><td>Solo or mute the strip.</td></tr>
+<tr><td>Select Track</td><td>Choose the strip a single-fader controller follows. Selecting a timeline clip or a strip’s name plate also changes the target.</td></tr>
+<tr><td>Previous Bank, Next Bank</td><td>Move by eight strips.</td></tr>
+<tr><td>Previous Track, Next Track</td><td>Select an adjacent strip. At the edge of the bank the bridge can shift the bank by one strip.</td></tr>
+<tr><td>Play, Stop</td><td>Control playback in Final Cut Pro.</td></tr>
+</table>
+<p>CommandPost 3.2.3 offers eight strips. SpliceKit also understands Mackie Control messages for the ninth fader (Master) and Undo, but this version of DAW Bridge has no assignments for them. Use the on-screen Master strip and Final Cut Pro’s Undo command.</p>
+<p>With playback stopped, move one fader and check the matching strip. Moving a fader reveals hidden role mixes. One continuous fader move counts as one undo step. On supported devices, motorized faders, lights, meters and displays follow the mixer. Read levels in the mixer because the dB markings on the hardware may differ.</p>
+<p>If the controls don’t respond, check that CommandPost is running, the DAW Bridge is on and the protocol is <b>Mackie Control</b> or <b>MCU</b>. Choose <b>Control Surface &gt; Off</b> to disconnect the hardware while keeping the mixer enabled.</p>
 
 <h2 id="export">Export, duplicates and where settings live</h2>
 <ul>

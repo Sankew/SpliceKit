@@ -3100,6 +3100,8 @@ static void rbw_pollLog(id s, SEL c, BOOL on) { gPollLog = on; }
 #include "RoleBusOverlay.m"
 #include "RoleBusGraphGuard.m"
 #include "RoleBusHover.m"
+#include "RoleBusRemote.m"
+#include "RoleBusMackie.m"
 
 // gWantMeters: true while a view that shows meters is on screen (mixer pane, a Roles-index accessory, a role lane) -> engine builds a child per audio role
 static void rb_restoreMixerSoon(void) {     // restore the mixer pane the way the user left it (NSUserDefaults RBMixerWanted, default ON)
@@ -3113,7 +3115,7 @@ static void rb_startWantPoll(void) {
     t = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *tm) {
         if (gRBNBusy || gSwitchBusy || gOwnEdit) return; // no re-entry from a nested host run loop
         @try {
-            BOOL want = gEnabled && ([[RBMixerCtl shared] mixerOn] || (rbRowFaderOn() && [[RBRoleCtl shared] all].count > 0) || [RBLane shownRoles].count > 0);
+            BOOL want = gEnabled && (gMCOn || [[RBMixerCtl shared] mixerOn] || (rbRowFaderOn() && [[RBRoleCtl shared] all].count > 0) || [RBLane shownRoles].count > 0);
             if (want != gWantMeters) { gWantMeters = want; rb_log(@"wantMeters=%d", want); if (rbm_root()) rbm_rebuild(); }
             static BOOL idleWas; BOOL idle = gEnabled && rb_idleHere(); if (idle != idleWas) { idleWas = idle; rb_log(@"poll: %@", idle ? @"idle (Native Mix project or inside a compound clip)" : @"active again"); }
             if (idle) rbRefreshChangedMix(rbm_root());
@@ -3210,6 +3212,7 @@ BOOL SpliceKit_installRolesBasedMixer(NSMenu *menu) {
     gOrigNew = (void *(*)(id, SEL, void *, id))method_getImplementation(mn);
     method_setImplementation(mn, (IMP)rb_newStream);
     rb_buildMenu(menu);
+    mc_connect();
     installWaveObserver();
     rb_startWantPoll();
     rb_restoreMixerSoon();

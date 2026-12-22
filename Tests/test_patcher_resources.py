@@ -16,8 +16,10 @@ class PatcherResourceTests(unittest.TestCase):
                                         cwd=ROOT, text=True)
         self.assertEqual(build.count(" -c Sources/RolesBasedMixer/"), 1)
         self.assertIn(" -c Sources/RolesBasedMixer/RoleBus.m ", build)
-        link = next(line for line in build.splitlines() if line.endswith(" -o build/SpliceKit"))
+        commands = build.replace("\\\n", " ").splitlines()
+        link = next(line for line in commands if line.endswith(" -o build/SpliceKit"))
         self.assertIn(" build/obj/RolesBasedMixer/RoleBus.o ", link)
+        self.assertIn(" -framework CoreMIDI ", link)
 
     def test_incremental_build_replaces_transcriber_sources_and_signs_the_bundled_binaries(self):
         with tempfile.TemporaryDirectory(prefix="SpliceKit resources ") as temp:
@@ -94,7 +96,8 @@ class PatcherResourceTests(unittest.TestCase):
             (mixer / "stale").write_text("old build")
             bundle("NO")
             source = ROOT / "Sources/RolesBasedMixer"
-            expected = {source / "LICENSE", source / "manual/index.html", *(source / "manual/img").glob("*.jpg")}
+            expected = {source / "LICENSE", source / "manual/index.html", source / "manual/hardware.html",
+                        *(source / "manual/img").glob("*.jpg")}
             self.assertEqual({f.relative_to(mixer) for f in mixer.rglob("*") if f.is_file()},
                              {f.relative_to(source) for f in expected})
             for item in expected:

@@ -15,14 +15,16 @@ static void menuMasterRight(id self, SEL _cmd, id sender) {      // v617: Master
     RBMixerView *mv = gRBXMixView; [mv layoutAll]; mv.needsDisplay = YES; }
 // 2026-12-13: Vertical Layout menu item removed (Brian); the mixer header's View menu still switches Beside / Below the Viewer.
 // Resolve Help relative to the loaded framework, even when Final Cut was renamed.
-static void menuHelp(id self, SEL _cmd, id sender) {
+static void menuHelp(id self, SEL _cmd, NSMenuItem *sender) {
+    BOOL hardware = sender.tag == 1;
     NSBundle *framework = [NSBundle bundleForClass:RBMixerCtl.class];
-    NSURL *manual = [framework URLForResource:@"index" withExtension:@"html"
+    NSURL *manual = [framework URLForResource:hardware ? @"hardware" : @"index" withExtension:@"html"
                                  subdirectory:@"RolesBasedMixer/manual"];
     if (manual && [[NSWorkspace sharedWorkspace] openURL:manual]) return;
     rb_log(@"Roles Based Mixer manual unavailable at %@", framework.resourceURL);
-    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:
-        @"https://github.com/latenitefilms/SpliceKit/tree/main/Sources/RolesBasedMixer#readme"]];
+    NSString *url = [@"https://github.com/latenitefilms/SpliceKit/tree/main/Sources/RolesBasedMixer#"
+                     stringByAppendingString:hardware ? @"hardware-faders" : @"readme"];
+    [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:url]];
 }
 static void menuStyle(id self, SEL _cmd, NSMenuItem *sender) { BOOL single = sender.tag == 1; dispatch_async(dispatch_get_main_queue(), ^{ rbsw_setStyle(single); }); }      // 2026-11-30: Mixing Style (RoleBusSingle.m)
 static void menuNative(id self, SEL _cmd, id sender) { rbn_menuAction(); }
@@ -209,6 +211,8 @@ static void rb_forceRebuild(void) {            // known rebuild: seek +0.05 s wh
 static void rbui_onEnabledChanged(BOOL on); static void rbmn_syncButton(void);
 static __weak NSButton *gRBTBButton;
 static id gRBMenuTarget;
+static NSMenuItem *mc_menuItem(void);
+static void mc_connect(void);
 static void menuEnable(id self, SEL _cmd, id sender) {
     if (gRBNBusy || gSwitchBusy || gOwnEdit) {
         gRBTBButton.state = gEnabled ? NSControlStateValueOn : NSControlStateValueOff;
@@ -220,6 +224,7 @@ static void menuEnable(id self, SEL _cmd, id sender) {
     if (!v) @try { rbx_beforeHide(); rbx_linkClose(@"Role Bus off"); }
         @catch (id e) { rb_log(@"off: editor cleanup exception %@", e); }
     rbSetEngineEnabled(v);
+    mc_connect();
     gRBTBButton.state = v ? NSControlStateValueOn : NSControlStateValueOff;
     gRBGen++;
     gRestoreKey = nil;
@@ -259,6 +264,7 @@ static void rb_buildMenu(NSMenu *host) {
         NSMenuItem *s0 = [[NSMenuItem alloc] initWithTitle:@"Parakeet Mode" action:SEL_("rbStyle:") keyEquivalent:@""]; s0.tag = 0; s0.target = target; s0.toolTip = @"Role mixes follow Focus like any clip. Option-click on Show Role Mixes switches between the role mixes and the subrole mixes."; [sm addItem:s0];
         NSMenuItem *s1 = [[NSMenuItem alloc] initWithTitle:@"Marcus Mode" action:SEL_("rbStyle:") keyEquivalent:@""]; s1.tag = 1; s1.target = target; s1.toolTip = @"Role mixes always stay full height above their clips; Focus opens a role's clips. Subrole mixes are turned on per subrole in the Roles list, or all at once with Option-click."; [sm addItem:s1];
         NSMenuItem *st = [[NSMenuItem alloc] initWithTitle:@"Mixing Style" action:nil keyEquivalent:@""]; st.submenu = sm; [sub addItem:[NSMenuItem separatorItem]]; [sub addItem:st]; }
+    [sub addItem:mc_menuItem()];
     if (rbExtrasOn()) { [sub addItem:[NSMenuItem separatorItem]];
     NSMenuItem *p1 = [[NSMenuItem alloc] initWithTitle:@"Show Clips with Role Mixes" action:SEL_("rbShowClipsPref:") keyEquivalent:@""]; p1.target = target; p1.toolTip = @"On: Show Role Mixes keeps the clips in the timeline. Off: it shows the mixes only."; [sub addItem:p1]; }
     [sub addItem:[NSMenuItem separatorItem]];
@@ -266,6 +272,8 @@ static void rb_buildMenu(NSMenu *host) {
     { NSMenuItem *nv = [[NSMenuItem alloc] initWithTitle:@"Convert to Native Mix…" action:SEL_("rbNative:") keyEquivalent:@""]; nv.target = target; nv.toolTip = @"Transfers the mix to compound clip components in a duplicate project. Check the conversion report and listen to the copy before sharing."; [sub addItem:[NSMenuItem separatorItem]]; [sub addItem:nv]; }
     [sub addItem:[NSMenuItem separatorItem]];
     NSMenuItem *ih = [[NSMenuItem alloc] initWithTitle:@"Roles Based Mixer Help" action:SEL_("rbHelp:") keyEquivalent:@""]; ih.target = target; ih.toolTip = @"Opens the Roles Based Mixer manual."; [sub addItem:ih];
+    NSMenuItem *setup = [[NSMenuItem alloc] initWithTitle:@"CommandPost Setup Help" action:SEL_("rbHelp:") keyEquivalent:@""];
+    setup.tag = 1; setup.target = target; [sub addItem:setup];
     NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:sub.title action:nil keyEquivalent:@""];
     top.submenu = sub;
     [host addItem:top];

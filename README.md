@@ -108,6 +108,8 @@ Open the built-in **Audio Mixer** to adjust levels, solo and mute by role.
 
 Open a project in the enhanced editor and choose **Splices → Roles Based Mixer → Show Role Mixes** (Control-Option-B). Press **Command-8** to open the mixer beside the viewer. While the mixer is enabled, this shortcut takes over from Final Cut Pro’s Audio Enhancements command.
 
+**Hardware faders are optional and off by default.** The built-in mixer connects to control surfaces through [CommandPost 3](https://commandpost.io) only. Choose **Splices → Roles Based Mixer → CommandPost Setup Help** for [setup and control mappings](Sources/RolesBasedMixer/#hardware-faders). InnerParakeet tested the integration with simulated surfaces. Physical hardware remains unverified.
+
 **Hide Role Mixes** keeps the mix active during playback and export. To bypass it, uncheck **Splices → Roles Based Mixer → Roles Based Mixer Enabled** or click the sliders button in the toolbar. The mixer saves and hides verified mixes as you open each project.
 
 Back up the library with its `__RoleBus` folder. To share a project with someone who doesn’t use SpliceKit, choose **Convert to Native Mix…**. Keep the original, check the report and listen to the duplicate before delivery. [Read about saved mixes and conversion](Sources/RolesBasedMixer/#copying-and-sharing-projects).

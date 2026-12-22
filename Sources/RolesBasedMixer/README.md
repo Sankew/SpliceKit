@@ -15,6 +15,34 @@ On first use the mixer creates `~/Library/Application Support/RoleBus/BusSilence
 
 **Show Role Mixes** needs the project’s audio lanes to finish loading and a duration of at most two hours. Reserve subrole names such as **Dialogue Mix** for the mixer. If a user clip already uses that name, give its subrole a distinct name before trying Show again.
 
+## Hardware faders
+
+Hardware control is **off by default**. On Apple silicon, the built-in mixer connects only to the DAW Bridge in [CommandPost 3](https://commandpost.io), a separate paid app. You can use the on-screen mixer without CommandPost.
+
+SpliceKit adapts this feature from [InnerParakeet’s Roles Based Mixer 1.2.2](https://github.com/InnerParakeet/roles-based-mixer/tree/v1.2.2). InnerParakeet tested with CommandPost 3.2.3 and simulated surfaces. Physical hardware remains unverified. Try your assignments in a disposable project first.
+
+1. Quit Logic Pro so it won’t share the bridge. Open CommandPost and add your device.
+2. In **Settings → Control Surfaces → DAW Bridge**, turn on the bridge and set **Protocol** to **Mackie Control**. In versions that call this **MCU**, choose **Logic Pro** as the MCU host. Either **Logic Control** or **Mackie Control** works for **Logic Pro Unit**.
+3. On the device’s page in CommandPost, assign **DAW Bridge** actions such as **Set Track Fader**, **Toggle Track Mute** and **Next Track** under **Final Cut Pro** or **All Applications**. The Starter Layout covers Logic Pro and Pro Tools.
+4. In the enhanced Final Cut Pro, choose **Splices → Roles Based Mixer → Control Surface → CommandPost**. Open **CommandPost Setup Help** in the mixer menu to return to these instructions.
+
+| CommandPost 3.2.3 DAW Bridge action | Mixer control |
+|---|---|
+| Set Track Fader | Adjust one of eight role or subrole strips in mixer order. |
+| Adjust Track Pan, Press Strip Encoder | Turn the knob to pan and press it to centre. |
+| Toggle Track Record Arm | Arm the strip for level and pan automation in the current project only. |
+| Toggle Track Solo, Toggle Track Mute | Solo or mute the strip. |
+| Select Track | Choose the strip a single-fader controller follows. Selecting a timeline clip or a strip’s name plate also changes the target. |
+| Previous Bank, Next Bank | Move by eight strips. |
+| Previous Track, Next Track | Select an adjacent strip. At the edge of the bank the bridge can shift the bank by one strip. |
+| Play, Stop | Control playback in Final Cut Pro. |
+
+CommandPost 3.2.3 offers eight strips. SpliceKit also understands Mackie Control messages for the ninth fader (Master) and Undo, but this version of DAW Bridge has no assignments for them. Use the on-screen Master strip and Final Cut Pro’s Undo command.
+
+With playback stopped, move one fader and check the matching strip. Moving a fader reveals hidden role mixes. One continuous fader move counts as one undo step. On supported devices, motorized faders, lights, meters and displays follow the mixer. Read levels in the mixer because the dB markings on the hardware may differ.
+
+If the controls don’t respond, check that CommandPost is running, the DAW Bridge is on and the protocol is **Mackie Control** or **MCU**. Choose **Control Surface → Off** to disconnect the hardware while keeping the mixer enabled.
+
 ## Switch it off
 
 Click the sliders button or untick **Splices → Roles Based Mixer → Roles Based Mixer Enabled**. The switch stays off across launches. Playback and export bypass the mixer, and the mixer closes.

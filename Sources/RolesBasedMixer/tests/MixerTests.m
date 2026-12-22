@@ -1,10 +1,25 @@
+// Capture the mixer's actual packet lists without touching any system ports.
+#import <CoreMIDI/CoreMIDI.h>
+static NSMutableArray<NSData *> *surfaceOutput;
+static OSStatus captureMIDISend(MIDIPortRef port, MIDIEndpointRef dest, const MIDIPacketList *list) {
+    const MIDIPacket *packet = list->packet;
+    for (UInt32 i = 0; i < list->numPackets; i++) {
+        [surfaceOutput addObject:[NSData dataWithBytes:packet->data length:packet->length]];
+        packet = MIDIPacketNext(packet);
+    }
+    return noErr;
+}
+#define MIDISend captureMIDISend
+#include "Host.h"
+#undef MIDISend
+
 // Each failing case names the checks that refused it, innermost first.
 #define RB_TEST_STR2(x) #x
 #define RB_TEST_STR(x) RB_TEST_STR2(x)
 static const char *gFailedAt[4];
 static int gFailedCount;
+#undef FAILED // CFPlugInCOM.h, pulled in by CoreMIDI
 #define FAILED ({ if (gFailedCount < 4) gFailedAt[gFailedCount] = __FILE_NAME__ ":" RB_TEST_STR(__LINE__); gFailedCount++; NO; })
-#include "Host.h"
 
 static int total, failures;
 static void test(const char *name, BOOL (^body)(void)) {
@@ -238,7 +253,8 @@ static void switchTests(void) {
         if (!enabled.target || button.target != enabled.target || button.action != enabled.action ||
             ![item.itemIdentifier isEqual:@"RoleBusMixerItemID"] || button.state != NSControlStateValueOn ||
             ![mixer itemWithTitle:@"Show Role Mixes"] || ![mixer itemWithTitle:@"Show Role Mixer"] ||
-            ![mixer itemWithTitle:@"Roles Based Mixer Help"]) return FAILED;
+            ![mixer itemWithTitle:@"Roles Based Mixer Help"] || ![mixer itemWithTitle:@"Control Surface"].submenu ||
+            [mixer itemWithTitle:@"CommandPost Setup Help"].tag != 1) return FAILED;
         toggle();
         return button.state == NSControlStateValueOff && !rb_enabledAtLaunch();
     });
@@ -840,6 +856,7 @@ static void switchTests(void) {
 #include "Native.h"
 #include "Audio.h"
 #include "Media.h"
+#include "Hardware.h"
 
 int main(void) {
     @autoreleasepool {
@@ -850,6 +867,7 @@ int main(void) {
         nativeTests();
         audioTests();
         mediaTests();
+        hardwareTests();
         printf("%d tests, %d failures\n", total, failures);
         return failures ? 1 : 0;
     }

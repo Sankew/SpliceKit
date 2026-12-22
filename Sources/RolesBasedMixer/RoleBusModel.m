@@ -610,7 +610,9 @@ static id gEditRoot;
 static NSString *gEditKey;
 static NSMutableDictionary *gEditInputs;
 static NSUndoManager *gEditManager;
+static void mc_finishTouches(void);
 static NSString *rbm_begin(NSString *name) {
+    if (gEditDepth) mc_finishTouches(); // Keep a new UI gesture out of a hardware undo group.
     if (!gEditDepth) {
         gEditFailure = nil; gEditInputs = [NSMutableDictionary dictionary]; gEditManager = seqUndoManager();
     }

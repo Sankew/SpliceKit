@@ -1731,6 +1731,7 @@ static NSString *rbn_runXML(BOOL alert) {
 
 static NSString *rbn_run(BOOL alert) {
     @try {
+        mc_finishTouches();
 #ifdef ROLEBUS_TEST_ACCESSORS
         if ([[NSUserDefaults standardUserDefaults] boolForKey:@"RBNativeXML"]) return rbn_runXML(alert);
 #endif

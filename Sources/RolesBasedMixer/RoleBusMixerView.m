@@ -1844,7 +1844,8 @@ static const CGFloat kRBXMasterBoxW = 8 + 72 + kRBXDivGap;
 // v611: the bus of each selected timeline clip gets a white outline (its parent role a soft one); the mixer scrolls to it.
 // A clip on a subrole lights that subrole's strip (its role strip when the subrole strips are folded); a mix clip lights its own bus.
 // A click on a strip's name plate pins that strip until the timeline selection changes (click it again to unpin).
-- (void)pinSel:(NSString *)uid { _pinUID = [_pinUID isEqual:uid] ? nil : uid; _selSig = nil; [self refreshSelection]; }
+static void mc_select(NSString *uid);
+- (void)pinSel:(NSString *)uid { mc_select(uid); _pinUID = [_pinUID isEqual:uid] ? nil : uid; _selSig = nil; [self refreshSelection]; }
 - (void)refreshSelection {
     id tl = activeTimeline(); NSArray *sel = nil;
     @try { if (!bool0(tl, "hasSelection")) sel = @[]; else { id x = msg0(tl, "selectedItems"); if ([x isKindOfClass:[NSArray class]]) sel = [x copy]; else if ([x respondsToSelector:@selector(allObjects)]) sel = [x allObjects]; } } @catch (id e) {}      // hasSelection NO = nothing picked (FCP then reports the clip under the playhead; not a selection)
@@ -2077,7 +2078,11 @@ static void rbx_closeBusFxWindows(void) {
     if (n) rb_log(@"link: closed %d bus effect window(s)", n);
 }
 static void rbx_linkClose(NSString *why);      // Role Bus switched off
-static void rbx_beforeHide(void) { if (gRBXMixView) [(RBMixerView *)gRBXMixView finishEdits]; rbx_closeBusFxWindows(); }      // v641: user Hide: end open edits, close popovers + bus effect windows
+static void rbx_beforeHide(void) {
+    mc_finishTouches();
+    if (gRBXMixView) [(RBMixerView *)gRBXMixView finishEdits];
+    rbx_closeBusFxWindows();
+}
 @implementation RBMixerCtl {
     id _paneMod; BOOL _wanted, _wsDetached, _slowPending, _vertHost; NSMutableDictionary *_savedProps;
     RBMixerView *_mv; BOOL _mode; NSTimer *_timer; int _ticks; __weak NSView *_splitHidden; __weak NSView *_modView; BOOL _observing; NSMenuItem *_menuItem; id _menuTarget;
