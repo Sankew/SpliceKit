@@ -7,7 +7,9 @@
 
 ---
 
-This is a **fork** of the official [SpliceKit repository](https://github.com/elliotttate/SpliceKit) created by [elliotttate](https://github.com/elliotttate/) for the FCP Cafe community.
+This is a **fork** of the official [SpliceKit repository](https://github.com/elliotttate/SpliceKit) created by the amazing [elliotttate](https://github.com/elliotttate/).
+
+This fork is specifically for the **FCP Cafe** community, and requires a [paid LateNite app](https://fcp.cafe/latenite/#mac-app-store) installed to use.
 
 ---
 
