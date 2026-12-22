@@ -1,4 +1,4 @@
-# SpliceKit
+# SpliceKit v4
 
 [![Release](https://img.shields.io/github/v/release/latenitefilms/SpliceKit)](https://github.com/latenitefilms/SpliceKit/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE.md)
