@@ -73,7 +73,7 @@ static void rbsm_afterCreate(id mainRole, id sub);      // RoleBusSubMix.m
 static id rbrg_mixSubrole(id lib, id mainRole, BOOL create) {
     if (!lib || !mainRole) return nil; NSString *want = [nameOfRole(mainRole) stringByAppendingString:@" Mix"];
     @try { id subs = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("orderedSubRoleUIDsForMainRoleUID:"), uidOfRole(mainRole));
-        if (![subs conformsToProtocol:@protocol(NSFastEnumeration)] || lib != msg0(activeSequence(), "library")) return nil;
+        if ((subs && ![subs conformsToProtocol:@protocol(NSFastEnumeration)]) || lib != msg0(activeSequence(), "library")) return nil;
         id match = nil;
         for (NSString *x in subs) {
             id sr = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("findRoleWithUID:"), x);

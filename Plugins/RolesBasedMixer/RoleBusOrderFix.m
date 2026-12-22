@@ -122,8 +122,10 @@ static NSUInteger rbl_moveInPlace(id root, NSArray *moves) {
             // Verify the owner now, then the resulting lane before saving.
             if (root != rbm_root() || activeSequence() != seq || ![uid isEqual:busKeyOfClip(clip)] ||
                 ![before[uid][1] isEqual:uidOfRole(rbFirstRole(clip))]) return 0;
-            if (gRBLBatch && parent == root) [batch addObject:clip];
-            else if (!rbl_resolve(seq, parent, @[clip])) return 0;
+            // Sort the whole timeline. A mix hangs off the first spine item,
+            // and sorting only that item leaves clips on other items tied.
+            if (gRBLBatch) [batch addObject:clip];
+            else if (!rbl_resolve(seq, root, @[clip])) return 0;
         }
         if (batch.count && !rbl_resolve(seq, root, batch)) return 0;
         complete = rbl_stateMatches(root, key, before);

@@ -59,8 +59,11 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     if (_onChange) _onChange();
 }
 - (id)channelFolder { return self; }
-- (id)channelState { return self.parameter; }
-- (void)configureWithChannelState:(NSNumber *)v { if (!self.reject) self.parameter = v; }
+// Final Cut keeps on/off inside the channel state too.
+- (id)channelState { return self.parameter ? @[self.parameter, @(self.enabled)] : nil; }
+- (void)configureWithChannelState:(NSArray *)v {
+    if (!self.reject) { self.parameter = v.firstObject; _enabled = [v.lastObject boolValue]; }
+}
 - (id)copyWithZone:(NSZone *)zone { return unarchive(archive(self)); }
 - (void)encodeWithCoder:(NSCoder *)c {
     [c encodeObject:self.parameter forKey:@"value"]; [c encodeObject:self.effectID forKey:@"id"];
@@ -176,7 +179,8 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property BOOL badCopy, throwPlayback;
 @property NSString *mediaIdentifier;
 @property NSURL *fileURL;
-@property NSArray *refs, *sources, *anchoredItems, *containedItems, *markers;
+@property NSArray *refs, *sources, *markers;
+@property (nonatomic) NSArray *anchoredItems, *containedItems;
 @property (copy) void (^onCopy)(void);
 @property BOOL relinkOnCopy, changeLevelOnCopy;
 @property (nonatomic) long actualAnchoredLane;
@@ -199,6 +203,9 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
     return _isPlaybackEnabled;
 }
 - (void)setAnchoredLane:(long)lane { self.actualAnchoredLane = lane; }
+// Final Cut returns nil, not an empty list, without children.
+- (NSArray *)anchoredItems { return [_anchoredItems isKindOfClass:NSArray.class] && !_anchoredItems.count ? nil : _anchoredItems; }
+- (NSArray *)containedItems { return [_containedItems isKindOfClass:NSArray.class] && !_containedItems.count ? nil : _containedItems; }
 - (NSArray *)assetRefs { return self.refs ?: (self.mediaIdentifier ? @[self] : @[]); }
 - (NSArray *)assets { return self.sources ?: @[self]; }
 - (CMTimeRange)clippedRangeInGlobalSpace {
@@ -226,6 +233,8 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
         self.anchoredItems = @[]; self.containedItems = @[];
         self.mediaIdentifier = [coder decodeObjectForKey:@"media"];
         self.localAudioEffects = [coder decodeObjectForKey:@"stack"];
+        // Final Cut omits a clip's own level and keyframes from its archive.
+        self.localAudioEffects.gain = 1; [self.localAudioEffects.points removeAllObjects];
         self.isPlaybackEnabled = [coder decodeBoolForKey:@"enabled"];
         self.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1));
         self.refuseRange = [coder decodeBoolForKey:@"refuseRange"];
@@ -243,16 +252,23 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @implementation FFAnchoredMediaComponent
 @end
 
+@interface FFAnchoredGapGeneratorComponent : FFAnchoredClip
+@end
+@implementation FFAnchoredGapGeneratorComponent
+@end
+
 @interface FixtureRoot : NSObject
 @property (copy) void (^onRoles)(void);
 @property (weak) id sequence;
 @property NSArray *containedItems;
-@property NSMutableArray<FFAnchoredClip *> *anchoredItems;
+@property (nonatomic) NSMutableArray<FFAnchoredClip *> *anchoredItems;
+@property BOOL nilWhenEmpty; // what Final Cut does. Off lets tests add to an empty list.
 @property (nonatomic, strong) NSSet *roles;
 @end
 @implementation FixtureRoot
 @synthesize roles = _roles;
 - (NSSet *)roles { if (self.onRoles) self.onRoles(); return _roles; }
+- (NSMutableArray *)anchoredItems { return self.nilWhenEmpty && !_anchoredItems.count ? nil : _anchoredItems; }
 - (BOOL)isPrimaryObjectForSequence { return YES; }
 - (CMTimeRange)clippedRangeInGlobalSpace { return CMTimeRangeMake(rbs_time(msg0(self.sequence, "startTimeDict")), CMTimeMake(10, 1)); }
 @end
@@ -275,6 +291,8 @@ static FixtureRole *role(NSString *uid, NSString *name, FixtureRole *parent) {
 @property (copy) void (^afterSave)(void);
 @property (copy) void (^readingFocus)(void);
 @property BOOL missingManager;
+// Given to a clip in place of its bare main role, as FCP does.
+@property FixtureRole *defaultSubrole;
 @property BOOL ignoreLaneToggle, throwLaneToggle;
 @property NSInteger laneToggles;
 @property FixtureProject *extraLane;
@@ -360,6 +378,7 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
     return YES;
 }
 - (BOOL)actionAddRole:(FixtureRole *)role toItems:(NSArray *)items error:(NSError **)err {
+    if (role && role == self.defaultSubrole.mainRole) role = self.defaultSubrole;
     [self recordEdit];
     if ([role.uuid isEqual:self.rejectRole]) return NO;
     for (FFAnchoredClip *clip in items) clip.roles = [NSSet setWithObject:role];
@@ -375,16 +394,17 @@ id SpliceKit_getActiveTimelineModule(void) { return host; }
 - (id)timelineItemAppearanceTable { return self; }
 - (id)laneManager { return self.missingManager ? nil : self; }
 - (id)storylineLaneFolderAudio { return @"folder"; }
+// nil, as in Final Cut, for a lane without sublanes.
 - (NSArray *)childLanesForOrganizedLane:(id)lane {
-    if (self.delayLanes || lane == self.extraLane) return @[];
+    if (self.delayLanes || lane == self.extraLane) return nil;
     if (lane == self) {
-        if (self.delayChild) return @[];
+        if (self.delayChild) return nil;
         if (!self.childLane && self.expanded) {
             self.childLane = [FixtureProject new]; self.childLane.laneUID = @"alice";
             self.childLane.focus = self.focus; self.childLane.expanded = YES;
             self.childLane.allAudioLanes = self.allAudioLanes;
         }
-        return self.childLane ? @[self.childLane] : @[];
+        return self.childLane ? @[self.childLane] : nil;
     }
     return self.extraLane ? @[self, self.extraLane] : @[self];
 }

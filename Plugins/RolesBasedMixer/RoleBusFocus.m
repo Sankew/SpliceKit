@@ -92,6 +92,7 @@ static NSDictionary *rbfm_requiredLanes(id mgr, NSDictionary *used) {
         if (!((BOOL(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("showsComponentsForOrganizedLane:"), top))
             [collapsed addObject:main];
         id kids = ((id(*)(id,SEL,id))objc_msgSend)(mgr, SEL_("childLanesForOrganizedLane:"), top);
+        if (!kids) kids = @[]; // Final Cut's answer for a lane without sublanes
         if (![kids isKindOfClass:NSArray.class]) return nil;
         for (id lane in [kids arrayByAddingObject:top]) {
             NSString *uid = rbo_laneID(lane);
@@ -123,7 +124,7 @@ static BOOL rbfm_removedRole(id root, NSString *uid) {
         NSString *key = uidOfRole(role);
         if (!key || [key isEqual:uid]) return NO;
         NSArray *kids = ((id(*)(id,SEL,id))objc_msgSend)(lib, SEL_("orderedSubRoleUIDsForMainRoleUID:"), key);
-        if (![kids isKindOfClass:NSArray.class] || [kids containsObject:uid]) return NO;
+        if (kids && (![kids isKindOfClass:NSArray.class] || [kids containsObject:uid])) return NO;
     }
     return root == rbm_root() && lib == msg0(activeSequence(), "library");
 }

@@ -67,6 +67,17 @@ static BOOL apply(FixtureLayout *map, long long mode, NSString *uid, BOOL mute) 
 @end
 @implementation FixtureCopyTask
 @end
+// The real FFLibraryTask has no isFinished or isCancelled.
+@interface FixtureHostTask : NSObject
+@property NSMapTable *oldMediaPersistentIDToNewClipMap;
+@end
+@implementation FixtureHostTask
+@end
+@interface FixtureStandIn : FixtureProject
+@property FixtureProject *targetSequenceRecord;
+@end
+@implementation FixtureStandIn
+@end
 @interface FixtureEditor : NSObject
 @property (copy) void (^opened)(FixtureProject *);
 @end
@@ -605,6 +616,31 @@ static void nativeTests(void) {
         [ref addChild:rbn_el(@"audio-role-source", @{@"role":@"Music", @"active":@"0"})];
         return !rbn2_wrapper(ref, @{}, NO, @{}) && rbn2_wrapper(ref, silent, NO, @{});
     });
+    test("an effect state is compared by content whatever its archived key order", ^BOOL{
+        NSXMLElement *(^text)(NSString *, BOOL) = ^(NSString *value, BOOL reversed) {
+            NSKeyedArchiver *archiver = [[NSKeyedArchiver alloc] initRequiringSecureCoding:NO];
+            [archiver encodeObject:@{@"type":@7, @"data":[value dataUsingEncoding:NSUTF8StringEncoding]} forKey:@"effectState"];
+            [archiver finishEncoding];
+            NSData *raw = archiver.encodedData;
+            if (reversed) {
+                NSMutableDictionary *plist = [NSPropertyListSerialization propertyListWithData:raw
+                    options:NSPropertyListMutableContainers format:NULL error:nil];
+                for (id object in plist[@"$objects"]) if ([object isKindOfClass:NSDictionary.class] && object[@"NS.keys"])
+                    for (NSString *k in @[@"NS.keys", @"NS.objects"]) [object setObject:[object[k] reverseObjectEnumerator].allObjects forKey:k];
+                raw = [NSPropertyListSerialization dataWithPropertyList:plist format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+            }
+            NSXMLElement *data = rbn_el(@"data", @{@"key":@"effectState"});
+            data.stringValue = [raw base64EncodedStringWithOptions:0];
+            NSXMLElement *filter = rbn_el(@"filter-audio", @{@"name":@"EQ"}); [filter addChild:data];
+            return filter;
+        };
+        NSXMLElement *a = text(@"one", NO), *b = text(@"one", YES), *c = text(@"two", NO);
+        if ([a.XMLString isEqual:b.XMLString]) return FAILED;
+        NSMutableString *sa = [NSMutableString string], *sb = [NSMutableString string], *sc = [NSMutableString string];
+        rbn_canonSorted(a, @{}, sa, NO); rbn_canonSorted(b, @{}, sb, NO); rbn_canonSorted(c, @{}, sc, NO);
+        return [rbn_canonOf(a, @{}, NULL) isEqual:rbn_canonOf(b, @{}, NULL)] && ![rbn_canonOf(a, @{}, NULL) isEqual:rbn_canonOf(c, @{}, NULL)] &&
+            [sa isEqual:sb] && ![sa isEqual:sc];
+    });
     test("a finished copy fills only its new mapped project and keeps destination settings", ^BOOL{
         FixtureProject *src = project(YES); toggle();
         NSDictionary *saved = file()[@"busses"];
@@ -633,6 +669,26 @@ static void nativeTests(void) {
         task.isCancelled = NO; rbdup_finishTransfer(ticket, 7);
         return saved.count == 3 && [saved isEqual:file()[@"busses"]] && [file()[@"focus"] isEqual:@"mine"] &&
             [view isEqual:[NSDictionary dictionaryWithContentsOfFile:existingKey]];
+    });
+    test("browser stand-ins are followed to the projects they name", ^BOOL{
+        FixtureProject *src = project(YES); toggle();
+        NSDictionary *saved = file()[@"busses"]; NSString *sourceKey = storeFile();
+        FixtureProject *copy = project(NO); copy.mediaIdentifier = @"new-id";
+        FixtureStandIn *from = [FixtureStandIn new], *to = [FixtureStandIn new];
+        from.targetSequenceRecord = src; to.targetSequenceRecord = copy;
+        from.URL = src.URL; to.URL = copy.URL; from.persistentID = @"from"; to.persistentID = @"to";
+        from.mediaIdentifier = to.mediaIdentifier = @"dummy"; from.isProject = to.isProject = YES;
+        FixtureLibrary *lib = [FixtureLibrary new]; lib.URL = copy.URL; lib.projects = @[];
+        NSMutableDictionary *ticket = [rbdup_capture(from, lib, YES) mutableCopy];
+        if (![[ticket[@"sources"] allKeys] isEqual:@[sourceKey]]) return FAILED;
+        FixtureHostTask *task = [FixtureHostTask new]; ticket[@"task"] = task;
+        task.oldMediaPersistentIDToNewClipMap = NSMapTable.strongToStrongObjectsMapTable;
+        [task.oldMediaPersistentIDToNewClipMap setObject:to forKey:from.persistentID];
+        if (rbdup_completed(ticket)) return FAILED;
+        lib.projects = @[copy];
+        if (rbdup_completed(ticket)[sourceKey] != copy) return FAILED;
+        rbdup_finishTransfer(ticket, 7);
+        return saved.count == 3 && [saved isEqual:file()[@"busses"]];
     });
     test("late Duplicate completion transfers the original mute and automation timebase", ^BOOL{
         FixtureProject *src = project(YES); doHideUser();
@@ -720,7 +776,7 @@ static void nativeTests(void) {
             if (failure || ![plan[@"subs"][@"alice"][@"silent"] boolValue] || !plan[@"roles"][@"dialogue"] ||
                 !plan[@"used"][@"music"] || !subRoleMapRaw(root)[@"alice"]) return FAILED;
         }
-        parent.containedItems = nil;
+        parent.containedItems = (id)@"unreadable";
         NSString *failure = nil;
         return !rbn2_plan(root, &failure) && failure && !host.removeCalls;
     });
@@ -740,6 +796,37 @@ static void nativeTests(void) {
         if (!plan || failure || plan[@"used"][@"other"] || !plan[@"subs"][@"alice"]) return FAILED;
         root.roles = [root.roles setByAddingObject:other];
         return !rbn2_plan(root, &failure) && failure && !host.removeCalls;
+    });
+    test("a clip's own role wins over its component's import default, and gaps have no role", ^BOOL{
+        project(YES);
+        FixtureRoot *root = host.primaryObject;
+        FixtureRole *stale = role(@"stale", @"Dialogue-1", host.roleMap[@"dialogue"]);
+        stale.isSystemGeneratedSubRole = YES;
+        FFAnchoredMediaComponent *audio = [FFAnchoredMediaComponent new];
+        audio.roles = [NSSet setWithObject:stale]; audio.mediaIdentifier = @"recording";
+        FFAnchoredCollection *clip = [FFAnchoredCollection new];
+        FFAnchoredMediaComponent *camera = [FFAnchoredMediaComponent new], *channel = [FFAnchoredMediaComponent new];
+        FixtureRole *picture = role(@"picture", @"Video", nil); picture.kind = @"V";
+        camera.roles = [NSSet setWithObject:picture]; channel.mediaIdentifier = camera.mediaIdentifier = @"recording";
+        channel.roles = [NSSet setWithObject:role(@"music4", @"Music-4", role(@"music", @"Music", nil))];
+        camera.anchoredItems = @[audio, channel];
+        clip.roles = [NSSet setWithObjects:host.roleMap[@"alice"], picture, nil]; clip.containedItems = @[camera];
+        clip.mediaIdentifier = @"recording";
+        FFAnchoredGapGeneratorComponent *gap = [FFAnchoredGapGeneratorComponent new], *inner = [FFAnchoredGapGeneratorComponent new];
+        FFAnchoredCollection *audioOnly = [FFAnchoredCollection new];
+        inner.mediaIdentifier = @"gap"; inner.anchoredItems = @[channel];
+        audioOnly.roles = [NSSet setWithObject:host.roleMap[@"alice"]]; audioOnly.containedItems = @[inner];
+        gap.mediaIdentifier = @"gap"; gap.anchoredItems = @[makeClip(@"On the gap", @"alice", 1), audioOnly];
+        root.containedItems = @[gap, clip]; gRBGen++;
+        for (int elsewhere = 0; elsewhere < 2; ++elsewhere) {
+            if (elsewhere) { // the default is also a real role of another clip
+                FFAnchoredClip *other = makeClip(@"Other", nil, 1); other.roles = [NSSet setWithObject:stale];
+                root.containedItems = @[gap, clip, other]; root.roles = [root.roles setByAddingObject:stale]; gRBGen++;
+            }
+            NSDictionary *used = rb_usage(root);
+            if (!used[@"alice"] || !used[@"stale"] != !elsewhere || used[@"music"] || used[@"music4"] || !rb_mixCoverage(rbPlaybackPlan(root), root.roles, YES)) return FAILED;
+        }
+        return YES;
     });
     test("native preflight skips a dormant muted subrole and resumes it on reintroduction", ^BOOL{
         project(YES); doHideUser();

@@ -139,6 +139,42 @@ static NSDictionary *rbn_idsig(NSXMLElement *resources) {
     for (NSString *uid in index) if (!rbn_resolveResource(uid, index, sig, [NSMutableSet set])) return nil;
     return sig;
 }
+// FCP writes an effect's saved state as an archived dictionary whose key order
+// changes from one export to the next. Compare its contents, not its bytes.
+static NSString *rbn_plainText(id v, int depth) {
+    if (depth > 16) return nil;
+    if ([v isKindOfClass:NSDictionary.class]) {
+        NSMutableArray *rows = [NSMutableArray array];
+        for (id k in v) {
+            NSString *key = rbn_plainText(k, depth + 1), *value = rbn_plainText(v[k], depth + 1);
+            if (!key || !value) return nil;
+            [rows addObject:[NSString stringWithFormat:@"%@:%@", key, value]];
+        }
+        [rows sortUsingSelector:@selector(compare:)];
+        return [NSString stringWithFormat:@"{%@}", [rows componentsJoinedByString:@","]];
+    }
+    if ([v isKindOfClass:NSArray.class]) {
+        NSMutableArray *rows = [NSMutableArray array];
+        for (id x in v) { NSString *value = rbn_plainText(x, depth + 1); if (!value) return nil; [rows addObject:value]; }
+        return [NSString stringWithFormat:@"[%@]", [rows componentsJoinedByString:@","]];
+    }
+    if ([v isKindOfClass:NSData.class]) return [@"d" stringByAppendingString:[v base64EncodedStringWithOptions:0]];
+    if ([v isKindOfClass:NSNumber.class]) return [@"n" stringByAppendingString:[v stringValue]];
+    if ([v isKindOfClass:NSString.class]) return [NSString stringWithFormat:@"s%lu.%@", (unsigned long)[v length], v];
+    return nil;
+}
+static NSString *rbn_effectText(NSXMLElement *e) {
+    if (![e.name isEqualToString:@"data"] || ![rbn_attr(e, @"key") isEqualToString:@"effectState"]) return nil;
+    NSData *raw = [[NSData alloc] initWithBase64EncodedString:e.stringValue options:NSDataBase64DecodingIgnoreUnknownCharacters];
+    if (!raw.length) return nil;
+    @try {
+        NSKeyedUnarchiver *u = [[NSKeyedUnarchiver alloc] initForReadingFromData:raw error:nil];
+        id state = [u decodeObjectOfClasses:[NSSet setWithObjects:NSDictionary.class, NSArray.class, NSString.class,
+            NSNumber.class, NSData.class, nil] forKey:@"effectState"];
+        [u finishDecoding];
+        return state ? rbn_plainText(state, 0) : nil;   // unreadable: the raw text is compared
+    } @catch (id x) { return nil; }
+}
 static void rbn_canon(NSXMLNode *n, NSDictionary *sig, NSMutableString *out, int *count) {
     if (n.kind == NSXMLTextKind) { NSString *t = [n.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]; if (t.length) [out appendFormat:@"\"%@\"", t]; return; }
     if (![n isKindOfClass:[NSXMLElement class]]) return;
@@ -156,7 +192,9 @@ static void rbn_canon(NSXMLNode *n, NSDictionary *sig, NSMutableString *out, int
     }
     [at sortUsingSelector:@selector(compare:)];
     [out appendString:[at componentsJoinedByString:@","]]; [out appendString:@"){"];
-    for (NSXMLNode *c in e.children) rbn_canon(c, sig, out, count);
+    NSString *state = rbn_effectText(e);
+    if (state) [out appendString:state];
+    else for (NSXMLNode *c in e.children) rbn_canon(c, sig, out, count);
     [out appendString:@"}"];
 }
 static NSString *rbn_canonOf(NSXMLElement *e, NSDictionary *sig, int *count) { NSMutableString *s = [NSMutableString string]; int c = 0; rbn_canon(e, sig, s, &c); if (count) *count = c; return s; }
@@ -193,7 +231,9 @@ static void rbn_canonSorted(NSXMLElement *e, NSDictionary *sig, NSMutableString 
     [at sortUsingSelector:@selector(compare:)];
     [out appendString:[at componentsJoinedByString:@","]]; [out appendString:@"){"];
     NSMutableArray *kids = [NSMutableArray array];
-    for (NSXMLNode *c in e.children) {
+    NSString *state = rbn_effectText(e);
+    if (state) [kids addObject:state];
+    else for (NSXMLNode *c in e.children) {
         if (c.kind == NSXMLTextKind) { NSString *t = [c.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]; if (t.length) [kids addObject:[NSString stringWithFormat:@"\"%@\"", t]]; continue; }
         if (![c isKindOfClass:[NSXMLElement class]] || [c.name isEqualToString:@"bookmark"]) continue;
         if (skipItems && ([c.name isEqualToString:@"spine"] || rbn_isItem((NSXMLElement *)c))) continue;
@@ -677,7 +717,10 @@ static BOOL rbn2_verifyItem(id map, NSString *uid, NSDictionary *bus) {
         if (![item respondsToSelector:SEL_("effectStack")] || msg0(item, "effectStack") ||
             ![map respondsToSelector:SEL_("audioComponentSourceForKey:layoutItemKey:")]) return NO;
         id source = ((id(*)(id,SEL,id,id))objc_msgSend)(map, SEL_("audioComponentSourceForKey:layoutItemKey:"), rbn2_primaryKey(), item);
-        return [source respondsToSelector:SEL_("audioEffectsForIdentifier:")] && !rbn2_send(source, "audioEffectsForIdentifier:", nil);
+        if (![source respondsToSelector:SEL_("audioEffectsForIdentifier:")]) return NO;
+        // FCP answers with a neutral working stack that playback never reads.
+        id working = rbn2_send(source, "audioEffectsForIdentifier:", nil);
+        return !working || rbn2_flat(working, 1);
     }
     return rbm_channelsMatch(stack, bus[@"stack"]);
 }
@@ -791,15 +834,25 @@ static NSString *rbn2_busName(id root, NSString *u, BOOL sub) {
 // real edits through collections, including those assigned only picture
 // or captions. An explicit clip assignment may override an internal
 // default audio component, never an independent connected edit.
+// An ordinary clip is a collection. The media components inside it, extra
+// camera channels included, keep their import defaults after the clip gets
+// another role. Final Cut plays and lists only the clip's own roles.
+// @YES: the clip has audio roles, nothing else inside it counts.
+// @NO: it has none, so count only what the project itself lists.
+static NSString *const kRBNClipRoles = @"clip roles win";
 static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *audible, NSDictionary *cover, NSHashTable *path, NSMutableDictionary *leaves) {
     if (!item || depth > 64 || [path containsObject:item]) return NO;
     if (depth && isBusClip(item)) return YES;
     [path addObject:item];
     NSMutableDictionary *own = [NSMutableDictionary dictionary];
-    if (depth && [item respondsToSelector:SEL_("roles")]) {
-        id assigned = [msg0(item, "roles") copy];
-        if (![assigned conformsToProtocol:@protocol(NSFastEnumeration)] ||
-            (![assigned count] && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count])) return NO;
+    // A gap is a media component without any role. It makes no sound, but
+    // edits can be connected to it.
+    NSNumber *inClip = cover[kRBNClipRoles];
+    BOOL gap = [item isKindOfClass:objc_getClass("FFAnchoredGapGeneratorComponent")];
+    if (depth && !gap && [item respondsToSelector:SEL_("roles")]) {
+        id assigned = rb_children(item, "roles");
+        if (!assigned ||
+            (![assigned count] && !inClip && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count])) return NO;
         for (id role in assigned) {
             NSString *uid = uidOfRole(role);
             if (!uid.length) return NO;
@@ -811,7 +864,8 @@ static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *
             NSString *main = mainUUIDOfRole(role);
             if (!main.length || (isSubRoleObj(role) && [uid isEqual:main]) ||
                 (roles[main] && ![roles[main] isEqual:main]) || (roles[uid] && ![roles[uid] isEqual:main])) return NO;
-            if (cover && ![cover[uid] isEqual:main]) {
+            if (inClip && (inClip.boolValue ? ![cover[uid] isEqual:main] : ![audible containsObject:uid])) continue;
+            if (!inClip && cover && ![cover[uid] isEqual:main]) {
                 // A second advertised subrole can be audible. Decline
                 // ambiguous component routing before requesting Duplicate.
                 if (!cover[main] || !bool0(role, "isSystemGeneratedSubRole") || [audible containsObject:uid]) return NO;
@@ -821,24 +875,31 @@ static BOOL rbn2_collect(id item, int depth, NSMutableDictionary *roles, NSSet *
             roles[main] = main; roles[uid] = main;
             if (leaves) leaves[uid] = main;
         }
-    } else if (depth && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count]) return NO;
+    } else if (depth && !gap && !inClip && [msg0(item, "assetRefs") count] && ![msg0(item, "containedItems") count]) return NO;
     for (NSString *field in @[@"containedItems", @"anchoredItems"]) {
         if (![item respondsToSelector:SEL_(field.UTF8String)]) continue;
-        id children = [msg0(item, field.UTF8String) copy];
-        if (![children conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+        id children = rb_children(item, field.UTF8String);
+        if (!children) return NO;
         for (id child in children) {
-            BOOL component = own.count && [field isEqual:@"containedItems"] &&
-                ![item isKindOfClass:objc_getClass("FFAnchoredCollection")] &&
-                [child isKindOfClass:objc_getClass("FFAnchoredMediaComponent")];
-            if (!rbn2_collect(child, depth + 1, roles, audible, component ? own : nil, path, leaves)) return NO;
+            // An audio-only camera clip holds a gap with its channels attached.
+            BOOL media = [child isKindOfClass:objc_getClass("FFAnchoredMediaComponent")] ||
+                [child isKindOfClass:objc_getClass("FFAnchoredGapGeneratorComponent")];
+            NSDictionary *covered = nil;
+            if (media && inClip) covered = cover;
+            else if (media && [field isEqual:@"containedItems"]) {
+                if (depth && !own[kRBNClipRoles] && [item isKindOfClass:objc_getClass("FFAnchoredCollection")])
+                    own[kRBNClipRoles] = @(own.count > 0);
+                if (own.count) covered = own;
+            }
+            if (!rbn2_collect(child, depth + 1, roles, audible, covered, path, leaves)) return NO;
         }
     }
     [path removeObject:item];
     return YES;
 }
 static BOOL rbn2_membership(id root, int depth, NSMutableDictionary *roles, NSMutableDictionary *assigned) {
-    id advertised = [msg0(root, "roles") copy];
-    if (![advertised conformsToProtocol:@protocol(NSFastEnumeration)]) return NO;
+    id advertised = rb_children(root, "roles");
+    if (!advertised) return NO;
     NSMutableSet *audible = [NSMutableSet set];
     for (id role in advertised) {
         if (!isAudioRole(role)) continue;
@@ -1619,9 +1680,7 @@ static NSString *rbn2_run(BOOL alert) {
         rbn_finish([NSString stringWithFormat:@"Final Cut's Duplicate command failed (%@). Nothing was converted.", ex], alert);
         return gRBNLast;
     } @finally { tRBNCommand = NO; }
-    if (tRBNTaskCount != 1 || !gRBNTransfer || gRBNTransfer[@"lib"] != lib ||
-        ![gRBNTransfer[@"task"] respondsToSelector:SEL_("isFinished")] ||
-        ![gRBNTransfer[@"task"] respondsToSelector:SEL_("isCancelled")]) {
+    if (tRBNTaskCount != 1 || !gRBNTransfer[@"task"] || gRBNTransfer[@"lib"] != lib) {
         rbn_finish(@"Final Cut did not identify this Duplicate task and its completion. No project was converted. Check the browser for a copy.", alert);
         return gRBNLast;
     }

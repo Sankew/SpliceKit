@@ -864,9 +864,12 @@ static NSString *rbm_addEffect(id st, NSString *effectID) {
     if (!fx) return [NSString stringWithFormat:@"unknown effect ID '%@'", effectID];
     NSArray *state = rbm_effectState(fx);
     if (!state || ![state.firstObject isEqual:effectID]) return @"could not identify the new effect";
-    [expected addObject:state];
     ((void(*)(id,SEL,id))objc_msgSend)(st, SEL_("addEffect:"), fx);
-    if (![expected isEqual:rbm_stackState(st)[@"effects"]]) return @"the added effect differs";
+    // Final Cut fills in an audio unit's parameters when it joins the stack,
+    // so only its identity and switch can match the state from before.
+    NSArray *now = rbm_stackState(st)[@"effects"], *added = now.lastObject;
+    if (now.count != expected.count + 1 || ![[now subarrayWithRange:NSMakeRange(0, expected.count)] isEqual:expected] ||
+        ![added[0] isEqual:state[0]] || ![added[1] isEqual:state[1]]) return @"the added effect differs";
     return nil;
 }
 static NSString *rbm_removeEffect(id st, NSUInteger i) {
@@ -885,8 +888,14 @@ static NSString *rbm_enableEffect(id st, NSUInteger i, BOOL on) {
     if (i >= fx.count) return [NSString stringWithFormat:@"no effect at index %lu", (unsigned long)i];
     NSMutableArray *expected = [rbm_stackState(st)[@"effects"] mutableCopy];
     if (i >= expected.count) return @"could not read the effect stack";
-    NSMutableArray *effect = [expected[i] mutableCopy];
-    effect[1] = @(on); expected[i] = effect;
+    // Final Cut also keeps on/off inside the effect's channel state. Read the
+    // expected state from a private copy with the same switch.
+    id copy = [fx[i] copy];
+    if (!copy || ![rbm_effectState(copy) isEqual:expected[i]]) return @"could not copy the effect";
+    ((void(*)(id,SEL,BOOL))objc_msgSend)(copy, SEL_("setEnabled:"), on);
+    NSArray *effect = rbm_effectState(copy);
+    if (!effect || [effect[1] boolValue] != on) return @"could not read the effect state";
+    expected[i] = effect;
     ((void(*)(id,SEL,BOOL))objc_msgSend)(fx[i], SEL_("setEnabled:"), on);
     return [expected isEqual:rbm_stackState(st)[@"effects"]] ? nil : @"could not confirm effect bypass";
 }

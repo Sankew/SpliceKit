@@ -619,6 +619,16 @@ static void switchTests(void) {
         host.focus = 0; host.expanded = YES; doHideUser();
         return !countMixes() && host.focus == 2 && !host.expanded;
     });
+    test("Undo that brings back second copies leaves the set that was already there", ^BOOL{
+        project(YES); gSettledMixes = nil; showFixture(0.5);
+        if (countMixes() != 6 || rb_routingClips(rbm_root())) return FAILED;
+        rbg_enforceNow();
+        if (!intact(0.5) || !rb_routingClips(rbm_root()) || host.undoManager.canUndo) return FAILED;
+        showFixture(0.6); rbg_enforceNow();
+        if (countMixes() != 6) return FAILED; // no evidence which one is current
+        project(YES); rbg_noteSettled(rbm_root()); showFixture(0.6); rbg_enforceNow();
+        return intact(0.5) && rb_routingClips(rbm_root());
+    });
     test("same filename and Mix title cannot classify user media as silence", ^BOOL{
         project(NO);
         FFAnchoredClip *clip = makeClip(@"Mix", @"alice", 1);

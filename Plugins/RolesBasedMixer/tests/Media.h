@@ -32,6 +32,10 @@ static void mediaTest(const char *name, BOOL (^body)(NSFileManager *, NSString *
 @end
 @implementation FixtureMarker
 @end
+@interface FFAnchoredMarker : FixtureMarker
+@end
+@implementation FFAnchoredMarker
+@end
 
 static void mediaTests(void) {
     mediaTest("a genuine generated template reopens and survives another Off and On", ^BOOL(NSFileManager *fm, NSString *p){
@@ -68,17 +72,61 @@ static void mediaTests(void) {
         gSilenceProof = nil; rb_makeSilence(); rb_sweepWhileOff();
         return !host.removeCalls && !file() && !rb_verifiedSilence(YES);
     });
-    test("nil marker or child collections differ from verified empty collections", ^BOOL{
+    test("nil children are empty, as in Final Cut, but unreadable ones protect the mix", ^BOOL{
         project(YES);
         FFAnchoredClip *mix = host.primaryObject.anchoredItems[1];
         FFAnchoredMediaComponent *child = [FFAnchoredMediaComponent new];
         child.mediaIdentifier = mix.mediaIdentifier; child.fileURL = mix.fileURL; child.anchoredItems = @[];
-        mix.containedItems = @[child]; toggle();
-        child.containedItems = @[]; child.markers = nil; rb_sweepWhileOff();
-        child.markers = @[]; mix.markers = nil; rb_sweepWhileOff();
+        mix.containedItems = @[child]; child.containedItems = (id)@"unreadable"; toggle();
+        child.containedItems = nil; child.markers = (id)@"unreadable"; rb_sweepWhileOff();
+        child.markers = nil; mix.markers = (id)@"unreadable"; rb_sweepWhileOff();
         if (host.removeCalls) return FAILED;
-        mix.markers = @[]; rb_sweepWhileOff();
+        mix.markers = nil; rb_sweepWhileOff();
         return host.removeCalls == 1 && !countMixes() && host.sawSnapshot;
+    });
+    test("a project with nothing anchored at its top level still routes, extends and enumerates", ^BOOL{
+        project(NO); host.primaryObject.nilWhenEmpty = YES; gRBGen++;
+        NSArray *records = scanBusClips(rbm_root());
+        return !host.primaryObject.anchoredItems && records && !records.count && rb_routingClips(rbm_root()) &&
+            rbPlaybackPlan(rbm_root()) && CMTIME_IS_NUMERIC(rb_projectEnd(rbm_root()));
+    });
+    test("a clip's unused source media never extends the project", ^BOOL{
+        project(NO);
+        FFAnchoredMediaComponent *source = [FFAnchoredMediaComponent new];
+        source.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(4000, 1));
+        FFAnchoredCollection *clip = [FFAnchoredCollection new], *storyline = [FFAnchoredCollection new];
+        clip.clippedRange = CMTimeRangeMake(kCMTimeZero, CMTimeMake(10, 1)); clip.containedItems = @[source];
+        storyline.clippedRange = CMTimeRangeMake(CMTimeMake(8, 1), CMTimeMake(6, 1));
+        storyline.containedItems = @[clip]; storyline.actualAnchoredLane = 1;
+        host.primaryObject.containedItems = @[clip]; gRBGen++;
+        if (CMTimeCompare(rb_projectEnd(rbm_root()), CMTimeMake(10, 1))) return FAILED;
+        [host.primaryObject.anchoredItems addObject:storyline]; gRBGen++;
+        return CMTimeCompare(rb_projectEnd(rbm_root()), CMTimeMake(14, 1)) == 0;
+    });
+    mediaTest("a mix that uses the library's own linked copy of the silent file is recognised by content", ^BOOL(NSFileManager *fm, NSString *p){
+        NSString *media = [host.URL.path stringByAppendingPathComponent:@"Original Media"], *store = [host.URL.path stringByAppendingPathComponent:@"External"];
+        for (NSString *dir in @[media, store]) if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) return FAILED;
+        NSString *copy = [store stringByAppendingPathComponent:@"BusSilence.m4a"], *link = [media stringByAppendingPathComponent:@"BusSilence.m4a"];
+        if (![fm copyItemAtPath:p toPath:copy error:nil] || ![fm createSymbolicLinkAtPath:link withDestinationPath:copy error:nil]) return FAILED;
+        for (FFAnchoredClip *mix in host.primaryObject.anchoredItems) mix.fileURL = [NSURL fileURLWithPath:link];
+        gRBGen++;
+        if (countMixes() != 3 || playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.5) return FAILED;
+        toggle(); if (countMixes() || !host.sawSnapshot) return FAILED;
+        // Someone else's recording under the same name is never ours.
+        project(YES);
+        if (![fm removeItemAtPath:copy error:nil] || !fixtureRecording(copy)) return FAILED;
+        for (FFAnchoredClip *mix in host.primaryObject.anchoredItems) mix.fileURL = [NSURL fileURLWithPath:link];
+        gRBGen++;
+        return !countMixes();
+    });
+    test("a Final Cut marker on a mix keeps it audible and prevents removal", ^BOOL{
+        project(YES);
+        FFAnchoredClip *mix = host.primaryObject.anchoredItems[1];
+        FFAnchoredMarker *marker = [FFAnchoredMarker new];
+        mix.markers = nil; mix.anchoredItems = @[marker];
+        if (playDialogue(rbPlaybackPlan(rbm_root())).gain != 0.5 || rb_removable(mix, host)) return FAILED;
+        marker.actualAnchoredLane = 1; gRBGen++;
+        return !isBusClip(mix);
     });
     test("a marker exposed as a lane-zero anchor remains audible and cannot be removed", ^BOOL{
         project(YES);

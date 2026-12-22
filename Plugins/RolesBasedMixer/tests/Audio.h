@@ -317,6 +317,15 @@ static void audioTests(void) {
         project(NO);
         return rbrg_canRename(host.roleMap[@"master"], nil) && rbrg_canRename(host.roleMap[@"mix"], host.roleMap[@"dialogue"]);
     });
+    test("Show accepts the default subrole FCP gives a brand-new Master Mix role", ^BOOL{
+        project(YES);
+        if (![doHideUser() hasPrefix:@"hidden"]) return FAILED;
+        host.defaultSubrole = role(@"master-1", @"Master Mix-1", host.roleMap[@"master"]);
+        if (![doShowUser() hasPrefix:@"shown"]) return FAILED;
+        id clip = rb_liveByKey(scanBusClips(host.primaryObject))[kMasterUID];
+        return [uidOfRole(rbFirstRole(clip)) isEqual:@"master-1"] && rb_roleTaken(clip, @"master-1") &&
+            rb_roleTaken(clip, @"master") && !rb_roleTaken(clip, @"master-2") && !rb_roleTaken(clip, nil);
+    });
     test("an unadvertised deep Alice mute cannot fall through to the dry source or a parent-only stem", ^BOOL{
         project(YES);
         dialogue().gain = 1;
@@ -922,19 +931,19 @@ static void audioTests(void) {
             return [saved writeToFile:key atomically:YES] && fixtureRequest(src, opts) && !fixtureChildren.count;
         });
     });
-    test("nil spine or anchors block local and detached reads and rival Show", ^BOOL{
+    test("unreadable spine or anchors block local and detached reads and rival Show", ^BOOL{
         FixtureProject *copy = project(YES); project(YES); copy.URL = host.URL;
         FixtureRoot *root = host.primaryObject;
         NSArray *spine = root.containedItems;
         NSMutableArray *anchors = root.anchoredItems;
-        root.anchoredItems = nil;
+        root.anchoredItems = (id)@"unreadable";
         if (rbPlaybackPlan(root) || rbPlanForRequest(copy.primaryObject, YES) ||
             [doShow() hasPrefix:@"shown"]) return FAILED;
-        root.anchoredItems = anchors; root.containedItems = nil;
+        root.anchoredItems = anchors; root.containedItems = (id)@"unreadable";
         if (rbPlaybackPlan(root)) return FAILED;
         root.containedItems = spine;
         FFAnchoredClip *item = spine.firstObject;
-        item.anchoredItems = nil;
+        item.anchoredItems = (id)@"unreadable";
         if (rbPlanForRequest(copy.primaryObject, YES) || rbPlaybackPlan(root)) return FAILED;
         item.anchoredItems = @[];
         return playDialogue(rbPlanForRequest(copy.primaryObject, YES)).gain == 0.5 && countMixes() == 3;

@@ -231,6 +231,54 @@ static BOOL rbg_extendInPlace(id root) {
     rb_log(@"lanes: stretched %lu mix clip(s) to %.3f s in place (ok=%d)", (unsigned long)fix.count, CMTimeGetSeconds(sd), ok);
     return ok;
 }
+// Undo past an Off and On can bring back an older copy of every mix clip.
+// While two clips claim one bus nothing plays. Keep the clip that was already
+// on the timeline in the last unambiguous state. Without that evidence, drop
+// a copy only if its settings are identical.
+static NSHashTable *gSettledMixes;
+static void rbg_noteSettled(id root) {
+    NSDictionary *live = rb_routingClips(root);
+    if (!live.count) return;
+    gSettledMixes = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+    for (id clip in live.allValues) [gSettledMixes addObject:clip];
+}
+static BOOL rbg_dropTwins(id root) {
+    id seq = activeSequence();
+    NSArray *records = scanBusClips(root);
+    if (!records || root != msg0(seq, "primaryObject")) return NO;
+    NSMutableDictionary *kept = [NSMutableDictionary dictionary];
+    NSMutableArray *extra = [NSMutableArray array];
+    for (NSDictionary *record in records) {
+        id clip = record[@"clip"];
+        NSString *uid = busKeyOfClip(clip);
+        if (record[@"conflict"] || !uid.length || objc_getAssociatedObject(clip, &rbPendingBusUID)) return NO;
+        id first = kept[uid];
+        if (!first) { kept[uid] = clip; continue; }
+        BOOL settled = [gSettledMixes containsObject:clip], firstSettled = [gSettledMixes containsObject:first];
+        NSDictionary *state = rbm_stackState(msg0(clip, "localAudioEffects"));
+        if (settled == firstSettled && (!state ||
+            ![state isEqual:rbm_stackState(msg0(first, "localAudioEffects"))] ||
+            ![rb_playback(clip) isEqual:rb_playback(first)])) return NO;
+        id drop = settled && !firstSettled ? first : clip;
+        if (!rb_removable(drop, seq)) return NO;
+        if (drop == first) kept[uid] = clip;
+        [extra addObject:drop];
+    }
+    if (!extra.count || root != rbm_root()) return NO;
+    NSUndoManager *manager = seqUndoManager();
+    BOOL quiet = manager.undoRegistrationEnabled, own = gOwnEdit, ok = NO;
+    NSSet *allow = gHideAllow;
+    if (quiet) [manager disableUndoRegistration];
+    gOwnEdit = YES; gHideAllow = [NSSet setWithArray:extra]; rbGrave(extra);
+    @try {
+        NSError *error = nil;
+        ok = ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))objc_msgSend)
+            (seq, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"), extra, NO, 0, root, &error) && !error;
+    } @finally { gOwnEdit = own; gHideAllow = allow; if (quiet) [manager enableUndoRegistration]; }
+    gRBGen++; rbRefreshLiveMix();
+    rb_log(@"mixes: removed %lu second copies (ok=%d)", (unsigned long)extra.count, ok);
+    return ok;
+}
 static void rbg_enforceNow(void) {
     gEnfPending = NO;
     if (!gEnabled || gEnforcing || gOwnEdit || rb_idleHere()) return;
@@ -242,6 +290,7 @@ static void rbg_enforceNow(void) {
         if (gEnfCount++ > 150) return;      // safety (scoped to active sequence; resets on clean state)
         gEnforcing = YES;
         @try {
+            rbg_dropTwins(root);
             if (rbl_violations(root).count) rbl_repair(root);
             if (rbg_mixViolation(root)) rbg_extendInPlace(root);
             // Duplicate identities and independently moved starts cannot be
@@ -261,7 +310,7 @@ static void rbg_sanitizeMixes(id root) {
     static long lastGen = -1; static __weak id lastRoot; if (lastGen == gRBGen && lastRoot == root) return; lastGen = gRBGen; lastRoot = root;
     @try { for (NSDictionary *c in findBusClips(root)) { id st = msg0(c[@"clip"], "localAudioEffects"); if (st) rb_sanitizeStack(st, [NSString stringWithFormat:@"mix clip %@", busKeyOfClip(c[@"clip"])]); } } @catch (id e) {}
 }
-static void rbg_pollMixes(void) { id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
+static void rbg_pollMixes(void) { id root = rbm_root(); if (!root || !gEnabled || gEnforcing || gEnfPending) return; rbg_sanitizeMixes(root); rbg_noteSettled(root); if (findBusClips(root).count && rbg_mixViolation(root)) rbg_scheduleEnforce(); }      // v307: undo does not close an undo group, so a stale mix length is also noticed by the poll
 static void rbg_installObservers(void) {
     [[NSNotificationCenter defaultCenter] addObserverForName:NSUndoManagerDidCloseUndoGroupNotification object:nil queue:nil usingBlock:^(NSNotification *n) { if (rbIsProjectUndo(n)) rbg_scheduleEnforce(); }];   // not on undo/redo: user undo must be able to walk back
 }
