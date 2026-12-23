@@ -137,9 +137,72 @@ static void checkImplicitPlayheadItem(void) {
     puts("PASS an empty selection ignores only the implicit playhead item and still refuses a range");
 }
 
+// Final Cut Pro crashed when undo ran inside a dialog's modal loop.
+@interface FixtureUndoHost : NSObject <NSApplicationDelegate>
+@property (strong) NSUndoManager *undoManager;
+@property NSInteger value;
+@end
+@implementation FixtureUndoHost
+- (id)_targetLibrary { return self; }
+- (id)libraryDocument { return self; }
+- (void)change:(NSNumber *)value {
+    [self.undoManager registerUndoWithTarget:self selector:@selector(change:) object:@(self.value)];
+    self.value = value.integerValue;
+}
+@end
+
+@interface FixtureSavePanel : NSSavePanel
+@property NSInteger cancels, closes;
+@end
+@implementation FixtureSavePanel
+- (void)cancel:(id)sender { self.cancels++; }
+- (void)performClose:(id)sender { self.closes++; }
+@end
+
+static NSWindow *fixtureModal;
+static NSWindow *fixtureModalWindow(id app, SEL selector) { return fixtureModal; }
+
+static void checkDialogBlocksEditing(void) {
+    NSApplication *app = NSApplication.sharedApplication;
+    id<NSApplicationDelegate> priorDelegate = app.delegate;
+    FixtureUndoHost *undo = [FixtureUndoHost new];
+    undo.undoManager = [NSUndoManager new];
+    undo.undoManager.groupsByEvent = NO;
+    app.delegate = undo;
+    Method modal = class_getInstanceMethod(NSApplication.class, @selector(modalWindow));
+    IMP original = method_setImplementation(modal, (IMP)fixtureModalWindow);
+    [undo.undoManager beginUndoGrouping];
+    [undo change:@1];
+    [undo.undoManager endUndoGrouping];
+
+    FixturePlayheadTimeline *host = playheadFixture();
+    fixtureModal = [NSWindow new];
+    for (NSString *action in @[@"undo", @"redo", @"selectClipAtPlayhead", @"addMarker"])
+        CHECK([SpliceKit_handleTimelineAction(@{@"action":action})[@"error"] hasPrefix:@"A dialog is open"]);
+    CHECK([SpliceKit_handleDirectTimelineAction(@{@"selector":@"addMarker:"})[@"error"] hasPrefix:@"A dialog is open"]);
+    CHECK(undo.value == 1 && !host.selectedItems.count && !host.targets.count);
+
+    // A save panel has no buttons in this process. Closing it would strand the modal loop.
+    FixtureSavePanel *panel = [FixtureSavePanel new];
+    fixtureModal = panel;
+    CHECK([SpliceKit_handleDialogDismiss(@{@"action":@"cancel"})[@"status"] isEqual:@"ok"]);
+    CHECK(panel.cancels == 1 && !panel.closes);
+
+    // The same request works again once the dialog closes.
+    fixtureModal = nil;
+    CHECK([SpliceKit_handleTimelineAction(@{@"action":@"undo"})[@"status"] isEqual:@"ok"] && undo.value == 0);
+    CHECK([SpliceKit_handleTimelineAction(@{@"action":@"redo"})[@"status"] isEqual:@"ok"] && undo.value == 1);
+    method_setImplementation(modal, original);
+    app.delegate = priorDelegate;
+    puts("PASS an open dialog blocks undo, redo and timeline edits without touching the project");
+}
+
 static void checkGuardedActions(void) {
+    checkDialogBlocksEditing();
     checkImplicitPlayheadItem();
     NSDictionary *capabilities = SpliceKit_handleSystemVersion(@{})[@"capabilities"];
+    // Uptime belongs to this process, not the Mac.
+    CHECK([SpliceKit_handleSystemVersion(@{})[@"process_uptime_seconds"] intValue] < 600);
     CHECK(capabilities[@"guardedTimelineActions"] == (__bridge id)kCFBooleanTrue);
     CHECK(capabilities[@"guardedTimelineActionsV2"] == (__bridge id)kCFBooleanTrue);
     CHECK(capabilities[@"transcriptRevision"] == (__bridge id)kCFBooleanTrue && !capabilities[@"guardedAgentActions"]);

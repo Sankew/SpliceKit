@@ -161,6 +161,8 @@ static dispatch_block_t onImportTarget;
 @property (strong) id library, event;
 @end
 @implementation FFAnchoredSequence @end
+@interface FFMediaEventProject : FFAnchoredSequence @end
+@implementation FFMediaEventProject @end
 @interface FFLibrary : NSObject
 @property (strong) NSURL *url;
 @property (copy) NSArray *events;
@@ -476,6 +478,22 @@ static void checkProjectReceipts(NSDictionary *request) {
     reply = SpliceKit_handleFCPXMLImport(two);
     CHECK([reply[@"status"] isEqual:@"imported"] && [reply[@"verifiedProjectCount"] isEqual:@2]);
     CHECK(imports == before + 15 && clipImports == clips && !lastImportURL);
+    // Final Cut Pro 13.0.1 returns the events it imported into.
+    FFMediaEventProject *first = [FFMediaEventProject new], *second = [FFMediaEventProject new];
+    first.displayName = @"First";
+    second.displayName = @"Second";
+    first.library = second.library = library;
+    importResults = nil;
+    importReceipt = @[first, second];
+    reply = SpliceKit_handleFCPXMLImport(two);
+    CHECK([reply[@"status"] isEqual:@"accepted"] && [reply[@"imported"] isEqual:@NO] && !reply[@"verifiedProjectCount"]);
+    second.library = b;
+    CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
+    second.library = library;
+    second.displayName = @"Elsewhere";
+    CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
+    importReceipt = @[first, edit];
+    CHECK(SpliceKit_handleFCPXMLImport(two)[@"error"]);
     importReceipt = nil;
     importResults = nil;
     puts("PASS import resolves one library and confirms only the complete set of distinct owned projects");

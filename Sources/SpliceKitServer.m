@@ -23,6 +23,7 @@
 #import "SpliceKitLua.h"
 #import "SpliceKitURLImport.h"
 #import "SpliceKitWindowCapture.h"
+#import <sys/sysctl.h>
 #import <sys/socket.h>
 #import <sys/un.h>
 #import <sys/stat.h>
@@ -752,8 +753,13 @@ static NSDictionary *SpliceKit_handleSystemVersion(NSDictionary *params) {
     } mutableCopy];
 
     // Add uptime
-    NSTimeInterval uptime = [[NSProcessInfo processInfo] systemUptime];
-    result[@"process_uptime_seconds"] = @((int)uptime);
+    struct kinfo_proc process = {0};
+    size_t processSize = sizeof(process);
+    int query[] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    if (sysctl(query, 4, &process, &processSize, NULL, 0) == 0 && processSize) {
+        struct timeval started = process.kp_proc.p_starttime;
+        result[@"process_uptime_seconds"] = @((int)(NSDate.date.timeIntervalSince1970 - started.tv_sec));
+    }
 
     // Add signing info
     SecStaticCodeRef staticCode = NULL;
@@ -2363,6 +2369,21 @@ static NSSet *SpliceKit_matchXMLProjects(NSArray *candidates, NSArray *requests,
     return identities;
 }
 
+// Final Cut Pro 13.0.1 answers an import of FCPXML that has an <event> with the
+// events it imported into, not the projects. That confirms the submission only.
+static BOOL SpliceKit_matchXMLEvents(id candidates, NSArray *requests, NSDictionary *destination) {
+    Class eventClass = objc_getClass("FFMediaEventProject");
+    id library = destination[@"library"], target = destination[@"event"];
+    if (!eventClass || !library || !requests.count || ![candidates count]) return NO;
+    NSArray *requested = [requests valueForKey:@"event"];
+    for (id candidate in candidates) {
+        if (![candidate isKindOfClass:eventClass] || SpliceKit_XMLObject(candidate, @"library") != library) return NO;
+        NSString *name = SpliceKit_XMLObject(candidate, @"displayName");
+        if (!SpliceKit_sameXMLEvent(candidate, target) && !(name && [requested containsObject:name])) return NO;
+    }
+    return YES;
+}
+
 // A positive acknowledgment can confirm submission without confirming the
 // resulting projects. Reject contradictory evidence from either host channel.
 static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *kind, NSArray *requests,
@@ -2435,7 +2456,9 @@ static NSDictionary *SpliceKit_performXMLImport(id task, id options, NSString *k
         if (positiveStatus || [value isEqual:@YES]) affirmative = YES;
         BOOL collection = [value isKindOfClass:NSArray.class] || [value isKindOfClass:NSSet.class];
         BOOL sequence = [value isKindOfClass:objc_getClass("FFAnchoredSequence")];
-        if (project && (sequences || collection || sequence)) {
+        if (project && collection && SpliceKit_matchXMLEvents(value, requests, destination)) {
+            affirmative = YES;
+        } else if (project && (sequences || collection || sequence)) {
             id candidates = sequences ?: value;
             if ([candidates isKindOfClass:NSSet.class]) candidates = [candidates allObjects];
             if (![candidates isKindOfClass:NSArray.class]) candidates = @[candidates];
@@ -2797,6 +2820,18 @@ static id SpliceKit_getEditorContainer(void) {
 }
 
 // Fire an IBAction-style method on the timeline module.
+// Main-thread RPC blocks also run inside a dialog's modal loop. Editing there
+// leaves FFUndoManager in a half-finished state and can crash Final Cut Pro.
+// Check in the same block as the edit so a dialog can't open in between.
+static NSDictionary *SpliceKit_openDialogError(void) {
+    BOOL open = NSApp.modalWindow != nil;
+    for (NSWindow *window in NSApp.windows) {
+        if (open) break;
+        open = window.attachedSheet != nil;
+    }
+    return open ? @{@"error": @"A dialog is open in Final Cut Pro. Close it before editing (see dialog.detect)."} : nil;
+}
+
 // Most FCP editing commands are -(void)something:(id)sender methods
 // on FFAnchoredTimelineModule. We just call them with sender=nil.
 static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
@@ -2804,6 +2839,7 @@ static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
 
     SpliceKit_executeOnMainThread(^{
         @try {
+            if ((result = SpliceKit_openDialogError())) return;
             id timeline = SpliceKit_getActiveTimelineModule();
             if (!timeline) {
                 result = @{@"error": @"No active timeline module. Is a project open?"};
@@ -3341,6 +3377,10 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         };
     }
 
+    __block NSDictionary *blocked = nil;
+    SpliceKit_executeOnMainThread(^{ blocked = SpliceKit_openDialogError(); });
+    if (blocked) return blocked;
+
     SpliceKit_installEffectDragSwizzlesNow();
     if ([action isEqual:@"selectClipAtPlayhead"]) {
         __block NSDictionary *selection;
@@ -3369,6 +3409,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         __block NSDictionary *undoResult = nil;
         SpliceKit_executeOnMainThread(^{
             @try {
+                if ((undoResult = SpliceKit_openDialogError())) return;
                 id app = ((id (*)(id, SEL))objc_msgSend)(
                     objc_getClass("NSApplication"), @selector(sharedApplication));
                 id delegate = ((id (*)(id, SEL))objc_msgSend)(app, @selector(delegate));
@@ -3734,6 +3775,7 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
 
     SpliceKit_executeOnMainThread(^{
         @try {
+            if ((result = SpliceKit_openDialogError())) return;
             id timeline = SpliceKit_getActiveTimelineModule();
             if (!timeline) {
                 result = @{@"error": @"No active timeline module. Is a project open?"};
@@ -19160,6 +19202,7 @@ NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
 
             // Step 2: Search across all libraries for matching sequence
             id foundSequence = nil;
+            BOOL foundExact = NO;
             NSString *foundName = nil;
             NSString *foundEvent = nil;
             NSString *foundLibrary = nil;
@@ -19221,7 +19264,10 @@ NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
                     BOOL eventMatch = !eventFilter || eventFilter.length == 0 ||
                         [seqEvent localizedCaseInsensitiveContainsString:eventFilter];
 
-                    if (nameMatch && eventMatch && !foundSequence) {
+                    // An exact name beats a partial one: "Cut" must not open "Cut 2".
+                    BOOL exactName = [seqName localizedCaseInsensitiveCompare:nameFilter] == NSOrderedSame;
+                    if (nameMatch && eventMatch && (!foundSequence || (exactName && !foundExact))) {
+                        foundExact = exactName;
                         foundSequence = seq;
                         foundName = seqName;
                         foundEvent = seqEvent;
@@ -21205,6 +21251,14 @@ static NSDictionary *SpliceKit_handleDialogDismiss(NSDictionary *params) {
             }
             if (!dialogWindow) {
                 result = @{@"error": @"No dialog to dismiss"};
+                return;
+            }
+
+            // Open and Save panels draw their buttons in another process, so there is
+            // nothing to click here, and closing the window leaves the modal loop running.
+            if ([action isEqualToString:@"cancel"] && [dialogWindow isKindOfClass:NSSavePanel.class]) {
+                [(NSSavePanel *)dialogWindow cancel:nil];
+                result = @{@"status": @"ok", @"action": @"cancel"};
                 return;
             }
 

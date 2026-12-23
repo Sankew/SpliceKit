@@ -1,6 +1,15 @@
 # Changelog
 
-Download signed, notarized SpliceKit ZIPs from [GitHub Releases](https://github.com/latenitefilms/SpliceKit/releases).
+Versions up to 4.2.0 are from the [FCP Cafe fork](https://github.com/latenitefilms/SpliceKit/releases).
+
+## [Unreleased]
+
+- FCPXML imports that contain an event no longer report failure on Final Cut Pro 13.0.1 after succeeding.
+- `project.open` prefers an exact project name over a partial match.
+- `dialog.dismiss` now really cancels save and open panels.
+- `process_uptime_seconds` reports Final Cut Pro's uptime, not the Mac's.
+- **Edits are refused while a dialog is open.** Undo, redo and other timeline actions sent over the bridge could run inside an open dialog and crash Final Cut Pro ([elliotttate/SpliceKit#107](https://github.com/elliotttate/SpliceKit/issues/107)). They now return an error and leave the project alone.
+- **No LateNite app needed.** The installer runs without checking for a paid app.
 
 ## [4.2.0] — 2026-12-23
 

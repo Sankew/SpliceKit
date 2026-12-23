@@ -22,8 +22,6 @@
 		BB0000000000000000000012 /* PatchRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000012 /* PatchRecovery.swift */; };
 		BB0000000000000000000013 /* PatchContents.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000013 /* PatchContents.swift */; };
 		BB0000000000000000000010 /* PatcherSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA0000000000000000000010 /* PatcherSetup.swift */; };
-		BB000000000000000000000A /* LateNiteAppValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000E /* LateNiteAppValidator.swift */; };
-		BB000000000000000000000B /* LateNiteAccessPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA000000000000000000000F /* LateNiteAccessPanel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -44,8 +42,6 @@
 		AA0000000000000000000013 /* PatchContents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatchContents.swift; sourceTree = "<group>"; };
 		AA0000000000000000000010 /* PatcherSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PatcherSetup.swift; sourceTree = "<group>"; };
 		AA000000000000000000000D /* entitlements.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = entitlements.plist; sourceTree = "<group>"; };
-		AA000000000000000000000E /* LateNiteAppValidator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LateNiteAppValidator.swift; sourceTree = "<group>"; };
-		AA000000000000000000000F /* LateNiteAccessPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LateNiteAccessPanel.swift; sourceTree = "<group>"; };
 		FF0000000000000000000001 /* SpliceKit.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = SpliceKit.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -76,7 +72,6 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000001 /* SpliceKitApp.swift */,
-				AA000000000000000000000E /* LateNiteAppValidator.swift */,
 			);
 			path = Code;
 			sourceTree = "<group>";
@@ -117,7 +112,6 @@
 			isa = PBXGroup;
 			children = (
 				AA0000000000000000000003 /* WizardView.swift */,
-				AA000000000000000000000F /* LateNiteAccessPanel.swift */,
 				AA0000000000000000000004 /* WelcomePanel.swift */,
 				AA0000000000000000000005 /* PatchingPanel.swift */,
 				AA0000000000000000000006 /* StatusPanel.swift */,
@@ -239,8 +233,6 @@
 			buildActionMask = 2147483647;
 			files = (
 				BB0000000000000000000001 /* SpliceKitApp.swift in Sources */,
-				BB000000000000000000000A /* LateNiteAppValidator.swift in Sources */,
-				BB000000000000000000000B /* LateNiteAccessPanel.swift in Sources */,
 				BB0000000000000000000002 /* PatcherModel.swift in Sources */,
 				BB0000000000000000000003 /* WizardView.swift in Sources */,
 				BB0000000000000000000004 /* WelcomePanel.swift in Sources */,
@@ -388,7 +380,7 @@
 					"$(inherited)",
 					"-ObjC",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.latenitefilms.SpliceKit;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.sankew.SpliceKit;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = "SpliceKit/Models/Patcher-Bridging-Header.h";
@@ -420,7 +412,7 @@
 					"$(inherited)",
 					"-ObjC",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.latenitefilms.SpliceKit;
+				PRODUCT_BUNDLE_IDENTIFIER = io.github.sankew.SpliceKit;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_OBJC_BRIDGING_HEADER = "SpliceKit/Models/Patcher-Bridging-Header.h";
