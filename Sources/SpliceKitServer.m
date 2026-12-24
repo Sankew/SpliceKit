@@ -1614,7 +1614,13 @@ static id SpliceKit_getUndoManager(void) {
     return ((id (*)(id, SEL))objc_msgSend)(doc, @selector(undoManager));
 }
 
-// Helper: apply a specific item order to the spine. Used by both reorder and undo.
+// A word would otherwise read as 0 and pick the first clip.
+BOOL SpliceKit_isIndex(id value) {
+    return [value isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID() &&
+        [value doubleValue] == (double)[value integerValue];
+}
+
+// Helper: apply a specific item order to the spine.
 static void SpliceKit_applySpineOrder(id spine, NSArray *newItems) {
     SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItemsAtIndex:");
     SEL addSel = NSSelectorFromString(@"addObjectToContainedItems:");
@@ -1687,27 +1693,22 @@ static void SpliceKit_refreshTimeline(id sequence) {
     }
 }
 
-// Final Cut's own edit bracket keeps its player threads out of the storyline while
-// it changes and records the undo step. Without it the player can read a half-built
-// storyline and abort the app. Returns nil on success.
+// Returns nil on success.
 static NSString *SpliceKit_changeSpine(id spine, id sequence, NSArray *items, NSString *name) {
-    SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
-    SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
     for (NSString *required in @[@"removeObjectFromContainedItemsAtIndex:", @"addObjectToContainedItems:"])
         if (![spine respondsToSelector:NSSelectorFromString(required)]) return @"This version of Final Cut Pro cannot change the storyline this way";
-    if (![sequence respondsToSelector:beginSel] || ![sequence respondsToSelector:endSel])
-        return @"This version of Final Cut Pro cannot change the storyline this way";
-    NSError *error = nil;
-    BOOL ended = NO;
-    ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(sequence, beginSel, name, nil, YES);
-    @try {
-        SpliceKit_applySpineOrder(spine, items);
-    } @finally {
-        ended = ((BOOL (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(sequence, endSel, name, YES, &error);
-    }
-    if (!ended) return error.localizedDescription ?: @"Final Cut Pro did not accept the edit. Check the timeline";
-    SpliceKit_refreshTimeline(sequence);
-    return nil;
+    NSArray *original = [((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems)) copy];
+    NSString *failure = SpliceKit_performTimelineEdit(sequence, name, ^{
+        @try {
+            SpliceKit_applySpineOrder(spine, items);
+        } @catch (NSException *exception) {
+            // Never save a half-rebuilt storyline.
+            SpliceKit_applySpineOrder(spine, original);
+            @throw;
+        }
+    });
+    if (!failure) SpliceKit_refreshTimeline(sequence);
+    return failure;
 }
 
 NSDictionary *SpliceKit_handleSpineReorder(NSDictionary *params) {
@@ -1759,6 +1760,10 @@ NSDictionary *SpliceKit_handleSpineReorder(NSDictionary *params) {
             NSMutableArray *newClips = [NSMutableArray arrayWithCapacity:clips.count];
             NSMutableSet *usedIndices = [NSMutableSet set];
             for (NSNumber *idx in order) {
+                if (!SpliceKit_isIndex(idx)) {
+                    result = @{@"error": @"'order' must contain whole numbers"};
+                    return;
+                }
                 NSInteger i = [idx integerValue];
                 if (i < 0 || i >= (NSInteger)clips.count) {
                     result = @{@"error": [NSString stringWithFormat:
@@ -1799,6 +1804,7 @@ NSDictionary *SpliceKit_handleSpineRemoveItem(NSDictionary *params) {
     if (!indexNum) {
         return @{@"error": @"'index' is required"};
     }
+    if (!SpliceKit_isIndex(indexNum)) return @{@"error": @"'index' must be a whole number"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -1839,6 +1845,7 @@ NSDictionary *SpliceKit_handleSpineInsertItem(NSDictionary *params) {
     if (!handle || !indexNum) {
         return @{@"error": @"'handle' and 'index' are required"};
     }
+    if (!SpliceKit_isIndex(indexNum)) return @{@"error": @"'index' must be a whole number"};
 
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -2231,6 +2238,10 @@ NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params) {
 
     NSString *kind = SpliceKit_FCPXMLKind(xml, NULL);
     if (!kind) return @{@"error": @"Expected FCPXML containing a project sequence or browser clips"};
+    // Opening a file doesn't pass through the main thread, so check for a dialog here.
+    __block BOOL clear = NO;
+    SpliceKit_executeOnMainThread(^{ clear = SpliceKit_openDialogError() == nil; });
+    if (!clear) return @{@"error": @"Final Cut Pro is busy or has a dialog open. Nothing was imported.", @"importOK": @NO};
     NSString *tmpPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"fcpxml"]];
     NSError *error = nil;
@@ -2864,6 +2875,8 @@ static id SpliceKit_getEditorContainer(void) {
     if (![delegate respondsToSelector:aecSel]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(delegate, aecSel);
 }
+
+NSString *SpliceKit_unsafeRawSelectorReason(id target, SEL sel);
 
 // Fire an IBAction-style method on the timeline module.
 // Most FCP editing commands are -(void)something:(id)sender methods
@@ -3672,6 +3685,15 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         if (![selector hasSuffix:@":"]) {
             selector = [selector stringByAppendingString:@":"];
         }
+        // Actions are sent with one sender, so nothing else can be called this way.
+        __block NSString *unsafe = [selector rangeOfString:@":"].location == selector.length - 1 ? nil :
+            [selector stringByAppendingString:@" needs typed arguments. Use system.callMethodWithArgs instead."];
+        SpliceKit_executeOnMainThread(^{
+            id timeline = SpliceKit_getActiveTimelineModule();
+            SEL sel = NSSelectorFromString(selector);
+            if (!unsafe && [timeline respondsToSelector:sel]) unsafe = SpliceKit_unsafeRawSelectorReason(timeline, sel);
+        });
+        if (unsafe) return @{@"error": unsafe};
     }
 
     // Paste gets special treatment: FCP's own paste: only knows about its native
@@ -3800,6 +3822,10 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
 // A raw selector is called with nil arguments, so every argument must be an
 // object, apart from a final NSError **. Returns why a selector can't be called.
 NSString *SpliceKit_unsafeRawSelectorReason(id target, SEL sel) {
+    // These would free an object Final Cut still uses.
+    if ([@[@"dealloc", @"release", @"autorelease", @"retain", @"finalize", @".cxx_destruct"]
+            containsObject:NSStringFromSelector(sel)])
+        return [NSString stringWithFormat:@"%@ can't be called.", NSStringFromSelector(sel)];
     NSMethodSignature *signature = [target methodSignatureForSelector:sel];
     NSUInteger count = signature.numberOfArguments;
     BOOL safe = signature && count <= 4;
@@ -4785,6 +4811,11 @@ id SpliceKit_getMasterAudioDest(void) {
 }
 
 // Send action via NSApp.sendAction:to:from: (goes through responder chain)
+// With no other responder, stop: and terminate: reach the application and quit it.
+BOOL SpliceKit_actionControlsApp(SEL sel, id target) {
+    return [target isKindOfClass:NSApplication.class] && [NSApplication instancesRespondToSelector:sel];
+}
+
 static NSDictionary *SpliceKit_sendAppAction(NSString *selectorName) {
     __block NSDictionary *result = nil;
 
@@ -4793,6 +4824,11 @@ static NSDictionary *SpliceKit_sendAppAction(NSString *selectorName) {
             id app = ((id (*)(id, SEL))objc_msgSend)(
                 objc_getClass("NSApplication"), @selector(sharedApplication));
             SEL sel = NSSelectorFromString(selectorName);
+            if (SpliceKit_actionControlsApp(sel, [app targetForAction:sel to:nil from:nil])) {
+                result = @{@"error": [NSString stringWithFormat:
+                    @"%@ would act on Final Cut Pro itself, not the project", selectorName]};
+                return;
+            }
             BOOL sent = ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
                 app, @selector(sendAction:to:from:), sel, nil, nil);
             if (sent) {
@@ -4852,6 +4888,7 @@ static NSDictionary *SpliceKit_playbackActions(void) {
         @"playInToOut":      @"playInToOut:",
         @"playReverse":      @"playReverse:",
         @"stopPlaying":      @"stopPlaying:",
+        @"stop":             @"stopPlaying:",
         @"loop":             @"loop:",
         @"fastForward":      @"fastForward:",
         @"rewind":           @"rewind:",
@@ -26610,6 +26647,14 @@ static NSDictionary *SKUnhookableError(NSString *key) {
         @"%@ can't be hooked safely. Only methods that return nothing and take at most one object are supported.", key]};
 }
 
+// Class methods live on the metaclass.
+static BOOL SKUnhook(NSDictionary *info) {
+    Class cls = NSClassFromString(info[@"className"]);
+    SEL sel = NSSelectorFromString(info[@"selector"]);
+    if (!cls || !sel) return NO;
+    return SpliceKit_unswizzleMethod([info[@"classMethod"] boolValue] ? object_getClass(cls) : cls, sel);
+}
+
 static SKLockedDictionary *sActiveTraces = nil;
 // Circular buffer for trace logs (newest first)
 static NSMutableArray<NSDictionary *> *sTraceLog = nil;
@@ -26669,13 +26714,7 @@ static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
     if ([act isEqualToString:@"removeAll"]) {
         __block NSMutableArray *removed = [NSMutableArray array];
         for (NSString *key in [sActiveTraces allKeys]) {
-            NSDictionary *info = sActiveTraces[key];
-            Class cls = NSClassFromString(info[@"className"]);
-            SEL sel = NSSelectorFromString(info[@"selector"]);
-            if (cls && sel) {
-                SpliceKit_unswizzleMethod(cls, sel);
-                [removed addObject:key];
-            }
+            if (SKUnhook(sActiveTraces[key])) [removed addObject:key];
         }
         [sActiveTraces removeAllObjects];
         return @{@"status": @"ok", @"removed": removed, @"count": @(removed.count)};
@@ -26690,10 +26729,7 @@ static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
     NSString *key = [NSString stringWithFormat:@"%@.%@", className, selectorName];
 
     if ([act isEqualToString:@"remove"]) {
-        Class cls = NSClassFromString(className);
-        SEL sel = NSSelectorFromString(selectorName);
-        if (!cls || !sel) return @{@"error": @"Class or selector not found"};
-        BOOL ok = SpliceKit_unswizzleMethod(cls, sel);
+        BOOL ok = SKUnhook(sActiveTraces[key]);
         [sActiveTraces removeObjectForKey:key];
         return ok ? @{@"status": @"ok", @"removed": key}
                   : @{@"error": [NSString stringWithFormat:@"No trace active for %@", key]};
@@ -26725,6 +26761,7 @@ static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
     sActiveTraces[key] = @{
         @"className": className,
         @"selector": selectorName,
+        @"classMethod": @(isClassMethod),
         @"logStack": @(logStack),
         @"logArgs": @(logArgs),
         @"argCount": @(argCount),
@@ -26761,7 +26798,7 @@ static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
         else ((void (*)(id, SEL, id))originalIMP)(_self, sel, (__bridge id)argument);
     });
 
-    if (!SpliceKit_swizzleMethod(cls, sel, trampoline)) {
+    if (!SpliceKit_swizzleMethod(isClassMethod ? object_getClass(cls) : cls, sel, trampoline)) {
         [sActiveTraces removeObjectForKey:key];
         return @{@"error": @"Swizzle failed"};
     }
@@ -27687,7 +27724,6 @@ static void SpliceKit_ensureBreakpointStorage(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         sBreakpoints = [SKLockedDictionary new];
-        sBreakpointSemaphore = dispatch_semaphore_create(0);
         sBreakpointHitState = [NSMutableDictionary dictionary];
         sBreakpointQueue = dispatch_queue_create("com.splicekit.breakpoint", DISPATCH_QUEUE_SERIAL);
     });
@@ -27763,11 +27799,16 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
             : callStack;
     }
 
-    // Set paused state
+    // One thread can be paused at a time. Another one that gets here runs on.
+    dispatch_semaphore_t resumed = dispatch_semaphore_create(0);
+    __block BOOL paused = NO;
     dispatch_sync(sBreakpointQueue, ^{
+        if (sBreakpointPaused) return;
         [sBreakpointHitState setDictionary:state];
-        sBreakpointPaused = YES;
+        sBreakpointSemaphore = resumed;
+        sBreakpointPaused = paused = YES;
     });
+    if (!paused) return;
 
     SpliceKit_log(@"[Breakpoint] HIT %@ on thread %@ — paused, waiting for continue/step",
                   key, [NSThread currentThread].name ?: @"(unnamed)");
@@ -27780,15 +27821,24 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
 
     // BLOCK here until the client sends continue or step
     // The JSON-RPC server runs on a different thread so it can still process commands
-    dispatch_semaphore_wait(sBreakpointSemaphore, DISPATCH_TIME_FOREVER);
-
-    // Execution resumes here after continue/step
-    dispatch_sync(sBreakpointQueue, ^{
-        sBreakpointPaused = NO;
-        [sBreakpointHitState removeAllObjects];
-    });
+    dispatch_semaphore_wait(resumed, DISPATCH_TIME_FOREVER);
 
     SpliceKit_log(@"[Breakpoint] RESUMED %@", key);
+}
+
+// Release the paused thread once. Returns its class, or nil if none was paused.
+static NSString *SKResumeBreakpoint(BOOL step) {
+    __block NSString *hitClass = nil;
+    dispatch_sync(sBreakpointQueue, ^{
+        if (sBreakpointPaused) hitClass = [sBreakpointHitState[@"selfClass"] copy] ?: @"";
+        sBreakpointStepActive = step && hitClass;
+        sBreakpointStepClass = sBreakpointStepActive ? hitClass : nil;
+        if (!hitClass) return;
+        sBreakpointPaused = NO;
+        [sBreakpointHitState removeAllObjects];
+        dispatch_semaphore_signal(sBreakpointSemaphore);
+    });
+    return hitClass;
 }
 
 // debug.breakpoint
@@ -27810,36 +27860,15 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 
     // === Continue: resume paused execution ===
     if ([act isEqualToString:@"continue"]) {
-        __block BOOL wasPaused;
-        dispatch_sync(sBreakpointQueue, ^{
-            wasPaused = sBreakpointPaused;
-            sBreakpointStepActive = NO;
-            sBreakpointStepClass = nil;
-        });
-        if (!wasPaused) {
-            return @{@"error": @"Not paused at a breakpoint"};
-        }
-        dispatch_semaphore_signal(sBreakpointSemaphore);
+        if (!SKResumeBreakpoint(NO)) return @{@"error": @"Not paused at a breakpoint"};
         return @{@"status": @"ok", @"message": @"Execution resumed"};
     }
 
     // === Step: resume but auto-break on next call to same class ===
     if ([act isEqualToString:@"step"]) {
-        __block BOOL wasPaused;
-        __block NSString *hitClass;
-        dispatch_sync(sBreakpointQueue, ^{
-            wasPaused = sBreakpointPaused;
-            hitClass = sBreakpointHitState[@"selfClass"];
-        });
-        if (!wasPaused) {
-            return @{@"error": @"Not paused at a breakpoint"};
-        }
-        // Enable step mode: any breakpoint on the same class will fire
-        dispatch_sync(sBreakpointQueue, ^{
-            sBreakpointStepActive = YES;
-            sBreakpointStepClass = [hitClass copy];
-        });
-        dispatch_semaphore_signal(sBreakpointSemaphore);
+        // Any breakpoint on the same class will fire next.
+        NSString *hitClass = SKResumeBreakpoint(YES);
+        if (!hitClass) return @{@"error": @"Not paused at a breakpoint"};
         return @{@"status": @"ok", @"message": [NSString stringWithFormat:
             @"Stepping — will break on next call to %@", hitClass]};
     }
@@ -27914,21 +27943,12 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
         NSMutableArray *removed = [NSMutableArray array];
         for (NSString *key in [sBreakpoints allKeys]) {
             NSDictionary *info = sBreakpoints[key];
-            if ([info[@"installed"] boolValue]) {
-                Class cls = NSClassFromString(info[@"className"]);
-                SEL sel = NSSelectorFromString(info[@"selector"]);
-                if (cls && sel) SpliceKit_unswizzleMethod(cls, sel);
-            }
+            if ([info[@"installed"] boolValue]) SKUnhook(info);
             [removed addObject:key];
         }
         [sBreakpoints removeAllObjects];
         // If currently paused, resume so we don't leave a thread stuck
-        __block BOOL wasPaused;
-        dispatch_sync(sBreakpointQueue, ^{
-            wasPaused = sBreakpointPaused;
-            sBreakpointStepActive = NO;
-        });
-        if (wasPaused) dispatch_semaphore_signal(sBreakpointSemaphore);
+        SKResumeBreakpoint(NO);
         return @{@"status": @"ok", @"removed": removed, @"count": @(removed.count)};
     }
 
@@ -27944,11 +27964,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
     if ([act isEqualToString:@"remove"]) {
         NSDictionary *info = sBreakpoints[key];
         if (!info) return @{@"error": [NSString stringWithFormat:@"No breakpoint at %@", key]};
-        if ([info[@"installed"] boolValue]) {
-            Class cls = NSClassFromString(className);
-            SEL sel = NSSelectorFromString(selectorName);
-            if (cls && sel) SpliceKit_unswizzleMethod(cls, sel);
-        }
+        if ([info[@"installed"] boolValue]) SKUnhook(info);
         [sBreakpoints removeObjectForKey:key];
         return @{@"status": @"ok", @"removed": key};
     }
@@ -27998,6 +28014,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
     NSMutableDictionary *bpConfig = [NSMutableDictionary dictionary];
     bpConfig[@"className"] = className;
     bpConfig[@"selector"] = selectorName;
+    bpConfig[@"classMethod"] = @(isClassMethod);
     bpConfig[@"enabled"] = @YES;
     bpConfig[@"argCount"] = @(argCount);
     bpConfig[@"typeEncoding"] = [NSString stringWithUTF8String:typeEncoding ?: ""];
@@ -28057,7 +28074,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 
             // One-shot: remove after first hit
             if ([currentConfig[@"oneShot"] boolValue]) {
-                SpliceKit_unswizzleMethod(cls, sel);
+                SKUnhook(currentConfig);
                 [sBreakpoints removeObjectForKey:key];
             }
 
@@ -28069,7 +28086,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
             }
         });
 
-        IMP orig = SpliceKit_swizzleMethod(cls, sel, trampoline);
+        IMP orig = SpliceKit_swizzleMethod(isClassMethod ? object_getClass(cls) : cls, sel, trampoline);
         if (!orig) {
             return @{@"error": @"Swizzle failed"};
         }

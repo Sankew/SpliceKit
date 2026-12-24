@@ -21,7 +21,8 @@ int main(void) {
     @autoreleasepool {
         CHECK(SpliceKitCaption_mayRestoreText(nil, @"Hello there"));
         CHECK(SpliceKitCaption_mayRestoreText(@"Title", @"Hello there"));
-        CHECK(SpliceKitCaption_mayRestoreText(@"HELLO THERE\n", @"Hello there"));
+        CHECK(SpliceKitCaption_mayRestoreText(@"HELLO THERE\n", @"HELLO THERE"));
+        CHECK(!SpliceKitCaption_mayRestoreText(@"Tell US", @"Tell us"));
         CHECK(!SpliceKitCaption_mayRestoreText(@"Hello their", @"Hello there"));
         puts("PASS caption repair leaves wording the user changed");
 

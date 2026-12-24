@@ -61,6 +61,9 @@ int main(void) {
         // Lua strings are bytes. Half a character must not end the app.
         CHECK([SpliceKitLua_execute(@"string.char(255)")[@"result"] length] == 1);
         CHECK([SpliceKitLua_execute(@"error(string.char(255))")[@"error"] length] > 0);
+        CHECK([SpliceKitLua_execute(@"return setmetatable({}, {__tostring = function() error('no') end})")[@"error"] length] > 0);
+        CHECK([SpliceKitLua_execute(@"return 1, nil, 'two'")[@"result"] isEqual:@"1\tnil\ttwo"]);
+        CHECK([SpliceKitLua_execute(@"sk.rpc(string.char(255), {})")[@"ok"] boolValue]);
         CHECK([SpliceKitLua_execute(@"print(('é'):sub(1,1))")[@"ok"] boolValue]);
         CHECK([SpliceKitLua_execute(@"sk.register('gain', function(p) return p.value end)")[@"ok"] boolValue]);
         SpliceKitMethodHandler handler = methods[@"gain"];

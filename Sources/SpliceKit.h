@@ -62,6 +62,10 @@ NSDictionary *SpliceKit_guardEdit(NSDictionary *(^edit)(void));
 dispatch_block_t SpliceKit_guardedBlock(dispatch_block_t block);
 BOOL SpliceKit_isGuardingEdit(void);
 
+// Change timeline objects directly as one undoable step. Main thread only.
+// Returns nil on success, otherwise what went wrong.
+NSString *SpliceKit_performTimelineEdit(id sequence, NSString *name, dispatch_block_t edit);
+
 #pragma mark - Sequence State Persistence
 
 // Persist and reload per-sequence JSON state under Application Support so

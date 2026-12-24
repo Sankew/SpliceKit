@@ -128,6 +128,24 @@ NSString *SpliceKitLua_string(lua_State *L, int idx) {
         ?: [[NSString alloc] initWithBytes:bytes length:length encoding:NSISOLatin1StringEncoding] ?: @"";
 }
 
+// The same for a C string. @(bytes) is nil when they aren't UTF-8.
+static NSString *SpliceKitLua_text(const char *bytes) {
+    if (!bytes) return @"";
+    return [NSString stringWithUTF8String:bytes] ?:
+        [NSString stringWithCString:bytes encoding:NSISOLatin1StringEncoding] ?: @"";
+}
+
+// Turns every value on the stack into text. A __tostring can throw, so this only
+// runs inside lua_pcall.
+static int SpliceKitLua_describeAll(lua_State *L) {
+    int n = lua_gettop(L);
+    for (int i = 1; i <= n; i++) {
+        luaL_tolstring(L, i, NULL);
+        lua_replace(L, i);
+    }
+    return n;
+}
+
 static int sk_print(lua_State *L) {
     int n = lua_gettop(L);
     for (int i = 1; i <= n; i++) {
@@ -288,7 +306,7 @@ static NSDictionary *SpliceKitLua_callHandler(NSDictionary *(^handler)(void)) {
 // Generic timeline action: sk.timeline(action) or individual wrappers
 static int sk_timeline_action(lua_State *L) {
     const char *action = luaL_checkstring(L, 1);
-    NSDictionary *params = @{@"action": @(action)};
+    NSDictionary *params = @{@"action": SpliceKitLua_text(action)};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(params);
     });
@@ -300,7 +318,7 @@ static int sk_timeline_action(lua_State *L) {
 
 static int sk_playback_action(lua_State *L) {
     const char *action = luaL_checkstring(L, 1);
-    NSDictionary *params = @{@"action": @(action)};
+    NSDictionary *params = @{@"action": SpliceKitLua_text(action)};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlayback(params);
     });
@@ -388,7 +406,7 @@ static int sk_seek(lua_State *L) {
     if (lua_isnumber(L, 1)) {
         params[@"seconds"] = @(lua_tonumber(L, 1));
     } else {
-        params[@"timecode"] = @(luaL_checkstring(L, 1));
+        params[@"timecode"] = SpliceKitLua_text(luaL_checkstring(L, 1));
     }
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlaybackSeek(params);
@@ -458,7 +476,7 @@ static int sk_selected(lua_State *L) {
 
 static int sk_import_url(lua_State *L) {
     const char *url = luaL_checkstring(L, 1);
-    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithObject:@(url) forKey:@"url"];
+    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithObject:SpliceKitLua_text(url) forKey:@"url"];
     if (lua_istable(L, 2)) {
         NSDictionary *options = SpliceKitLua_toNSDictionary(L, 2);
         if (options) [params addEntriesFromDictionary:options];
@@ -474,7 +492,7 @@ static int sk_import_url(lua_State *L) {
 
 static int sk_import_url_start(lua_State *L) {
     const char *url = luaL_checkstring(L, 1);
-    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithObject:@(url) forKey:@"url"];
+    NSMutableDictionary *params = [NSMutableDictionary dictionaryWithObject:SpliceKitLua_text(url) forKey:@"url"];
     if (lua_istable(L, 2)) {
         NSDictionary *options = SpliceKitLua_toNSDictionary(L, 2);
         if (options) [params addEntriesFromDictionary:options];
@@ -492,7 +510,7 @@ static int sk_import_url_status(lua_State *L) {
     const char *jobID = luaL_checkstring(L, 1);
     NSDictionary *response = SpliceKit_handleRequest(@{
         @"method": @"urlImport.status",
-        @"params": @{@"job_id": @(jobID)}
+        @"params": @{@"job_id": SpliceKitLua_text(jobID)}
     });
     id result = response[@"result"];
     SpliceKitLua_pushValue(L, result ?: response);
@@ -503,7 +521,7 @@ static int sk_import_url_cancel(lua_State *L) {
     const char *jobID = luaL_checkstring(L, 1);
     NSDictionary *response = SpliceKit_handleRequest(@{
         @"method": @"urlImport.cancel",
-        @"params": @{@"job_id": @(jobID)}
+        @"params": @{@"job_id": SpliceKitLua_text(jobID)}
     });
     id result = response[@"result"];
     SpliceKitLua_pushValue(L, result ?: response);
@@ -553,7 +571,7 @@ static int sk_rpc(lua_State *L) {
         params = SpliceKitLua_toNSDictionary(L, 2) ?: @{};
     }
     NSDictionary *request = @{
-        @"method": @(method),
+        @"method": SpliceKitLua_text(method),
         @"params": params
     };
     // Call handleRequest directly on the Lua queue — NOT on the main thread.
@@ -574,7 +592,7 @@ static int sk_eval(lua_State *L) {
     const char *expr = luaL_checkstring(L, 1);
     NSDictionary *request = @{
         @"method": @"debug.eval",
-        @"params": @{@"expression": @(expr)}
+        @"params": @{@"expression": SpliceKitLua_text(expr)}
     };
     NSDictionary *response = SpliceKitLua_callHandler(^{
         return SpliceKit_handleRequest(request);
@@ -594,13 +612,13 @@ static int sk_call(lua_State *L) {
 
     // Determine if target is a handle or a class name
     if (strncmp(target, "obj_", 4) == 0) {
-        params[@"target"] = @(target);
+        params[@"target"] = SpliceKitLua_text(target);
     } else {
-        params[@"className"] = @(target);
+        params[@"className"] = SpliceKitLua_text(target);
     }
 
     if (selector) {
-        params[@"selector"] = @(selector);
+        params[@"selector"] = SpliceKitLua_text(selector);
     }
 
     // Args table (optional 3rd argument)
@@ -629,7 +647,7 @@ static int sk_release(lua_State *L) {
     const char *handle = luaL_checkstring(L, 1);
     NSDictionary *request = @{
         @"method": @"object.release",
-        @"params": @{@"handle": @(handle)}
+        @"params": @{@"handle": SpliceKitLua_text(handle)}
     };
     NSDictionary *response = SpliceKitLua_callHandler(^{
         return SpliceKit_handleRequest(request);
@@ -681,8 +699,8 @@ static int sk_alert(lua_State *L) {
     const char *title = luaL_checkstring(L, 1);
     const char *message = luaL_optstring(L, 2, "");
 
-    NSString *nsTitle = @(title);
-    NSString *nsMessage = @(message);
+    NSString *nsTitle = SpliceKitLua_text(title);
+    NSString *nsMessage = SpliceKitLua_text(message);
 
     SpliceKit_executeOnMainThreadAsync(^{
         NSFont *msgFont = [NSFont systemFontOfSize:13];
@@ -760,7 +778,7 @@ static int sk_toast(lua_State *L) {
     if (duration < 0.5) duration = 0.5;
     if (duration > 30.0) duration = 30.0;
 
-    NSString *nsMessage = @(message);
+    NSString *nsMessage = SpliceKitLua_text(message);
     NSTimeInterval nsDuration = duration;
 
     SpliceKit_executeOnMainThreadAsync(^{
@@ -856,9 +874,9 @@ static int sk_prompt(lua_State *L) {
     const char *message = luaL_optstring(L, 2, "");
     const char *defaultVal = luaL_optstring(L, 3, "");
 
-    NSString *nsTitle = @(title);
-    NSString *nsMessage = @(message);
-    NSString *nsDefault = @(defaultVal);
+    NSString *nsTitle = SpliceKitLua_text(title);
+    NSString *nsMessage = SpliceKitLua_text(message);
+    NSString *nsDefault = SpliceKitLua_text(defaultVal);
 
     SpliceKit_executeOnMainThreadAsync(^{
         CGFloat panelWidth = 440.0;
@@ -1089,7 +1107,7 @@ static void SpliceKitLua_buildActionSets(void) {
 // C function closures for __index (ObjC blocks can't be used as lua_CFunction)
 static int sk_dynamic_timeline_action(lua_State *L) {
     const char *action = lua_tostring(L, lua_upvalueindex(1));
-    NSDictionary *params = @{@"action": @(action)};
+    NSDictionary *params = @{@"action": SpliceKitLua_text(action)};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handleTimelineAction(params);
     });
@@ -1099,7 +1117,7 @@ static int sk_dynamic_timeline_action(lua_State *L) {
 
 static int sk_dynamic_playback_action(lua_State *L) {
     const char *action = lua_tostring(L, lua_upvalueindex(1));
-    NSDictionary *params = @{@"action": @(action)};
+    NSDictionary *params = @{@"action": SpliceKitLua_text(action)};
     NSDictionary *result = SpliceKitLua_callHandler(^{
         return SpliceKit_handlePlayback(params);
     });
@@ -1111,7 +1129,7 @@ static int sk_dynamic_playback_action(lua_State *L) {
 // check if it maps to a timeline or playback action, and return a closure.
 static int sk_index(lua_State *L) {
     const char *key = luaL_checkstring(L, 2);
-    NSString *name = @(key);
+    NSString *name = SpliceKitLua_text(key);
 
     SpliceKitLua_buildSnakeMap();
     SpliceKitLua_buildActionSets();
@@ -1169,7 +1187,7 @@ static int sk_register_method(lua_State *L) {
     if (pluginId && pluginId.length > 0) {
         fullMethod = [NSString stringWithFormat:@"%@.%s", pluginId, name];
     } else {
-        fullMethod = @(name);
+        fullMethod = SpliceKitLua_text(name);
     }
 
     // Store the Lua function as a registry reference
@@ -1249,7 +1267,7 @@ static int sk_register_method(lua_State *L) {
     NSMutableDictionary *enrichedMeta = [NSMutableDictionary dictionary];
     if (metadata) [enrichedMeta addEntriesFromDictionary:metadata];
     if (pluginId) enrichedMeta[@"pluginId"] = pluginId;
-    enrichedMeta[@"shortName"] = @(name);
+    enrichedMeta[@"shortName"] = SpliceKitLua_text(name);
 
     SpliceKit_registerPluginMethod(fullMethod, handler, enrichedMeta);
 
@@ -1274,7 +1292,7 @@ static int sk_unregister_method(lua_State *L) {
     if (pluginId && pluginId.length > 0) {
         fullMethod = [NSString stringWithFormat:@"%@.%s", pluginId, name];
     } else {
-        fullMethod = @(name);
+        fullMethod = SpliceKitLua_text(name);
     }
 
     // Release Lua function ref
@@ -1625,6 +1643,11 @@ NSDictionary *SpliceKitLua_execute(NSString *code) {
             lua_pop(L, 1);
         } else {
             int callStatus = lua_pcall(L, 0, LUA_MULTRET, 0);
+            if (callStatus == LUA_OK && lua_gettop(L) > 0) {
+                lua_pushcfunction(L, SpliceKitLua_describeAll);
+                lua_insert(L, 1);
+                callStatus = lua_pcall(L, lua_gettop(L) - 1, LUA_MULTRET, 0);
+            }
             if (callStatus != LUA_OK) {
                 NSString *err = SpliceKitLua_string(L, -1);
                 result = @{
@@ -1641,9 +1664,7 @@ NSDictionary *SpliceKitLua_execute(NSString *code) {
                 if (nresults > 0) {
                     NSMutableArray *values = [NSMutableArray array];
                     for (int i = 1; i <= nresults; i++) {
-                        luaL_tolstring(L, i, NULL);
-                        [values addObject:SpliceKitLua_string(L, -1)];
-                        lua_pop(L, 1);  // pop tolstring result
+                        [values addObject:SpliceKitLua_string(L, i)];
                     }
                     resultStr = [values componentsJoinedByString:@"\t"];
                     lua_pop(L, nresults);  // pop all return values
@@ -1700,6 +1721,11 @@ NSDictionary *SpliceKitLua_executeFile(NSString *path) {
             lua_pop(L, 1);
         } else {
             int callStatus = lua_pcall(L, 0, LUA_MULTRET, 0);
+            if (callStatus == LUA_OK && lua_gettop(L) > 0) {
+                lua_pushcfunction(L, SpliceKitLua_describeAll);
+                lua_insert(L, 1);
+                callStatus = lua_pcall(L, lua_gettop(L) - 1, LUA_MULTRET, 0);
+            }
             if (callStatus != LUA_OK) {
                 NSString *err = SpliceKitLua_string(L, -1);
                 result = @{
@@ -1715,9 +1741,7 @@ NSDictionary *SpliceKitLua_executeFile(NSString *path) {
                 if (nresults > 0) {
                     NSMutableArray *values = [NSMutableArray array];
                     for (int i = 1; i <= nresults; i++) {
-                        luaL_tolstring(L, i, NULL);
-                        [values addObject:SpliceKitLua_string(L, -1)];
-                        lua_pop(L, 1);
+                        [values addObject:SpliceKitLua_string(L, i)];
                     }
                     resultStr = [values componentsJoinedByString:@"\t"];
                     lua_pop(L, nresults);
@@ -1761,7 +1785,7 @@ NSDictionary *SpliceKitLua_getState(void) {
             const char *key = lua_tostring(L, -2);
             if (key) {
                 // Skip standard library names
-                NSString *name = @(key);
+                NSString *name = SpliceKitLua_text(key);
                 static NSSet *stdlibs = nil;
                 if (!stdlibs) stdlibs = [NSSet setWithArray:@[
                     @"_G", @"_VERSION", @"assert", @"collectgarbage", @"coroutine",

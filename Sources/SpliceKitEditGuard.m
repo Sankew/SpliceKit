@@ -10,6 +10,7 @@
 
 #import "SpliceKit.h"
 #import <AppKit/AppKit.h>
+#import <objc/message.h>
 
 @interface SKEditGuard : NSObject
 @property (atomic) BOOL refused, ran;
@@ -62,4 +63,23 @@ NSDictionary *SpliceKit_guardEdit(NSDictionary *(^edit)(void)) {
     return @{@"error": @"A dialog opened in Final Cut Pro partway through. Some changes may already be made. "
                        @"Close it, then check the timeline before retrying.",
              @"partial": @YES, @"uncertain": @YES};
+}
+
+// Final Cut's own edit bracket keeps its player threads out of the timeline while
+// it changes and records the undo step. Without it the player can read a half-built
+// storyline and abort the app.
+NSString *SpliceKit_performTimelineEdit(id sequence, NSString *name, dispatch_block_t edit) {
+    SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
+    SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
+    if (![sequence respondsToSelector:beginSel] || ![sequence respondsToSelector:endSel])
+        return @"This version of Final Cut Pro cannot change the timeline this way";
+    NSError *error = nil;
+    BOOL ended = NO;
+    ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(sequence, beginSel, name, nil, YES);
+    @try {
+        edit();
+    } @finally {
+        ended = ((BOOL (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(sequence, endSel, name, YES, &error);
+    }
+    return ended ? nil : error.localizedDescription ?: @"Final Cut Pro did not accept the edit. Check the timeline";
 }

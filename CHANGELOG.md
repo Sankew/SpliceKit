@@ -15,18 +15,21 @@ The first release of this fork. Tested on Final Cut Pro Creator Studio 13.0.1 on
 
 **Crashes fixed**
 
+- Sending the playback action `stop` no longer quits Final Cut Pro. It now stops playback, and no bridge action can reach the app’s own quit or hide commands.
 - Edits are refused while a dialog is open, instead of running inside it and crashing Final Cut Pro ([elliotttate/SpliceKit#107](https://github.com/elliotttate/SpliceKit/issues/107)). This covers timeline, storyline, effect, mixer, caption, import and project commands.
 - **Download Demo Project…** no longer crashes the copy by reaching iCloud without permission.
 - Reordering, removing or inserting storyline clips no longer crashes the player. Each is now one normal undo step.
 - Changing SpliceKit options, searching commands and listing objects no longer touch the interface from a background thread.
-- A Lua script that returns text that isn’t valid UTF-8 no longer ends the app.
+- A Lua script that returns text that isn’t valid UTF-8, or a value that fails to print, no longer ends the app.
 - Tracing or breaking on a method no longer changes what it does. Methods that can’t be hooked safely are refused.
 - The playhead overlay no longer crashes Intel Macs ([elliotttate/SpliceKit#84](https://github.com/elliotttate/SpliceKit/issues/84)). This fix hasn’t been run on an Intel Mac.
 
 **Captions**
 
 - Generating captions no longer writes over your own connected titles.
-- Earlier captions are removed only after the new ones are on the timeline.
+- Earlier captions are removed only after the new ones are on the timeline, as an undo step of their own.
+- Switching projects while captions are being built no longer puts them in the wrong project.
+- Transcribing a separate file no longer replaces the open project’s saved transcript.
 - Captions you corrected by hand keep your wording after a relaunch.
 - Captions and transcripts can be made from a media file, using the engine you chose ([#104](https://github.com/elliotttate/SpliceKit/issues/104), [#105](https://github.com/elliotttate/SpliceKit/issues/105)).
 

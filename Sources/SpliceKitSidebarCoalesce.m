@@ -72,11 +72,11 @@ static void SpliceKit_effectsSidebarInvalidateCaches(void) {
     os_unfair_lock_lock(&sCacheLock);
     NSArray *released = sCachedUserVisibleEffectIDs;
     sCachedUserVisibleEffectIDs = nil;
-    os_unfair_lock_unlock(&sCacheLock);
-    (void)released;
     // Bumping the generation means every folder's stored cache is stale
     // without us having to iterate them.
     sCacheGeneration++;
+    os_unfair_lock_unlock(&sCacheLock);
+    (void)released;
 }
 
 // ---- Swizzles ----

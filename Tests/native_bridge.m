@@ -7,6 +7,7 @@
 #import <unistd.h>
 #import <fcntl.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <float.h>
 // Model one destination on a coarse volume. Keep the actual directory,
 // inode, size, links and bytes. Only its two recorded timestamps stand still.
@@ -1064,6 +1065,7 @@ static void checkRegistries(void) {
 @property (copy) NSSet *_deepLoadedSequences;
 @end
 @implementation FixtureProjectLibrary @end
+static _Atomic int instancePings, classPings;
 @interface FixtureSelectors : NSObject @end
 @implementation FixtureSelectors
 - (void)plain {}
@@ -1074,19 +1076,60 @@ static void checkRegistries(void) {
 - (void)sender:(id)sender with:(id)other and:(id)third {}
 - (NSRange)range { return NSMakeRange(0, 0); }
 - (id)value { return self; }
+- (void)ping { atomic_fetch_add(&instancePings, 1); }
++ (void)ping { atomic_fetch_add(&classPings, 1); }
 @end
 
 static void checkCallSafety(void) {
     FixtureSelectors *target = [FixtureSelectors new];
     for (NSString *name in @[@"plain", @"sender:", @"sender:error:", @"value"])
         CHECK(!SpliceKit_unsafeRawSelectorReason(target, NSSelectorFromString(name)));
-    for (NSString *name in @[@"flag:", @"sender:flag:", @"sender:with:and:", @"range"])
+    for (NSString *name in @[@"flag:", @"sender:flag:", @"sender:with:and:", @"range", @"dealloc", @"release"])
         CHECK(SpliceKit_unsafeRawSelectorReason(target, NSSelectorFromString(name)));
     for (NSString *name in @[@"plain", @"sender:"])
         CHECK(SpliceKit_canHookSignature(method_getTypeEncoding(class_getInstanceMethod(target.class, NSSelectorFromString(name)))));
     for (NSString *name in @[@"flag:", @"sender:flag:", @"value", @"range"])
         CHECK(!SpliceKit_canHookSignature(method_getTypeEncoding(class_getInstanceMethod(target.class, NSSelectorFromString(name)))));
     puts("PASS methods with typed arguments or results are never called or hooked blindly");
+
+    CHECK([SpliceKit_playbackActions()[@"stop"] isEqual:@"stopPlaying:"]);
+    for (NSString *name in @[@"stop:", @"terminate:", @"hide:"])
+        CHECK(SpliceKit_actionControlsApp(NSSelectorFromString(name), NSApplication.sharedApplication));
+    CHECK(!SpliceKit_actionControlsApp(@selector(stop:), target));
+    for (NSDictionary *map in @[SpliceKit_timelineActions(), SpliceKit_playbackActions()])
+        for (NSString *selector in map.allValues)
+            CHECK(!SpliceKit_actionControlsApp(NSSelectorFromString(selector), NSApplication.sharedApplication));
+    puts("PASS no timeline or playback action can stop or quit Final Cut");
+
+    CHECK(SpliceKit_isIndex(@0) && SpliceKit_isIndex(@3));
+    for (id bad in @[@"last", @"0", @1.5, @YES, NSNull.null]) CHECK(!SpliceKit_isIndex(bad));
+    puts("PASS a clip index must be a whole number");
+
+    NSMutableDictionary *hook = [@{@"action": @"add", @"className": @"FixtureSelectors", @"selector": @"ping", @"classMethod": @YES} mutableCopy];
+    CHECK([SpliceKit_handleDebugTraceMethod(hook)[@"status"] isEqual:@"ok"]);
+    [FixtureSelectors ping];
+    [target ping];
+    CHECK(classPings == 1 && instancePings == 1);
+    NSUInteger logged = [SpliceKit_handleDebugTraceMethod(@{@"action": @"getLog"})[@"count"] unsignedIntegerValue];
+    hook[@"action"] = @"remove";
+    CHECK(logged == 1 && [SpliceKit_handleDebugTraceMethod(hook)[@"status"] isEqual:@"ok"]);
+    [FixtureSelectors ping];
+    CHECK([SpliceKit_handleDebugTraceMethod(@{@"action": @"getLog"})[@"count"] isEqual:@1]);
+    puts("PASS a class method is traced and restored without touching the instance method");
+
+    hook[@"action"] = @"add";
+    hook[@"classMethod"] = @NO;
+    instancePings = 0;
+    CHECK([SpliceKit_handleDebugBreakpoint(hook)[@"status"] isEqual:@"ok"]);
+    dispatch_group_t callers = dispatch_group_create();
+    for (int i = 0; i < 4; i++)
+        dispatch_group_async(callers, dispatch_get_global_queue(0, 0), ^{ [target ping]; });
+    for (int i = 0; i < 500 && instancePings < 3; i++) usleep(10000);
+    CHECK(instancePings == 3 && [SpliceKit_handleDebugBreakpoint(@{@"action": @"continue"})[@"status"] isEqual:@"ok"]);
+    CHECK(!dispatch_group_wait(callers, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) && instancePings == 4);
+    CHECK(SpliceKit_handleDebugBreakpoint(@{@"action": @"continue"})[@"error"]);
+    CHECK([SpliceKit_handleDebugBreakpoint(@{@"action": @"removeAll"})[@"count"] isEqual:@1]);
+    puts("PASS threads that reach a breakpoint together cannot be stranded");
 
     // A value JSON cannot hold must not throw out of the thread that posted it.
     sConnectedClients = sConnectedClients ?: [NSMutableArray array];

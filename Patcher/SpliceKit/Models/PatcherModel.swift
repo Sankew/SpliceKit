@@ -132,6 +132,7 @@ class PatcherModel: ObservableObject {
         guard !isPatching, !isLaunchInProgress else { return }
         sourceApp = path
         selectedEdition = FinalCutBundle.identifier(of: URL(fileURLWithPath: path))
+        UserDefaults.standard.set(path, forKey: "FinalCutPath")
         bridgeConnected = false
         errorMessage = nil
         checkStatus()
@@ -194,9 +195,12 @@ class PatcherModel: ObservableObject {
     }
 
     init() {
-        // Auto-detect FCP edition: prefer standard, fall back to Creator Studio
+        // The edition chosen last time, then standard, then Creator Studio.
         let fm = FileManager.default
-        if fm.fileExists(atPath: Self.standardApp) {
+        if let chosen = UserDefaults.standard.string(forKey: "FinalCutPath"),
+           FinalCutBundle.isFinalCut(URL(fileURLWithPath: chosen)) {
+            sourceApp = chosen
+        } else if fm.fileExists(atPath: Self.standardApp) {
             sourceApp = Self.standardApp
         } else if fm.fileExists(atPath: Self.creatorStudioApp) {
             sourceApp = Self.creatorStudioApp
@@ -268,7 +272,7 @@ class PatcherModel: ObservableObject {
         for _ in 0..<60 where isOpeningDirectly {
             try? await Task.sleep(for: .seconds(1))
             await pollBridgeStatus()
-            if bridgeConnected {
+            if bridgeConnected && isOpeningDirectly {
                 NSApp.terminate(nil)
                 return
             }

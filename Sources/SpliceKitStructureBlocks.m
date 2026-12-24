@@ -175,7 +175,7 @@ static id SB_primaryObject(id sequence) {
     return ((id (*)(id, SEL))objc_msgSend)(sequence, sel);
 }
 
-static NSUInteger SB_removeStoryline(id sequence, NSString *name) {
+static NSUInteger SB_removeStorylineItems(id sequence, NSString *name) {
     id primary = SB_primaryObject(sequence);
     if (!primary) return 0;
 
@@ -257,6 +257,15 @@ static BOOL SB_hasStoryline(id sequence) {
         }
     }
     return NO;
+}
+
+// Removes the block storyline as one undoable step. Returns what went wrong, if anything.
+static NSString *SB_removeStoryline(id sequence, NSUInteger *removed) {
+    *removed = 0;
+    if (!SB_hasStoryline(sequence)) return nil;
+    return SpliceKit_performTimelineEdit(sequence, @"Remove Structure Blocks", ^{
+        *removed = SB_removeStorylineItems(sequence, kStructureStorylineName);
+    });
 }
 
 // =================================================================
@@ -718,7 +727,12 @@ NSDictionary *SpliceKit_handleStructureGenerateBlocks(NSDictionary *params) {
                           titleCount, (unsigned long)nativePasteboardData.length);
 
             // Remove existing structure storyline
-            NSUInteger removed = SB_removeStoryline(sequence, kStructureStorylineName);
+            NSUInteger removed = 0;
+            NSString *failure = SB_removeStoryline(sequence, &removed);
+            if (failure) {
+                result = @{@"error": failure};
+                return;
+            }
             if (removed > 0) {
                 SpliceKit_log(@"[Structure] Removed %lu existing structure storyline(s)",
                               (unsigned long)removed);
@@ -790,7 +804,10 @@ NSDictionary *SpliceKit_handleStructureRemove(NSDictionary *params) {
     SpliceKit_executeOnMainThread(^{
         id sequence = SB_currentSequence();
         if (!sequence) { result = @{@"error": @"No active timeline"}; return; }
-        removed = SB_removeStoryline(sequence, kStructureStorylineName);
+        NSUInteger count = 0;
+        NSString *failure = SB_removeStoryline(sequence, &count);
+        if (failure) result = @{@"error": failure};
+        removed = count;
     });
 
     if (result) return result;
