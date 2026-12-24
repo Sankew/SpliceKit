@@ -218,8 +218,19 @@ static void SpliceKitLua_pushValue(lua_State *L, id value) {
 
 static id SpliceKitLua_toObjC(lua_State *L, int idx);
 
+// A table can contain itself, more than once. Conversions all run on the Lua queue and
+// share one limit from the outermost table down.
+static int sTableDepth = 0, sTableCount = 0;
+
+static BOOL SpliceKitLua_enterTable(lua_State *L) {
+    if (sTableDepth == 0) sTableCount = 0;
+    if (sTableDepth >= 64 || ++sTableCount > 100000 || !lua_checkstack(L, 8)) return NO;
+    sTableDepth++;
+    return YES;
+}
+
 static NSDictionary *SpliceKitLua_toNSDictionary(lua_State *L, int idx) {
-    if (!lua_istable(L, idx)) return nil;
+    if (!lua_istable(L, idx) || !SpliceKitLua_enterTable(L)) return nil;
     NSMutableDictionary *dict = [NSMutableDictionary dictionary];
     idx = lua_absindex(L, idx);
     lua_pushnil(L);
@@ -229,11 +240,12 @@ static NSDictionary *SpliceKitLua_toNSDictionary(lua_State *L, int idx) {
         if (key && val) dict[[key description]] = val;
         lua_pop(L, 1);  // pop value, keep key for next iteration
     }
+    sTableDepth--;
     return dict;
 }
 
 static NSArray *SpliceKitLua_toNSArray(lua_State *L, int idx) {
-    if (!lua_istable(L, idx)) return nil;
+    if (!lua_istable(L, idx) || !SpliceKitLua_enterTable(L)) return nil;
     NSMutableArray *array = [NSMutableArray array];
     idx = lua_absindex(L, idx);
     lua_Integer len = (lua_Integer)lua_rawlen(L, idx);
@@ -243,6 +255,7 @@ static NSArray *SpliceKitLua_toNSArray(lua_State *L, int idx) {
         [array addObject:val ?: [NSNull null]];
         lua_pop(L, 1);
     }
+    sTableDepth--;
     return array;
 }
 
@@ -274,18 +287,9 @@ static id SpliceKitLua_toObjC(lua_State *L, int idx) {
             return @(lua_tonumber(L, idx));
         case LUA_TSTRING:
             return SpliceKitLua_string(L, idx);
-        case LUA_TTABLE: {
-            // A table can contain itself. Conversions all run on the Lua queue.
-            // More than one reference to itself would otherwise grow without end.
-            static int depth = 0, tables = 0;
-            if (depth == 0) tables = 0;
-            if (depth >= 64 || ++tables > 100000 || !lua_checkstack(L, 8)) return @"<nested too deeply>";
-            depth++;
-            id value = SpliceKitLua_isSequence(L, idx) ? SpliceKitLua_toNSArray(L, idx)
-                                                       : SpliceKitLua_toNSDictionary(L, idx);
-            depth--;
-            return value;
-        }
+        case LUA_TTABLE:
+            return (SpliceKitLua_isSequence(L, idx) ? (id)SpliceKitLua_toNSArray(L, idx)
+                                                    : (id)SpliceKitLua_toNSDictionary(L, idx)) ?: @"<nested too deeply>";
         default:
             return [NSString stringWithFormat:@"<%s>", luaL_typename(L, idx)];
     }

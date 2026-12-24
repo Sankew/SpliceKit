@@ -72,7 +72,11 @@ int main(void) {
             "{__len = function() error('no') end})}; t.nested.x = t.nested; return {inner = t.nested} end)")[@"ok"] boolValue]);
         CHECK([methods[@"odd"](@{})[@"inner"] isKindOfClass:NSDictionary.class]);
         CHECK([SpliceKitLua_execute(@"sk.register('twice', function() local t = {}; t.a = t; t.b = t; return t end)")[@"ok"] boolValue]);
-        CHECK([methods[@"twice"](@{})[@"a"] isKindOfClass:NSDictionary.class]);
+        CHECK(methods[@"twice"](@{}).count == 2 && sTableCount <= 100200 && sTableDepth == 0);
+        // Linked items share one limit, however many the outer list holds.
+        CHECK([SpliceKitLua_execute(@"sk.register('linked', function() local t = {}; for i = 1, 60 do t[i] = {} end "
+            "for i = 1, 60 do t[i].n = t[i % 60 + 1]; t[i].p = t[(i - 2) % 60 + 1] end return t end)")[@"ok"] boolValue]);
+        CHECK(methods[@"linked"](@{}).count == 60 && sTableCount <= 100200 && sTableDepth == 0);
         CHECK([handler(@{@"value": @0.25})[@"result"] isEqual:@0.25]);
         CHECK(lua_gethook(sLuaState) == SpliceKitLua_timeoutHook);
         dispatch_sync(sLuaQueue, ^{ CHECK(handler(@{})[@"error"]); });

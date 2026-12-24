@@ -1590,9 +1590,18 @@ static void SpliceKit_installDragSpy(void) {
         self.status == SpliceKitCaptionStatusGenerating) {
         return;
     }
-    if (self.mutableWords.count > 0) return;
+    if (self.mutableWords.count > 0 && [self wordsFitOpenProject]) return;
     [self restorePersistedStateForCurrentSequenceIfNeeded];
 }
+
+- (BOOL)wordsFitOpenProject {
+    __block BOOL fit = NO;
+    SpliceKit_executeOnMainThread(^{ fit = [self wordsFitSequence:SpliceKitCaption_currentSequence()]; });
+    return fit;
+}
+
+static NSString *const kCaptionWordsFromAnotherProject =
+    @"These words come from another project. Transcribe this one first.";
 
 static NSString *SpliceKitCaption_sequenceKey(id sequence) {
     return sequence ? SpliceKit_sequenceIdentity(sequence)[@"cacheKey"] : nil;
@@ -1605,10 +1614,11 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
 }
 
 - (void)persistCaptionDraftStateForCurrentSequence {
-    if (self.suppressPersistenceWrites) return;
+    [self persistCaptionDraftStateForSequence:SpliceKitCaption_currentSequence()];
+}
 
-    id sequence = SpliceKitCaption_currentSequence();
-    if (!sequence) return;
+- (void)persistCaptionDraftStateForSequence:(id)sequence {
+    if (self.suppressPersistenceWrites || !sequence) return;
 
     NSMutableDictionary *state = [[SpliceKit_loadSequenceState(sequence) mutableCopy] ?: [NSMutableDictionary dictionary] mutableCopy];
     NSMutableDictionary *captions = [[state[@"captions"] isKindOfClass:[NSDictionary class]]
@@ -1878,14 +1888,17 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
     return [validWords copy];
 }
 
-- (void)transcriptionFinishedWithWords:(NSArray<SpliceKitTranscriptWord *> *)words sequenceKey:(NSString *)sequenceKey {
+// sequence is the project the words were transcribed from, or nil for a separate file.
+- (void)transcriptionFinishedWithWords:(NSArray<SpliceKitTranscriptWord *> *)words sequence:(id)sequence {
     NSArray<SpliceKitTranscriptWord *> *normalizedWords =
         [self normalizedCaptionWordsFromWords:words context:@"Transcriber output"];
     @synchronized (self.mutableWords) {
         [self.mutableWords removeAllObjects];
         [self.mutableWords addObjectsFromArray:normalizedWords ?: @[]];
-        self.wordsSequenceKey = sequenceKey;
+        self.wordsSequenceKey = SpliceKitCaption_sequenceKey(sequence);
     }
+    // Another project may be open by now. Save before the status lets that one load its words.
+    [self persistCaptionDraftStateForSequence:sequence];
 
     self.status = SpliceKitCaptionStatusReady;
     [self regroupSegments];
@@ -2291,7 +2304,7 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
 
 // Uses the open timeline's clips unless given a list for a standalone file.
 - (void)performCaptionTranscriptionOfFileClips:(NSArray *)fileClips {
-    __block NSString *sequenceKey = nil;
+    __block id sourceSequence = nil;
     NSString *engineID = [self currentEngineID];
 
     // Engine-specific resolution: binary path, model arg, user-facing label.
@@ -2356,7 +2369,7 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
 
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
             if (!sequence) { [self transcriptionFailedWithError:@"No sequence in timeline."]; return; }
-            sequenceKey = SpliceKitCaption_sequenceKey(sequence);
+            sourceSequence = sequence;
 
             id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                 ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
@@ -2629,7 +2642,7 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
     }
 
     SpliceKit_log(@"[Captions] %@ transcription complete: %lu words", engineLabel, (unsigned long)allWords.count);
-    [self transcriptionFinishedWithWords:allWords sequenceKey:sequenceKey];
+    [self transcriptionFinishedWithWords:allWords sequence:sourceSequence];
 }
 
 - (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts {
@@ -5227,6 +5240,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         }
 
         // Run Parakeet transcription synchronously (we're already off main thread)
+        self.status = SpliceKitCaptionStatusTranscribing;
         [self performCaptionTranscriptionOfFileClips:nil];
 
         // Check if transcription produced results
@@ -5534,7 +5548,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     SpliceKit_executeOnMainThread(^{ userSequence = SpliceKitCaption_currentSequence(); });
     if (!userSequence) return @{@"error": @"No project is open"};
     if (![self wordsFitSequence:userSequence])
-        return @{@"error": @"These words come from another project. Transcribe this one first."};
+        return @{@"error": kCaptionWordsFromAnotherProject};
 
     [self regroupSegments];
     if (self.mutableSegments.count == 0) {
@@ -5649,6 +5663,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
 
 - (NSDictionary *)exportSRT:(NSString *)outputPath {
     [self ensurePersistedStateLoaded];
+    if (![self wordsFitOpenProject]) return @{@"error": kCaptionWordsFromAnotherProject};
 
     if (self.mutableSegments.count == 0) {
         return @{@"error": @"No segments to export — transcribe first"};
@@ -5678,6 +5693,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
 
 - (NSDictionary *)exportTXT:(NSString *)outputPath {
     [self ensurePersistedStateLoaded];
+    if (![self wordsFitOpenProject]) return @{@"error": kCaptionWordsFromAnotherProject};
 
     if (self.mutableSegments.count == 0) {
         return @{@"error": @"No segments to export — transcribe first"};
@@ -5725,9 +5741,11 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     NSString *sequenceKey = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]]
         ? state[@"sequenceIdentity"][@"cacheKey"] : nil;
     if (!captions && !transcript) return;
+    // Restoring again with no saved words would only undo newer style and grouping choices.
+    BOOL hasSavedWords = [transcript[@"words"] isKindOfClass:[NSArray class]] && [transcript[@"words"] count] > 0;
     if (sequenceKey.length > 0 &&
         [self.lastRestoredSequenceKey isEqualToString:sequenceKey] &&
-        self.mutableWords.count > 0 && [self wordsFitSequence:sequence]) {
+        (!hasSavedWords || (self.mutableWords.count > 0 && [self wordsFitSequence:sequence]))) {
         return;
     }
 

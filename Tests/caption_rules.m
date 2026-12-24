@@ -17,6 +17,61 @@
 
 @implementation SpliceKitTranscriptWord @end
 
+// Two or more open projects, with saved state held in memory.
+@interface TestTimeline : NSObject
+@property (strong) id sequence;
+@end
+@implementation TestTimeline @end
+static TestTimeline *timeline;
+static NSMutableDictionary *savedStates;
+id SpliceKit_getActiveTimelineModule(void) { return timeline; }
+void SpliceKit_executeOnMainThread(dispatch_block_t block) { block(); }
+void SpliceKit_log(NSString *format, ...) {}
+NSDictionary *SpliceKit_sequenceIdentity(id sequence) { return sequence ? @{@"cacheKey": [sequence displayName]} : nil; }
+NSDictionary *SpliceKit_loadSequenceState(id sequence) { return savedStates[[sequence displayName]]; }
+BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **error) {
+    NSMutableDictionary *saved = [state mutableCopy];
+    saved[@"sequenceIdentity"] = SpliceKit_sequenceIdentity(sequence);
+    savedStates[[sequence displayName]] = saved;
+    return YES;
+}
+static NSString *savedText(NSString *project) { return [savedStates[project][@"transcript"][@"words"] firstObject][@"text"]; }
+
+static int checkWordOwnership(void) {
+    TestStoryItem *a = [TestStoryItem new], *b = [TestStoryItem new], *c = [TestStoryItem new];
+    a.displayName = @"A"; b.displayName = @"B"; c.displayName = @"C";
+    timeline = [TestTimeline new];
+    savedStates = [NSMutableDictionary dictionary];
+    SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel new];
+    NSArray *(^words)(NSString *) = ^(NSString *text) { return @[@{@"text": text, @"startTime": @0, @"endTime": @1}]; };
+
+    timeline.sequence = b;
+    [panel setWordsManually:words(@"corrected")];
+    CHECK([savedText(@"B") isEqual:@"corrected"]);
+    timeline.sequence = a;
+    [panel setWordsManually:words(@"first")];
+    timeline.sequence = b;
+    CHECK(![panel wordsFitOpenProject]);
+    [panel ensurePersistedStateLoaded];
+    CHECK([panel wordsFitOpenProject] && [panel.words.firstObject.text isEqual:@"corrected"]);
+    CHECK([savedText(@"B") isEqual:@"corrected"] && [savedText(@"A") isEqual:@"first"]);
+
+    // Transcription of A finishes while B is open.
+    SpliceKitTranscriptWord *word = [SpliceKitTranscriptWord new];
+    word.text = @"transcribed"; word.endTime = word.duration = 1;
+    [panel transcriptionFinishedWithWords:@[word] sequence:a];
+    CHECK([savedText(@"A") isEqual:@"transcribed"] && [savedText(@"B") isEqual:@"corrected"]);
+
+    // C has nothing saved, so another project's words are neither exported nor saved there.
+    timeline.sequence = c;
+    [panel ensurePersistedStateLoaded];
+    CHECK(![panel wordsFitOpenProject] && [panel exportSRT:@"/dev/null"][@"error"] && !savedText(@"C"));
+    [panel transcriptionFinishedWithWords:@[word] sequence:nil];
+    CHECK([panel wordsFitOpenProject] && !savedText(@"C"));
+    puts("PASS caption words stay with the project they came from");
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         CHECK(SpliceKitCaption_mayRestoreText(nil, @"Hello there"));
@@ -52,6 +107,7 @@ int main(void) {
         CHECK([panel generateExclusively:^NSDictionary *{ [NSException raise:@"x" format:@"broke"]; return nil; }][@"error"]);
         CHECK(!panel.isGenerating);
         puts("PASS one caption generation at a time, released after a failure");
+        if (checkWordOwnership()) return 1;
     }
     return 0;
 }

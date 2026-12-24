@@ -132,6 +132,8 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 - (void)transcribeTimeline;
 - (void)transcribeFile:(NSURL *)file;
 - (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts;
+- (BOOL)wordsFitOpenProject; // NO if the loaded words are another project's
+- (void)ensurePersistedStateLoaded;
 
 // Style
 - (void)setStyle:(SpliceKitCaptionStyle *)style;

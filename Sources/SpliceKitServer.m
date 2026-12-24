@@ -7678,11 +7678,11 @@ static NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
         } else if (file) {
             [panel transcribeFile:file];
             startedTranscription = YES;
-        } else if (panel.status == SpliceKitCaptionStatusReady && panel.words.count > 0) {
+        } else if (panel.status == SpliceKitCaptionStatusReady && panel.words.count > 0 && [panel wordsFitOpenProject]) {
             restoredCaptions = YES;
         } else if (panel.status == SpliceKitCaptionStatusTranscribing) {
             alreadyTranscribing = YES;
-        } else if (panel.words.count == 0) {
+        } else if (panel.words.count == 0 || ![panel wordsFitOpenProject]) {
             [panel transcribeTimeline];
             startedTranscription = YES;
         }
@@ -7771,6 +7771,8 @@ static NSDictionary *SpliceKit_handleCaptionsGenerate(NSDictionary *params) {
     SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
     if (panel.isGenerating) return @{@"error": @"Captions are already being generated. Check captions.getState."};
 
+    // Load the open project's saved state first, so it doesn't replace these options.
+    [panel ensurePersistedStateLoaded];
     // Support one-shot: set style + grouping + generate in one call
     if (params[@"style"] || params[@"presetID"]) {
         NSString *pid = params[@"style"] ?: params[@"presetID"];
@@ -8033,6 +8035,9 @@ static NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_handleNativeCaptionsGenerate(NSDictionary *params) {
     SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+
+    // Load the open project's saved words and options before applying the ones asked for.
+    [panel ensurePersistedStateLoaded];
 
     // Apply grouping mode if specified
     NSString *grouping = params[@"grouping"] ?: @"word";
