@@ -11,7 +11,11 @@ This is an independent, unofficial fork that keeps SpliceKit running on current 
 
 **What’s different here:** the installer has no LateNite app check, and this fork carries its own stability fixes. See the [changelog](CHANGELOG.md). Build it [from source](#build-from-source).
 
-SpliceKit modifies a separate copy of Final Cut Pro and leaves your original alone. Its code is mostly LLM generated. Back up your libraries before editing.
+**One app to open.** After the first setup, opening SpliceKit opens Final Cut Pro with everything built in, then gets out of the way. Keep SpliceKit in your Dock in place of Final Cut Pro. Its window only comes back when something needs you, such as an update or a repair. Hold **Option** while opening it to see the settings.
+
+Behind that, SpliceKit works in its own copy of Final Cut Pro, because macOS doesn’t let anything load into the App Store original. Your original stays as it was, and both use the same libraries. Its code is mostly LLM generated. Back up your libraries before editing.
+
+You need your own Final Cut Pro licence or active Creator Studio subscription. The copy can’t use iCloud features, so content downloads such as **Download Demo Project…** only work in the original.
 
 ---
 

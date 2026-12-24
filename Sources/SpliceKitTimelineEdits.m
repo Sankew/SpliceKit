@@ -489,7 +489,21 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return SKEditClose(time, CMTimeGetSeconds(tick)) && [self active] && SKEditSeek(_timeline, _sequence, tick, NULL);
 }
 
-// With nothing selected, Final Cut Pro 12.4 and 13 report the primary item
+// A clip, title or caption connected to the storyline, or inside a connected storyline.
+- (BOOL)isConnectedItem:(id)item {
+    for (NSDictionary *row in _rows) {
+        id anchored = SKEditObject(row[@"item"], @"anchoredItems");
+        if (![anchored conformsToProtocol:@protocol(NSFastEnumeration)]) continue;
+        for (id connected in anchored) {
+            if (connected == item) return YES;
+            NSArray *inside = SKEditArray(SKEditObject(connected, @"containedItems"));
+            if (inside && [inside indexOfObjectIdenticalTo:item] != NSNotFound) return YES;
+        }
+    }
+    return NO;
+}
+
+// With nothing selected, Final Cut Pro 12.4 and 13 report the topmost item
 // under the playhead in selectedRangesOrItems. Drop only that implicit item.
 // A range, any other object or a second entry is returned unchanged.
 - (NSArray *)selectedRanges {
@@ -504,6 +518,12 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         CMTimeRange range = [row[@"range"] CMTimeRangeValue];
         if (CMTimeCompare(playhead, range.start) >= 0 && CMTimeCompare(playhead, CMTimeRangeGetEnd(range)) <= 0)
             return @[];
+    }
+    SEL rangeSel = NSSelectorFromString(@"effectiveRangeOfObject:");
+    if ([self isConnectedItem:all.firstObject] && [_primary respondsToSelector:rangeSel]) {
+        CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))SK_EDIT_STRET)(_primary, rangeSel, all.firstObject);
+        if (SKEditNumericRange(range) && CMTimeCompare(playhead, range.start) >= 0 &&
+            CMTimeCompare(playhead, CMTimeRangeGetEnd(range)) <= 0) return @[];
     }
     return all;
 }
@@ -539,6 +559,9 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         if (previous.count && ![self setItems:@[]]) return @"Cannot isolate the requested selection";
         if (![self at:time selected:@[]]) return @"Selection or playhead changed";
         ((void (*)(id, SEL, id))objc_msgSend)(_timeline, select, nil);
+        // Final Cut picks the topmost clip. These edits are for the storyline below it.
+        NSArray *picked = SKEditSelection(_timeline);
+        if (picked.count == 1 && [self isConnectedItem:picked.firstObject]) [self setItems:@[row[@"item"]]];
         confirmed = [self at:time selected:@[row[@"item"]]];
         return confirmed ? nil : @"Clip selection was not confirmed";
     } @finally {

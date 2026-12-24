@@ -1776,6 +1776,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
 #pragma mark - Speech Recognition Authorization
 
 - (void)requestSpeechAuthorizationWithCompletion:(void(^)(BOOL authorized))completion {
+    SpliceKitTranscript_loadSpeechFramework();
     if (!SFSpeechRecognizerClass) {
         SpliceKit_log(@"[Transcript] Speech framework not loaded");
         completion(NO);

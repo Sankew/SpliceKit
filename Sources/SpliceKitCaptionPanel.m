@@ -2754,7 +2754,9 @@ static void SpliceKit_installDragSpy(void) {
 #pragma mark - Accessors
 
 - (NSArray<SpliceKitCaptionSegment *> *)segments { return [self.mutableSegments copy]; }
-- (NSArray<SpliceKitTranscriptWord *> *)words { return [self.mutableWords copy]; }
+- (NSArray<SpliceKitTranscriptWord *> *)words {
+    @synchronized (self.mutableWords) { return [self.mutableWords copy]; }
+}
 
 #pragma mark - FCPXML Generation
 
@@ -4384,12 +4386,25 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 
     [NSThread sleepForTimeInterval:0.2];
 
+    // A long paste outlasts executeOnMainThread's own limit. Calling it failed
+    // while it was still running would invite a second copy.
+    dispatch_semaphore_t pasteFinished = dispatch_semaphore_create(0);
+    __block BOOL pasteStarted = NO;
     SpliceKit_executeOnMainThread(^{
-        if (!targetSequence || SpliceKitCaption_currentSequence() != targetSequence) return;
-        pasteHandled = [[NSApplication sharedApplication]
-            sendAction:NSSelectorFromString(@"pasteAnchored:")
-                    to:nil from:nil];
+        pasteStarted = YES;
+        @try {
+            if (!targetSequence || SpliceKitCaption_currentSequence() != targetSequence) return;
+            pasteHandled = [[NSApplication sharedApplication]
+                sendAction:NSSelectorFromString(@"pasteAnchored:")
+                        to:nil from:nil];
+        } @finally {
+            dispatch_semaphore_signal(pasteFinished);
+        }
     });
+    if (dispatch_semaphore_wait(pasteFinished,
+            dispatch_time(DISPATCH_TIME_NOW, pasteStarted ? 300LL * NSEC_PER_SEC : 0))) {
+        return @{@"error": @"Final Cut Pro is still busy adding the captions. Check the timeline before trying again."};
+    }
 
     [NSThread sleepForTimeInterval:0.6];
 

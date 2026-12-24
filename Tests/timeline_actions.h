@@ -69,9 +69,13 @@ static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
 // Final Cut Pro 12.4 and 13 list the primary item under the playhead in
 // selectedRangesOrItems while nothing is selected. A range is an NSValue here.
 @interface FixturePlayheadTimeline : FixtureTimeline
-@property (strong) id rangeEntry;
+@property (strong) id rangeEntry, topmost;
 @end
 @implementation FixturePlayheadTimeline
+- (void)selectClipAtPlayhead:(id)sender {
+    if (self.topmost) self.selectedItems = @[self.topmost];
+    else [super selectClipAtPlayhead:sender];
+}
 - (NSArray *)selectedRangesOrItems {
     if (self.rangeEntry) return @[self.rangeEntry];
     if (self.selectedItems.count) return self.selectedItems;
@@ -81,6 +85,11 @@ static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
     return @[];
 }
 @end
+
+@interface FixtureConnectedStoryline : FixtureAnchoredClip
+@property (copy) NSArray *containedItems;
+@end
+@implementation FixtureConnectedStoryline @end
 
 static FixturePlayheadTimeline *playheadFixture(void) {
     FixturePlayheadTimeline *host = [FixturePlayheadTimeline new];
@@ -135,6 +144,26 @@ static void checkImplicitPlayheadItem(void) {
     CHECK(![refused[@"status"] isEqual:@"ok"] && !host.targets.count && !host.selectedItems.count);
     CHECK(SpliceKit_handleBladeAtTimes(@{@"times":@[@2]})[@"cuts"][0][@"error"] && !host.blades);
     puts("PASS an empty selection ignores only the implicit playhead item and still refuses a range");
+
+    // B-roll over the storyline: Final Cut reports it, and its own select picks it.
+    for (NSNumber *nested in @[@NO, @YES]) {
+        host = playheadFixture();
+        FixtureAnchoredClip *broll = piece(1, 4, 0);
+        FixtureConnectedStoryline *storyline = [FixtureConnectedStoryline new];
+        storyline.containedItems = @[broll];
+        [(FixtureAnchoredClip *)host.clips.firstObject setAnchoredItems: @[nested.boolValue ? storyline : broll]];
+        host.rangeEntry = broll;
+        host.topmost = broll;
+        edit = [FixtureEdit capture];
+        CHECK([[edit selectedRanges] isEqual:@[]] && [edit selectionIsItems:@[]]);
+        host.playhead = (SpliceKit_CMTime){8, 1, 1, 0};
+        CHECK([edit selectedRanges].count == 1);
+        host.playhead = (SpliceKit_CMTime){3, 1, 1, 0};
+        host.rangeEntry = nil;
+        CHECK([SpliceKit_handleTimelineAction(@{@"action":@"selectClipAtPlayhead"})[@"verified"] boolValue]);
+        CHECK(host.selectedItems.count == 1 && host.selectedItems.firstObject == host.clips.firstObject);
+    }
+    puts("PASS a clip connected above the storyline does not block or redirect storyline edits");
 }
 
 // Final Cut Pro crashed when undo ran inside a dialog's modal loop.

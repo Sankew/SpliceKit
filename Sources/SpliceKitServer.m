@@ -1112,9 +1112,10 @@ static NSDictionary *SpliceKit_handleObjectGet(NSDictionary *params) {
     if (!handle) return @{@"error": @"handle required"};
     id obj = SpliceKit_resolveHandle(handle);
     if (!obj) return @{@"error": [NSString stringWithFormat:@"Handle not found: %@", handle]};
+    __block NSString *description = @"";
+    SpliceKit_executeOnMainThread(^{ description = [obj description] ?: @""; });
     return @{@"handle": handle, @"class": NSStringFromClass([obj class]),
-             @"description": [[obj description] substringToIndex:
-                 MIN((NSUInteger)500, [[obj description] length])], @"valid": @YES};
+             @"description": [description substringToIndex:MIN((NSUInteger)500, description.length)], @"valid": @YES};
 }
 
 static NSDictionary *SpliceKit_handleObjectRelease(NSDictionary *params) {
@@ -1686,6 +1687,29 @@ static void SpliceKit_refreshTimeline(id sequence) {
     }
 }
 
+// Final Cut's own edit bracket keeps its player threads out of the storyline while
+// it changes and records the undo step. Without it the player can read a half-built
+// storyline and abort the app. Returns nil on success.
+static NSString *SpliceKit_changeSpine(id spine, id sequence, NSArray *items, NSString *name) {
+    SEL beginSel = NSSelectorFromString(@"actionBegin:animationHint:deferUpdates:");
+    SEL endSel = NSSelectorFromString(@"actionEnd:save:error:");
+    for (NSString *required in @[@"removeObjectFromContainedItemsAtIndex:", @"addObjectToContainedItems:"])
+        if (![spine respondsToSelector:NSSelectorFromString(required)]) return @"This version of Final Cut Pro cannot change the storyline this way";
+    if (![sequence respondsToSelector:beginSel] || ![sequence respondsToSelector:endSel])
+        return @"This version of Final Cut Pro cannot change the storyline this way";
+    NSError *error = nil;
+    BOOL ended = NO;
+    ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(sequence, beginSel, name, nil, YES);
+    @try {
+        SpliceKit_applySpineOrder(spine, items);
+    } @finally {
+        ended = ((BOOL (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(sequence, endSel, name, YES, &error);
+    }
+    if (!ended) return error.localizedDescription ?: @"Final Cut Pro did not accept the edit. Check the timeline";
+    SpliceKit_refreshTimeline(sequence);
+    return nil;
+}
+
 NSDictionary *SpliceKit_handleSpineReorder(NSDictionary *params) {
     NSArray *order = params[@"order"];  // array of integers (0-based indices into clip list)
     if (!order || ![order isKindOfClass:[NSArray class]] || order.count < 2) {
@@ -1750,36 +1774,10 @@ NSDictionary *SpliceKit_handleSpineReorder(NSDictionary *params) {
                 [newClips addObject:clips[i]];
             }
 
-            // Register undo with the library document's undo manager
-            NSUndoManager *um = (NSUndoManager *)SpliceKit_getUndoManager();
-            if (um) {
-                [um beginUndoGrouping];
-                [um setActionName:@"Shuffle Clips"];
-
-                // Capture spine, sequence, and both orders for undo/redo
-                id capturedSpine = spine;
-                id capturedSequence = sequence;
-                NSArray *capturedOriginal = originalItems;
-                NSArray *capturedNew = [newClips copy];
-                [um registerUndoWithTarget:(id)spine handler:^(id target) {
-                    // UNDO: restore original order
-                    SpliceKit_applySpineOrder(capturedSpine, capturedOriginal);
-                    SpliceKit_refreshTimeline(capturedSequence);
-                    // Register REDO: re-apply shuffled order
-                    [um registerUndoWithTarget:(id)capturedSpine handler:^(id target2) {
-                        SpliceKit_applySpineOrder(capturedSpine, capturedNew);
-                        SpliceKit_refreshTimeline(capturedSequence);
-                    }];
-                }];
-            }
-
-            // Apply the new order
-            SpliceKit_applySpineOrder(spine, newClips);
-            SpliceKit_refreshTimeline(sequence);
-
-            // Close the undo group
-            if (um) {
-                [um endUndoGrouping];
+            NSString *failure = SpliceKit_changeSpine(spine, sequence, newClips, @"Shuffle Clips");
+            if (failure) {
+                result = @{@"error": failure};
+                return;
             }
 
             result = @{
@@ -1819,15 +1817,12 @@ NSDictionary *SpliceKit_handleSpineRemoveItem(NSDictionary *params) {
                     @"Index %ld out of range (0-%ld)", (long)idx, (long)count - 1]};
                 return;
             }
-            SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItemsAtIndex:");
-            if (![spine respondsToSelector:removeSel]) {
-                result = @{@"error": @"This version of Final Cut Pro cannot remove storyline items this way"};
+            NSMutableArray *kept = [items mutableCopy];
+            [kept removeObjectAtIndex:(NSUInteger)idx];
+            NSString *failure = SpliceKit_changeSpine(spine, sequence, kept, @"Remove Clip");
+            if (failure) {
+                result = @{@"error": failure};
                 return;
-            }
-            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(spine, removeSel, (NSUInteger)idx);
-            SEL informSel = NSSelectorFromString(@"informContainedItemsAddedRemovedOrPlayEnableChanged:");
-            if ([spine respondsToSelector:informSel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, informSel, YES);
             }
             result = @{@"status": @"ok", @"removedIndex": @(idx), @"newCount": @(count - 1)};
         } @catch (NSException *e) {
@@ -1870,15 +1865,23 @@ NSDictionary *SpliceKit_handleSpineInsertItem(NSDictionary *params) {
                 result = @{@"error": @"That item is already in the storyline; remove it first"};
                 return;
             }
-            SEL insertSel = NSSelectorFromString(@"insertObject:inContainedItemsAtIndex:");
-            if (![spine respondsToSelector:insertSel]) {
-                result = @{@"error": @"This version of Final Cut Pro cannot insert storyline items this way"};
+            // Another library's clip would leave this one pointing at media it does not own.
+            Class itemClass = objc_getClass("FFAnchoredObject");
+            SEL librarySel = NSSelectorFromString(@"library");
+            id itemLibrary = [item respondsToSelector:librarySel] ?
+                ((id (*)(id, SEL))objc_msgSend)(item, librarySel) : nil;
+            id library = [sequence respondsToSelector:librarySel] ?
+                ((id (*)(id, SEL))objc_msgSend)(sequence, librarySel) : nil;
+            if (!itemClass || ![item isKindOfClass:itemClass] || (itemLibrary && itemLibrary != library)) {
+                result = @{@"error": @"Only a timeline item from the same library can be inserted"};
                 return;
             }
-            ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(spine, insertSel, item, (NSUInteger)idx);
-            SEL informSel = NSSelectorFromString(@"informContainedItemsAddedRemovedOrPlayEnableChanged:");
-            if ([spine respondsToSelector:informSel]) {
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, informSel, YES);
+            NSMutableArray *changed = [items mutableCopy];
+            [changed insertObject:item atIndex:(NSUInteger)idx];
+            NSString *failure = SpliceKit_changeSpine(spine, sequence, changed, @"Insert Clip");
+            if (failure) {
+                result = @{@"error": failure};
+                return;
             }
             result = @{@"status": @"ok", @"insertedAt": @(idx)};
         } @catch (NSException *e) {
@@ -4467,25 +4470,10 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
 
             // === Project / Library ===
 
-            if ([action isEqualToString:@"newProject"]) {
-                NSString *name = params[@"name"] ?: @"Untitled";
-                NSError *error = nil;
-                SEL sel = NSSelectorFromString(@"actionNewProject:name:sequence:actionName:error:");
-                ((void (*)(id, SEL, id, id, id, id, NSError **))objc_msgSend)(
-                    timeline, sel, nil, name, nil, @"New Project", &error);
-                result = error ? @{@"error": error.localizedDescription}
-                               : @{@"action": action, @"name": name, @"status": @"ok"};
-                return;
-            }
-
-            if ([action isEqualToString:@"newEvent"]) {
-                NSString *name = params[@"name"] ?: @"New Event";
-                NSError *error = nil;
-                SEL sel = NSSelectorFromString(@"actionNewEvent:name:actionName:error:");
-                ((void (*)(id, SEL, id, id, id, NSError **))objc_msgSend)(
-                    timeline, sel, nil, name, @"New Event", &error);
-                result = error ? @{@"error": error.localizedDescription}
-                               : @{@"action": action, @"name": name, @"status": @"ok"};
+            // The timeline cannot do either of these. Both used to fail with an exception.
+            if ([action isEqualToString:@"newProject"] || [action isEqualToString:@"newEvent"]) {
+                result = @{@"error": [action isEqualToString:@"newProject"] ?
+                    @"Use project.create to make a project" : @"Use project.createEvent to make an event"};
                 return;
             }
 
@@ -21371,9 +21359,11 @@ static NSDictionary *SpliceKit_handleDialogDismiss(NSDictionary *params) {
                 if (cancelBtn) {
                     [cancelBtn performClick:nil];
                     result = @{@"status": @"ok", @"action": @"cancel", @"clicked": [cancelBtn title]};
-                } else {
+                } else if (dialogWindow.styleMask & NSWindowStyleMaskClosable) {
                     [dialogWindow performClose:nil];
                     result = @{@"status": @"ok", @"action": @"close"};
+                } else {
+                    result = @{@"error": @"This window has no Cancel button. Use the default action or close it in Final Cut Pro"};
                 }
             } else {
                 NSButton *targetBtn = nil;
@@ -21400,6 +21390,12 @@ static NSDictionary *SpliceKit_handleDialogDismiss(NSDictionary *params) {
                 if (targetBtn) {
                     [targetBtn performClick:nil];
                     result = @{@"status": @"ok", @"action": action, @"clicked": [targetBtn title]};
+                } else if ([dialogWindow performKeyEquivalent:[NSEvent keyEventWithType:NSEventTypeKeyDown
+                               location:NSZeroPoint modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+                               windowNumber:dialogWindow.windowNumber context:nil characters:@"\r"
+                               charactersIgnoringModifiers:@"\r" isARepeat:NO keyCode:36]]) {
+                    // SwiftUI windows such as What's New have no NSButton to click.
+                    result = @{@"status": @"ok", @"action": action, @"clicked": @"Return"};
                 } else {
                     result = @{@"error": @"No default/OK button found"};
                 }
@@ -28184,6 +28180,7 @@ static BOOL SKMethodEdits(NSString *method) {
             @"montage.assemble", @"montage.auto", @"scene.detect", @"stabilize.subject", @"flexmusic.addToTimeline",
             @"structure.generateBlocks", @"structure.generateCaptions", @"structure.remove",
             @"project.open", @"project.create", @"project.createEvent",
+            @"object.setProperty", @"urlImport.import",
         ]];
     });
     return [methods containsObject:method];
