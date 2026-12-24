@@ -229,6 +229,7 @@ NSDictionary *SpliceKit_loadSequenceState(id sequence) {
     // Callers compare the key they find here with this project's own.
     NSMutableDictionary *migrated = [state mutableCopy];
     migrated[@"sequenceIdentity"] = identity;
+    SpliceKit_saveSequenceState(sequence, migrated, nil);
     return migrated;
 }
 

@@ -276,8 +276,10 @@ static id SpliceKitLua_toObjC(lua_State *L, int idx) {
             return SpliceKitLua_string(L, idx);
         case LUA_TTABLE: {
             // A table can contain itself. Conversions all run on the Lua queue.
-            static int depth = 0;
-            if (depth >= 64 || !lua_checkstack(L, 8)) return @"<nested too deeply>";
+            // More than one reference to itself would otherwise grow without end.
+            static int depth = 0, tables = 0;
+            if (depth == 0) tables = 0;
+            if (depth >= 64 || ++tables > 100000 || !lua_checkstack(L, 8)) return @"<nested too deeply>";
             depth++;
             id value = SpliceKitLua_isSequence(L, idx) ? SpliceKitLua_toNSArray(L, idx)
                                                        : SpliceKitLua_toNSDictionary(L, idx);

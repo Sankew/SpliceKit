@@ -315,8 +315,7 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
     NSString *totalDurStr = [NSString stringWithFormat:@"%lld/%ds",
         totalFrames * fdN, fdD];
 
-    NSString *tempName = [NSString stringWithFormat:@"SK Structure %u",
-        (unsigned)(arc4random() % 10000)];
+    NSString *tempName = [@"SK Structure " stringByAppendingString:NSUUID.UUID.UUIDString];
 
     // Map section types to unique caption roles — each role gets its own color
     // in FCP's caption lane, giving us color-coded sections.

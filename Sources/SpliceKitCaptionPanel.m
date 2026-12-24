@@ -1598,6 +1598,12 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
     return sequence ? SpliceKit_sequenceIdentity(sequence)[@"cacheKey"] : nil;
 }
 
+// Words from a separate file can go into any project; a project's own only into that one.
+- (BOOL)wordsFitSequence:(id)sequence {
+    NSString *owner = self.wordsSequenceKey;
+    return !owner || [owner isEqual:SpliceKitCaption_sequenceKey(sequence)];
+}
+
 - (void)persistCaptionDraftStateForCurrentSequence {
     if (self.suppressPersistenceWrites) return;
 
@@ -2286,9 +2292,6 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
 // Uses the open timeline's clips unless given a list for a standalone file.
 - (void)performCaptionTranscriptionOfFileClips:(NSArray *)fileClips {
     __block NSString *sequenceKey = nil;
-    if (!fileClips) SpliceKit_executeOnMainThread(^{
-        sequenceKey = SpliceKitCaption_sequenceKey(SpliceKitCaption_currentSequence());
-    });
     NSString *engineID = [self currentEngineID];
 
     // Engine-specific resolution: binary path, model arg, user-facing label.
@@ -2353,6 +2356,7 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
 
             id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
             if (!sequence) { [self transcriptionFailedWithError:@"No sequence in timeline."]; return; }
+            sequenceKey = SpliceKitCaption_sequenceKey(sequence);
 
             id primaryObj = [sequence respondsToSelector:@selector(primaryObject)]
                 ? ((id (*)(id, SEL))objc_msgSend)(sequence, @selector(primaryObject))
@@ -3971,7 +3975,6 @@ static BOOL SpliceKitCaption_applyGeneratorPositionYOffset(id titleObject, CGFlo
 // inside a single gap (lane 1), import via FFXMLTranslationTask, then copy/paste
 // the entire connected storyline onto the user's timeline in one shot.
 
-static NSString *const kCaptionImportProjectPrefix = @"SpliceKit Caption Import";
 
 // Enumerate all sequences in the active library. Must be called on main thread.
 static id SpliceKitCaption_currentSequence(void) {
@@ -5214,8 +5217,8 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     SpliceKit_log(@"[Captions] generateCaptions called. Words: %lu, Segments: %lu",
                   (unsigned long)self.mutableWords.count, (unsigned long)self.mutableSegments.count);
 
-    // Auto-transcribe if no words yet
-    if (self.mutableWords.count == 0) {
+    // Auto-transcribe if there are no words yet, or only another project's
+    if (self.mutableWords.count == 0 || ![self wordsFitSequence:targetSequence]) {
         SpliceKit_log(@"[Captions] Auto-transcribing timeline...");
         if (self.panel) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -5237,6 +5240,13 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
         self.errorMessage = @"No words — transcription produced no results";
         self.lastGenerateResult = @{@"status": @"error", @"error": self.errorMessage};
         return @{@"error": @"No words — transcription produced no results"};
+    }
+
+    if (![self wordsFitSequence:targetSequence]) {
+        self.status = SpliceKitCaptionStatusError;
+        self.errorMessage = @"Another project was opened during transcription. Nothing was changed.";
+        self.lastGenerateResult = @{@"status": @"error", @"error": self.errorMessage};
+        return @{@"error": self.errorMessage};
     }
 
     self.status = SpliceKitCaptionStatusGenerating;
@@ -5449,14 +5459,16 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     [NSThread sleepForTimeInterval:0.5];
 
     // Select all + copy
-    __block NSInteger clipboardBefore = 0;
+    __block NSInteger clipboardBefore = 0, clipboardAfter = 0;
     __block BOOL copied = NO;
     SpliceKit_executeOnMainThread(^{
         clipboardBefore = NSPasteboard.generalPasteboard.changeCount;
+        if (SpliceKitCaption_currentSequence() != tempSeq) return;
         [NSApp sendAction:NSSelectorFromString(@"selectAll:") to:nil from:nil];
     });
     [NSThread sleepForTimeInterval:0.3];
     SpliceKit_executeOnMainThread(^{
+        if (SpliceKitCaption_currentSequence() != tempSeq) return;
         [NSApp sendAction:NSSelectorFromString(@"copy:") to:nil from:nil];
     });
     [NSThread sleepForTimeInterval:0.3];
@@ -5465,6 +5477,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     SpliceKit_executeOnMainThread(^{
         copied = SpliceKitCaption_currentSequence() == tempSeq &&
             NSPasteboard.generalPasteboard.changeCount != clipboardBefore;
+        clipboardAfter = NSPasteboard.generalPasteboard.changeCount;
         SpliceKitCaption_showSequence(userSequence);
     });
 
@@ -5487,6 +5500,8 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
         SpliceKit_trashProject(tempSeq);
         id timeline = SpliceKit_getActiveTimelineModule();
         SEL getSel = NSSelectorFromString(@"playheadTime"), setSel = NSSelectorFromString(@"setPlayheadTime:");
+        // Something copied meanwhile must not be pasted in place of the captions.
+        if (NSPasteboard.generalPasteboard.changeCount != clipboardAfter) return;
         if (SpliceKitCaption_currentSequence() != userSequence || ![timeline respondsToSelector:getSel] ||
             ![timeline respondsToSelector:setSel]) return;
         SpliceKitCaption_CMTime before = ((SpliceKitCaption_CMTime (*)(id, SEL))STRET_MSG)(timeline, getSel);
@@ -5497,7 +5512,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
         ((void (*)(id, SEL, SpliceKitCaption_CMTime))objc_msgSend)(timeline, setSel, before);
     });
     [NSThread sleepForTimeInterval:0.5];
-    return pasted ? nil : @"Final Cut Pro did not paste the captions";
+    return pasted ? nil : @"The captions were not pasted: another project was opened, something else was copied, or Final Cut Pro was busy.";
 }
 
 // Generates FCPXML with <caption> elements (FCP's native subtitle objects)
@@ -5518,6 +5533,8 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     __block id userSequence = nil;
     SpliceKit_executeOnMainThread(^{ userSequence = SpliceKitCaption_currentSequence(); });
     if (!userSequence) return @{@"error": @"No project is open"};
+    if (![self wordsFitSequence:userSequence])
+        return @{@"error": @"These words come from another project. Transcribe this one first."};
 
     [self regroupSegments];
     if (self.mutableSegments.count == 0) {
@@ -5541,8 +5558,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     totalDuration += 1.0;
 
     NSString *totalDurStr = SpliceKitCaption_durRational(totalDuration, fdN, fdD);
-    NSString *tempName = [NSString stringWithFormat:@"%@ %u",
-        kCaptionImportProjectPrefix, (unsigned)(arc4random() % 10000)];
+    NSString *tempName = [NSString stringWithFormat:@"SpliceKit Caption Import %@", NSUUID.UUID.UUIDString];
 
     // Caption role string: "ITT.en" format
     NSString *captionRole = [NSString stringWithFormat:@"ITT.%@", lang];
@@ -5711,7 +5727,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     if (!captions && !transcript) return;
     if (sequenceKey.length > 0 &&
         [self.lastRestoredSequenceKey isEqualToString:sequenceKey] &&
-        self.mutableWords.count > 0) {
+        self.mutableWords.count > 0 && [self wordsFitSequence:sequence]) {
         return;
     }
 

@@ -1086,6 +1086,12 @@ static void checkCallSafety(void) {
         CHECK(!SpliceKit_unsafeRawSelectorReason(target, NSSelectorFromString(name)));
     for (NSString *name in @[@"flag:", @"sender:flag:", @"sender:with:and:", @"range", @"dealloc", @"release"])
         CHECK(SpliceKit_unsafeRawSelectorReason(target, NSSelectorFromString(name)));
+    CHECK(SpliceKit_typedSelectorReason(@"a:b:") && !SpliceKit_typedSelectorReason(@"selectAll:"));
+    NSString *made = [@"SpliceKit Caption Import " stringByAppendingString:NSUUID.UUID.UUIDString];
+    CHECK(SpliceKit_isTemporaryCaptionProject(@{@"name": made, @"event": @"SpliceKit Captions"}));
+    CHECK(SpliceKit_isTemporaryCaptionProject(@{@"name": @"SK Structure 9304", @"event": @"SpliceKit Structure"}));
+    CHECK(!SpliceKit_isTemporaryCaptionProject(@{@"name": made, @"event": @"My Event"}));
+    CHECK(!SpliceKit_isTemporaryCaptionProject(@{@"name": @"SpliceKit Caption Import Final", @"event": @"SpliceKit Captions"}));
     for (NSString *name in @[@"plain", @"sender:"])
         CHECK(SpliceKit_canHookSignature(method_getTypeEncoding(class_getInstanceMethod(target.class, NSSelectorFromString(name)))));
     for (NSString *name in @[@"flag:", @"sender:flag:", @"value", @"range"])

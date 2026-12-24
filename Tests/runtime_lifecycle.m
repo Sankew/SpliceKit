@@ -120,7 +120,7 @@ static void checkSequenceState(void) {
     CHECK([[NSJSONSerialization dataWithJSONObject:old options:0 error:nil] writeToFile:oldPath atomically:YES]);
     CHECK([SpliceKit_loadSequenceState(one)[@"captions"] isEqual:old[@"captions"]]);
     CHECK([SpliceKit_loadSequenceState(one)[@"sequenceIdentity"] isEqual:SpliceKit_sequenceIdentity(one)]);
-    CHECK(!SpliceKit_loadSequenceState(two));
+    CHECK(!SpliceKit_loadSequenceState(two) && [NSFileManager.defaultManager fileExistsAtPath:onePath]);
     CHECK(SpliceKit_saveSequenceState(one, @{@"captions": @{@"n": @2}}, nil));
     CHECK([SpliceKit_loadSequenceState(one)[@"captions"][@"n"] isEqual:@2] && !SpliceKit_loadSequenceState(two));
     one.displayName = @"Renamed";

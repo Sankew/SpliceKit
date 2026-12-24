@@ -2877,26 +2877,19 @@ static id SpliceKit_getEditorContainer(void) {
 }
 
 NSString *SpliceKit_unsafeRawSelectorReason(id target, SEL sel);
+static NSDictionary *SpliceKit_sendResponderAction(NSString *selectorName, BOOL raw);
 
-// Raw actions are sent with one sender, to the timeline or whichever responder takes
-// them, so that object's method must expect exactly that.
-static NSString *SpliceKit_unsafeRawActionReason(NSString *selector, BOOL timelineFirst) {
-    if ([selector rangeOfString:@":"].location != selector.length - 1)
-        return [selector stringByAppendingString:@" needs typed arguments. Use system.callMethodWithArgs instead."];
-    __block NSString *reason = nil;
-    SpliceKit_executeOnMainThread(^{
-        SEL sel = NSSelectorFromString(selector);
-        id target = timelineFirst ? SpliceKit_getActiveTimelineModule() : nil;
-        if (![target respondsToSelector:sel]) target = [NSApp targetForAction:sel to:nil from:nil];
-        if (target) reason = SpliceKit_unsafeRawSelectorReason(target, sel);
-    });
-    return reason;
+// Raw actions are sent with one sender, so the object that receives one must expect that.
+// The receiver is checked in the same main-thread turn as the send, so it can't change.
+static NSString *SpliceKit_typedSelectorReason(NSString *selector) {
+    return [selector rangeOfString:@":"].location == selector.length - 1 ? nil :
+        [selector stringByAppendingString:@" needs typed arguments. Use system.callMethodWithArgs instead."];
 }
 
 // Fire an IBAction-style method on the timeline module.
 // Most FCP editing commands are -(void)something:(id)sender methods
 // on FFAnchoredTimelineModule. We just call them with sender=nil.
-static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
+static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName, BOOL raw) {
     __block NSDictionary *result = nil;
 
     SpliceKit_executeOnMainThread(^{
@@ -2912,6 +2905,11 @@ static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
             if (![timeline respondsToSelector:sel]) {
                 result = @{@"error": [NSString stringWithFormat:
                     @"Timeline module does not respond to %@", selectorName]};
+                return;
+            }
+            NSString *unsafe = raw ? SpliceKit_unsafeRawSelectorReason(timeline, sel) : nil;
+            if (unsafe) {
+                result = @{@"error": unsafe};
                 return;
             }
 
@@ -3694,13 +3692,14 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
     }
 
     NSString *selector = actionMap[action];
-    if (!selector) {
+    BOOL raw = !selector;
+    if (raw) {
         // Allow passing raw selector names too
         selector = action;
         if (![selector hasSuffix:@":"]) {
             selector = [selector stringByAppendingString:@":"];
         }
-        NSString *unsafe = SpliceKit_unsafeRawActionReason(selector, YES);
+        NSString *unsafe = SpliceKit_typedSelectorReason(selector);
         if (unsafe) return @{@"error": unsafe};
     }
 
@@ -3803,13 +3802,13 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         return SpliceKit_sendRangeAction(selector);
 
     // First try on the timeline module directly (fastest, most specific)
-    NSDictionary *result = SpliceKit_sendTimelineAction(selector);
+    NSDictionary *result = SpliceKit_sendTimelineAction(selector, raw);
 
     // If timeline module doesn't respond, fall back to responder chain
     if (result[@"error"]) {
         NSString *errMsg = result[@"error"];
         if ([errMsg containsString:@"does not respond"] || [errMsg containsString:@"No active"]) {
-            return SpliceKit_sendAppAction(selector);
+            return SpliceKit_sendResponderAction(selector, raw);
         }
     }
 
@@ -4824,7 +4823,7 @@ BOOL SpliceKit_actionControlsApp(SEL sel, id target) {
     return [target isKindOfClass:NSApplication.class] && [NSApplication instancesRespondToSelector:sel];
 }
 
-static NSDictionary *SpliceKit_sendAppAction(NSString *selectorName) {
+static NSDictionary *SpliceKit_sendResponderAction(NSString *selectorName, BOOL raw) {
     __block NSDictionary *result = nil;
 
     SpliceKit_executeOnMainThread(^{
@@ -4832,9 +4831,15 @@ static NSDictionary *SpliceKit_sendAppAction(NSString *selectorName) {
             id app = ((id (*)(id, SEL))objc_msgSend)(
                 objc_getClass("NSApplication"), @selector(sharedApplication));
             SEL sel = NSSelectorFromString(selectorName);
-            if (SpliceKit_actionControlsApp(sel, [app targetForAction:sel to:nil from:nil])) {
+            id target = [app targetForAction:sel to:nil from:nil];
+            if (SpliceKit_actionControlsApp(sel, target)) {
                 result = @{@"error": [NSString stringWithFormat:
                     @"%@ would act on Final Cut Pro itself, not the project", selectorName]};
+                return;
+            }
+            NSString *unsafe = raw && target ? SpliceKit_unsafeRawSelectorReason(target, sel) : nil;
+            if (unsafe) {
+                result = @{@"error": unsafe};
                 return;
             }
             BOOL sent = ((BOOL (*)(id, SEL, SEL, id, id))objc_msgSend)(
@@ -4851,6 +4856,10 @@ static NSDictionary *SpliceKit_sendAppAction(NSString *selectorName) {
     });
 
     return result;
+}
+
+static NSDictionary *SpliceKit_sendAppAction(NSString *selectorName) {
+    return SpliceKit_sendResponderAction(selectorName, NO);
 }
 
 // Send action to the player module specifically
@@ -4921,16 +4930,17 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
     NSDictionary *actionMap = SpliceKit_playbackActions();
 
     NSString *selector = actionMap[action];
-    if (!selector) {
+    BOOL raw = !selector;
+    if (raw) {
         selector = action;
         if (![selector hasSuffix:@":"]) {
             selector = [selector stringByAppendingString:@":"];
         }
-        NSString *unsafe = SpliceKit_unsafeRawActionReason(selector, NO);
+        NSString *unsafe = SpliceKit_typedSelectorReason(selector);
         if (unsafe) return @{@"error": unsafe};
     }
 
-    return SpliceKit_sendAppAction(selector);
+    return SpliceKit_sendResponderAction(selector, raw);
 }
 
 static SpliceKit_CMTime SpliceKit_buildCMTime(double seconds, id timeline);
@@ -7985,6 +7995,15 @@ static NSDictionary *SpliceKit_handleCaptionsVerify(NSDictionary *params) {
 // Clean up stale "SpliceKit Caption Import" projects from the library.
 NSArray<NSDictionary *> *SpliceKit_projectsInLibrary(id library);
 
+// Only names SpliceKit generates, in the events it imports them into.
+BOOL SpliceKit_isTemporaryCaptionProject(NSDictionary *project) {
+    NSString *prefix = [project[@"event"] hasPrefix:@"SpliceKit Captions"] ? @"SpliceKit Caption Import "
+        : [project[@"event"] hasPrefix:@"SpliceKit Structure"] ? @"SK Structure " : nil;
+    return prefix && [project[@"name"] rangeOfString:
+        [NSString stringWithFormat:@"^%@([0-9]{1,4}|[0-9A-F-]{36})$", prefix]
+        options:NSRegularExpressionSearch].location != NSNotFound;
+}
+
 static NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
@@ -7997,7 +8016,7 @@ static NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
         NSUInteger found = 0, removed = 0;
         for (id library in libraries) {
             for (NSDictionary *project in SpliceKit_projectsInLibrary(library)) {
-                if (![project[@"name"] hasPrefix:@"SpliceKit Caption Import "]) continue;
+                if (!SpliceKit_isTemporaryCaptionProject(project)) continue;
                 found++;
                 if (SpliceKit_trashProject(project[@"item"])) removed++;
             }
@@ -11138,8 +11157,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
     }
 
     // --- Inject unique project name for reliable lookup ---
-    NSString *tempProjectName = [NSString stringWithFormat:@"_SKPaste_%u",
-        arc4random() % 100000];
+    NSString *tempProjectName = [@"_SKPaste_" stringByAppendingString:NSUUID.UUID.UUIDString];
     NSRegularExpression *projRegex = [NSRegularExpression
         regularExpressionWithPattern:@"<project\\s+name=\"[^\"]*\""
         options:0 error:nil];
@@ -27931,7 +27949,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
             if ([info[@"installed"] boolValue]) SKUnhook(info);
             [removed addObject:key];
         }
-        [sBreakpoints removeAllObjects];
+        dispatch_sync(sBreakpointQueue, ^{ [sBreakpoints removeAllObjects]; });
         // If currently paused, resume so we don't leave a thread stuck
         SKResumeBreakpoint(NO);
         return @{@"status": @"ok", @"removed": removed, @"count": @(removed.count)};
@@ -27950,7 +27968,8 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
         NSDictionary *info = sBreakpoints[key];
         if (!info) return @{@"error": [NSString stringWithFormat:@"No breakpoint at %@", key]};
         if ([info[@"installed"] boolValue]) SKUnhook(info);
-        [sBreakpoints removeObjectForKey:key];
+        // On the queue, so a thread that is about to pause sees it.
+        dispatch_sync(sBreakpointQueue, ^{ [sBreakpoints removeObjectForKey:key]; });
         return @{@"status": @"ok", @"removed": key};
     }
 
@@ -28004,6 +28023,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
     bpConfig[@"argCount"] = @(argCount);
     bpConfig[@"typeEncoding"] = [NSString stringWithUTF8String:typeEncoding ?: ""];
     bpConfig[@"timestamp"] = [NSDate date].description;
+    bpConfig[@"id"] = NSUUID.UUID.UUIDString;
     if (condition) bpConfig[@"condition"] = condition;
     if (hitCount) bpConfig[@"hitCount"] = hitCount;
     if (oneShot) bpConfig[@"oneShot"] = @YES;
@@ -28057,8 +28077,10 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
             BOOL paused = SpliceKit_breakpointHit(key, _self, sel, (argCount > 2 ? firstArg : nil),
                                                   stack, currentConfig);
 
-            // One-shot: remove after first hit
-            if (paused && [currentConfig[@"oneShot"] boolValue]) {
+            // One-shot: remove after first hit,
+            // unless it was replaced by another while this thread was paused.
+            if (paused && [currentConfig[@"oneShot"] boolValue] &&
+                [sBreakpoints[key][@"id"] isEqual:currentConfig[@"id"]]) {
                 SKUnhook(currentConfig);
                 [sBreakpoints removeObjectForKey:key];
             }
