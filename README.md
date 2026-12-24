@@ -25,7 +25,7 @@ You need your own Final Cut Pro licence or active Creator Studio subscription. T
 |---|---|---|
 | Hit `Cmd+Shift+P` to search commands or ask Apple Intelligence for an edit. | Connect an MCP client to edit your timeline and use tools from installed plugins. | Extend the built-in features with your own Lua scripts and native plugins. |
 
-> **Editor? Start here.** The [official SpliceKit site](https://splicekit.fcp.cafe) and the [FAQ](https://splicekit.fcp.cafe/faq/) are the friendliest way in. Questions, help, or feature requests? Join the SpliceKit channels on the [FCP Cafe Discord](https://discord.com/invite/HD3FPc4Azu). Bug reports for this fork: [open a GitHub issue](https://github.com/Sankew/SpliceKit/issues).
+> **Editor? Start here.** The [official SpliceKit site](https://splicekit.fcp.cafe) and the [FAQ](https://splicekit.fcp.cafe/faq/) are the friendliest way in. Questions, help, or feature requests? Join the SpliceKit channels on the [FCP Cafe Discord](https://discord.com/invite/HD3FPc4Azu).
 >
 > Can't wait to see what you do with it. 🥳
 
@@ -414,7 +414,6 @@ For a public release, choose **Product → Archive** in Xcode and export the app
 ## Community
 
 - **Questions, help, feature requests**: [FCP Cafe Discord](https://discord.com/invite/HD3FPc4Azu) (SpliceKit channels)
-- **Bug reports for this fork**: [GitHub Issues](https://github.com/Sankew/SpliceKit/issues)
 - **Features, videos, FAQ**: [splicekit.fcp.cafe](https://splicekit.fcp.cafe)
 
 There's a long tradition of community modding projects getting adopted back into the official products they extend. If SpliceKit helps push Final Cut Pro forward, everyone wins.
