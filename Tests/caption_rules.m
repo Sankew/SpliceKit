@@ -99,6 +99,11 @@ static int checkWordOwnership(void) {
     [panel ensurePersistedStateLoaded];
     CHECK(panel.maxWordsPerSegment == 4);
 
+    // A failed request must not leave an earlier success on show.
+    timeline.sequence = nil;
+    CHECK([panel generateCaptions][@"error"] && panel.status == SpliceKitCaptionStatusError);
+    CHECK([panel.lastGenerateResult[@"status"] isEqual:@"error"]);
+
     panel.status = SpliceKitCaptionStatusTranscribing;
     CHECK([panel generateExclusively:^NSDictionary *{ return @{@"status": @"ok"}; }][@"error"]);
     puts("PASS caption words stay with the project they came from");

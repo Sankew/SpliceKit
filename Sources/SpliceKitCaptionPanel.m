@@ -5264,7 +5264,12 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     // project that was open when they were asked for.
     __block id targetSequence = nil;
     SpliceKit_executeOnMainThread(^{ targetSequence = SpliceKitCaption_currentSequence(); });
-    if (!targetSequence) return @{@"error": @"No project is open, or Final Cut Pro is busy"};
+    if (!targetSequence) {
+        self.status = SpliceKitCaptionStatusError;
+        self.errorMessage = @"No project is open, or Final Cut Pro is busy";
+        self.lastGenerateResult = @{@"status": @"error", @"error": self.errorMessage};
+        return @{@"error": self.errorMessage};
+    }
 
     [self ensurePersistedStateLoaded];
 
