@@ -41,6 +41,22 @@ struct PatcherSetupProbe {
             switch args[1] {
             case "inspect":
                 print(FinalCutBundle.isFinalCut(root), FinalCutBundle.linkage(of: root))
+            case "startup":
+                var status = PatchStatus()
+                status.copy = try ManagedCopy.selected(at: destination, source: sourceApp, edition: nil)
+                func action(_ state: InstallState, running: Bool = false, enabled: Bool = true,
+                            settings: Bool = false, repair: Bool = false, changed: Bool = false) -> String {
+                    status.state = state
+                    status.needsRepair = repair
+                    status.stockChanged = changed
+                    return StartupAction.decide(status, running: running, enabled: enabled, settingsRequested: settings).rawValue
+                }
+                print([action(.current), action(.current, running: true), action(.updateAvailable),
+                       action(.fcpUpdateAvailable, changed: true), action(.updateAvailable, changed: true),
+                       action(.updateAvailable, repair: true), action(.current, enabled: false),
+                       action(.current, settings: true), action(.notInstalled)].joined(separator: " "))
+                status.copy = nil
+                print(action(.current))
             case "pending":
                 print(try PatchTransaction.pending(in: parent) != nil)
             case "record":

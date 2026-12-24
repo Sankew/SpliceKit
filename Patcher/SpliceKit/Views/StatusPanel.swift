@@ -76,6 +76,9 @@ struct StatusPanel: View {
                 }
             }
 
+            Toggle("Open Final Cut Pro when I open SpliceKit", isOn: $model.opensFinalCutDirectly)
+                .help("Hold Option while opening SpliceKit, or choose Splices → SpliceKit Settings in Final Cut Pro, to see this window.")
+
             // Error display
             if let err = model.errorMessage {
                 Label(err, systemImage: "exclamationmark.triangle.fill")

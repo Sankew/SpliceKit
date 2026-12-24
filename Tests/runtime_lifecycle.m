@@ -1,6 +1,7 @@
 #import <AppKit/AppKit.h>
 // Shorten just the RPC wait so we can hold the main run loop until timeout.
 #define dispatch_time(base, delta) dispatch_time(base, 50LL * NSEC_PER_MSEC)
+#import "../Sources/SpliceKitEditGuard.m"
 #import "../Sources/SpliceKitRuntime.m"
 #undef dispatch_time
 
@@ -67,9 +68,42 @@ static void checkDispatch(void) {
     puts("PASS pending edit cancelled after timeout");
 }
 
+static NSWindow *modalWindow;
+static id fixtureModalWindow(id self, SEL cmd) { return modalWindow; }
+
+static void checkEditGuard(void) {
+    [NSApplication sharedApplication];
+    method_setImplementation(class_getInstanceMethod(NSApplication.class, @selector(modalWindow)), (IMP)fixtureModalWindow);
+    __block int edits = 0;
+    dispatch_block_t edit = ^{ ++edits; };
+    NSDictionary *(^twoSteps)(void) = ^NSDictionary *{
+        SpliceKit_executeOnMainThread(^{ ++edits; modalWindow = [NSWindow new]; });
+        SpliceKit_executeOnMainThread(edit);
+        modalWindow = nil;
+        SpliceKit_executeOnMainThread(edit);
+        return @{@"status": @"ok"};
+    };
+    NSDictionary *reply = SpliceKit_guardEdit(twoSteps);
+    CHECK(edits == 1 && [reply[@"partial"] isEqual:@YES] && [reply[@"error"] containsString:@"partway"]);
+    modalWindow = [NSWindow new];
+    reply = SpliceKit_guardEdit(^NSDictionary *{ SpliceKit_executeOnMainThread(edit); return @{@"status": @"ok"}; });
+    CHECK(edits == 1 && [reply[@"error"] hasPrefix:@"A dialog is open"] && !reply[@"partial"]);
+    // Reads and dialog controls are not guarded, and a guard never outlives its handler.
+    SpliceKit_executeOnMainThread(edit);
+    CHECK(edits == 2 && !SpliceKit_isGuardingEdit());
+    @try { SpliceKit_guardEdit(^NSDictionary *{ [NSException raise:@"fixture" format:@"x"]; return nil; }); }
+    @catch (NSException *exception) {}
+    CHECK(!SpliceKit_isGuardingEdit());
+    modalWindow = nil;
+    reply = SpliceKit_guardEdit(^NSDictionary *{ SpliceKit_executeOnMainThread(edit); return @{@"status": @"ok"}; });
+    CHECK(edits == 3 && [reply[@"status"] isEqual:@"ok"]);
+    puts("PASS guarded edits stop at an open dialog and report earlier changes");
+}
+
 int main(void) {
     @autoreleasepool {
         checkReplacements();
         checkDispatch();
+        checkEditGuard();
     }
 }

@@ -180,6 +180,19 @@ static void checkDialogBlocksEditing(void) {
     for (NSString *action in @[@"undo", @"redo", @"selectClipAtPlayhead", @"addMarker"])
         CHECK([SpliceKit_handleTimelineAction(@{@"action":action})[@"error"] hasPrefix:@"A dialog is open"]);
     CHECK([SpliceKit_handleDirectTimelineAction(@{@"selector":@"addMarker:"})[@"error"] hasPrefix:@"A dialog is open"]);
+    for (NSString *action in @[@"undo", @"addMarker"])
+        CHECK([SpliceKit_handleBatchActions(@{@"actions":@[@{@"action":action}]})[@"lastError"] hasPrefix:@"A dialog is open"]);
+    // The dispatcher covers every editing method, including ones without a check of their own.
+    for (NSString *method in @[@"timeline.batchActions", @"timeline.beginEdit", @"timeline.addMarkers", @"spine.reorder",
+                               @"captions.cleanup", @"captions.generate", @"menu.execute"]) {
+        NSDictionary *params = [method isEqual:@"timeline.batchActions"] ? @{@"actions":@[@{@"action":@"undo"}]} :
+            [method isEqual:@"timeline.addMarkers"] ? @{@"markers":@[@{@"time":@1, @"name":@"x"}]} :
+            [method isEqual:@"spine.reorder"] ? @{@"order":@[@1, @0]} :
+            [method isEqual:@"menu.execute"] ? @{@"menuPath":@[@"Edit", @"Undo"]} : @{};
+        NSDictionary *refusal = SpliceKit_handleRequest(@{@"method":method, @"params":params});
+        if (![refusal[@"error"][@"message"] hasPrefix:@"A dialog is open"]) NSLog(@"%@ -> %@", method, refusal);
+        CHECK([refusal[@"error"][@"message"] hasPrefix:@"A dialog is open"]);
+    }
     CHECK(undo.value == 1 && !host.selectedItems.count && !host.targets.count);
 
     // A save panel has no buttons in this process. Closing it would strand the modal loop.

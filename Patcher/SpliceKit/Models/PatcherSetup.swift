@@ -297,6 +297,24 @@ enum InstallState: Equatable {
     case unknown, notInstalled, current, updateAvailable, fcpUpdateAvailable
 }
 
+/// What opening SpliceKit does. A ready copy opens straight away, so SpliceKit
+/// behaves like Final Cut Pro's own icon. Anything that needs a decision shows
+/// the window, including a new Final Cut Pro version that SpliceKit may not support.
+enum StartupAction: String {
+    case showWindow, launch, updateThenLaunch, activate
+
+    static func decide(_ status: PatchStatus, running: Bool, enabled: Bool, settingsRequested: Bool) -> Self {
+        guard enabled, !settingsRequested, status.copy != nil, status.selectionIssue == nil,
+              !status.needsRepair, status.recovery == nil, status.pending == nil else { return .showWindow }
+        if running { return .activate }
+        switch status.state {
+        case .current: return .launch
+        case .updateAvailable: return status.stockChanged ? .showWindow : .updateThenLaunch
+        case .unknown, .notInstalled, .fcpUpdateAvailable: return .showWindow
+        }
+    }
+}
+
 /// Shared by discovery and the final launch check. Updating SpliceKit in the
 /// installed editor and rebuilding from a changed original are independent.
 struct PatchStatus {

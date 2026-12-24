@@ -499,6 +499,28 @@ static void SpliceKit_checkCompatibility(void) {
     return instance;
 }
 
+// Updates, repair and MCP setup live in the installer app, which opens straight
+// into Final Cut Pro unless it is asked for its window.
+- (void)openSpliceKitSettings:(id)sender {
+    NSURL *app = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:@"io.github.sankew.SpliceKit"];
+    void (^failed)(NSString *) = ^(NSString *detail) {
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"SpliceKit couldn’t be opened";
+        alert.informativeText = detail;
+        [alert runModal];
+    };
+    if (!app) {
+        failed(@"Put SpliceKit.app in your Applications folder, then try again.");
+        return;
+    }
+    NSWorkspaceOpenConfiguration *configuration = [NSWorkspaceOpenConfiguration configuration];
+    configuration.arguments = @[@"--settings"];
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:app configuration:configuration
+        completionHandler:^(NSRunningApplication *opened, NSError *error) {
+            if (error) dispatch_async(dispatch_get_main_queue(), ^{ failed(error.localizedDescription); });
+        }];
+}
+
 - (void)toggleTranscriptPanel:(id)sender {
     Class panelClass = objc_getClass("SpliceKitTranscriptPanel");
     if (!panelClass) {
@@ -2851,6 +2873,13 @@ static void SpliceKit_installMenu(void) {
     NSMenuItem *optionsMenuItem = [[NSMenuItem alloc] initWithTitle:@"Options" action:nil keyEquivalent:@""];
     optionsMenuItem.submenu = optionsMenu;
     [bridgeMenu addItem:optionsMenuItem];
+
+    [bridgeMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"SpliceKit Settings…"
+                                                          action:@selector(openSpliceKitSettings:)
+                                                   keyEquivalent:@""];
+    settingsItem.target = [SpliceKitMenuController shared];
+    [bridgeMenu addItem:settingsItem];
 
     // Add the menu to the menu bar (before the last item which is usually "Help")
     NSMenuItem *bridgeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Splices" action:nil keyEquivalent:@""];

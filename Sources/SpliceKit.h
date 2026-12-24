@@ -55,6 +55,13 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block);
 void SpliceKit_executeOnMainThreadAsync(dispatch_block_t block);
 BOOL SpliceKit_isMainThreadInRPCDispatch(void);
 
+// Refuse bridge edits while a dialog is open (SpliceKitEditGuard.m).
+// openDialogError must run on the main thread, in the same block as the edit.
+NSDictionary *SpliceKit_openDialogError(void);
+NSDictionary *SpliceKit_guardEdit(NSDictionary *(^edit)(void));
+dispatch_block_t SpliceKit_guardedBlock(dispatch_block_t block);
+BOOL SpliceKit_isGuardingEdit(void);
+
 #pragma mark - Sequence State Persistence
 
 // Persist and reload per-sequence JSON state under Application Support so

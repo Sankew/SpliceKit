@@ -2820,18 +2820,6 @@ static id SpliceKit_getEditorContainer(void) {
 }
 
 // Fire an IBAction-style method on the timeline module.
-// Main-thread RPC blocks also run inside a dialog's modal loop. Editing there
-// leaves FFUndoManager in a half-finished state and can crash Final Cut Pro.
-// Check in the same block as the edit so a dialog can't open in between.
-static NSDictionary *SpliceKit_openDialogError(void) {
-    BOOL open = NSApp.modalWindow != nil;
-    for (NSWindow *window in NSApp.windows) {
-        if (open) break;
-        open = window.attachedSheet != nil;
-    }
-    return open ? @{@"error": @"A dialog is open in Final Cut Pro. Close it before editing (see dialog.detect)."} : nil;
-}
-
 // Most FCP editing commands are -(void)something:(id)sender methods
 // on FFAnchoredTimelineModule. We just call them with sender=nil.
 static NSDictionary *SpliceKit_sendTimelineAction(NSString *selectorName) {
@@ -7685,7 +7673,7 @@ static NSDictionary *SpliceKit_handleCaptionsGenerate(NSDictionary *params) {
     // Run on background thread — generateCaptions touches FCP on the main thread
     // as needed, then stores the final result on the caption panel for getState.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSDictionary *genResult = [panel generateCaptions];
+        NSDictionary *genResult = SpliceKit_guardEdit(^NSDictionary *{ return [panel generateCaptions]; });
         SpliceKit_log(@"[Captions] Generate result: %@", genResult);
     });
     return @{@"status": @"ok", @"message": @"Caption generation started. Check captions.getState for results."};
@@ -28148,6 +28136,39 @@ static NSDictionary *SKDeferredTimeline(NSString *method, NSDictionary *params, 
     return @{@"result":ack};
 }
 
+// Every built-in method that changes a project or library. timeline.action and
+// timeline.directAction also check at their own edit, for callers in this process.
+// mixer.volumeEnd is left out because refusing it would strand an open undo group.
+static BOOL SKMethodEdits(NSString *method) {
+    static NSSet *methods;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        methods = [NSSet setWithArray:@[
+            @"timeline.setRange", @"timeline.addMarkers", @"timeline.bladeAtTimes", @"timeline.trimClipsToBeats",
+            @"timeline.assembleRandomClipsToBeats", @"timeline.batchActions", @"timeline.beginEdit",
+            @"timeline.endEdit", @"timeline.selectClipInLane",
+            @"spine.reorder", @"spine.removeItemAtIndex", @"spine.insertItem",
+            @"fcpxml.import", @"fcpxml.pasteImport", @"media.importFile",
+            @"transcript.deleteSilences", @"transcript.deleteWords", @"transcript.moveWords",
+            @"captions.cleanup", @"nativeCaptions.generate",
+            @"effects.apply", @"transitions.apply", @"titles.insert", @"inspector.set", @"roles.assign",
+            @"mixer.setVolume", @"mixer.setAllVolumes", @"mixer.setMasterVolume", @"mixer.setMute", @"mixer.setSolo",
+            @"mixer.volumeBegin", @"mixer.applyBusEffect", @"mixer.removeBusEffect", @"mixer.setBusEffectEnabled",
+            @"browser.appendClip", @"browser.insertClip", @"browser.connectClip",
+            @"montage.assemble", @"montage.auto", @"scene.detect", @"stabilize.subject", @"flexmusic.addToTimeline",
+            @"structure.generateBlocks", @"structure.generateCaptions", @"structure.remove",
+            @"project.open", @"project.create", @"project.createEvent",
+        ]];
+    });
+    return [methods containsObject:method];
+}
+
+// These legitimately open a dialog of their own, so check only before they start.
+static BOOL SKMethodOpensDialogs(NSString *method) {
+    return [@[@"menu.execute", @"command.execute", @"share.export", @"timeline.batchExport",
+              @"project.createLibrary", @"captions.generate"] containsObject:method];
+}
+
 static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMixerSession *session) {
     NSString *method = request[@"method"];
     id rawParams = request[@"params"];
@@ -28221,6 +28242,22 @@ static NSDictionary *SpliceKit_handleSessionRequest(NSDictionary *request, SKMix
                 return innerResult;
             });
         return @{@"result": dispatched};
+    }
+
+    if (!SpliceKit_isGuardingEdit()) {
+        if (SKMethodEdits(method)) {
+            NSDictionary *reply = SpliceKit_guardEdit(^NSDictionary *{
+                return SpliceKit_handleSessionRequest(request, session);
+            });
+            // Handler replies are already wrapped. Only a refusal is a bare string.
+            if (![reply[@"error"] isKindOfClass:NSString.class]) return reply;
+            return @{@"error": @{@"code": @(-32000), @"message": reply[@"error"], @"data": reply}};
+        }
+        if (SKMethodOpensDialogs(method)) {
+            __block NSDictionary *blocked = nil;
+            SpliceKit_executeOnMainThread(^{ blocked = SpliceKit_openDialogError(); });
+            if (blocked) return @{@"error": @{@"code": @(-32000), @"message": blocked[@"error"]}};
+        }
     }
 
     NSDictionary *result = nil;

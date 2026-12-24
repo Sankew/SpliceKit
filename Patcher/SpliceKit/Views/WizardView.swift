@@ -40,13 +40,22 @@ struct PatcherPanels: View {
     @ObservedObject var model: PatcherModel
 
     var body: some View {
-        switch model.currentPanel {
-        case .welcome:
-            WelcomePanel(model: model)
-        case .patching:
-            PatchingPanel(model: model)
-        case .complete:
-            StatusPanel(model: model)
+        if model.isOpeningDirectly {
+            VStack(spacing: 16) {
+                ProgressView()
+                Text("Opening Final Cut Pro…")
+                    .font(.title2.bold())
+                Button("Show SpliceKit Settings", action: model.stayOpen)
+            }
+        } else {
+            switch model.currentPanel {
+            case .welcome:
+                WelcomePanel(model: model)
+            case .patching:
+                PatchingPanel(model: model)
+            case .complete:
+                StatusPanel(model: model)
+            }
         }
     }
 }

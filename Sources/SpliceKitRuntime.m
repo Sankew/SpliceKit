@@ -75,6 +75,7 @@ static void SpliceKit_runMainThreadRPC(dispatch_block_t block) {
 }
 
 void SpliceKit_executeOnMainThread(dispatch_block_t block) {
+    block = SpliceKit_guardedBlock(block);
     if ([NSThread isMainThread]) {
         SpliceKit_runMainThreadRPC(block);
     } else {

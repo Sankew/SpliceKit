@@ -78,6 +78,12 @@ class PatcherModel: ObservableObject {
     @Published private(set) var isLaunchInProgress = false
     @Published private(set) var isModdedFCPRunning = false
 
+    /// True while SpliceKit is only passing through to Final Cut Pro.
+    @Published private(set) var isOpeningDirectly = false
+    @Published var opensFinalCutDirectly = UserDefaults.standard.object(forKey: "OpensFinalCutDirectly") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(opensFinalCutDirectly, forKey: "OpensFinalCutDirectly") }
+    }
+
     private var isLaunchRequestPending = false
     private var launchedFCPRunningApp: NSRunningApplication?
     private var launchedFCPTerminationObserver: NSObjectProtocol?
@@ -221,7 +227,62 @@ class PatcherModel: ObservableObject {
             if status != .notInstalled && status != .unknown {
                 currentPanel = .complete
             }
+            openDirectlyIfReady()
         }
+    }
+
+    private func openDirectlyIfReady() {
+        // Hold Option, or choose SpliceKit Settings in Final Cut Pro, to see the window.
+        let settings = NSEvent.modifierFlags.contains(.option) || CommandLine.arguments.contains("--settings")
+        switch StartupAction.decide(inspection, running: isModdedFCPRunning,
+                                    enabled: opensFinalCutDirectly, settingsRequested: settings) {
+        case .showWindow:
+            return
+        case .activate:
+            let path = normalizedAppPath(moddedApp)
+            NSWorkspace.shared.runningApplications.first {
+                $0.bundleURL.map { normalizedAppPath($0.path) } == path
+            }?.activate()
+            NSApp.terminate(nil)
+        case .launch:
+            isOpeningDirectly = true
+            Task { await openDirectly() }
+        case .updateThenLaunch:
+            start(.update)
+            let update = patchTask
+            Task {
+                await update?.value
+                guard status == .current, errorMessage == nil, toolsIssue == nil else { return }
+                isOpeningDirectly = true
+                await openDirectly()
+            }
+        }
+    }
+
+    /// Stay until the editor is up, so a failed launch still has somewhere to report.
+    private func openDirectly() async {
+        launch { [self] _ in
+            isOpeningDirectly = false
+            errorMessage = "Your Lua auto folder has scripts that run at startup. Choose Launch FCP to review them."
+        }
+        for _ in 0..<60 where isOpeningDirectly {
+            try? await Task.sleep(for: .seconds(1))
+            await pollBridgeStatus()
+            if bridgeConnected {
+                NSApp.terminate(nil)
+                return
+            }
+            if errorMessage != nil { break }
+            if !isLaunchInProgress && !isModdedFCPRunning {
+                errorMessage = "Final Cut Pro closed while it was starting. Choose Window → Logs for details."
+                break
+            }
+        }
+        isOpeningDirectly = false
+    }
+
+    func stayOpen() {
+        isOpeningDirectly = false
     }
 
     private func normalizedAppPath(_ path: String) -> String {

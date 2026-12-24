@@ -99,6 +99,7 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #define linkat fixtureExportLink
 #define systemUptime fixtureExportUptime
 #define AVAssetExportSession TestMusicSession
+#import "../Sources/SpliceKitEditGuard.m"
 #import "../Sources/SpliceKitServer.m"
 #undef AVAssetExportSession
 #undef systemUptime
@@ -297,6 +298,7 @@ NSDictionary *SpliceKit_getSwizzleResults(void) { return @{}; }
 static BOOL timeoutMain;
 static dispatch_block_t deferredMain;
 void SpliceKit_executeOnMainThread(dispatch_block_t block) {
+    block = SpliceKit_guardedBlock(block);
     if (timeoutMain) deferredMain = block;
     else block();
 }

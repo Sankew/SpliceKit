@@ -214,6 +214,13 @@ int main(int argc, char **argv) {
                      "SpliceKitMixer", "parakeet-transcriber", "whisper-transcriber"):
             shutil.copy2(self.stock, self.payload / "tools" / name)
 
+    def test_opening_goes_straight_to_a_ready_copy_and_stops_for_decisions(self):
+        self.fixture()
+        self.invoke("install", "ok")
+        self.assertEqual(self.invoke("startup").splitlines(), [
+            "launch activate updateThenLaunch showWindow showWindow showWindow showWindow showWindow showWindow",
+            "showWindow"])
+
     def test_install_then_update_without_helper_or_developer_tools(self):
         self.fixture()
         self.invoke("install", "ok")

@@ -325,6 +325,9 @@ static NSString *SKApplyCorrection(SKTimelineTarget *target, NSString *action, B
 
 static NSString *SKPerformAction(NSDictionary *step, SKTimelineTarget *target, SKTimelineRequest *request,
                                  NSInteger delta, NSDictionary *clip, BOOL *uncertain) {
+    // A wait step or an earlier action can let a dialog open between steps.
+    NSString *dialog = SpliceKit_openDialogError()[@"error"];
+    if (dialog && ![step[@"type"] isEqual:@"wait"]) return dialog;
     NSString *type = step[@"type"] ?: @"timeline", *name = step[@"action"];
     SpliceKitEditSession *edit = target.edit;
     id host = edit.timeline;
