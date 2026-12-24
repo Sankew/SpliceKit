@@ -171,6 +171,8 @@ NSString *SpliceKit_storeHandle(id object) {
 
         if (sHandleMap.count >= SPLICEKIT_MAX_HANDLES) {
             SpliceKit_log(@"Handle limit reached (%d), clearing old handles", SPLICEKIT_MAX_HANDLES);
+            NSDictionary *released = [sHandleMap copy];
+            SpliceKit_executeOnMainThreadAsync(^{ (void)released; });
             [sHandleMap removeAllObjects];
             [sHandlePointerMap removeAllObjects];
         }
@@ -199,6 +201,8 @@ static BOOL SpliceKit_removeHandle(NSString *handleId) {
             [sHandlePointerMap removeObjectForKey:pointerKey];
         }
         [sHandleMap removeObjectForKey:handleId];
+        // If this was the last reference, let the editor's own thread free it.
+        SpliceKit_executeOnMainThreadAsync(^{ (void)object; });
         return YES;
     }
 }
@@ -210,6 +214,8 @@ void SpliceKit_releaseHandle(NSString *handleId) {
 static NSUInteger SpliceKit_clearHandles(void) {
     @synchronized (SpliceKit_handles()) {
         NSUInteger count = sHandleMap.count;
+        NSDictionary *released = [sHandleMap copy];
+        SpliceKit_executeOnMainThreadAsync(^{ (void)released; });
         [sHandleMap removeAllObjects];
         [sHandlePointerMap removeAllObjects];
         return count;
@@ -225,7 +231,7 @@ NSDictionary *SpliceKit_listHandles(void) {
     @synchronized (SpliceKit_handles()) { snapshot = [sHandleMap copy]; }
     // Host descriptions may call back into the bridge. Never hold the lock here.
     NSMutableArray *entries = [NSMutableArray array];
-    for (NSString *key in snapshot) {
+    SpliceKit_executeOnMainThread(^{ for (NSString *key in snapshot) {
         id obj = snapshot[key];
         NSString *description = [obj description] ?: @"";
         [entries addObject:@{
@@ -233,8 +239,8 @@ NSDictionary *SpliceKit_listHandles(void) {
             @"class": NSStringFromClass([obj class]) ?: @"<unknown>",
             @"description": [description substringToIndex:MIN((NSUInteger)200, description.length)]
         }];
-    }
-    return @{@"handles": entries, @"count": @(entries.count)};
+    } });
+    return @{@"handles": entries, @"count": @(snapshot.count)};
 }
 
 // These gates are consumed by system.version in the integrated bridge.
@@ -502,7 +508,17 @@ void SpliceKit_broadcastEvent(NSDictionary *event) {
         @"params": event
     }];
 
-    NSData *json = [NSJSONSerialization dataWithJSONObject:notification options:0 error:nil];
+    // Runs on whichever thread posted the event, so a throw here would end the app.
+    NSData *json = nil;
+    if ([NSJSONSerialization isValidJSONObject:notification]) {
+        json = [NSJSONSerialization dataWithJSONObject:notification options:0 error:nil];
+    } else {
+        NSMutableDictionary *failed = [@{@"error": @"The event contained a value JSON cannot represent"} mutableCopy];
+        for (NSString *key in @[@"type", @"correlation_id"])
+            if ([event[key] isKindOfClass:NSString.class]) failed[key] = event[key];
+        notification[@"params"] = failed;
+        json = [NSJSONSerialization dataWithJSONObject:notification options:0 error:nil];
+    }
     if (!json) return;
 
     NSMutableData *line = [json mutableCopy];
@@ -1804,9 +1820,11 @@ NSDictionary *SpliceKit_handleSpineRemoveItem(NSDictionary *params) {
                 return;
             }
             SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItemsAtIndex:");
-            if ([spine respondsToSelector:removeSel]) {
-                ((void (*)(id, SEL, NSUInteger))objc_msgSend)(spine, removeSel, (NSUInteger)idx);
+            if (![spine respondsToSelector:removeSel]) {
+                result = @{@"error": @"This version of Final Cut Pro cannot remove storyline items this way"};
+                return;
             }
+            ((void (*)(id, SEL, NSUInteger))objc_msgSend)(spine, removeSel, (NSUInteger)idx);
             SEL informSel = NSSelectorFromString(@"informContainedItemsAddedRemovedOrPlayEnableChanged:");
             if ([spine respondsToSelector:informSel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, informSel, YES);
@@ -1842,10 +1860,22 @@ NSDictionary *SpliceKit_handleSpineInsertItem(NSDictionary *params) {
                 return;
             }
             NSInteger idx = [indexNum integerValue];
-            SEL insertSel = NSSelectorFromString(@"insertObject:inContainedItemsAtIndex:");
-            if ([spine respondsToSelector:insertSel]) {
-                ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(spine, insertSel, item, (NSUInteger)idx);
+            NSArray *items = ((id (*)(id, SEL))objc_msgSend)(spine, @selector(containedItems));
+            if (idx < 0 || idx > (NSInteger)items.count) {
+                result = @{@"error": [NSString stringWithFormat:
+                    @"Index %ld out of range (0-%ld)", (long)idx, (long)items.count]};
+                return;
             }
+            if ([items containsObject:item]) {
+                result = @{@"error": @"That item is already in the storyline; remove it first"};
+                return;
+            }
+            SEL insertSel = NSSelectorFromString(@"insertObject:inContainedItemsAtIndex:");
+            if (![spine respondsToSelector:insertSel]) {
+                result = @{@"error": @"This version of Final Cut Pro cannot insert storyline items this way"};
+                return;
+            }
+            ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(spine, insertSel, item, (NSUInteger)idx);
             SEL informSel = NSSelectorFromString(@"informContainedItemsAddedRemovedOrPlayEnableChanged:");
             if ([spine respondsToSelector:informSel]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(spine, informSel, YES);
@@ -1857,6 +1887,10 @@ NSDictionary *SpliceKit_handleSpineInsertItem(NSDictionary *params) {
     });
     return result;
 }
+
+// The sequence whose edit is open. endEdit must close this one, even if the
+// user has switched projects since. Main thread only.
+static id sOpenEditSequence;
 
 // timeline.beginEdit — begin an editing transaction on the sequence.
 // All spine mutations between beginEdit and endEdit are grouped as one undo step.
@@ -1875,11 +1909,18 @@ NSDictionary *SpliceKit_handleTimelineBeginEdit(NSDictionary *params) {
                 result = @{@"error": @"No sequence in timeline."};
                 return;
             }
+            if (sOpenEditSequence) {
+                result = @{@"error": @"An edit is already open. Call timeline.endEdit first."};
+                return;
+            }
             // Begin editing on the sequence
             SEL beginSel = NSSelectorFromString(@"actionBeginEditing");
-            if ([sequence respondsToSelector:beginSel]) {
-                ((void (*)(id, SEL))objc_msgSend)(sequence, beginSel);
+            if (![sequence respondsToSelector:beginSel]) {
+                result = @{@"error": @"This version of Final Cut Pro cannot group edits this way"};
+                return;
             }
+            ((void (*)(id, SEL))objc_msgSend)(sequence, beginSel);
+            sOpenEditSequence = sequence;
             result = @{@"status": @"ok", @"name": name};
         } @catch (NSException *e) {
             result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
@@ -1895,16 +1936,13 @@ NSDictionary *SpliceKit_handleTimelineEndEdit(NSDictionary *params) {
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
         @try {
-            id timeline = SpliceKit_getActiveTimelineModule();
-            if (!timeline) {
-                result = @{@"error": @"No active timeline module."};
-                return;
-            }
-            id sequence = ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence));
+            id sequence = sOpenEditSequence;
             if (!sequence) {
-                result = @{@"error": @"No sequence in timeline."};
+                result = @{@"error": @"No edit is open. Call timeline.beginEdit first."};
                 return;
             }
+            sOpenEditSequence = nil;
+            id timeline = SpliceKit_getActiveTimelineModule();
 
             // Force update to recalculate timing
             SEL forceUpdateSel = NSSelectorFromString(@"forceUpdate");
@@ -1914,8 +1952,13 @@ NSDictionary *SpliceKit_handleTimelineEndEdit(NSDictionary *params) {
 
             // End editing transaction
             SEL endSel = NSSelectorFromString(@"actionEndEditing:error:");
+            NSError *endError = nil;
             if ([sequence respondsToSelector:endSel]) {
-                ((BOOL (*)(id, SEL, BOOL, id *))objc_msgSend)(sequence, endSel, save, nil);
+                ((BOOL (*)(id, SEL, BOOL, NSError **))objc_msgSend)(sequence, endSel, save, &endError);
+            }
+            if (endError) {
+                result = @{@"error": endError.localizedDescription};
+                return;
             }
 
             // Reload the timeline view
@@ -3751,6 +3794,22 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
 // they handle parameter marshaling and validation.
 //
 
+// A raw selector is called with nil arguments, so every argument must be an
+// object, apart from a final NSError **. Returns why a selector can't be called.
+NSString *SpliceKit_unsafeRawSelectorReason(id target, SEL sel) {
+    NSMethodSignature *signature = [target methodSignatureForSelector:sel];
+    NSUInteger count = signature.numberOfArguments;
+    BOOL safe = signature && count <= 4;
+    for (NSUInteger i = 2; safe && i < count; i++) {
+        const char *type = [signature getArgumentTypeAtIndex:i];
+        safe = i == 3 ? strcmp(type, "^@") == 0 : type[0] == '@';
+    }
+    const char *returned = signature.methodReturnType;
+    if (safe && returned[0] != '{') return nil;
+    return [NSString stringWithFormat:@"%@ needs typed arguments. Use system.callMethodWithArgs instead.",
+        NSStringFromSelector(sel)];
+}
+
 NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
     NSString *action = params[@"action"];
     NSString *rawSelector = params[@"selector"];
@@ -4120,8 +4179,9 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
                 id selectedItems = getSelectedItems();
                 NSError *error = nil;
                 SEL sel = NSSelectorFromString(@"actionApplyAudioFades:objects:fadeInNotOut:fadeDuration:error:");
-                ((void (*)(id, SEL, id, id, BOOL, double, NSError **))objc_msgSend)(
-                    timeline, sel, nil, selectedItems, fadeIn, duration, &error);
+                // FCP declares the duration as a float; a double would arrive as garbage.
+                ((BOOL (*)(id, SEL, id, id, BOOL, float, NSError **))objc_msgSend)(
+                    timeline, sel, nil, selectedItems, fadeIn, (float)duration, &error);
                 result = error ? @{@"error": error.localizedDescription}
                                : @{@"action": action, @"fadeIn": @(fadeIn), @"duration": @(duration), @"status": @"ok"};
                 return;
@@ -4532,7 +4592,11 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
                     result = @{@"error": [NSString stringWithFormat:@"Timeline module does not respond to %@", rawSelector]};
                     return;
                 }
-                // Count colons to determine argument count
+                NSString *unsafe = SpliceKit_unsafeRawSelectorReason(timeline, sel);
+                if (unsafe) {
+                    result = @{@"error": unsafe};
+                    return;
+                }
                 NSUInteger colonCount = [[rawSelector componentsSeparatedByString:@":"] count] - 1;
                 if (colonCount == 0) {
                     ((void (*)(id, SEL))objc_msgSend)(timeline, sel);
@@ -4542,9 +4606,6 @@ NSDictionary *SpliceKit_handleDirectTimelineAction(NSDictionary *params) {
                     NSError *error = nil;
                     ((void (*)(id, SEL, id, NSError **))objc_msgSend)(timeline, sel, nil, &error);
                     if (error) { result = @{@"error": error.localizedDescription}; return; }
-                } else {
-                    // For 3+ args, pass nils - caller should use call_method for full control
-                    ((void (*)(id, SEL, id, id, id))objc_msgSend)(timeline, sel, nil, nil, nil);
                 }
                 result = @{@"selector": rawSelector, @"status": @"ok"};
                 return;
@@ -7332,8 +7393,25 @@ static NSDictionary *SpliceKit_handleTimelineGetState(NSDictionary *params) {
 // Most handlers just forward parameters and return the panel's result.
 //
 
+// Accepts a plain path or a file:// URL. Returns nil with *error set if it is not a readable file.
+static NSURL *SpliceKit_mediaFileFromParam(id value, NSDictionary **error) {
+    NSString *text = [value isKindOfClass:NSString.class] ? value : @"";
+    NSURL *url = [text hasPrefix:@"file://"] ? [NSURL URLWithString:text]
+        : (text.length ? [NSURL fileURLWithPath:text.stringByExpandingTildeInPath] : nil);
+    BOOL folder = NO;
+    if (url.path.length && [NSFileManager.defaultManager fileExistsAtPath:url.path isDirectory:&folder] && !folder)
+        return url;
+    *error = @{@"error": [NSString stringWithFormat:@"No media file at %@", text.length ? text : @"(empty path)"]};
+    return nil;
+}
+
 static NSDictionary *SpliceKit_handleTranscriptOpen(NSDictionary *params) {
-    NSString *fileURL = params[@"fileURL"];
+    NSURL *file = nil;
+    if (params[@"fileURL"]) {
+        NSDictionary *fileError = nil;
+        file = SpliceKit_mediaFileFromParam(params[@"fileURL"], &fileError);
+        if (!file) return fileError;
+    }
     BOOL forceRetranscribe = [params[@"forceRetranscribe"] boolValue];
     __block BOOL startedTranscription = NO;
     __block BOOL restoredTranscript = NO;
@@ -7343,12 +7421,12 @@ static NSDictionary *SpliceKit_handleTranscriptOpen(NSDictionary *params) {
         SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
         [panel showPanel];
 
-        if (fileURL) {
-            NSURL *url = [NSURL fileURLWithPath:fileURL];
+        if (file) {
+            NSURL *url = file;
             double timelineStart = [params[@"timelineStart"] doubleValue];
             double trimStart = [params[@"trimStart"] doubleValue];
             double trimDuration = [params[@"trimDuration"] doubleValue] ?: HUGE_VAL;
-            [panel transcribeFromURL:url timelineStart:timelineStart trimStart:trimStart trimDuration:trimDuration];
+            [panel transcribeFile:url timelineStart:timelineStart trimStart:trimStart trimDuration:trimDuration];
             startedTranscription = YES;
         } else if (!forceRetranscribe && panel.status == SpliceKitTranscriptStatusReady && panel.words.count > 0) {
             restoredTranscript = YES;
@@ -7490,7 +7568,7 @@ static NSDictionary *SpliceKit_handleTranscriptSetSilenceThreshold(NSDictionary 
 
 static NSDictionary *SpliceKit_handleTranscriptSetEngine(NSDictionary *params) {
     NSString *engineName = params[@"engine"];
-    if (!engineName) return @{@"error": @"engine is required ('fcpNative', 'appleSpeech', 'parakeetV3', 'parakeetV2', 'whisperLargeV3Turbo', 'whisperLargeV3')"};
+    if (!engineName) return @{@"error": @"engine is required ('fcpNative', 'appleSpeech', 'parakeetV3' or 'parakeetV2')"};
 
     SpliceKitTranscriptPanel *panel = [SpliceKitTranscriptPanel sharedPanel];
     if ([engineName isEqualToString:@"fcpNative"]) {
@@ -7504,7 +7582,7 @@ static NSDictionary *SpliceKit_handleTranscriptSetEngine(NSDictionary *params) {
         panel.engine = SpliceKitTranscriptEngineParakeet;
         panel.parakeetModelVersion = @"v2";
     } else {
-        return @{@"error": @"Unknown engine. Use 'fcpNative', 'appleSpeech', 'parakeetV3', 'parakeetV2', 'whisperLargeV3Turbo', or 'whisperLargeV3'"};
+        return @{@"error": @"Unknown engine. Use 'fcpNative', 'appleSpeech', 'parakeetV3' or 'parakeetV2'. Whisper is available for captions, not the transcript."};
     }
     return @{@"status": @"ok", @"engine": engineName};
 }
@@ -7532,7 +7610,12 @@ static NSDictionary *SpliceKit_handleTranscriptSetSpeaker(NSDictionary *params) 
 //
 
 static NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
-    NSString *fileURL = params[@"fileURL"];
+    NSURL *file = nil;
+    if (params[@"fileURL"]) {
+        NSDictionary *fileError = nil;
+        file = SpliceKit_mediaFileFromParam(params[@"fileURL"], &fileError);
+        if (!file) return fileError;
+    }
     NSString *presetID = params[@"style"];
     __block BOOL startedTranscription = NO;
     __block BOOL restoredCaptions = NO;
@@ -7545,8 +7628,10 @@ static NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
             if (style) [panel setStyle:style];
         }
         [panel showPanel];
-        if (fileURL) {
-            [panel transcribeTimeline];
+        if (file && panel.status == SpliceKitCaptionStatusTranscribing) {
+            alreadyTranscribing = YES;
+        } else if (file) {
+            [panel transcribeFile:file];
             startedTranscription = YES;
         } else if (panel.status == SpliceKitCaptionStatusReady && panel.words.count > 0) {
             restoredCaptions = YES;
@@ -7639,6 +7724,7 @@ static NSDictionary *SpliceKit_handleCaptionsSetGrouping(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_handleCaptionsGenerate(NSDictionary *params) {
     SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+    if (panel.isGenerating) return @{@"error": @"Captions are already being generated. Check captions.getState."};
 
     // Support one-shot: set style + grouping + generate in one call
     if (params[@"style"] || params[@"presetID"]) {
@@ -7882,12 +7968,15 @@ static NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
                 return;
             }
 
+            // Removing the project that is open would leave the timeline showing a dead sequence.
+            id timeline = SpliceKit_getActiveTimelineModule();
+            id openSequence = timeline ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) : nil;
             NSMutableArray *toDelete = [NSMutableArray array];
             for (id seq in allSeqs) {
                 @try {
                     NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
                         NSSelectorFromString(@"displayName"));
-                    if ([name hasPrefix:@"SpliceKit Caption Import"]) {
+                    if (seq != openSequence && [name hasPrefix:@"SpliceKit Caption Import"]) {
                         [toDelete addObject:seq];
                     }
                 } @catch (NSException *e) {}
@@ -9962,7 +10051,7 @@ static NSDictionary *SpliceKit_handleOptionsGet(NSDictionary *params) {
     };
 }
 
-static NSDictionary *SpliceKit_handleOptionsSet(NSDictionary *params) {
+static NSDictionary *SKApplyOption(NSDictionary *params) {
     NSString *option = params[@"option"];
     if (!option) return @{@"error": @"'option' parameter required"};
 
@@ -10079,6 +10168,13 @@ static NSDictionary *SpliceKit_handleOptionsSet(NSDictionary *params) {
     }
 
     return @{@"error": [NSString stringWithFormat:@"Unknown option: %@", option]};
+}
+
+// Options add and remove layers, timers and method hooks the timeline is using.
+static NSDictionary *SpliceKit_handleOptionsSet(NSDictionary *params) {
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{ result = SKApplyOption(params); });
+    return result ?: @{@"error": @"Final Cut Pro was too busy to change the option"};
 }
 
 #pragma mark - Transition decisions and timing
@@ -12227,7 +12323,7 @@ static NSDictionary *SpliceKit_handleCommandHide(NSDictionary *params) {
     return @{@"status": @"ok"};
 }
 
-static NSDictionary *SpliceKit_handleCommandSearch(NSDictionary *params) {
+static NSDictionary *SKSearchCommands(NSDictionary *params) {
     NSString *query = params[@"query"] ?: @"";
     NSArray<SpliceKitCommand *> *results = [[SpliceKitCommandPalette sharedPalette] searchCommands:query];
     NSMutableArray *items = [NSMutableArray array];
@@ -12245,6 +12341,13 @@ static NSDictionary *SpliceKit_handleCommandSearch(NSDictionary *params) {
         }];
     }
     return @{@"commands": items, @"total": @(results.count)};
+}
+
+// The palette swaps this list as the user browses it.
+static NSDictionary *SpliceKit_handleCommandSearch(NSDictionary *params) {
+    __block NSDictionary *result = nil;
+    SpliceKit_executeOnMainThread(^{ result = SKSearchCommands(params); });
+    return result ?: @{@"error": @"Final Cut Pro was too busy to search commands"};
 }
 
 static BOOL SKTimelineCommand(NSDictionary *params) {
@@ -19160,6 +19263,41 @@ static NSDictionary *SpliceKit_handleLibraryCreate(NSDictionary *params) {
 
 #pragma mark - Open Project by Name
 
+// Every project in a library as {item, name, event}. A project Final Cut has not
+// loaded yet exists only as a record, so looking at loaded sequences misses it.
+NSArray<NSDictionary *> *SpliceKit_projectsInLibrary(id library) {
+    SEL recordsSel = NSSelectorFromString(@"allSequenceRecords"), loadedSel = NSSelectorFromString(@"_deepLoadedSequences");
+    SEL trashSel = NSSelectorFromString(@"isInTrash"), parentSel = NSSelectorFromString(@"parentItem");
+    SEL eventSel = NSSelectorFromString(@"event");
+    NSMutableArray *projects = [NSMutableArray array];
+    for (NSString *source in @[NSStringFromSelector(recordsSel), NSStringFromSelector(loadedSel)]) {
+        SEL sourceSel = NSSelectorFromString(source);
+        if (projects.count || ![library respondsToSelector:sourceSel]) continue;
+        id items = ((id (*)(id, SEL))objc_msgSend)(library, sourceSel);
+        if ([items isKindOfClass:NSSet.class]) items = [items allObjects];
+        if (![items isKindOfClass:NSArray.class]) continue;
+        for (id item in items) {
+            if ([item respondsToSelector:trashSel] && ((BOOL (*)(id, SEL))objc_msgSend)(item, trashSel)) continue;
+            NSString *name = [item respondsToSelector:@selector(displayName)]
+                ? ((id (*)(id, SEL))objc_msgSend)(item, @selector(displayName)) : nil;
+            SEL ownerSel = [item respondsToSelector:parentSel] ? parentSel : eventSel;
+            id owner = [item respondsToSelector:ownerSel] ? ((id (*)(id, SEL))objc_msgSend)(item, ownerSel) : nil;
+            NSString *event = [owner respondsToSelector:@selector(displayName)]
+                ? ((id (*)(id, SEL))objc_msgSend)(owner, @selector(displayName)) : nil;
+            [projects addObject:@{@"item": item, @"name": name ?: @"", @"event": event ?: @""}];
+        }
+    }
+    return projects;
+}
+
+// The sequence behind a project from SpliceKit_projectsInLibrary, loading it if needed.
+static id SpliceKit_sequenceForProject(NSDictionary *project) {
+    id item = project[@"item"];
+    SEL sequenceSel = NSSelectorFromString(@"sequence");
+    return [NSStringFromClass([item class]) hasSuffix:@"Record"] && [item respondsToSelector:sequenceSel]
+        ? ((id (*)(id, SEL))objc_msgSend)(item, sequenceSel) : item;
+}
+
 NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
     NSString *nameFilter = params[@"name"];
     NSString *eventFilter = params[@"event"];
@@ -19202,50 +19340,9 @@ NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
                     libName = ((id (*)(id, SEL))objc_msgSend)(lib, @selector(displayName)) ?: @"";
                 }
 
-                // Get deep loaded sequences
-                SEL deepSeqSel = NSSelectorFromString(@"_deepLoadedSequences");
-                if (![lib respondsToSelector:deepSeqSel]) continue;
-
-                id seqSet = ((id (*)(id, SEL))objc_msgSend)(lib, deepSeqSel);
-                if (!seqSet) continue;
-
-                id seqArray = nil;
-                if ([seqSet respondsToSelector:@selector(allObjects)]) {
-                    seqArray = ((id (*)(id, SEL))objc_msgSend)(seqSet, @selector(allObjects));
-                } else if ([seqSet isKindOfClass:[NSArray class]]) {
-                    seqArray = seqSet;
-                }
-                if (!seqArray || ![seqArray isKindOfClass:[NSArray class]]) continue;
-
-                for (id seq in (NSArray *)seqArray) {
-                    NSString *seqName = @"";
-                    if ([seq respondsToSelector:@selector(displayName)]) {
-                        seqName = ((id (*)(id, SEL))objc_msgSend)(seq, @selector(displayName)) ?: @"";
-                    }
-
-                    // Get event name for this sequence
-                    NSString *seqEvent = @"";
-                    SEL eventSel = NSSelectorFromString(@"event");
-                    if ([seq respondsToSelector:eventSel]) {
-                        id event = ((id (*)(id, SEL))objc_msgSend)(seq, eventSel);
-                        if (event && [event respondsToSelector:@selector(displayName)]) {
-                            seqEvent = ((id (*)(id, SEL))objc_msgSend)(event, @selector(displayName)) ?: @"";
-                        }
-                    }
-
-                    // Check if sequence has content
-                    BOOL hasContent = NO;
-                    SEL hasItemsSel = NSSelectorFromString(@"hasContainedItems");
-                    if ([seq respondsToSelector:hasItemsSel]) {
-                        hasContent = ((BOOL (*)(id, SEL))objc_msgSend)(seq, hasItemsSel);
-                    }
-
-                    [allSequences addObject:@{
-                        @"name": seqName,
-                        @"event": seqEvent,
-                        @"library": libName,
-                        @"hasContent": @(hasContent),
-                    }];
+                for (NSDictionary *project in SpliceKit_projectsInLibrary(lib)) {
+                    NSString *seqName = project[@"name"], *seqEvent = project[@"event"];
+                    [allSequences addObject:@{@"name": seqName, @"event": seqEvent, @"library": libName}];
 
                     // Match by name (case-insensitive contains)
                     BOOL nameMatch = [seqName localizedCaseInsensitiveContainsString:nameFilter];
@@ -19256,7 +19353,7 @@ NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
                     BOOL exactName = [seqName localizedCaseInsensitiveCompare:nameFilter] == NSOrderedSame;
                     if (nameMatch && eventMatch && (!foundSequence || (exactName && !foundExact))) {
                         foundExact = exactName;
-                        foundSequence = seq;
+                        foundSequence = project;
                         foundName = seqName;
                         foundEvent = seqEvent;
                         foundLibrary = libName;
@@ -19270,6 +19367,12 @@ NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
                     nameFilter,
                     eventFilter ? [NSString stringWithFormat:@" event='%@'", eventFilter] : @"",
                     allSequences]};
+                return;
+            }
+
+            foundSequence = SpliceKit_sequenceForProject(foundSequence);
+            if (!foundSequence) {
+                result = @{@"error": [NSString stringWithFormat:@"Final Cut Pro could not load '%@'", foundName]};
                 return;
             }
 
@@ -22289,42 +22392,12 @@ static id SpliceKit_findSequenceNamedInActiveLibraries(NSString *projectName) {
     for (id library in (NSArray *)libs) {
         if (!library) continue;
 
-        id seqSet = nil;
-        SEL deepSel = NSSelectorFromString(@"_deepLoadedSequences");
-        if ([library respondsToSelector:deepSel]) {
-            seqSet = ((id (*)(id, SEL))objc_msgSend)(library, deepSel);
-        }
-        if (!seqSet) continue;
-
-        id seqArray = nil;
-        if ([seqSet respondsToSelector:@selector(allObjects)]) {
-            seqArray = ((id (*)(id, SEL))objc_msgSend)(seqSet, @selector(allObjects));
-        } else if ([seqSet isKindOfClass:[NSArray class]]) {
-            seqArray = seqSet;
-        }
-        if (![seqArray isKindOfClass:[NSArray class]]) continue;
-
-        // First pass: exact match
-        for (id seq in (NSArray *)seqArray) {
-            NSString *seqName = nil;
-            if ([seq respondsToSelector:@selector(displayName)]) {
-                seqName = ((id (*)(id, SEL))objc_msgSend)(seq, @selector(displayName));
-            }
-            if (seqName && [seqName isEqualToString:projectName]) {
-                return seq;
-            }
-        }
-        // Second pass: case-insensitive substring match
-        NSString *lowerProjectName = [projectName lowercaseString];
-        for (id seq in (NSArray *)seqArray) {
-            NSString *seqName = nil;
-            if ([seq respondsToSelector:@selector(displayName)]) {
-                seqName = ((id (*)(id, SEL))objc_msgSend)(seq, @selector(displayName));
-            }
-            if (seqName && [[seqName lowercaseString] containsString:lowerProjectName]) {
-                return seq;
-            }
-        }
+        NSArray *projects = SpliceKit_projectsInLibrary(library);
+        for (NSDictionary *project in projects)
+            if ([project[@"name"] isEqualToString:projectName]) return SpliceKit_sequenceForProject(project);
+        for (NSDictionary *project in projects)
+            if ([project[@"name"] localizedCaseInsensitiveContainsString:projectName])
+                return SpliceKit_sequenceForProject(project);
     }
 
     return nil;
@@ -26514,7 +26587,34 @@ static NSDictionary *SpliceKit_handleDebugEnablePreset(NSDictionary *params) {
 //
 
 // Storage for active traces: key = "ClassName.selectorName", value = trace config
-static NSMutableDictionary<NSString *, NSDictionary *> *sActiveTraces = nil;
+// Hooked methods read these from any thread while clients change them.
+@interface SKLockedDictionary : NSObject
+@property (strong) NSMutableDictionary *items;
+@end
+@implementation SKLockedDictionary
+- (instancetype)init { if ((self = [super init])) _items = [NSMutableDictionary dictionary]; return self; }
+- (id)objectForKeyedSubscript:(NSString *)key { @synchronized (self) { return self.items[key]; } }
+- (void)setObject:(id)value forKeyedSubscript:(NSString *)key { @synchronized (self) { self.items[key] = value; } }
+- (void)removeObjectForKey:(NSString *)key { @synchronized (self) { [self.items removeObjectForKey:key]; } }
+- (void)removeAllObjects { @synchronized (self) { [self.items removeAllObjects]; } }
+- (NSArray *)allKeys { @synchronized (self) { return self.items.allKeys; } }
+- (NSUInteger)count { @synchronized (self) { return self.items.count; } }
+@end
+
+// Our replacement returns nothing and passes on at most one object, so any other
+// method would lose its result or be given a corrupted argument.
+BOOL SpliceKit_canHookSignature(const char *types) {
+    NSMethodSignature *signature = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
+    if (!signature || strcmp(signature.methodReturnType, "v")) return NO;
+    return signature.numberOfArguments == 2 ||
+        (signature.numberOfArguments == 3 && [signature getArgumentTypeAtIndex:2][0] == '@');
+}
+static NSDictionary *SKUnhookableError(NSString *key) {
+    return @{@"error": [NSString stringWithFormat:
+        @"%@ can't be hooked safely. Only methods that return nothing and take at most one object are supported.", key]};
+}
+
+static SKLockedDictionary *sActiveTraces = nil;
 // Circular buffer for trace logs (newest first)
 static NSMutableArray<NSDictionary *> *sTraceLog = nil;
 static const NSUInteger kMaxTraceLogEntries = 500;
@@ -26523,7 +26623,7 @@ static dispatch_queue_t sTraceQueue = nil;
 static void SpliceKit_ensureTraceStorage(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        sActiveTraces = [NSMutableDictionary dictionary];
+        sActiveTraces = [SKLockedDictionary new];
         sTraceLog = [NSMutableArray array];
         sTraceQueue = dispatch_queue_create("com.splicekit.trace", DISPATCH_QUEUE_SERIAL);
     });
@@ -26618,6 +26718,8 @@ static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
     const char *typeEncoding = method_getTypeEncoding(method);
     NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:typeEncoding];
     NSUInteger argCount = [sig numberOfArguments]; // includes self + _cmd
+    if (!SpliceKit_canHookSignature(typeEncoding)) return SKUnhookableError(key);
+    if (sActiveTraces[key]) return @{@"status": @"ok", @"message": @"Already tracing", @"tracing": key};
 
     // Create a trampoline that logs and forwards to original
     // We use a block-based IMP via imp_implementationWithBlock
@@ -26634,10 +26736,8 @@ static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
         @"timestamp": [NSDate date].description
     };
 
-    // For methods with varying arg counts, we use a generic trampoline
-    // that captures the call, logs it, and forwards to original.
-    // We handle up to 8 object args (covers virtually all ObjC methods).
-    IMP trampoline = imp_implementationWithBlock(^(id _self, ...) {
+    // Without an argument to read, the second register holds whatever was there.
+    IMP trampoline = imp_implementationWithBlock(^(id _self, void *argument) {
         NSMutableDictionary *entry = [NSMutableDictionary dictionary];
         entry[@"class"] = className;
         entry[@"selector"] = selectorName;
@@ -26661,60 +26761,15 @@ static NSDictionary *SpliceKit_handleDebugTraceMethod(NSDictionary *params) {
 
         SpliceKit_addTraceEntry(entry);
 
-        // Forward to original - use generic forwarding with the right number of args
-        // For the trampoline to work correctly with varargs, we use NSInvocation
-        NSMethodSignature *origSig = [_self methodSignatureForSelector:sel];
-        if (origSig) {
-            NSInvocation *inv = [NSInvocation invocationWithMethodSignature:origSig];
-            [inv setTarget:_self];
-            [inv setSelector:sel];
-            // We can't easily forward varargs, so we call original directly
-            // This works for 0-arg methods (self + _cmd only)
-        }
-
-        // Direct call to original with proper casting based on arg count
-        if (argCount <= 2) {
-            ((void (*)(id, SEL))originalIMP)(_self, sel);
-        } else if (argCount == 3) {
-            // We can't access varargs reliably from a block, so log the trace
-            // and use the original IMP. For full arg capture, callers should
-            // use call_method with store_result instead.
-            ((void (*)(id, SEL, id))originalIMP)(_self, sel, nil);
-        }
+        if (argCount == 2) ((void (*)(id, SEL))originalIMP)(_self, sel);
+        else ((void (*)(id, SEL, id))originalIMP)(_self, sel, (__bridge id)argument);
     });
 
-    // Only swizzle methods with 0-1 object args (self+_cmd+optional sender)
-    // For complex multi-arg methods, use a simpler approach
-    if (argCount <= 3) {
-        IMP orig = SpliceKit_swizzleMethod(cls, sel, trampoline);
-        if (!orig) {
-            [sActiveTraces removeObjectForKey:key];
-            return @{@"error": @"Swizzle failed"};
-        }
-    } else {
-        // For multi-arg methods, we can't use block-based IMP safely.
-        // Instead, install a pre/post notification using KVO-style observation.
-        // Store the fact that we're "tracing" it and use a polling approach
-        // or set a symbolic breakpoint hint.
-        sActiveTraces[key] = @{
-            @"className": className,
-            @"selector": selectorName,
-            @"logStack": @(logStack),
-            @"logArgs": @(logArgs),
-            @"argCount": @(argCount),
-            @"typeEncoding": [NSString stringWithUTF8String:typeEncoding ?: ""],
-            @"mode": @"notification_only",
-            @"note": @"Multi-arg methods are traced via NSNotification observation. Use call_method with store_result for full arg inspection.",
-            @"timestamp": [NSDate date].description
-        };
-
-        // Register for NSNotification-based observation of related events
-        SpliceKit_log(@"[Trace] Registered notification trace for -[%@ %@] (%lu args - use call_method for full inspection)",
-                      className, selectorName, (unsigned long)argCount);
+    if (!SpliceKit_swizzleMethod(cls, sel, trampoline)) {
+        [sActiveTraces removeObjectForKey:key];
+        return @{@"error": @"Swizzle failed"};
     }
-
-    return @{@"status": @"ok", @"tracing": key, @"argCount": @(argCount),
-             @"mode": (argCount <= 3) ? @"swizzle" : @"notification_only"};
+    return @{@"status": @"ok", @"tracing": key, @"argCount": @(argCount), @"mode": @"swizzle"};
 }
 
 #pragma mark - Debug: KVO Property Watching
@@ -27544,8 +27599,9 @@ static NSDictionary *SpliceKit_handleDebugObserveNotification(NSDictionary *para
         }
         if (note.userInfo) {
             NSMutableDictionary *info = [NSMutableDictionary dictionary];
-            for (NSString *key in note.userInfo) {
-                NSString *val = [note.userInfo[key] description];
+            for (id rawKey in note.userInfo) {
+                NSString *key = [rawKey description] ?: @"nil";
+                NSString *val = [note.userInfo[rawKey] description];
                 if (val.length > 200) val = [val substringToIndex:200];
                 info[key] = val;
             }
@@ -27623,7 +27679,7 @@ static NSDictionary *SpliceKit_handleDebugInstallMenuBar(NSDictionary *params) {
 //   - Breakpoints on the JSON-RPC dispatch thread would deadlock (we prevent this)
 
 // Breakpoint state
-static NSMutableDictionary<NSString *, NSDictionary *> *sBreakpoints = nil;
+static SKLockedDictionary *sBreakpoints = nil;
 static dispatch_semaphore_t sBreakpointSemaphore = nil;
 static NSMutableDictionary *sBreakpointHitState = nil;    // current paused state
 static BOOL sBreakpointPaused = NO;                       // is execution paused?
@@ -27634,7 +27690,7 @@ static dispatch_queue_t sBreakpointQueue = nil;
 static void SpliceKit_ensureBreakpointStorage(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        sBreakpoints = [NSMutableDictionary dictionary];
+        sBreakpoints = [SKLockedDictionary new];
         sBreakpointSemaphore = dispatch_semaphore_create(0);
         sBreakpointHitState = [NSMutableDictionary dictionary];
         sBreakpointQueue = dispatch_queue_create("com.splicekit.breakpoint", DISPATCH_QUEUE_SERIAL);
@@ -27672,9 +27728,9 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
     // Check hit count
     NSNumber *hitCountLimit = bpConfig[@"hitCount"];
     if (hitCountLimit) {
-        static NSMutableDictionary<NSString *, NSNumber *> *sHitCounts = nil;
+        static SKLockedDictionary *sHitCounts = nil;
         static dispatch_once_t onceToken;
-        dispatch_once(&onceToken, ^{ sHitCounts = [NSMutableDictionary dictionary]; });
+        dispatch_once(&onceToken, ^{ sHitCounts = [SKLockedDictionary new]; });
         NSInteger current = [sHitCounts[key] integerValue] + 1;
         sHitCounts[key] = @(current);
         if (current < [hitCountLimit integerValue]) {
@@ -27849,7 +27905,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
         dispatch_sync(sBreakpointQueue, ^{ paused = sBreakpointPaused; });
 
         NSMutableArray *bps = [NSMutableArray array];
-        for (NSString *key in sBreakpoints) {
+        for (NSString *key in [sBreakpoints allKeys]) {
             NSMutableDictionary *info = [sBreakpoints[key] mutableCopy];
             info[@"key"] = key;
             [bps addObject:info];
@@ -27936,6 +27992,7 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
     const char *typeEncoding = method_getTypeEncoding(method);
     NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:typeEncoding];
     NSUInteger argCount = [sig numberOfArguments]; // includes self + _cmd
+    if (!SpliceKit_canHookSignature(typeEncoding)) return SKUnhookableError(key);
 
     NSString *condition = params[@"condition"];
     NSNumber *hitCount = params[@"hitCount"];
@@ -27958,8 +28015,10 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 
     // We support methods with 0 or 1 object args (after self + _cmd).
     // This covers most IBAction-style methods (sender:) and no-arg methods.
-    if (argCount <= 3) {
-        IMP trampoline = imp_implementationWithBlock(^(id _self, id firstArg) {
+    {
+        // With no argument to read, the second register holds whatever was there.
+        IMP trampoline = imp_implementationWithBlock(^(id _self, void *rawArgument) {
+            id firstArg = argCount > 2 ? (__bridge id)rawArgument : nil;
             // Check if breakpoint is still enabled
             NSDictionary *currentConfig = sBreakpoints[key];
             if (!currentConfig || ![currentConfig[@"enabled"] boolValue]) {
@@ -28020,44 +28079,11 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
         }
         bpConfig[@"installed"] = @YES;
         bpConfig[@"mode"] = @"swizzle";
-    } else {
-        // Multi-arg methods: install a no-arg trampoline that captures self + stack
-        // but can't intercept the arguments
-        IMP trampoline = imp_implementationWithBlock(^(id _self) {
-            NSDictionary *currentConfig = sBreakpoints[key];
-            if (!currentConfig || ![currentConfig[@"enabled"] boolValue]) {
-                // Can't forward properly with unknown args, so just log
-                SpliceKit_log(@"[Breakpoint] %@ called but breakpoint disabled, skipping", key);
-                return;
-            }
-            NSArray *stack = [NSThread callStackSymbols];
-            SpliceKit_breakpointHit(key, _self, sel, nil, stack, currentConfig);
-
-            if ([currentConfig[@"oneShot"] boolValue]) {
-                SpliceKit_unswizzleMethod(cls, sel);
-                [sBreakpoints removeObjectForKey:key];
-            }
-            // NOTE: We can't forward to original here because we don't have the args.
-            // The method will NOT execute its original behavior.
-            // For multi-arg methods, use debug.traceMethod instead.
-        });
-
-        // Don't actually swizzle multi-arg methods — it would break them
-        bpConfig[@"installed"] = @NO;
-        bpConfig[@"mode"] = @"trace_only";
-        bpConfig[@"warning"] = @"Multi-arg methods (4+ args including self/_cmd) cannot be "
-                                "safely breakpointed because the original implementation cannot "
-                                "be forwarded without the correct arguments. Use debug.traceMethod "
-                                "for multi-arg methods, or use debug.breakpoint on a simpler method "
-                                "in the same call chain.";
-        SpliceKit_log(@"[Breakpoint] %@ has %lu args — registered as trace_only (not swizzled)",
-                      key, (unsigned long)argCount);
     }
 
     sBreakpoints[key] = bpConfig;
     return @{@"status": @"ok", @"breakpoint": key, @"mode": bpConfig[@"mode"],
-             @"argCount": @(argCount),
-             @"warning": bpConfig[@"warning"] ?: [NSNull null]};
+             @"argCount": @(argCount)};
 }
 
 #pragma mark - Request Dispatcher

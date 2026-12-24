@@ -46,6 +46,7 @@
 #import <AppKit/AppKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <os/lock.h>
 
 static NSString * const kEffectsSidebarItemsCacheKey = @"SpliceKitEffectsSidebarItemsCache";
 
@@ -55,18 +56,24 @@ static IMP sOrigFolderItems = NULL;
 
 // Class-level cache for +[FFEffect userVisibleEffectIDs]. Returns a stable
 // NSArray until the effect registry changes.
+// Final Cut asks for it from background threads too, so hold the lock to touch it.
+static os_unfair_lock sCacheLock = OS_UNFAIR_LOCK_INIT;
 static NSArray *sCachedUserVisibleEffectIDs = nil;
 
 // Per-instance cache for -[FFBKEffectLibraryFolder items]. Stored as an
 // associated object on each folder. Invalidated by bumping a generation
 // counter — folders whose cached generation != the current one recompute
 // on next access.
-static NSUInteger sCacheGeneration = 0;
+static _Atomic NSUInteger sCacheGeneration = 0;
 static void * const kFolderItemsCacheKey = (void *)&kFolderItemsCacheKey;
 static void * const kFolderItemsCacheGenKey = (void *)&kFolderItemsCacheGenKey;
 
 static void SpliceKit_effectsSidebarInvalidateCaches(void) {
+    os_unfair_lock_lock(&sCacheLock);
+    NSArray *released = sCachedUserVisibleEffectIDs;
     sCachedUserVisibleEffectIDs = nil;
+    os_unfair_lock_unlock(&sCacheLock);
+    (void)released;
     // Bumping the generation means every folder's stored cache is stale
     // without us having to iterate them.
     sCacheGeneration++;
@@ -75,27 +82,33 @@ static void SpliceKit_effectsSidebarInvalidateCaches(void) {
 // ---- Swizzles ----
 
 static id SpliceKit_swizzled_userVisibleEffectIDs(Class self_, SEL _cmd) {
+    os_unfair_lock_lock(&sCacheLock);
     NSArray *cached = sCachedUserVisibleEffectIDs;
+    os_unfair_lock_unlock(&sCacheLock);
     if (cached) return cached;
+    NSUInteger generation = sCacheGeneration;
     NSArray *result = ((id (*)(Class, SEL))sOrigUserVisibleEffectIDs)(self_, _cmd);
     // Retain via strong global. This mirrors the original return (which is an
     // autoreleased immutable array built from dictionary keys). We're ARC.
-    sCachedUserVisibleEffectIDs = result;
+    os_unfair_lock_lock(&sCacheLock);
+    if (generation == sCacheGeneration) sCachedUserVisibleEffectIDs = result;
+    os_unfair_lock_unlock(&sCacheLock);
     return result;
 }
 
 static id SpliceKit_swizzled_folderItems(id self_, SEL _cmd) {
+    NSUInteger generation = sCacheGeneration;
     NSNumber *storedGen = objc_getAssociatedObject(self_, kFolderItemsCacheGenKey);
-    if (storedGen && [storedGen unsignedIntegerValue] == sCacheGeneration) {
+    if (storedGen && [storedGen unsignedIntegerValue] == generation) {
         NSArray *cached = objc_getAssociatedObject(self_, kFolderItemsCacheKey);
         if (cached) return cached;
     }
     NSArray *result = ((id (*)(id, SEL))sOrigFolderItems)(self_, _cmd);
     objc_setAssociatedObject(self_, kFolderItemsCacheKey, result,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                             OBJC_ASSOCIATION_RETAIN);
     objc_setAssociatedObject(self_, kFolderItemsCacheGenKey,
-                             @(sCacheGeneration),
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                             @(generation),
+                             OBJC_ASSOCIATION_RETAIN);
     return result;
 }
 
@@ -112,6 +125,9 @@ static void SpliceKit_effectsSidebarInstallInvalidation(void) {
     // All FFEffect-registry notifications we know about fire in response to
     // plugin installs/removals and user favorites changes. We observe any
     // notification whose name contains "Effect" — cheap false positives are OK.
+    static BOOL installed;
+    if (installed) return;
+    installed = YES;
     [[NSNotificationCenter defaultCenter]
         addObserverForName:nil
                     object:nil
@@ -180,8 +196,7 @@ void SpliceKit_removeSidebarCoalesceLiveScroll(void) {
     if (folderCls) {
         SpliceKit_unswizzleMethod(folderCls, @selector(items));
     }
-    sOrigUserVisibleEffectIDs = NULL;
-    sOrigFolderItems = NULL;
+    // The originals stay set: a call already inside our replacement still needs them.
     SpliceKit_effectsSidebarInvalidateCaches();
     sCacheInstalled = NO;
     SpliceKit_log(@"[EffectsSidebarCache] Removed");

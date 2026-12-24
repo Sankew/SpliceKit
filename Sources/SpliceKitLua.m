@@ -119,12 +119,21 @@ static NSNumber *SpliceKitLua_elapsedMilliseconds(NSDate *startTime) {
 #pragma mark - Print Capture
 // ============================================================================
 
+// Lua strings are bytes and need not be valid UTF-8. Never returns nil.
+NSString *SpliceKitLua_string(lua_State *L, int idx) {
+    size_t length = 0;
+    const char *bytes = lua_tolstring(L, idx, &length);
+    if (!bytes) return @"";
+    return [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding]
+        ?: [[NSString alloc] initWithBytes:bytes length:length encoding:NSISOLatin1StringEncoding] ?: @"";
+}
+
 static int sk_print(lua_State *L) {
     int n = lua_gettop(L);
     for (int i = 1; i <= n; i++) {
         if (i > 1) [sPrintBuffer appendString:@"\t"];
-        const char *s = luaL_tolstring(L, i, NULL);
-        if (s) [sPrintBuffer appendFormat:@"%s", s];
+        luaL_tolstring(L, i, NULL);
+        [sPrintBuffer appendString:SpliceKitLua_string(L, -1)];
         lua_pop(L, 1);  // pop the string from luaL_tolstring
     }
     [sPrintBuffer appendString:@"\n"];
@@ -246,7 +255,7 @@ static id SpliceKitLua_toObjC(lua_State *L, int idx) {
                 return @(lua_tointeger(L, idx));
             return @(lua_tonumber(L, idx));
         case LUA_TSTRING:
-            return @(lua_tostring(L, idx));
+            return SpliceKitLua_string(L, idx);
         case LUA_TTABLE:
             if (SpliceKitLua_isSequence(L, idx))
                 return SpliceKitLua_toNSArray(L, idx);
@@ -1152,7 +1161,7 @@ static int sk_register_method(lua_State *L) {
     lua_getglobal(L, "_PLUGIN_ID");
     NSString *pluginId = nil;
     if (lua_isstring(L, -1)) {
-        pluginId = @(lua_tostring(L, -1));
+        pluginId = SpliceKitLua_string(L, -1);
     }
     lua_pop(L, 1);
 
@@ -1217,8 +1226,8 @@ static int sk_register_method(lua_State *L) {
             sExecutionStartTime = nil;
 
             if (status != LUA_OK) {
-                const char *err = lua_tostring(Ls, -1);
-                result = @{@"error": @(err ?: "unknown Lua error")};
+                NSString *err = SpliceKitLua_string(Ls, -1);
+                result = @{@"error": err.length ? err : @"unknown Lua error"};
                 lua_pop(Ls, 1);
                 return;
             }
@@ -1257,7 +1266,7 @@ static int sk_unregister_method(lua_State *L) {
     lua_getglobal(L, "_PLUGIN_ID");
     NSString *pluginId = nil;
     if (lua_isstring(L, -1)) {
-        pluginId = @(lua_tostring(L, -1));
+        pluginId = SpliceKitLua_string(L, -1);
     }
     lua_pop(L, 1);
 
@@ -1286,7 +1295,7 @@ static int sk_plugin_data_path(lua_State *L) {
     lua_getglobal(L, "_PLUGIN_ID");
     NSString *pluginId = nil;
     if (lua_isstring(L, -1)) {
-        pluginId = @(lua_tostring(L, -1));
+        pluginId = SpliceKitLua_string(L, -1);
     }
     lua_pop(L, 1);
 
@@ -1318,7 +1327,7 @@ static int sk_get_config(lua_State *L) {
     lua_getglobal(L, "_PLUGIN_ID");
     NSString *pluginId = nil;
     if (lua_isstring(L, -1)) {
-        pluginId = @(lua_tostring(L, -1));
+        pluginId = SpliceKitLua_string(L, -1);
     }
     lua_pop(L, 1);
 
@@ -1345,7 +1354,7 @@ static int sk_set_config(lua_State *L) {
     lua_getglobal(L, "_PLUGIN_ID");
     NSString *pluginId = nil;
     if (lua_isstring(L, -1)) {
-        pluginId = @(lua_tostring(L, -1));
+        pluginId = SpliceKitLua_string(L, -1);
     }
     lua_pop(L, 1);
 
@@ -1606,10 +1615,10 @@ NSDictionary *SpliceKitLua_execute(NSString *code) {
         }
 
         if (loadStatus != LUA_OK) {
-            const char *err = lua_tostring(L, -1);
+            NSString *err = SpliceKitLua_string(L, -1);
             result = @{
                 @"ok": @NO,
-                @"error": @(err ?: "compilation error"),
+                @"error": err.length ? err : @"compilation error",
                 @"output": [sPrintBuffer copy],
                 @"durationMs": SpliceKitLua_elapsedMilliseconds(startTime)
             };
@@ -1617,10 +1626,10 @@ NSDictionary *SpliceKitLua_execute(NSString *code) {
         } else {
             int callStatus = lua_pcall(L, 0, LUA_MULTRET, 0);
             if (callStatus != LUA_OK) {
-                const char *err = lua_tostring(L, -1);
+                NSString *err = SpliceKitLua_string(L, -1);
                 result = @{
                     @"ok": @NO,
-                    @"error": @(err ?: "runtime error"),
+                    @"error": err.length ? err : @"runtime error",
                     @"output": [sPrintBuffer copy],
                     @"durationMs": SpliceKitLua_elapsedMilliseconds(startTime)
                 };
@@ -1632,8 +1641,8 @@ NSDictionary *SpliceKitLua_execute(NSString *code) {
                 if (nresults > 0) {
                     NSMutableArray *values = [NSMutableArray array];
                     for (int i = 1; i <= nresults; i++) {
-                        const char *s = luaL_tolstring(L, i, NULL);
-                        if (s) [values addObject:@(s)];
+                        luaL_tolstring(L, i, NULL);
+                        [values addObject:SpliceKitLua_string(L, -1)];
                         lua_pop(L, 1);  // pop tolstring result
                     }
                     resultStr = [values componentsJoinedByString:@"\t"];
@@ -1681,10 +1690,10 @@ NSDictionary *SpliceKitLua_executeFile(NSString *path) {
         int loadStatus = luaL_loadfile(L, [path UTF8String]);
 
         if (loadStatus != LUA_OK) {
-            const char *err = lua_tostring(L, -1);
+            NSString *err = SpliceKitLua_string(L, -1);
             result = @{
                 @"ok": @NO,
-                @"error": @(err ?: "file load error"),
+                @"error": err.length ? err : @"file load error",
                 @"output": [sPrintBuffer copy],
                 @"durationMs": SpliceKitLua_elapsedMilliseconds(startTime)
             };
@@ -1692,10 +1701,10 @@ NSDictionary *SpliceKitLua_executeFile(NSString *path) {
         } else {
             int callStatus = lua_pcall(L, 0, LUA_MULTRET, 0);
             if (callStatus != LUA_OK) {
-                const char *err = lua_tostring(L, -1);
+                NSString *err = SpliceKitLua_string(L, -1);
                 result = @{
                     @"ok": @NO,
-                    @"error": @(err ?: "runtime error"),
+                    @"error": err.length ? err : @"runtime error",
                     @"output": [sPrintBuffer copy],
                     @"durationMs": SpliceKitLua_elapsedMilliseconds(startTime)
                 };
@@ -1706,8 +1715,8 @@ NSDictionary *SpliceKitLua_executeFile(NSString *path) {
                 if (nresults > 0) {
                     NSMutableArray *values = [NSMutableArray array];
                     for (int i = 1; i <= nresults; i++) {
-                        const char *s = luaL_tolstring(L, i, NULL);
-                        if (s) [values addObject:@(s)];
+                        luaL_tolstring(L, i, NULL);
+                        [values addObject:SpliceKitLua_string(L, -1)];
                         lua_pop(L, 1);
                     }
                     resultStr = [values componentsJoinedByString:@"\t"];

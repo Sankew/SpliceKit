@@ -3949,6 +3949,28 @@ static void SpliceKit_swizzleCloudContentClasses(const char *phase) {
 //
 // Fix: make the feature flag return NO so the entire code path is skipped.
 // Same deal with FFImagePlayground.isAvailable — it goes through a similar CloudKit path.
+static IMP sOriginalCloudServices;
+
+static id SpliceKit_cloudServices(id self, SEL _cmd) {
+    id services = ((id (*)(id, SEL))sOriginalCloudServices)(self, _cmd);
+    if (services && ![services isKindOfClass:NSArray.class]) return services;
+    if ([services containsObject:@"CloudKit"] || [services containsObject:@"CloudKit-Anonymous"]) return services;
+    return [services ?: @[] arrayByAddingObject:@"CloudKit-Anonymous"];
+}
+
+// CloudKit kills the process when an app without Apple's iCloud entitlement makes
+// a container, and Swift callers such as File > Download Demo Project reach it
+// without any method we could swizzle. This only skips that in-process check:
+// CloudKit then reports an ordinary "not permitted" error to the caller.
+static void SpliceKit_preventCloudKitTrap(void) {
+    dlopen("/System/Library/Frameworks/CloudKit.framework/CloudKit", RTLD_LAZY);
+    Method method = class_getInstanceMethod(objc_getClass("CKEntitlements"), NSSelectorFromString(@"cloudServices"));
+    BOOL usable = method && method_getTypeEncoding(method)[0] == '@';
+    if (usable) sOriginalCloudServices = method_setImplementation(method, (IMP)SpliceKit_cloudServices);
+    SpliceKit_trackSwizzle(@"CKEntitlements.cloudServices", usable);
+    SpliceKit_log(@"CloudKit entitlement trap %@", usable ? @"guarded" : @"NOT guarded: CKEntitlements.cloudServices not found");
+}
+
 static void SpliceKit_disableCloudContent(void) {
     SpliceKit_log(@"Disabling CloudContent/ImagePlayground...");
 
@@ -4365,6 +4387,7 @@ static void SpliceKit_init(void) {
     SpliceKit_log(@"Crash handlers installed (NSException + SIGTRAP/SIGABRT/SIGSEGV/SIGBUS)");
 
     // These patches need to land before FCP's own init code runs
+    SpliceKit_preventCloudKitTrap();
     SpliceKit_disableCloudContent();
     SpliceKit_handleSubscriptionValidation();
     SpliceKit_fixShutdownHang();

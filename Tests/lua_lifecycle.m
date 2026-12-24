@@ -58,6 +58,10 @@ int main(void) {
         CHECK([lastRequest[@"params"][@"value"] isEqual:@0] && !lastRequest[@"params"][@"atPlayhead"]);
         puts("PASS legacy ducking stops in pasted code, renamed files and dofile while deliberate silence remains available");
 
+        // Lua strings are bytes. Half a character must not end the app.
+        CHECK([SpliceKitLua_execute(@"string.char(255)")[@"result"] length] == 1);
+        CHECK([SpliceKitLua_execute(@"error(string.char(255))")[@"error"] length] > 0);
+        CHECK([SpliceKitLua_execute(@"print(('é'):sub(1,1))")[@"ok"] boolValue]);
         CHECK([SpliceKitLua_execute(@"sk.register('gain', function(p) return p.value end)")[@"ok"] boolValue]);
         SpliceKitMethodHandler handler = methods[@"gain"];
         CHECK(handler && (__bridge CFTypeRef)handler(@{@"value": @YES})[@"result"] == kCFBooleanTrue);

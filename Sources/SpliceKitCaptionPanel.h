@@ -130,6 +130,7 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 
 // Transcription (delegates to SpliceKitTranscriptPanel)
 - (void)transcribeTimeline;
+- (void)transcribeFile:(NSURL *)file;
 - (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts;
 
 // Style
@@ -160,6 +161,7 @@ extern NSNotificationName const SpliceKitCaptionDidGenerateNotification;
 - (void)restorePersistedStateForCurrentSequenceIfNeeded;
 - (void)repairPersistedCaptionsOnCurrentSequenceIfNeeded;
 @property (nonatomic, readonly) SpliceKitCaptionStatus status;
+@property (atomic, readonly) BOOL isGenerating;
 @property (nonatomic, readonly) NSArray<SpliceKitCaptionSegment *> *segments;
 @property (nonatomic, readonly) NSArray<SpliceKitTranscriptWord *> *words;
 

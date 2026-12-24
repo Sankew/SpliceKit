@@ -117,8 +117,8 @@ mixer-resources: $(ROLE_MIXER)/LICENSE $(ROLE_MIXER)/manual/index.html $(ROLE_MI
 		--include='/manual/img/' --include='/manual/img/*.jpg' \
 		--exclude='*' "$(ROLE_MIXER)/" "$(BUILD_DIR)/RolesBasedMixer/"
 
-.PHONY: test-native test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge test-roles-based-mixer
-test-native: test-plugins test-runtime test-bridge test-lua test-silence test-task-output test-mixer-bridge test-roles-based-mixer
+.PHONY: test-native test-plugins test-runtime test-bridge test-captions test-lua test-silence test-task-output test-mixer-bridge test-roles-based-mixer
+test-native: test-plugins test-runtime test-bridge test-captions test-lua test-silence test-task-output test-mixer-bridge test-roles-based-mixer
 
 test-roles-based-mixer:
 	@if /usr/bin/arch -arm64 /usr/bin/true 2>/dev/null; then \
@@ -150,6 +150,11 @@ test-bridge: | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
 		Tests/native_bridge.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-bridge"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-bridge"
+
+test-captions: | $(BUILD_DIR)
+	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
+		Tests/caption_rules.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-captions"
+	$(TEST_RUNNER) "$(BUILD_DIR)/test-captions"
 
 test-runtime: | $(BUILD_DIR)
 	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit \

@@ -61,6 +61,10 @@ typedef NS_ENUM(NSInteger, SpliceKitTranscriptEngine) {
 
 // Transcription
 - (void)transcribeTimeline;                    // auto-detect clips from current timeline
+- (void)transcribeFile:(NSURL *)file            // same, with the engine chosen in the panel
+         timelineStart:(double)timelineStart
+             trimStart:(double)trimStart
+          trimDuration:(double)trimDuration;
 - (void)transcribeFromURL:(NSURL *)audioURL;   // transcribe a specific audio/video file
 - (void)transcribeFromURL:(NSURL *)audioURL
        timelineStart:(double)timelineStart

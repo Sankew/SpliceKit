@@ -1053,8 +1053,71 @@ static void checkRegistries(void) {
     puts("PASS concurrent handle and plug-in registry churn");
 }
 
+@interface FixtureProjectRecord : NSObject
+@property (copy) NSString *displayName;
+@property (strong) id parentItem, sequence;
+@property BOOL isInTrash;
+@end
+@implementation FixtureProjectRecord @end
+@interface FixtureProjectLibrary : NSObject
+@property (copy) NSArray *allSequenceRecords;
+@property (copy) NSSet *_deepLoadedSequences;
+@end
+@implementation FixtureProjectLibrary @end
+@interface FixtureSelectors : NSObject @end
+@implementation FixtureSelectors
+- (void)plain {}
+- (void)sender:(id)sender {}
+- (void)sender:(id)sender error:(NSError **)error {}
+- (void)flag:(BOOL)flag {}
+- (void)sender:(id)sender flag:(BOOL)flag {}
+- (void)sender:(id)sender with:(id)other and:(id)third {}
+- (NSRange)range { return NSMakeRange(0, 0); }
+- (id)value { return self; }
+@end
+
+static void checkCallSafety(void) {
+    FixtureSelectors *target = [FixtureSelectors new];
+    for (NSString *name in @[@"plain", @"sender:", @"sender:error:", @"value"])
+        CHECK(!SpliceKit_unsafeRawSelectorReason(target, NSSelectorFromString(name)));
+    for (NSString *name in @[@"flag:", @"sender:flag:", @"sender:with:and:", @"range"])
+        CHECK(SpliceKit_unsafeRawSelectorReason(target, NSSelectorFromString(name)));
+    for (NSString *name in @[@"plain", @"sender:"])
+        CHECK(SpliceKit_canHookSignature(method_getTypeEncoding(class_getInstanceMethod(target.class, NSSelectorFromString(name)))));
+    for (NSString *name in @[@"flag:", @"sender:flag:", @"value", @"range"])
+        CHECK(!SpliceKit_canHookSignature(method_getTypeEncoding(class_getInstanceMethod(target.class, NSSelectorFromString(name)))));
+    puts("PASS methods with typed arguments or results are never called or hooked blindly");
+
+    // A value JSON cannot hold must not throw out of the thread that posted it.
+    sConnectedClients = sConnectedClients ?: [NSMutableArray array];
+    sClientQueue = sClientQueue ?: dispatch_queue_create("fixture.clients", DISPATCH_QUEUE_SERIAL);
+    SpliceKit_broadcastEvent(@{@"type": @"fixture", @"value": @(NAN)});
+    SpliceKit_broadcastEvent(@{@"type": @"fixture", @"value": [NSObject new]});
+    sConnectedClients = nil;
+    sClientQueue = nil;
+    puts("PASS events with unrepresentable values do not throw");
+
+    FixtureProjectRecord *event = [FixtureProjectRecord new], *cut = [FixtureProjectRecord new], *binned = [FixtureProjectRecord new];
+    event.displayName = @"Interviews"; cut.displayName = @"Cut"; cut.parentItem = event; cut.sequence = @"sequence";
+    binned.displayName = @"Old"; binned.isInTrash = YES;
+    FixtureProjectLibrary *library = [FixtureProjectLibrary new];
+    library.allSequenceRecords = @[cut, binned];
+    library._deepLoadedSequences = [NSSet set];
+    NSArray *projects = SpliceKit_projectsInLibrary(library);
+    CHECK(projects.count == 1 && [projects[0][@"name"] isEqual:@"Cut"] && [projects[0][@"event"] isEqual:@"Interviews"]);
+    CHECK([SpliceKit_sequenceForProject(projects[0]) isEqual:@"sequence"]);
+    puts("PASS projects Final Cut has not loaded yet can be found");
+
+    NSDictionary *error = nil;
+    CHECK(!SpliceKit_mediaFileFromParam(@"/nonexistent.wav", &error) && error[@"error"]);
+    CHECK(!SpliceKit_mediaFileFromParam(@7, &error) && !SpliceKit_mediaFileFromParam(NSTemporaryDirectory(), &error));
+    CHECK([SpliceKit_mediaFileFromParam([NSURL fileURLWithPath:@(__FILE__)].absoluteString, &error).path hasSuffix:@"native_bridge.m"]);
+    puts("PASS file transcription accepts paths and file URLs, and rejects anything else");
+}
+
 int main(void) {
     @autoreleasepool {
+        checkCallSafety();
         checkImports();
         checkMenuDispatch();
         timelineMedia = [[NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:

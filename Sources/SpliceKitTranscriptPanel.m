@@ -3010,6 +3010,11 @@ static BOOL SKSourceRangesContain(NSArray<NSArray<NSNumber *> *> *ranges, double
 }
 
 - (void)performParakeetTranscription {
+    [self performParakeetTranscriptionOfFileClips:nil];
+}
+
+// Uses the open timeline's clips unless given a list for a standalone file.
+- (void)performParakeetTranscriptionOfFileClips:(NSArray *)fileClips {
     SpliceKit_log(@"[Transcript] ────────────────────────────────────────");
     SpliceKit_log(@"[Transcript] Starting Parakeet transcription (FluidAudio on-device)");
     SpliceKit_log(@"[Transcript] Model: Parakeet %@, Speakers: %@",
@@ -3078,9 +3083,9 @@ static BOOL SKSourceRangesContain(NSArray<NSArray<NSNumber *> *> *ranges, double
     }
 
     // Collect clips from timeline (reuse existing logic)
-    __block NSArray *clips = nil;
+    __block NSArray *clips = fileClips;
 
-    SpliceKit_executeOnMainThread(^{
+    if (!fileClips) SpliceKit_executeOnMainThread(^{
         @try {
             id timeline = [self getActiveTimelineModule];
             if (!timeline) {
@@ -4172,6 +4177,37 @@ static BOOL SKSourceRangesContain(NSArray<NSArray<NSNumber *> *> *ranges, double
             }
             completion(words, nil);
         });
+}
+
+- (void)transcribeFile:(NSURL *)file
+         timelineStart:(double)timelineStart
+             trimStart:(double)trimStart
+          trimDuration:(double)trimDuration {
+    if (self.engine == SpliceKitTranscriptEngineAppleSpeech) {
+        [self transcribeFromURL:file timelineStart:timelineStart trimStart:trimStart trimDuration:trimDuration];
+        return;
+    }
+    if (self.engine == SpliceKitTranscriptEngineFCPNative) {
+        [self setErrorState:@"Final Cut's own engine can only transcribe an open project. "
+                             "Choose Parakeet or Apple Speech for a file."];
+        return;
+    }
+    SpliceKit_executeOnMainThread(^{
+        self.editSession = nil;
+        self.editRevision = nil;
+        self.status = SpliceKitTranscriptStatusTranscribing;
+        self.errorMessage = nil;
+        [self updateStatusUI:@"Transcribing audio file..."];
+        self.spinner.hidden = NO;
+        [self.spinner startAnimation:nil];
+        self.refreshButton.enabled = NO;
+        self.deleteSilencesButton.enabled = NO;
+    });
+    NSArray *clips = @[@{@"mediaURL": file, @"timelineStart": @(timelineStart), @"trimStart": @(trimStart),
+                         @"duration": @(trimDuration == HUGE_VAL ? 86400.0 : trimDuration), @"mediaOrigin": @0}];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [self performParakeetTranscriptionOfFileClips:clips];
+    });
 }
 
 - (void)transcribeFromURL:(NSURL *)audioURL {
