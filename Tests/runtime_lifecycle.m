@@ -2,7 +2,10 @@
 // Shorten just the RPC wait so we can hold the main run loop until timeout.
 #define dispatch_time(base, delta) dispatch_time(base, 50LL * NSEC_PER_MSEC)
 #import "../Sources/SpliceKitEditGuard.m"
+// Keep saved state out of the real Application Support folder.
+#define NSHomeDirectory() [NSTemporaryDirectory() stringByAppendingPathComponent:@"splicekit-runtime-test"]
 #import "../Sources/SpliceKitRuntime.m"
+#undef NSHomeDirectory
 #undef dispatch_time
 
 void SpliceKit_log(NSString *format, ...) {}
@@ -100,10 +103,38 @@ static void checkEditGuard(void) {
     puts("PASS guarded edits stop at an open dialog and report earlier changes");
 }
 
+@interface TestSequence : NSObject
+@property (copy) NSString *displayName, *mediaIdentifier;
+@end
+@implementation TestSequence @end
+
+static void checkSequenceState(void) {
+    TestSequence *one = [TestSequence new], *two = [TestSequence new];
+    one.displayName = two.displayName = [@"State test " stringByAppendingString:NSUUID.UUID.UUIDString];
+    one.mediaIdentifier = @"first"; two.mediaIdentifier = @"second";
+    NSString *onePath = SpliceKit_statePath(SpliceKit_sequenceIdentity(one)[@"cacheKey"]);
+    NSString *oldPath = SpliceKit_statePath(SpliceKit_sequenceIdentity(one)[@"legacyCacheKey"]);
+    CHECK(![onePath isEqual:oldPath] && [NSFileManager.defaultManager fileExistsAtPath:onePath] == NO);
+    // State from an older version, filed under the name both projects share.
+    NSDictionary *old = @{@"captions": @{@"n": @1}, @"sequenceIdentity": @{@"cacheKey": @"old", @"mediaIdentifier": @"first"}};
+    CHECK([[NSJSONSerialization dataWithJSONObject:old options:0 error:nil] writeToFile:oldPath atomically:YES]);
+    CHECK([SpliceKit_loadSequenceState(one)[@"captions"] isEqual:old[@"captions"]]);
+    CHECK([SpliceKit_loadSequenceState(one)[@"sequenceIdentity"] isEqual:SpliceKit_sequenceIdentity(one)]);
+    CHECK(!SpliceKit_loadSequenceState(two));
+    CHECK(SpliceKit_saveSequenceState(one, @{@"captions": @{@"n": @2}}, nil));
+    CHECK([SpliceKit_loadSequenceState(one)[@"captions"][@"n"] isEqual:@2] && !SpliceKit_loadSequenceState(two));
+    one.displayName = @"Renamed";
+    CHECK([SpliceKit_loadSequenceState(one)[@"captions"][@"n"] isEqual:@2]);
+    [NSFileManager.defaultManager removeItemAtPath:onePath error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:oldPath error:nil];
+    puts("PASS saved state follows the project, not its name");
+}
+
 int main(void) {
     @autoreleasepool {
         checkReplacements();
         checkDispatch();
         checkEditGuard();
+        checkSequenceState();
     }
 }

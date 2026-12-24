@@ -182,12 +182,15 @@ NSDictionary *SpliceKit_sequenceIdentity(id sequence) {
         if (libraryName.length > 0) [parts addObject:[NSString stringWithFormat:@"lib=%@", libraryName]];
         if (eventName.length > 0) [parts addObject:[NSString stringWithFormat:@"event=%@", eventName]];
         [parts addObject:[NSString stringWithFormat:@"sequence=%@", sequenceName]];
-        NSString *rawKey = [parts componentsJoinedByString:@"|"];
+        // Names alone would make two projects with one name share their saved state.
+        NSString *legacyKey = [parts componentsJoinedByString:@"|"];
+        NSString *rawKey = mediaIdentifier.length ? [@"media=" stringByAppendingString:mediaIdentifier] : legacyKey;
         NSString *cacheKey = [NSString stringWithFormat:@"%016llx", SpliceKit_fnv1aHash(rawKey)];
 
         identity = @{
             @"cacheKey": cacheKey,
             @"rawKey": rawKey,
+            @"legacyCacheKey": [NSString stringWithFormat:@"%016llx", SpliceKit_fnv1aHash(legacyKey)],
             @"libraryName": libraryName ?: @"",
             @"eventName": eventName ?: @"",
             @"sequenceName": sequenceName ?: @"",
@@ -198,35 +201,40 @@ NSDictionary *SpliceKit_sequenceIdentity(id sequence) {
     return identity;
 }
 
-static NSString *SpliceKit_sequenceStatePath(id sequence) {
-    NSDictionary *identity = SpliceKit_sequenceIdentity(sequence);
-    NSString *cacheKey = identity[@"cacheKey"];
+static NSString *SpliceKit_statePath(NSString *cacheKey) {
     if (cacheKey.length == 0) return nil;
     return [[SpliceKit_sequenceStateDirectory() stringByAppendingPathComponent:cacheKey]
         stringByAppendingPathExtension:@"json"];
 }
 
-NSDictionary *SpliceKit_loadSequenceState(id sequence) {
-    NSString *path = SpliceKit_sequenceStatePath(sequence);
-    if (path.length == 0) return nil;
-
-    NSData *data = [NSData dataWithContentsOfFile:path];
+static NSDictionary *SpliceKit_readState(NSString *path) {
+    NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
     if (!data) return nil;
-
     NSError *error = nil;
     id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&error];
-    if (![json isKindOfClass:[NSDictionary class]]) {
-        if (error) {
-            SpliceKit_log(@"[State] Failed to parse %@: %@", path, error.localizedDescription);
-        }
-        return nil;
-    }
-    return json;
+    if ([json isKindOfClass:[NSDictionary class]]) return json;
+    SpliceKit_log(@"[State] Failed to parse %@: %@", path, error.localizedDescription);
+    return nil;
+}
+
+NSDictionary *SpliceKit_loadSequenceState(id sequence) {
+    NSDictionary *identity = SpliceKit_sequenceIdentity(sequence);
+    NSDictionary *state = SpliceKit_readState(SpliceKit_statePath(identity[@"cacheKey"]));
+    if (state || [identity[@"legacyCacheKey"] isEqual:identity[@"cacheKey"]]) return state;
+
+    // Older versions filed state by name. Use it only if it was this project's.
+    state = SpliceKit_readState(SpliceKit_statePath(identity[@"legacyCacheKey"]));
+    NSDictionary *owner = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]] ? state[@"sequenceIdentity"] : nil;
+    if (!owner || ![owner[@"mediaIdentifier"] isEqual:identity[@"mediaIdentifier"]]) return nil;
+    // Callers compare the key they find here with this project's own.
+    NSMutableDictionary *migrated = [state mutableCopy];
+    migrated[@"sequenceIdentity"] = identity;
+    return migrated;
 }
 
 BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **error) {
-    NSString *path = SpliceKit_sequenceStatePath(sequence);
     NSDictionary *identity = SpliceKit_sequenceIdentity(sequence);
+    NSString *path = SpliceKit_statePath(identity[@"cacheKey"]);
     if (path.length == 0 || !identity) {
         if (error) {
             *error = [NSError errorWithDomain:@"SpliceKitSequenceState"

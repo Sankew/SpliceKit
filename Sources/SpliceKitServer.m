@@ -2878,6 +2878,21 @@ static id SpliceKit_getEditorContainer(void) {
 
 NSString *SpliceKit_unsafeRawSelectorReason(id target, SEL sel);
 
+// Raw actions are sent with one sender, to the timeline or whichever responder takes
+// them, so that object's method must expect exactly that.
+static NSString *SpliceKit_unsafeRawActionReason(NSString *selector, BOOL timelineFirst) {
+    if ([selector rangeOfString:@":"].location != selector.length - 1)
+        return [selector stringByAppendingString:@" needs typed arguments. Use system.callMethodWithArgs instead."];
+    __block NSString *reason = nil;
+    SpliceKit_executeOnMainThread(^{
+        SEL sel = NSSelectorFromString(selector);
+        id target = timelineFirst ? SpliceKit_getActiveTimelineModule() : nil;
+        if (![target respondsToSelector:sel]) target = [NSApp targetForAction:sel to:nil from:nil];
+        if (target) reason = SpliceKit_unsafeRawSelectorReason(target, sel);
+    });
+    return reason;
+}
+
 // Fire an IBAction-style method on the timeline module.
 // Most FCP editing commands are -(void)something:(id)sender methods
 // on FFAnchoredTimelineModule. We just call them with sender=nil.
@@ -3685,14 +3700,7 @@ NSDictionary *SpliceKit_handleTimelineAction(NSDictionary *params) {
         if (![selector hasSuffix:@":"]) {
             selector = [selector stringByAppendingString:@":"];
         }
-        // Actions are sent with one sender, so nothing else can be called this way.
-        __block NSString *unsafe = [selector rangeOfString:@":"].location == selector.length - 1 ? nil :
-            [selector stringByAppendingString:@" needs typed arguments. Use system.callMethodWithArgs instead."];
-        SpliceKit_executeOnMainThread(^{
-            id timeline = SpliceKit_getActiveTimelineModule();
-            SEL sel = NSSelectorFromString(selector);
-            if (!unsafe && [timeline respondsToSelector:sel]) unsafe = SpliceKit_unsafeRawSelectorReason(timeline, sel);
-        });
+        NSString *unsafe = SpliceKit_unsafeRawActionReason(selector, YES);
         if (unsafe) return @{@"error": unsafe};
     }
 
@@ -4918,6 +4926,8 @@ NSDictionary *SpliceKit_handlePlayback(NSDictionary *params) {
         if (![selector hasSuffix:@":"]) {
             selector = [selector stringByAppendingString:@":"];
         }
+        NSString *unsafe = SpliceKit_unsafeRawActionReason(selector, NO);
+        if (unsafe) return @{@"error": unsafe};
     }
 
     return SpliceKit_sendAppAction(selector);
@@ -7973,71 +7983,29 @@ static NSDictionary *SpliceKit_handleCaptionsVerify(NSDictionary *params) {
 }
 
 // Clean up stale "SpliceKit Caption Import" projects from the library.
+NSArray<NSDictionary *> *SpliceKit_projectsInLibrary(id library);
+
 static NSDictionary *SpliceKit_handleCaptionsCleanup(NSDictionary *params) {
     __block NSDictionary *result = nil;
     SpliceKit_executeOnMainThread(^{
-        @try {
-            id activeLibs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
-            if (!activeLibs || [(NSArray *)activeLibs count] == 0) {
-                result = @{@"error": @"No active library"};
-                return;
-            }
-            id library = [(NSArray *)activeLibs objectAtIndex:0];
-            id seqSet = ((id (*)(id, SEL))objc_msgSend)(library,
-                NSSelectorFromString(@"_deepLoadedSequences"));
-            NSArray *allSeqs = ((id (*)(id, SEL))objc_msgSend)(seqSet,
-                NSSelectorFromString(@"allObjects"));
-            if (![allSeqs isKindOfClass:[NSArray class]]) {
-                result = @{@"status": @"ok", @"removed": @(0), @"message": @"No sequences found"};
-                return;
-            }
-
-            // Removing the project that is open would leave the timeline showing a dead sequence.
-            id timeline = SpliceKit_getActiveTimelineModule();
-            id openSequence = timeline ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) : nil;
-            NSMutableArray *toDelete = [NSMutableArray array];
-            for (id seq in allSeqs) {
-                @try {
-                    NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
-                        NSSelectorFromString(@"displayName"));
-                    if (seq != openSequence && [name hasPrefix:@"SpliceKit Caption Import"]) {
-                        [toDelete addObject:seq];
-                    }
-                } @catch (NSException *e) {}
-            }
-
-            int removed = 0;
-            for (id seq in toDelete) {
-                @try {
-                    SEL containerEventSel = NSSelectorFromString(@"containerEvent");
-                    SEL eventSel = NSSelectorFromString(@"event");
-                    id event = nil;
-                    if ([seq respondsToSelector:containerEventSel])
-                        event = ((id (*)(id, SEL))objc_msgSend)(seq, containerEventSel);
-                    else if ([seq respondsToSelector:eventSel])
-                        event = ((id (*)(id, SEL))objc_msgSend)(seq, eventSel);
-                    if (event) {
-                        SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItems:");
-                        if ([event respondsToSelector:removeSel]) {
-                            ((void (*)(id, SEL, id))objc_msgSend)(event, removeSel, seq);
-                            removed++;
-                        }
-                    }
-                } @catch (NSException *e) {}
-            }
-
-            result = @{
-                @"status": @"ok",
-                @"removed": @(removed),
-                @"found": @(toDelete.count),
-                @"message": removed > 0
-                    ? [NSString stringWithFormat:@"Removed %d stale caption import projects", removed]
-                    : @"No stale caption import projects found"
-            };
-        } @catch (NSException *e) {
-            result = @{@"error": [NSString stringWithFormat:@"Exception: %@", e.reason]};
+        id libraries = ((id (*)(id, SEL))objc_msgSend)(
+            objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+        if (![libraries isKindOfClass:NSArray.class] || [libraries count] == 0) {
+            result = @{@"error": @"No active library"};
+            return;
         }
+        NSUInteger found = 0, removed = 0;
+        for (id library in libraries) {
+            for (NSDictionary *project in SpliceKit_projectsInLibrary(library)) {
+                if (![project[@"name"] hasPrefix:@"SpliceKit Caption Import "]) continue;
+                found++;
+                if (SpliceKit_trashProject(project[@"item"])) removed++;
+            }
+        }
+        result = @{@"status": @"ok", @"removed": @(removed), @"found": @(found),
+                   @"message": found ? [NSString stringWithFormat:@"Moved %lu of %lu leftover caption projects to the Trash",
+                                        (unsigned long)removed, (unsigned long)found]
+                                     : @"No leftover caption projects found"};
     });
     return result ?: @{@"error": @"Cleanup failed"};
 }
@@ -11194,21 +11162,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
         for (int attempt = 0; attempt < 30 && !tempSeq; attempt++) {
             [[NSRunLoop currentRunLoop] runUntilDate:
                 [NSDate dateWithTimeIntervalSinceNow:0.2]];
-            id libs = ((id (*)(id, SEL))objc_msgSend)(
-                objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
-            if (!libs || ![(NSArray *)libs count]) continue;
-            id lib = [(NSArray *)libs objectAtIndex:0];
-            id seqs = ((id (*)(id, SEL))objc_msgSend)(lib,
-                NSSelectorFromString(@"_deepLoadedSequences"));
-            if (!seqs) continue;
-            for (id seq in (NSSet *)seqs) {
-                NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
-                    NSSelectorFromString(@"displayName"));
-                if (name && [name isEqualToString:tempProjectName]) {
-                    tempSeq = seq;
-                    break;
-                }
-            }
+            tempSeq = SpliceKit_projectSequenceNamed(tempProjectName);
         }
         if (!tempSeq) {
             SpliceKit_log(@"[FCPXMLPaste] Temp project '%@' not found", tempProjectName);
@@ -11299,15 +11253,7 @@ BOOL SpliceKit_convertFCPXMLToNativeClipboard(void) {
         }
 
         // --- Clean up temp project ---
-        @try {
-            SEL delSel = NSSelectorFromString(@"deleteSequence:");
-            id tm = SpliceKit_getActiveTimelineModule();
-            if (tm && [tm respondsToSelector:delSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(tm, delSel, tempSeq);
-            }
-        } @catch (NSException *e) {
-            SpliceKit_log(@"[FCPXMLPaste] Cleanup error: %@", e);
-        }
+        SpliceKit_trashProject(tempSeq);
 
         SpliceKit_log(@"[FCPXMLPaste] Conversion complete — native data on pasteboard");
         return YES;
@@ -19321,6 +19267,42 @@ static id SpliceKit_sequenceForProject(NSDictionary *project) {
     SEL sequenceSel = NSSelectorFromString(@"sequence");
     return [NSStringFromClass([item class]) hasSuffix:@"Record"] && [item respondsToSelector:sequenceSel]
         ? ((id (*)(id, SEL))objc_msgSend)(item, sequenceSel) : item;
+}
+
+// Find a project by its exact name in the open libraries. Final Cut's set of loaded
+// sequences can hold a second object with the same name that never opens.
+id SpliceKit_projectSequenceNamed(NSString *name) {
+    id libraries = ((id (*)(id, SEL))objc_msgSend)(objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+    for (id library in [libraries isKindOfClass:NSArray.class] ? libraries : @[])
+        for (NSDictionary *project in SpliceKit_projectsInLibrary(library))
+            if ([project[@"name"] isEqual:name]) return SpliceKit_sequenceForProject(project);
+    return nil;
+}
+
+// Move a project to its library's Trash, as Final Cut does it, so Undo can bring it back.
+// Takes a sequence or its record. Refuses the project that is open: its timeline would
+// be left showing a deleted one.
+BOOL SpliceKit_trashProject(id project) {
+    SEL recordSel = NSSelectorFromString(@"libraryItem"), librarySel = NSSelectorFromString(@"library");
+    SEL loadedSel = NSSelectorFromString(@"sequence");
+    SEL trashSel = NSSelectorFromString(@"actionMoveLibraryItemToTrash:actionName:error:");
+    id record = [NSStringFromClass([project class]) hasSuffix:@"Record"] ? project
+        : [project respondsToSelector:recordSel] ? ((id (*)(id, SEL))objc_msgSend)(project, recordSel) : nil;
+    id library = [record respondsToSelector:librarySel] ? ((id (*)(id, SEL))objc_msgSend)(record, librarySel) : nil;
+    if (![library respondsToSelector:trashSel] || ![record respondsToSelector:loadedSel]) return NO;
+    id timeline = SpliceKit_getActiveTimelineModule();
+    id open = timeline ? ((id (*)(id, SEL))objc_msgSend)(timeline, @selector(sequence)) : nil;
+    if (open && ((id (*)(id, SEL))objc_msgSend)(record, loadedSel) == open) return NO;
+    NSError *error = nil;
+    BOOL moved = NO;
+    @try {
+        moved = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(library, trashSel, record, @"Move to Trash", &error);
+    } @catch (NSException *exception) {
+        SpliceKit_log(@"[Project] Could not move a project to the Trash: %@", exception.reason);
+        return NO;
+    }
+    if (!moved) SpliceKit_log(@"[Project] Could not move a project to the Trash: %@", error.localizedDescription);
+    return moved;
 }
 
 NSDictionary *SpliceKit_handleProjectOpen(NSDictionary *params) {
@@ -27731,7 +27713,8 @@ static void SpliceKit_ensureBreakpointStorage(void) {
 
 // Called by the trampoline when a breakpoint is hit.
 // Pauses the current thread until continue/step is received.
-static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
+// Returns whether this thread was paused.
+static BOOL SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
                                      id firstArg, NSArray *callStack,
                                      NSDictionary *bpConfig) {
     // Never pause when the main thread is executing a block dispatched from our
@@ -27739,7 +27722,7 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
     // this block to finish, so pausing here would deadlock both threads.
     if ([NSThread isMainThread] && SpliceKit_isMainThreadInRPCDispatch()) {
         SpliceKit_log(@"[Breakpoint] SKIPPED %@ (main thread in RPC dispatch — would deadlock)", key);
-        return;
+        return NO;
     }
 
     // Check condition if set
@@ -27750,7 +27733,7 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
             id val = [self_obj valueForKeyPath:condition];
             // If result is falsy, skip this breakpoint hit
             if (!val || ([val respondsToSelector:@selector(boolValue)] && ![val boolValue])) {
-                return;
+                return NO;
             }
         } @catch (NSException *e) {
             // Condition eval failed — break anyway
@@ -27766,7 +27749,7 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
         NSInteger current = [sHitCounts[key] integerValue] + 1;
         sHitCounts[key] = @(current);
         if (current < [hitCountLimit integerValue]) {
-            return; // Haven't reached the hit count threshold yet
+            return NO; // Haven't reached the hit count threshold yet
         }
     }
 
@@ -27803,12 +27786,13 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
     dispatch_semaphore_t resumed = dispatch_semaphore_create(0);
     __block BOOL paused = NO;
     dispatch_sync(sBreakpointQueue, ^{
-        if (sBreakpointPaused) return;
+        // The breakpoint may have been removed since this thread reached it.
+        if (sBreakpointPaused || ![sBreakpoints[key][@"enabled"] boolValue]) return;
         [sBreakpointHitState setDictionary:state];
         sBreakpointSemaphore = resumed;
         sBreakpointPaused = paused = YES;
     });
-    if (!paused) return;
+    if (!paused) return NO;
 
     SpliceKit_log(@"[Breakpoint] HIT %@ on thread %@ — paused, waiting for continue/step",
                   key, [NSThread currentThread].name ?: @"(unnamed)");
@@ -27824,6 +27808,7 @@ static void SpliceKit_breakpointHit(NSString *key, id self_obj, SEL _cmd,
     dispatch_semaphore_wait(resumed, DISPATCH_TIME_FOREVER);
 
     SpliceKit_log(@"[Breakpoint] RESUMED %@", key);
+    return YES;
 }
 
 // Release the paused thread once. Returns its class, or nil if none was paused.
@@ -28069,11 +28054,11 @@ static NSDictionary *SpliceKit_handleDebugBreakpoint(NSDictionary *params) {
 
             // HIT — pause execution
             NSArray *stack = [NSThread callStackSymbols];
-            SpliceKit_breakpointHit(key, _self, sel, (argCount > 2 ? firstArg : nil),
-                                     stack, currentConfig);
+            BOOL paused = SpliceKit_breakpointHit(key, _self, sel, (argCount > 2 ? firstArg : nil),
+                                                  stack, currentConfig);
 
             // One-shot: remove after first hit
-            if ([currentConfig[@"oneShot"] boolValue]) {
+            if (paused && [currentConfig[@"oneShot"] boolValue]) {
                 SKUnhook(currentConfig);
                 [sBreakpoints removeObjectForKey:key];
             }
@@ -28195,7 +28180,7 @@ static BOOL SKMethodEdits(NSString *method) {
             @"mixer.volumeBegin", @"mixer.applyBusEffect", @"mixer.removeBusEffect", @"mixer.setBusEffectEnabled",
             @"browser.appendClip", @"browser.insertClip", @"browser.connectClip",
             @"montage.assemble", @"montage.auto", @"scene.detect", @"stabilize.subject", @"flexmusic.addToTimeline",
-            @"structure.generateBlocks", @"structure.generateCaptions", @"structure.remove",
+            @"structure.generateBlocks", @"structure.generateCaptions", @"structure.remove", @"structure.toggle",
             @"project.open", @"project.create", @"project.createEvent",
             @"object.setProperty", @"urlImport.import",
         ]];

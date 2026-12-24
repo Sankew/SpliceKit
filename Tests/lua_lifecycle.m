@@ -68,6 +68,9 @@ int main(void) {
         CHECK([SpliceKitLua_execute(@"sk.register('gain', function(p) return p.value end)")[@"ok"] boolValue]);
         SpliceKitMethodHandler handler = methods[@"gain"];
         CHECK(handler && (__bridge CFTypeRef)handler(@{@"value": @YES})[@"result"] == kCFBooleanTrue);
+        CHECK([SpliceKitLua_execute(@"sk.register('odd', function() local t = {1, nested = setmetatable({}, "
+            "{__len = function() error('no') end})}; t.nested.x = t.nested; return {inner = t.nested} end)")[@"ok"] boolValue]);
+        CHECK([methods[@"odd"](@{})[@"inner"] isKindOfClass:NSDictionary.class]);
         CHECK([handler(@{@"value": @0.25})[@"result"] isEqual:@0.25]);
         CHECK(lua_gethook(sLuaState) == SpliceKitLua_timeoutHook);
         dispatch_sync(sLuaQueue, ^{ CHECK(handler(@{})[@"error"]); });

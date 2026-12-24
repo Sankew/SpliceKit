@@ -71,6 +71,9 @@ NSString *SpliceKit_performTimelineEdit(id sequence, NSString *name, dispatch_bl
 // Persist and reload per-sequence JSON state under Application Support so
 // transcript-derived tools can survive an FCP relaunch.
 NSDictionary *SpliceKit_sequenceIdentity(id sequence);
+id SpliceKit_projectSequenceNamed(NSString *name); // main thread only
+BOOL SpliceKit_trashProject(id project); // main thread only
+NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequence); // not on the main thread
 NSDictionary *SpliceKit_loadSequenceState(id sequence);
 BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **error);
 

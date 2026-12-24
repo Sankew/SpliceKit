@@ -614,7 +614,7 @@ static SpliceKitCaptionAnimation SpliceKitCaption_animationFromName(NSString *na
 @property (nonatomic) int videoWidth;
 @property (nonatomic) int videoHeight;
 @property (nonatomic) BOOL suppressPersistenceWrites;
-@property (atomic) BOOL wordsAreFromFile; // never saved as the open project's transcript
+@property (atomic, copy) NSString *wordsSequenceKey; // whose transcript the words are; nil for a separate file
 @property (nonatomic, copy) NSString *lastRestoredSequenceKey;
 @property (nonatomic, copy) NSString *lastHeadlessRestoredSequenceKey;
 @property (nonatomic, copy) NSString *lastHealedSequenceKey;
@@ -1594,6 +1594,10 @@ static void SpliceKit_installDragSpy(void) {
     [self restorePersistedStateForCurrentSequenceIfNeeded];
 }
 
+static NSString *SpliceKitCaption_sequenceKey(id sequence) {
+    return sequence ? SpliceKit_sequenceIdentity(sequence)[@"cacheKey"] : nil;
+}
+
 - (void)persistCaptionDraftStateForCurrentSequence {
     if (self.suppressPersistenceWrites) return;
 
@@ -1607,7 +1611,7 @@ static void SpliceKit_installDragSpy(void) {
     captions[@"draftStyle"] = [self.style toDictionary];
     captions[@"draftGrouping"] = [self captionDraftGroupingDictionary];
     state[@"captions"] = captions;
-    if (self.mutableWords.count > 0 && !self.wordsAreFromFile) {
+    if (self.mutableWords.count > 0 && [self.wordsSequenceKey isEqual:SpliceKitCaption_sequenceKey(sequence)]) {
         state[@"transcript"] = [self captionTranscriptPersistenceSection];
     }
 
@@ -1618,11 +1622,9 @@ static void SpliceKit_installDragSpy(void) {
 }
 
 - (void)persistGeneratedCaptionStateWithRuntimeEntries:(NSArray<NSDictionary *> *)runtimeEntries
-                                                 style:(SpliceKitCaptionStyle *)style {
-    if (self.suppressPersistenceWrites || runtimeEntries.count == 0) return;
-
-    id sequence = SpliceKitCaption_currentSequence();
-    if (!sequence) return;
+                                                 style:(SpliceKitCaptionStyle *)style
+                                              sequence:(id)sequence {
+    if (self.suppressPersistenceWrites || runtimeEntries.count == 0 || !sequence) return;
 
     NSMutableDictionary *state = [[SpliceKit_loadSequenceState(sequence) mutableCopy] ?: [NSMutableDictionary dictionary] mutableCopy];
     NSMutableDictionary *captions = [[state[@"captions"] isKindOfClass:[NSDictionary class]]
@@ -1635,7 +1637,7 @@ static void SpliceKit_installDragSpy(void) {
     captions[@"generatedStorylineName"] = kSpliceKitCaptionStorylineName;
     captions[@"generatedAt"] = @([[NSDate date] timeIntervalSince1970]);
     state[@"captions"] = captions;
-    if (self.mutableWords.count > 0 && !self.wordsAreFromFile) {
+    if (self.mutableWords.count > 0 && [self.wordsSequenceKey isEqual:SpliceKitCaption_sequenceKey(sequence)]) {
         state[@"transcript"] = [self captionTranscriptPersistenceSection];
     }
 
@@ -1870,12 +1872,13 @@ static void SpliceKit_installDragSpy(void) {
     return [validWords copy];
 }
 
-- (void)transcriptionFinishedWithWords:(NSArray<SpliceKitTranscriptWord *> *)words {
+- (void)transcriptionFinishedWithWords:(NSArray<SpliceKitTranscriptWord *> *)words sequenceKey:(NSString *)sequenceKey {
     NSArray<SpliceKitTranscriptWord *> *normalizedWords =
         [self normalizedCaptionWordsFromWords:words context:@"Transcriber output"];
     @synchronized (self.mutableWords) {
         [self.mutableWords removeAllObjects];
         [self.mutableWords addObjectsFromArray:normalizedWords ?: @[]];
+        self.wordsSequenceKey = sequenceKey;
     }
 
     self.status = SpliceKitCaptionStatusReady;
@@ -2282,7 +2285,10 @@ static void SpliceKit_installDragSpy(void) {
 
 // Uses the open timeline's clips unless given a list for a standalone file.
 - (void)performCaptionTranscriptionOfFileClips:(NSArray *)fileClips {
-    self.wordsAreFromFile = fileClips != nil;
+    __block NSString *sequenceKey = nil;
+    if (!fileClips) SpliceKit_executeOnMainThread(^{
+        sequenceKey = SpliceKitCaption_sequenceKey(SpliceKitCaption_currentSequence());
+    });
     NSString *engineID = [self currentEngineID];
 
     // Engine-specific resolution: binary path, model arg, user-facing label.
@@ -2619,11 +2625,14 @@ static void SpliceKit_installDragSpy(void) {
     }
 
     SpliceKit_log(@"[Captions] %@ transcription complete: %lu words", engineLabel, (unsigned long)allWords.count);
-    [self transcriptionFinishedWithWords:allWords];
+    [self transcriptionFinishedWithWords:allWords sequenceKey:sequenceKey];
 }
 
 - (void)setWordsManually:(NSArray<NSDictionary *> *)wordDicts {
-    self.wordsAreFromFile = NO;
+    __block NSString *sequenceKey = nil;
+    SpliceKit_executeOnMainThread(^{
+        sequenceKey = SpliceKitCaption_sequenceKey(SpliceKitCaption_currentSequence());
+    });
     NSMutableArray<SpliceKitTranscriptWord *> *words = [NSMutableArray arrayWithCapacity:wordDicts.count];
     for (NSUInteger i = 0; i < wordDicts.count; i++) {
         NSDictionary *d = wordDicts[i];
@@ -2654,6 +2663,7 @@ static void SpliceKit_installDragSpy(void) {
     @synchronized (self.mutableWords) {
         [self.mutableWords removeAllObjects];
         [self.mutableWords addObjectsFromArray:normalizedWords];
+        self.wordsSequenceKey = sequenceKey;
     }
     self.status = SpliceKitCaptionStatusReady;
     [self regroupSegments];
@@ -3964,54 +3974,10 @@ static BOOL SpliceKitCaption_applyGeneratorPositionYOffset(id titleObject, CGFlo
 static NSString *const kCaptionImportProjectPrefix = @"SpliceKit Caption Import";
 
 // Enumerate all sequences in the active library. Must be called on main thread.
-static NSArray *SpliceKitCaption_allSequences(void) {
-    id activeLibs = ((id (*)(id, SEL))objc_msgSend)(
-        objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
-    if (!activeLibs || [(NSArray *)activeLibs count] == 0) return @[];
-    id library = [(NSArray *)activeLibs objectAtIndex:0];
-    id seqSet = ((id (*)(id, SEL))objc_msgSend)(library,
-        NSSelectorFromString(@"_deepLoadedSequences"));
-    return ((id (*)(id, SEL))objc_msgSend)(seqSet, NSSelectorFromString(@"allObjects")) ?: @[];
-}
-
-static id SpliceKitCaption_findSequenceByPrefix(NSString *prefix) {
-    for (id seq in SpliceKitCaption_allSequences()) {
-        NSString *seqName = ((id (*)(id, SEL))objc_msgSend)(seq,
-            NSSelectorFromString(@"displayName"));
-        if ([seqName hasPrefix:prefix]) return seq;
-    }
-    return nil;
-}
-
 static id SpliceKitCaption_currentSequence(void) {
     id tm = SpliceKit_getActiveTimelineModule();
     if (!tm) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(tm, NSSelectorFromString(@"sequence"));
-}
-
-static void SpliceKitCaption_deleteSequence(id sequence) {
-    if (!sequence) return;
-    @try {
-        SEL containerEventSel = NSSelectorFromString(@"containerEvent");
-        SEL eventSel = NSSelectorFromString(@"event");
-        id event = nil;
-        if ([sequence respondsToSelector:containerEventSel])
-            event = ((id (*)(id, SEL))objc_msgSend)(sequence, containerEventSel);
-        else if ([sequence respondsToSelector:eventSel])
-            event = ((id (*)(id, SEL))objc_msgSend)(sequence, eventSel);
-        if (event) {
-            SEL removeSel = NSSelectorFromString(@"removeObjectFromContainedItems:");
-            if ([event respondsToSelector:removeSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(event, removeSel, sequence);
-                return;
-            }
-        }
-        SEL trashSel = NSSelectorFromString(@"moveToTrash:");
-        if ([sequence respondsToSelector:trashSel])
-            ((void (*)(id, SEL, id))objc_msgSend)(sequence, trashSel, nil);
-    } @catch (NSException *e) {
-        SpliceKit_log(@"[Captions] Warning: could not delete temp project: %@", e.reason);
-    }
 }
 
 static void SpliceKitCaption_showSequence(id sequence) {
@@ -4385,7 +4351,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     });
 
     if (!connectedBefore)
-        return @{@"error": @"Another project was opened while the captions were being built. Nothing was changed."};
+        return @{@"error": @"Final Cut Pro is busy, or another project was opened while the captions were being built. Nothing was changed."};
 
     [NSThread sleepForTimeInterval:0.2];
 
@@ -5414,7 +5380,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     if (!directOK && directResult[@"error"]) result[@"error"] = directResult[@"error"];
     self.lastGenerateResult = [result copy];
     if (directOK && insertedCount > 0) {
-        [self persistGeneratedCaptionStateWithRuntimeEntries:[self runtimeEntriesForStyle:s] style:s];
+        [self persistGeneratedCaptionStateWithRuntimeEntries:[self runtimeEntriesForStyle:s] style:s sequence:targetSequence];
     }
     return result;
 }
@@ -5429,6 +5395,111 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 
 #pragma mark - Native Caption Generation (FFAnchoredCaption)
 
+// Copies the captions in the project named tempName into userSequence at the same
+// times, and moves that project to the Trash. Call off the main thread. Returns nil, or why nothing was pasted.
+NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequence) {
+    // Wait for temp project
+    BOOL foundTemp = SpliceKitCaption_pollMainThread(^{
+        return (BOOL)(SpliceKit_projectSequenceNamed(tempName) != nil);
+    }, 5.0, 0.3);
+
+    if (!foundTemp) {
+        return @"Temp caption project not found after import";
+    }
+
+    // ---------------------------------------------------------------
+    // Load temp project → select all → copy → switch back → paste
+    // Same copy/paste approach as the title caption system.
+    // ---------------------------------------------------------------
+    __block id tempSeq = nil;
+    __block BOOL moved = NO;
+    SpliceKit_executeOnMainThread(^{
+        tempSeq = SpliceKit_projectSequenceNamed(tempName);
+        moved = SpliceKitCaption_currentSequence() != userSequence;
+        if (!tempSeq || moved) return;
+
+        id appDelegate = [NSApp delegate];
+        id editorContainer = ((id (*)(id, SEL))objc_msgSend)(appDelegate,
+            NSSelectorFromString(@"activeEditorContainer"));
+        if (!editorContainer) return;
+
+        SEL loadSel = NSSelectorFromString(@"loadEditorForSequence:");
+        if ([editorContainer respondsToSelector:loadSel]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(editorContainer, loadSel, tempSeq);
+        }
+    });
+
+    if (moved) {
+        SpliceKit_executeOnMainThread(^{ SpliceKit_trashProject(tempSeq); });
+        return @"Another project was opened while the captions were being built. Nothing was changed.";
+    }
+
+    // Wait for temp timeline to load
+    BOOL tempReady = SpliceKitCaption_pollMainThread(^{
+        return (BOOL)(tempSeq && SpliceKitCaption_currentSequence() == tempSeq);
+    }, 5.0, 0.3);
+
+    if (!tempReady) {
+        // Its editor may still be opening, so go back and leave the temp project
+        // for captions.cleanup rather than delete it from under the editor.
+        SpliceKit_executeOnMainThread(^{ SpliceKitCaption_showSequence(userSequence); });
+        return @"Failed to load temp caption project";
+    }
+
+    [NSThread sleepForTimeInterval:0.5];
+
+    // Select all + copy
+    __block NSInteger clipboardBefore = 0;
+    __block BOOL copied = NO;
+    SpliceKit_executeOnMainThread(^{
+        clipboardBefore = NSPasteboard.generalPasteboard.changeCount;
+        [NSApp sendAction:NSSelectorFromString(@"selectAll:") to:nil from:nil];
+    });
+    [NSThread sleepForTimeInterval:0.3];
+    SpliceKit_executeOnMainThread(^{
+        [NSApp sendAction:NSSelectorFromString(@"copy:") to:nil from:nil];
+    });
+    [NSThread sleepForTimeInterval:0.3];
+
+    // Switch back to user's project
+    SpliceKit_executeOnMainThread(^{
+        copied = SpliceKitCaption_currentSequence() == tempSeq &&
+            NSPasteboard.generalPasteboard.changeCount != clipboardBefore;
+        SpliceKitCaption_showSequence(userSequence);
+    });
+
+    // Matched by identity: two projects can share a name.
+    BOOL returned = SpliceKitCaption_pollMainThread(^{
+        return (BOOL)(SpliceKitCaption_currentSequence() == userSequence);
+    }, 5.0, 0.3);
+    if (!returned || !copied) {
+        if (returned) SpliceKit_executeOnMainThread(^{ SpliceKit_trashProject(tempSeq); });
+        return returned ? @"Final Cut Pro did not copy the captions. Your project was not changed."
+                        : @"Final Cut Pro did not return to your project, so nothing was pasted.";
+    }
+
+    [NSThread sleepForTimeInterval:0.5];
+
+    // Paste lines the copied project's start up with the playhead, so go to the start and back.
+    // The temp project goes first, so the next Undo removes the captions.
+    __block BOOL pasted = NO;
+    SpliceKit_executeOnMainThread(^{
+        SpliceKit_trashProject(tempSeq);
+        id timeline = SpliceKit_getActiveTimelineModule();
+        SEL getSel = NSSelectorFromString(@"playheadTime"), setSel = NSSelectorFromString(@"setPlayheadTime:");
+        if (SpliceKitCaption_currentSequence() != userSequence || ![timeline respondsToSelector:getSel] ||
+            ![timeline respondsToSelector:setSel]) return;
+        SpliceKitCaption_CMTime before = ((SpliceKitCaption_CMTime (*)(id, SEL))STRET_MSG)(timeline, getSel);
+        ((void (*)(id, SEL, SpliceKitCaption_CMTime))objc_msgSend)(timeline, setSel,
+            SpliceKitCaption_makeFrameAlignedCMTime(0, 1, before.timescale));
+        [NSApp sendAction:NSSelectorFromString(@"deselectAll:") to:nil from:nil];
+        pasted = [NSApp sendAction:NSSelectorFromString(@"paste:") to:nil from:nil];
+        ((void (*)(id, SEL, SpliceKitCaption_CMTime))objc_msgSend)(timeline, setSel, before);
+    });
+    [NSThread sleepForTimeInterval:0.5];
+    return pasted ? nil : @"Final Cut Pro did not paste the captions";
+}
+
 // Generates FCPXML with <caption> elements (FCP's native subtitle objects)
 // and imports it via FFXMLTranslationTask. The importer's addCaption:toObject:
 // creates FFAnchoredCaption objects, anchors them, and resolves lanes.
@@ -5442,6 +5513,11 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
     if (self.mutableWords.count == 0) {
         return @{@"error": @"No words — transcribe the timeline first"};
     }
+
+    // The captions belong to the project that is open now, even if another is opened meanwhile.
+    __block id userSequence = nil;
+    SpliceKit_executeOnMainThread(^{ userSequence = SpliceKitCaption_currentSequence(); });
+    if (!userSequence) return @{@"error": @"No project is open"};
 
     [self regroupSegments];
     if (self.mutableSegments.count == 0) {
@@ -5535,103 +5611,8 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 
     SpliceKit_log(@"[NativeCaptions] Import OK — waiting for temp project");
 
-    // Wait for temp project
-    BOOL foundTemp = SpliceKitCaption_pollMainThread(^{
-        return (BOOL)(SpliceKitCaption_findSequenceByPrefix(tempName) != nil);
-    }, 5.0, 0.3);
-
-    if (!foundTemp) {
-        return @{@"error": @"Temp caption project not found after import",
-                 @"fcpxmlPath": xmlPath,
-                 @"captionCount": @(captionCount)};
-    }
-
-    // ---------------------------------------------------------------
-    // Load temp project → select all → copy → switch back → paste
-    // Same copy/paste approach as the title caption system.
-    // ---------------------------------------------------------------
-    __block id userSequence = nil;
-    SpliceKit_executeOnMainThread(^{ userSequence = SpliceKitCaption_currentSequence(); });
-    if (!userSequence) return @{@"error": @"No project is open", @"fcpxmlPath": xmlPath};
-
-    __block id tempSeq = nil;
-    SpliceKit_executeOnMainThread(^{
-        tempSeq = SpliceKitCaption_findSequenceByPrefix(tempName);
-        if (!tempSeq) return;
-
-        id appDelegate = [NSApp delegate];
-        id editorContainer = ((id (*)(id, SEL))objc_msgSend)(appDelegate,
-            NSSelectorFromString(@"activeEditorContainer"));
-        if (!editorContainer) return;
-
-        SEL loadSel = NSSelectorFromString(@"loadEditorForSequence:");
-        if ([editorContainer respondsToSelector:loadSel]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(editorContainer, loadSel, tempSeq);
-        }
-    });
-
-    // Wait for temp timeline to load
-    BOOL tempReady = SpliceKitCaption_pollMainThread(^{
-        return (BOOL)(tempSeq && SpliceKitCaption_currentSequence() == tempSeq);
-    }, 5.0, 0.3);
-
-    if (!tempReady) {
-        // Its editor may still be opening, so go back and leave the temp project
-        // for captions.cleanup rather than delete it from under the editor.
-        SpliceKit_executeOnMainThread(^{ SpliceKitCaption_showSequence(userSequence); });
-        return @{@"error": @"Failed to load temp caption project",
-                 @"fcpxmlPath": xmlPath};
-    }
-
-    [NSThread sleepForTimeInterval:0.5];
-
-    // Select all + copy
-    __block NSInteger clipboardBefore = 0;
-    __block BOOL copied = NO;
-    SpliceKit_executeOnMainThread(^{
-        clipboardBefore = NSPasteboard.generalPasteboard.changeCount;
-        [NSApp sendAction:NSSelectorFromString(@"selectAll:") to:nil from:nil];
-    });
-    [NSThread sleepForTimeInterval:0.3];
-    SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"copy:") to:nil from:nil];
-    });
-    [NSThread sleepForTimeInterval:0.3];
-
-    // Switch back to user's project
-    SpliceKit_executeOnMainThread(^{
-        copied = SpliceKitCaption_currentSequence() == tempSeq &&
-            NSPasteboard.generalPasteboard.changeCount != clipboardBefore;
-        SpliceKitCaption_showSequence(userSequence);
-    });
-
-    // Matched by identity: two projects can share a name.
-    BOOL returned = SpliceKitCaption_pollMainThread(^{
-        return (BOOL)(SpliceKitCaption_currentSequence() == userSequence);
-    }, 5.0, 0.3);
-    if (!returned || !copied) {
-        if (returned) SpliceKit_executeOnMainThread(^{ SpliceKitCaption_deleteSequence(tempSeq); });
-        return @{@"error": returned ? @"Final Cut Pro did not copy the captions. Your project was not changed."
-                                    : @"Final Cut Pro did not return to your project, so nothing was pasted.",
-                 @"fcpxmlPath": xmlPath};
-    }
-
-    [NSThread sleepForTimeInterval:0.5];
-
-    // Paste captions onto user's timeline
-    __block BOOL pasted = NO;
-    SpliceKit_executeOnMainThread(^{
-        if (SpliceKitCaption_currentSequence() != userSequence) return;
-        [NSApp sendAction:NSSelectorFromString(@"deselectAll:") to:nil from:nil];
-        pasted = [NSApp sendAction:NSSelectorFromString(@"paste:") to:nil from:nil];
-    });
-    [NSThread sleepForTimeInterval:0.5];
-
-    // Clean up temp project
-    SpliceKit_executeOnMainThread(^{
-        if (SpliceKitCaption_currentSequence() != tempSeq) SpliceKitCaption_deleteSequence(tempSeq);
-    });
-    if (!pasted) return @{@"error": @"Final Cut Pro did not paste the captions", @"fcpxmlPath": xmlPath};
+    NSString *pasteError = SpliceKit_pasteFromTemporaryProject(tempName, userSequence);
+    if (pasteError) return @{@"error": pasteError, @"fcpxmlPath": xmlPath, @"captionCount": @(captionCount)};
 
     SpliceKit_log(@"[NativeCaptions] Done: %lu captions via FCPXML import+paste", (unsigned long)captionCount);
 
@@ -5757,7 +5738,7 @@ static BOOL SpliceKitCaption_pollMainThread(BOOL (^condition)(void), double time
 
     NSArray *wordDicts = [transcript[@"words"] isKindOfClass:[NSArray class]] ? transcript[@"words"] : nil;
     if (wordDicts.count > 0) {
-        self.wordsAreFromFile = NO;
+        self.wordsSequenceKey = sequenceKey;
         NSMutableArray<SpliceKitTranscriptWord *> *restoredWords = [NSMutableArray arrayWithCapacity:wordDicts.count];
         for (NSDictionary *wordDict in wordDicts) {
             SpliceKitTranscriptWord *word = SpliceKitCaption_transcriptWordFromDictionary(wordDict);

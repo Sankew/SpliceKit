@@ -236,7 +236,7 @@ static NSArray *SpliceKitLua_toNSArray(lua_State *L, int idx) {
     if (!lua_istable(L, idx)) return nil;
     NSMutableArray *array = [NSMutableArray array];
     idx = lua_absindex(L, idx);
-    lua_Integer len = luaL_len(L, idx);
+    lua_Integer len = (lua_Integer)lua_rawlen(L, idx);
     for (lua_Integer i = 1; i <= len; i++) {
         lua_rawgeti(L, idx, i);
         id val = SpliceKitLua_toObjC(L, -1);
@@ -249,7 +249,7 @@ static NSArray *SpliceKitLua_toNSArray(lua_State *L, int idx) {
 // Determine if a Lua table is a sequence (array) or a map (dict)
 static BOOL SpliceKitLua_isSequence(lua_State *L, int idx) {
     idx = lua_absindex(L, idx);
-    lua_Integer len = luaL_len(L, idx);
+    lua_Integer len = (lua_Integer)lua_rawlen(L, idx);
     if (len == 0) {
         // Empty table — check if there are any keys at all
         lua_pushnil(L);
@@ -274,10 +274,16 @@ static id SpliceKitLua_toObjC(lua_State *L, int idx) {
             return @(lua_tonumber(L, idx));
         case LUA_TSTRING:
             return SpliceKitLua_string(L, idx);
-        case LUA_TTABLE:
-            if (SpliceKitLua_isSequence(L, idx))
-                return SpliceKitLua_toNSArray(L, idx);
-            return SpliceKitLua_toNSDictionary(L, idx);
+        case LUA_TTABLE: {
+            // A table can contain itself. Conversions all run on the Lua queue.
+            static int depth = 0;
+            if (depth >= 64 || !lua_checkstack(L, 8)) return @"<nested too deeply>";
+            depth++;
+            id value = SpliceKitLua_isSequence(L, idx) ? SpliceKitLua_toNSArray(L, idx)
+                                                       : SpliceKitLua_toNSDictionary(L, idx);
+            depth--;
+            return value;
+        }
         default:
             return [NSString stringWithFormat:@"<%s>", luaL_typename(L, idx)];
     }

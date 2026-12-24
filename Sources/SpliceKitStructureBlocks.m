@@ -278,41 +278,6 @@ static NSString *SB_removeStoryline(id sequence, NSUInteger *removed) {
 // Forward-declare the FCPXML import handler from SpliceKitServer.m
 extern NSDictionary *SpliceKit_handleFCPXMLImport(NSDictionary *params);
 
-// Forward-declare helpers we need from the caption panel patterns
-static id SB_findSequenceByPrefix(NSString *prefix) {
-    Class libDocClass = objc_getClass("FFLibraryDocument");
-    if (!libDocClass) return nil;
-    SEL copySel = NSSelectorFromString(@"copyActiveLibraries");
-    if (![libDocClass respondsToSelector:copySel]) return nil;
-    NSArray *libs = ((id (*)(id, SEL))objc_msgSend)((id)libDocClass, copySel);
-    if (![libs isKindOfClass:[NSArray class]]) return nil;
-
-    for (id lib in libs) {
-        SEL deepSel = NSSelectorFromString(@"_deepLoadedSequences");
-        if (![lib respondsToSelector:deepSel]) continue;
-        id seqSet = ((id (*)(id, SEL))objc_msgSend)(lib, deepSel);
-        if (!seqSet) continue;
-        NSArray *seqs = [seqSet isKindOfClass:[NSSet class]]
-            ? [(NSSet *)seqSet allObjects]
-            : ([seqSet isKindOfClass:[NSArray class]] ? seqSet : nil);
-        for (id seq in seqs) {
-            SEL dnSel = NSSelectorFromString(@"displayName");
-            if (![seq respondsToSelector:dnSel]) continue;
-            NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq, dnSel);
-            if ([name hasPrefix:prefix]) return seq;
-        }
-    }
-    return nil;
-}
-
-static void SB_deleteSequence(id sequence) {
-    if (!sequence) return;
-    SEL removeSel = NSSelectorFromString(@"removeFromParent");
-    if ([sequence respondsToSelector:removeSel]) {
-        ((void (*)(id, SEL))objc_msgSend)(sequence, removeSel);
-    }
-}
-
 NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
     NSArray *sections = params[@"sections"];
     if (!sections || ![sections isKindOfClass:[NSArray class]] || sections.count == 0)
@@ -320,7 +285,7 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
 
     // Get timeline frame duration
     __block int fdN = 100, fdD = 2400;
-    __block NSString *userSequenceName = nil;
+    __block id userSequence = nil;
 
     SpliceKit_executeOnMainThread(^{
         id tm = SpliceKit_getActiveTimelineModule();
@@ -333,13 +298,10 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
             SB_CMTime fd = ((SB_CMTime (*)(id, SEL))SB_STRET_MSG)(seq, fdSel);
             if (fd.timescale > 0) { fdN = (int)fd.value; fdD = fd.timescale; }
         }
-        SEL dnSel = NSSelectorFromString(@"displayName");
-        if ([seq respondsToSelector:dnSel]) {
-            userSequenceName = ((id (*)(id, SEL))objc_msgSend)(seq, dnSel);
-        }
+        userSequence = seq;
     });
 
-    if (!userSequenceName) return @{@"error": @"No active timeline"};
+    if (!userSequence) return @{@"error": @"No active timeline"};
 
     // Build FCPXML with <caption> elements
     double totalDur = 0;
@@ -423,11 +385,12 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
         NSString *offsetStr = [NSString stringWithFormat:@"%lld/%ds", startFrames * fdN, fdD];
         NSString *durStr = [NSString stringWithFormat:@"%lld/%ds", durFrames * fdN, fdD];
 
+        NSString *xmlLabel = CFBridgingRelease(CFXMLCreateStringByEscapingEntities(NULL, (__bridge CFStringRef)label, NULL));
         [xml appendFormat:@"                            <caption lane=\"%d\" offset=\"%@\" "
             @"name=\"%@\" duration=\"%@\" role=\"%@\">\n"
             @"                                <text>%@</text>\n"
             @"                            </caption>\n",
-            lane, offsetStr, label, durStr, captionRole, label];
+            lane, offsetStr, xmlLabel, durStr, captionRole, xmlLabel];
         captionCount++;
     }
 
@@ -447,130 +410,8 @@ NSDictionary *SpliceKit_handleStructureGenerateCaptions(NSDictionary *params) {
         return @{@"error": [NSString stringWithFormat:@"Import failed: %@", importResult[@"error"]]};
     }
 
-    // Wait for temp project to appear
-    __block id tempSeq = nil;
-    for (int i = 0; i < 15; i++) {
-        [NSThread sleepForTimeInterval:0.5];
-        SpliceKit_executeOnMainThread(^{
-            tempSeq = SB_findSequenceByPrefix(tempName);
-        });
-        if (tempSeq) break;
-    }
-    if (!tempSeq) {
-        return @{@"error": @"Temp project not found after import"};
-    }
-    SpliceKit_log(@"[Structure] Found temp project: %@", tempName);
-
-    // Load temp project
-    SpliceKit_executeOnMainThread(^{
-        id appDelegate = [NSApp delegate];
-        id editorContainer = ((id (*)(id, SEL))objc_msgSend)(appDelegate,
-            NSSelectorFromString(@"activeEditorContainer"));
-        if (editorContainer) {
-            SEL loadSel = NSSelectorFromString(@"loadEditorForSequence:");
-            if ([editorContainer respondsToSelector:loadSel]) {
-                ((void (*)(id, SEL, id))objc_msgSend)(editorContainer, loadSel, tempSeq);
-            }
-        }
-    });
-
-    // Wait for temp timeline to be active
-    for (int i = 0; i < 10; i++) {
-        [NSThread sleepForTimeInterval:0.5];
-        __block BOOL ready = NO;
-        SpliceKit_executeOnMainThread(^{
-            id tm = SpliceKit_getActiveTimelineModule();
-            if (!tm) return;
-            id seq = ((id (*)(id, SEL))objc_msgSend)(tm, @selector(sequence));
-            if (!seq) return;
-            NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq, NSSelectorFromString(@"displayName"));
-            ready = [name hasPrefix:tempName];
-        });
-        if (ready) break;
-    }
-
-    [NSThread sleepForTimeInterval:0.5];
-
-    // Select all + copy
-    SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"selectAll:") to:nil from:nil];
-    });
-    [NSThread sleepForTimeInterval:0.3];
-    SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"copy:") to:nil from:nil];
-    });
-    [NSThread sleepForTimeInterval:0.3];
-
-    // Switch back to user's project
-    SpliceKit_executeOnMainThread(^{
-        id userSeq = nil;
-        Class libDocClass = objc_getClass("FFLibraryDocument");
-        if (libDocClass) {
-            SEL copySel = NSSelectorFromString(@"copyActiveLibraries");
-            NSArray *libs = ((id (*)(id, SEL))objc_msgSend)((id)libDocClass, copySel);
-            for (id lib in libs) {
-                SEL deepSel = NSSelectorFromString(@"_deepLoadedSequences");
-                if (![lib respondsToSelector:deepSel]) continue;
-                id seqSet = ((id (*)(id, SEL))objc_msgSend)(lib, deepSel);
-                NSArray *seqs = [seqSet isKindOfClass:[NSSet class]]
-                    ? [(NSSet *)seqSet allObjects] : seqSet;
-                for (id seq in seqs) {
-                    NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq,
-                        NSSelectorFromString(@"displayName"));
-                    if ([name isEqualToString:userSequenceName]) {
-                        userSeq = seq;
-                        break;
-                    }
-                }
-                if (userSeq) break;
-            }
-        }
-
-        if (userSeq) {
-            id appDelegate = [NSApp delegate];
-            id editorContainer = ((id (*)(id, SEL))objc_msgSend)(appDelegate,
-                NSSelectorFromString(@"activeEditorContainer"));
-            if (editorContainer) {
-                SEL loadSel = NSSelectorFromString(@"loadEditorForSequence:");
-                if ([editorContainer respondsToSelector:loadSel]) {
-                    ((void (*)(id, SEL, id))objc_msgSend)(editorContainer, loadSel, userSeq);
-                }
-            }
-        }
-    });
-
-    // Wait for user project to be active
-    for (int i = 0; i < 10; i++) {
-        [NSThread sleepForTimeInterval:0.5];
-        __block BOOL ready = NO;
-        SpliceKit_executeOnMainThread(^{
-            id tm = SpliceKit_getActiveTimelineModule();
-            if (!tm) return;
-            id seq = ((id (*)(id, SEL))objc_msgSend)(tm, @selector(sequence));
-            if (!seq) return;
-            NSString *name = ((id (*)(id, SEL))objc_msgSend)(seq, NSSelectorFromString(@"displayName"));
-            ready = [name isEqualToString:userSequenceName];
-        });
-        if (ready) break;
-    }
-
-    [NSThread sleepForTimeInterval:0.5];
-
-    // Paste captions
-    SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"deselectAll:") to:nil from:nil];
-    });
-    [NSThread sleepForTimeInterval:0.2];
-    SpliceKit_executeOnMainThread(^{
-        [NSApp sendAction:NSSelectorFromString(@"paste:") to:nil from:nil];
-    });
-    [NSThread sleepForTimeInterval:0.5];
-
-    // Clean up temp project
-    SpliceKit_executeOnMainThread(^{
-        id tempToDelete = SB_findSequenceByPrefix(tempName);
-        if (tempToDelete) SB_deleteSequence(tempToDelete);
-    });
+    NSString *pasteError = SpliceKit_pasteFromTemporaryProject(tempName, userSequence);
+    if (pasteError) return @{@"error": pasteError};
 
     SpliceKit_log(@"[Structure] Done: %lu captions placed in caption lane", (unsigned long)captionCount);
 
