@@ -33,7 +33,10 @@ struct PatcherSetupProbe {
         let destination = parent.appendingPathComponent(name)
         let executables: PatchConsumers.Paths = {
             guard args.last?.contains("consumer") == true else { return [] }
-            let prefix = root.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+            // The process list has kernel paths. Foundation would shorten /private/var to /var.
+            guard let resolved = realpath(root.path, nil) else { return [] }
+            defer { free(resolved) }
+            let prefix = String(cString: resolved) + "/"
             // Use the real process list, but inspect only our disposable apps.
             return try PatchConsumers.executablePaths().filter { $0.hasPrefix(prefix) }
         }

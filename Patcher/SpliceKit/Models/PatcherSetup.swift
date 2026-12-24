@@ -230,7 +230,13 @@ enum PatchConsumers {
     static func requireIdle(in home: URL, paths: [String], restoringVacantEditor: Bool = false) throws {
         let parent = PatchInstallation.folder(in: home)
         func roots(_ folder: URL) -> [String] {
-            [folder, folder.resolvingSymlinksInPath()].map { $0.standardizedFileURL.path + "/" }
+            // The kernel reports /private/var where Foundation shortens it to /var.
+            let kernelPath = realpath(folder.path, nil).map { path in
+                defer { free(path) }
+                return String(cString: path)
+            }
+            return [folder.standardizedFileURL.path, folder.resolvingSymlinksInPath().path, kernelPath]
+                .compactMap { $0 }.map { $0 + "/" }
         }
         let directories = roots(parent)
         let tools = roots(parent.appendingPathComponent("tools"))
