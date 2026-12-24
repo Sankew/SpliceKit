@@ -2484,3 +2484,15 @@ private let bladeTarget: Value = ["status": "ok", "frameRate": 50, "sequenceHand
     }
     #expect(requests.map { $0["method"].text } == ["plugin.listMethods", "plugin.list", "plugin.listMethods"])
 }
+
+@Test func acceptsClientsWithObjectCapabilities() throws {
+    // Codex's opening message. The SDK alone can't read the experimental entry.
+    let codex = Data(#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{"experimental":{"codex/auth-change":{}},"elicitation":{"form":{},"url":{}}},"clientInfo":{"name":"codex-mcp-client","version":"0.177.3"}}}"#.utf8)
+    #expect(throws: (any Error).self) { try JSONDecoder().decode(Request<Initialize>.self, from: codex) }
+    let request = try JSONDecoder().decode(Request<Initialize>.self, from: ClientTransport.readable(codex))
+    #expect(request.params.clientInfo.name == "codex-mcp-client")
+    #expect(request.params.capabilities.elicitation != nil)
+
+    let call = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"arguments":{"text":"\"experimental\""}}}"#.utf8)
+    #expect(ClientTransport.readable(call) == call)
+}

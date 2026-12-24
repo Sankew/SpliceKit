@@ -102,7 +102,7 @@ struct SpliceKitMCP {
             let text = try editingPrompt(request.name, arguments: request.arguments ?? [:])
             return .init(messages: [.user(.text(text: text))])
         }
-        try await server.start(transport: StdioTransport())
+        try await server.start(transport: ClientTransport())
         await server.waitUntilCompleted()
     }
 }

@@ -44,6 +44,7 @@ The first release of this fork. Tested on Final Cut Pro Creator Studio 13.0.1 on
 - FCPXML imports that contain an event no longer report failure on 13.0.1 after succeeding.
 - `dialog.dismiss` works on save and open panels and on windows such as What’s New.
 - `process_uptime_seconds` reports Final Cut Pro’s uptime, not the Mac’s.
+- Codex can connect to the MCP server. It used to be refused for describing its optional features as objects.
 
 ## [4.2.0] — 2026-12-23
 
