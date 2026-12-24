@@ -33,6 +33,7 @@ The first release of this fork. Tested on Final Cut Pro Creator Studio 13.0.1 on
 - Captions you corrected by hand keep your wording after a relaunch.
 - Native captions and structure captions work on 13.0.1. They keep their times wherever the playhead is, undo in one step, and no longer leave temporary projects behind. `captions.cleanup` moves any older leftovers to the library’s Trash.
 - Two projects with the same name no longer share saved captions and transcripts, and renaming a project keeps them.
+- Caption words, style and grouping stay with their own project when you switch. Words from another project are never captioned, exported or saved over yours, and the Transcript panel no longer replaces words you corrected for captions.
 - Captions and transcripts can be made from a media file, using the engine you chose ([#104](https://github.com/elliotttate/SpliceKit/issues/104), [#105](https://github.com/elliotttate/SpliceKit/issues/105)).
 
 **Editing**

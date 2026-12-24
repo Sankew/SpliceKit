@@ -7673,7 +7673,7 @@ static NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
             if (style) [panel setStyle:style];
         }
         [panel showPanel];
-        if (file && panel.status == SpliceKitCaptionStatusTranscribing) {
+        if (panel.isGenerating || (file && panel.status == SpliceKitCaptionStatusTranscribing)) {
             alreadyTranscribing = YES;
         } else if (file) {
             [panel transcribeFile:file];
@@ -7730,6 +7730,7 @@ static NSDictionary *SpliceKit_handleCaptionsGetStyles(NSDictionary *params) {
 }
 
 static NSDictionary *SpliceKit_handleCaptionsSetStyle(NSDictionary *params) {
+    [[SpliceKitCaptionPanel sharedPanel] ensurePersistedStateLoaded];
     NSString *presetID = params[@"presetID"];
     SpliceKitCaptionStyle *style = nil;
 
@@ -7752,6 +7753,7 @@ static NSDictionary *SpliceKit_handleCaptionsSetStyle(NSDictionary *params) {
 
 static NSDictionary *SpliceKit_handleCaptionsSetGrouping(NSDictionary *params) {
     SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+    [panel ensurePersistedStateLoaded];
     NSString *mode = params[@"mode"];
     if ([mode isEqualToString:@"words"]) panel.groupingMode = SpliceKitCaptionGroupingByWordCount;
     else if ([mode isEqualToString:@"sentence"]) panel.groupingMode = SpliceKitCaptionGroupingBySentence;
@@ -7770,6 +7772,8 @@ static NSDictionary *SpliceKit_handleCaptionsSetGrouping(NSDictionary *params) {
 static NSDictionary *SpliceKit_handleCaptionsGenerate(NSDictionary *params) {
     SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
     if (panel.isGenerating) return @{@"error": @"Captions are already being generated. Check captions.getState."};
+    if (panel.status == SpliceKitCaptionStatusTranscribing)
+        return @{@"error": @"A transcription is running. Try again when captions.getState says it is ready."};
 
     // Load the open project's saved state first, so it doesn't replace these options.
     [panel ensurePersistedStateLoaded];

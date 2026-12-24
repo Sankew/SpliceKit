@@ -35,7 +35,7 @@ BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **err
     savedStates[[sequence displayName]] = saved;
     return YES;
 }
-static NSString *savedText(NSString *project) { return [savedStates[project][@"transcript"][@"words"] firstObject][@"text"]; }
+static NSString *savedText(NSString *project) { return [savedStates[project][@"captionTranscript"][@"words"] firstObject][@"text"]; }
 
 static int checkWordOwnership(void) {
     TestStoryItem *a = [TestStoryItem new], *b = [TestStoryItem new], *c = [TestStoryItem new];
@@ -59,15 +59,48 @@ static int checkWordOwnership(void) {
     // Transcription of A finishes while B is open.
     SpliceKitTranscriptWord *word = [SpliceKitTranscriptWord new];
     word.text = @"transcribed"; word.endTime = word.duration = 1;
-    [panel transcriptionFinishedWithWords:@[word] sequence:a];
+    savedStates[@"A"][@"captions"] = @{@"draftStyle": @{@"font": @"A's font"}};
+    [panel transcriptionFinishedWithWords:@[word] sequence:a key:@"A"];
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, false);
+    CHECK([savedStates[@"A"][@"captions"][@"draftStyle"] isEqual:@{@"font": @"A's font"}]);
     CHECK([savedText(@"A") isEqual:@"transcribed"] && [savedText(@"B") isEqual:@"corrected"]);
 
     // C has nothing saved, so another project's words are neither exported nor saved there.
     timeline.sequence = c;
     [panel ensurePersistedStateLoaded];
     CHECK(![panel wordsFitOpenProject] && [panel exportSRT:@"/dev/null"][@"error"] && !savedText(@"C"));
-    [panel transcriptionFinishedWithWords:@[word] sequence:nil];
+    [panel transcriptionFinishedWithWords:@[word] sequence:nil key:@""];
+    CHECK(![panel wordsFitOpenProject]);
+    [panel transcriptionFinishedWithWords:@[word] sequence:nil key:nil];
     CHECK([panel wordsFitOpenProject] && !savedText(@"C"));
+
+    // Each project keeps its own grouping, and the transcript panel its own words.
+    timeline.sequence = a;
+    [panel setWordsManually:words(@"first")];
+    panel.maxWordsPerSegment = 7;
+    [panel persistCaptionDraftStateForCurrentSequence];
+    timeline.sequence = c;
+    savedStates[@"C"] = [@{@"captions": @{@"draftGrouping": @{@"maxWords": @2}}} mutableCopy];
+    [panel ensurePersistedStateLoaded];
+    CHECK(panel.maxWordsPerSegment == 2);
+    timeline.sequence = a;
+    savedStates[@"A"][@"transcript"] = @{@"words": @[@{@"text": @"raw"}]};
+    [panel ensurePersistedStateLoaded];
+    CHECK(panel.maxWordsPerSegment == 7 && [panel.words.firstObject.text isEqual:@"first"]);
+    CHECK([[savedStates[@"A"][@"transcript"][@"words"] firstObject][@"text"] isEqual:@"raw"]);
+
+    // Options set before a first transcription survive it.
+    TestStoryItem *d = [TestStoryItem new];
+    d.displayName = @"D";
+    timeline.sequence = d;
+    [panel ensurePersistedStateLoaded];
+    [panel persistCaptionDraftStateForCurrentSequence];
+    panel.maxWordsPerSegment = 4;
+    [panel ensurePersistedStateLoaded];
+    CHECK(panel.maxWordsPerSegment == 4);
+
+    panel.status = SpliceKitCaptionStatusTranscribing;
+    CHECK([panel generateExclusively:^NSDictionary *{ return @{@"status": @"ok"}; }][@"error"]);
     puts("PASS caption words stay with the project they came from");
     return 0;
 }
