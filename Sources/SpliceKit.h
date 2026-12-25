@@ -75,6 +75,8 @@ id SpliceKit_projectSequenceNamed(NSString *name); // main thread only
 BOOL SpliceKit_trashProject(id project); // main thread only
 NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequence); // not on the main thread
 NSDictionary *SpliceKit_loadSequenceState(id sequence);
+// Identifies the saved file's contents without reading it, or nil if there is none.
+NSString *SpliceKit_sequenceStateRevision(id sequence);
 BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **error);
 
 #pragma mark - Safe Install

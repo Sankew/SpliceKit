@@ -618,6 +618,7 @@ static SpliceKitCaptionAnimation SpliceKitCaption_animationFromName(NSString *na
 @property (atomic, copy) NSString *lastRestoredSequenceKey; // whose style and grouping are loaded
 @property (nonatomic, copy) NSString *lastHeadlessRestoredSequenceKey;
 @property (nonatomic, copy) NSString *lastHealedSequenceKey;
+@property (nonatomic, copy) NSString *revisionWithoutCaptions;
 @property (nonatomic, strong) id automaticRestoreObserver;
 @property (nonatomic) NSUInteger automaticRestoreGeneration;
 - (double)captionFrameDurationSeconds;
@@ -5866,6 +5867,14 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
         return;
     }
 
+    // This runs seven times whenever a window becomes main. The state of a long
+    // project is megabytes of JSON, so settle the usual answers without it.
+    BOOL panelVisible = (self.panel && self.panel.isVisible);
+    NSString *restoredKey = panelVisible ? self.lastHealedSequenceKey : self.lastHeadlessRestoredSequenceKey;
+    if (restoredKey && [restoredKey isEqual:SpliceKitCaption_sequenceKey(sequence)]) return;
+    NSString *revision = SpliceKit_sequenceStateRevision(sequence);
+    if (revision && [revision isEqual:self.revisionWithoutCaptions]) return;
+
     NSDictionary *state = SpliceKit_loadSequenceState(sequence);
     NSDictionary *captions = [state[@"captions"] isKindOfClass:[NSDictionary class]] ? state[@"captions"] : nil;
     NSArray *runtimeEntries = [captions[@"generatedRuntimeEntries"] isKindOfClass:[NSArray class]]
@@ -5874,7 +5883,6 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
         ? captions[@"generatedStyle"] : nil;
     NSString *sequenceKey = [state[@"sequenceIdentity"] isKindOfClass:[NSDictionary class]]
         ? state[@"sequenceIdentity"][@"cacheKey"] : nil;
-    BOOL panelVisible = (self.panel && self.panel.isVisible);
     SpliceKit_log(@"[Captions] Persisted caption repair begin: sequenceKey=%@ panelVisible=%@ runtimeEntries=%lu",
                   sequenceKey ?: @"<nil>",
                   panelVisible ? @"YES" : @"NO",
@@ -5886,18 +5894,8 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     // lower-third position without requiring the user to open the panel.
     if (runtimeEntries.count == 0 || !styleDict) {
         SpliceKit_log(@"[Captions] Persisted caption repair skipped: runtime entries or style missing");
+        self.revisionWithoutCaptions = revision;
         return;
-    }
-    if (panelVisible) {
-        if (sequenceKey.length > 0 && [self.lastHealedSequenceKey isEqualToString:sequenceKey]) {
-            SpliceKit_log(@"[Captions] Persisted caption repair skipped: panel-visible restore already completed for %@", sequenceKey);
-            return;
-        }
-    } else {
-        if (sequenceKey.length > 0 && [self.lastHeadlessRestoredSequenceKey isEqualToString:sequenceKey]) {
-            SpliceKit_log(@"[Captions] Persisted caption repair skipped: headless restore already completed for %@", sequenceKey);
-            return;
-        }
     }
 
     SpliceKitCaptionStyle *generatedStyle = [SpliceKitCaptionStyle fromDictionary:styleDict];

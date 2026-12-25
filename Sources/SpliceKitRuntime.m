@@ -13,6 +13,7 @@
 #import <AppKit/AppKit.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#include <sys/stat.h>
 
 #pragma mark - Safe Message Sending
 //
@@ -215,6 +216,15 @@ static NSDictionary *SpliceKit_readState(NSString *path) {
     if ([json isKindOfClass:[NSDictionary class]]) return json;
     SpliceKit_log(@"[State] Failed to parse %@: %@", path, error.localizedDescription);
     return nil;
+}
+
+NSString *SpliceKit_sequenceStateRevision(id sequence) {
+    // Every save replaces the file, so its inode and change time both move.
+    NSString *key = SpliceKit_sequenceIdentity(sequence)[@"cacheKey"];
+    struct stat st;
+    if (!key || stat(SpliceKit_statePath(key).fileSystemRepresentation, &st)) return nil;
+    return [NSString stringWithFormat:@"%@.%llu.%lld.%ld.%ld", key, st.st_ino, st.st_size,
+            st.st_ctimespec.tv_sec, st.st_ctimespec.tv_nsec];
 }
 
 NSDictionary *SpliceKit_loadSequenceState(id sequence) {
