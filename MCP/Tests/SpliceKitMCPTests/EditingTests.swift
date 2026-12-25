@@ -2496,3 +2496,48 @@ private let bladeTarget: Value = ["status": "ok", "frameRate": 50, "sequenceHand
     let call = Data(#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"arguments":{"text":"\"experimental\""}}}"#.utf8)
     #expect(ClientTransport.readable(call) == call)
 }
+
+/// Both ends non-blocking, as some clients leave them.
+private func transportPipes() throws -> (transport: ClientTransport, toServer: FileHandle, fromServer: FileHandle, keep: [Pipe]) {
+    let requests = Pipe(), replies = Pipe()
+    for descriptor in [requests.fileHandleForReading.fileDescriptor, replies.fileHandleForWriting.fileDescriptor] {
+        guard fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK) == 0 else { throw POSIXError(.EBADF) }
+    }
+    let transport = ClientTransport(input: requests.fileHandleForReading.fileDescriptor,
+                                    output: replies.fileHandleForWriting.fileDescriptor)
+    return (transport, requests.fileHandleForWriting, replies.fileHandleForReading, [requests, replies])
+}
+
+@Test func transportJoinsSplitMessagesAndEndsWithTheClient() async throws {
+    let (transport, toServer, _, pipes) = try transportPipes()
+    try await transport.connect()
+    let large = String(repeating: "x", count: 200_000)
+    let writer = Task.detached {
+        try toServer.write(contentsOf: Data("one\n\ntw".utf8))
+        try await Task.sleep(for: .milliseconds(30))
+        try toServer.write(contentsOf: Data("o\n\(large)\nunfinished".utf8))
+        try toServer.close()
+    }
+    var received: [String] = []
+    for try await message in await transport.receive() { received.append(String(decoding: message, as: UTF8.self)) }
+    try await writer.value
+    #expect(received == ["one", "two", large])
+    withExtendedLifetime(pipes) {}
+}
+
+@Test func transportKeepsLargeRepliesWholeWhenSentTogether() async throws {
+    let (transport, _, fromServer, pipes) = try transportPipes()
+    // Each is larger than a pipe holds, so every write has to wait for the reader.
+    let replies = (0..<8).map { Data(repeating: UInt8(ascii: "a") + UInt8($0), count: 150_000) }
+    let reader = Task.detached { () -> [Data] in
+        var bytes = Data()
+        while bytes.count < replies.count * 150_001 { bytes.append(fromServer.availableData) }
+        return bytes.split(separator: 10).map { Data($0) }
+    }
+    try await withThrowingTaskGroup(of: Void.self) { group in
+        for reply in replies { group.addTask { try await transport.send(reply) } }
+        try await group.waitForAll()
+    }
+    #expect(Set(await reader.value) == Set(replies))
+    withExtendedLifetime(pipes) {}
+}
