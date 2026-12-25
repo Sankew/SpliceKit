@@ -7668,11 +7668,13 @@ static NSDictionary *SpliceKit_handleCaptionsOpen(NSDictionary *params) {
 
     SpliceKit_executeOnMainThread(^{
         SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel sharedPanel];
+        // Show it first: that loads the open project's saved grouping, and setting a style
+        // saves whichever grouping the panel holds.
+        [panel showPanel];
         if (presetID) {
             SpliceKitCaptionStyle *style = [SpliceKitCaptionStyle presetWithID:presetID];
             if (style) [panel setStyle:style];
         }
-        [panel showPanel];
         if (panel.isGenerating || (file && panel.status == SpliceKitCaptionStatusTranscribing)) {
             alreadyTranscribing = YES;
         } else if (file) {
@@ -22431,18 +22433,18 @@ static id SpliceKit_findSequenceNamedInActiveLibraries(NSString *projectName) {
         objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
     if (![libs isKindOfClass:[NSArray class]]) return nil;
 
+    // The project's own name, in any library, beats a longer one: "Cut" must not find "Cut 2".
+    NSDictionary *sameName = nil, *partial = nil;
     for (id library in (NSArray *)libs) {
-        if (!library) continue;
-
-        NSArray *projects = SpliceKit_projectsInLibrary(library);
-        for (NSDictionary *project in projects)
-            if ([project[@"name"] isEqualToString:projectName]) return SpliceKit_sequenceForProject(project);
-        for (NSDictionary *project in projects)
-            if ([project[@"name"] localizedCaseInsensitiveContainsString:projectName])
-                return SpliceKit_sequenceForProject(project);
+        for (NSDictionary *project in SpliceKit_projectsInLibrary(library)) {
+            NSString *name = project[@"name"];
+            if ([name isEqualToString:projectName]) return SpliceKit_sequenceForProject(project);
+            if ([name localizedCaseInsensitiveCompare:projectName] == NSOrderedSame) sameName = sameName ?: project;
+            else if ([name localizedCaseInsensitiveContainsString:projectName]) partial = partial ?: project;
+        }
     }
-
-    return nil;
+    NSDictionary *found = sameName ?: partial;
+    return found ? SpliceKit_sequenceForProject(found) : nil;
 }
 
 static BOOL SpliceKit_loadSequenceInActiveEditor(id sequence) {
@@ -22542,7 +22544,7 @@ static NSDictionary *SpliceKit_createNativeProjectSequence(NSString *projectName
     id sequence = nil;
     for (int attempt = 0; attempt < 40 && !sequence; attempt++) {
         [[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.1]];
-        sequence = SpliceKit_findSequenceNamedInActiveLibraries(projectName);
+        sequence = SpliceKit_projectSequenceNamed(projectName);
     }
     if (!sequence) {
         diag[@"error"] = @"Created the native project clip, but could not resolve the backing sequence";
