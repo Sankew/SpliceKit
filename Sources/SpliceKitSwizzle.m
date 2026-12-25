@@ -12,7 +12,6 @@
 
 #import "SpliceKit.h"
 #import <dlfcn.h>
-#import <mach-o/dyld.h>
 
 // One entry per class (or metaclass) and selector. Keep both implementations
 // so a rollback cannot silently overwrite another plugin's later replacement.
@@ -99,8 +98,10 @@ BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) {
 }
 
 void SpliceKit_visitAppClasses(BOOL (^matches)(const char *name), void (^visit)(Class cls)) {
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char *image = _dyld_get_image_name(i);
+    unsigned int images = 0;
+    const char **paths = objc_copyImageNames(&images);
+    for (unsigned int i = 0; i < images; i++) {
+        const char *image = paths[i];
         if (!image || !strncmp(image, "/System/", 8) || !strncmp(image, "/usr/lib/", 9)) continue;
         unsigned int count = 0;
         const char **names = objc_copyClassNamesForImage(image, &count);
@@ -110,6 +111,7 @@ void SpliceKit_visitAppClasses(BOOL (^matches)(const char *name), void (^visit)(
         }
         free(names);
     }
+    free(paths);
     objc_enumerateClasses(OBJC_DYNAMIC_CLASSES, NULL, NULL, Nil, ^(Class cls, BOOL *stop) {
         if (matches(class_getName(cls))) visit(cls);
     });

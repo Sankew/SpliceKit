@@ -226,18 +226,11 @@ void SpliceKit_installHapticBridge(void) {
     NSUInteger n = SK_haptic_swizzleAllPerformerClasses();
 
     // Touching +defaultPerformer forces lazy concrete-class registration on
-    // some macOS releases; if our first sweep missed because the performer
-    // class wasn't loaded yet, a follow-up sweep catches it.
-    if (n == 0) {
-        Class managerCls = NSClassFromString(@"NSHapticFeedbackManager");
-        if (managerCls) {
-            id performer = ((id (*)(id, SEL))objc_msgSend)((id)managerCls, @selector(defaultPerformer));
-            if (performer) {
-                n = SK_haptic_swizzleAllPerformerClasses();
-                if (n == 0 && SK_haptic_swizzleClass(object_getClass(performer))) n = 1;
-            }
-        }
-    }
+    // some macOS releases, and the live performer can come from another image.
+    // Hook it unless one of the classes above already answers for it.
+    id performer = [NSHapticFeedbackManager defaultPerformer];
+    if (performer && [performer methodForSelector:@selector(performFeedbackPattern:performanceTime:)] !=
+                     (IMP)SK_haptic_swizzledPerform && SK_haptic_swizzleClass(object_getClass(performer))) n++;
 
     sHapticBridgeInstalled = YES;
     SpliceKit_log(@"[HapticBridge] installed: %lu performer class(es) swizzled — "
