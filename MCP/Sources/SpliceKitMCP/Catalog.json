@@ -1168,7 +1168,7 @@
     },
     {
       "name": "import_url",
-      "description": "Download a remote media URL, import it into Final Cut Pro, and optionally\nplace it into the active timeline.\n\nArgs:\n    url: Direct media URL (.mp4, .mov, .m4v, .webm) or a supported provider URL\n        like YouTube or Vimeo.\n    mode: \"import_only\", \"insert_at_playhead\", or \"append_to_timeline\".\n    target_event: Optional event name override.\n    title: Optional clip title override.\n    highest_quality: If True, fetch the highest available resolution from\n        YouTube/Vimeo (1080p/1440p/4K via VP9/AV1 when needed). Default False\n        downloads the best progressive mp4 (typically 720p) for faster imports.\n    wait_until_complete: If False, returns immediately with a job_id that can\n        be polled via import_url_status().\n\nNotes:\n    Provider URLs rely on yt-dlp + ffmpeg being available to the modded app.\n",
+      "description": "Download a remote media URL, import it into Final Cut Pro, and optionally\nplace it into the active timeline.\n\nArgs:\n    url: Direct media URL (.mp4, .mov, .m4v, .webm) or a supported provider URL\n        like YouTube or Vimeo.\n    mode: \"import_only\", \"insert_at_playhead\", or \"append_to_timeline\".\n    target_event: Optional event name override.\n    title: Optional clip title override.\n    highest_quality: If True, fetch the highest available resolution from\n        YouTube/Vimeo (1080p/1440p/4K via VP9/AV1 when needed). Default False\n        downloads the best progressive mp4 (typically 720p) for faster imports.\n    wait_until_complete: If False, returns immediately with a job_id for\n        import_url_status(). Use False for a download that may take over 30\n        seconds, then pass wait_seconds to import_url_status().\n\nNotes:\n    Provider URLs rely on yt-dlp + ffmpeg being available to the modded app.\n",
       "inputSchema": {
         "properties": {
           "url": {
@@ -1230,12 +1230,17 @@
     },
     {
       "name": "import_url_status",
-      "description": "Check the current status of a URL import job.",
+      "description": "Check the current status of a URL import job.\n\nArgs:\n    wait_seconds: Wait up to this long (0 to 25) for the import to finish.\n        Use this instead of checking repeatedly.\n",
       "inputSchema": {
         "properties": {
           "job_id": {
             "title": "Job Id",
             "type": "string"
+          },
+          "wait_seconds": {
+            "default": 0,
+            "title": "Wait Seconds",
+            "type": "number"
           }
         },
         "required": [
@@ -2054,9 +2059,15 @@
     },
     {
       "name": "get_transcript",
-      "description": "Pass the returned revision as expected_revision for edits. Read again after each edit.\n\nGet the current transcript state, including all words with timestamps, speakers, and silences.\n\nReturns:\n- status: idle/transcribing/ready/error\n- wordCount: number of transcribed words\n- silenceCount: number of detected pauses/silences\n- text: full transcript text (with segment headers and silence markers)\n- words: array of {index, text, startTime, endTime, duration, confidence, speaker}\n- silences: array of {startTime, endTime, duration, startTimecode, endTimecode}\n- progress: {completed, total} when transcribing\n\nUse this after open_transcript() to check when transcription is complete\nand to get the word list for editing operations.\n",
+      "description": "Pass the returned revision as expected_revision for edits. Read again after each edit.\n\nGet the current transcript state, including all words with timestamps, speakers, and silences.\n\nReturns:\n- status: idle/transcribing/ready/error\n- wordCount: number of transcribed words\n- silenceCount: number of detected pauses/silences\n- text: full transcript text (with segment headers and silence markers)\n- words: array of {index, text, startTime, endTime, duration, confidence, speaker}\n- silences: array of {startTime, endTime, duration, startTimecode, endTimecode}\n- progress: {completed, total} when transcribing\n\nUse this after open_transcript() to check when transcription is complete\nand to get the word list for editing operations.\n\nArgs:\n    wait_seconds: Wait up to this long (0 to 25) for transcription to finish.\n        Use this instead of checking repeatedly.\n",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "wait_seconds": {
+            "default": 0,
+            "title": "Wait Seconds",
+            "type": "number"
+          }
+        },
         "title": "get_transcriptArguments",
         "type": "object"
       },
@@ -6316,9 +6327,15 @@
     },
     {
       "name": "get_caption_state",
-      "description": "Get the current caption panel state.\n\nReturns status, word count, segment count, current style, and segment list.\nUse after open_captions() to check transcription progress.\n",
+      "description": "Get the current caption panel state.\n\nReturns status, word count, segment count, current style, and segment list.\nUse after open_captions() to check transcription progress.\n\nArgs:\n    wait_seconds: Wait up to this long (0 to 25) for transcription or caption generation to finish.\n        Use this instead of checking repeatedly.\n",
       "inputSchema": {
-        "properties": {},
+        "properties": {
+          "wait_seconds": {
+            "default": 0,
+            "title": "Wait Seconds",
+            "type": "number"
+          }
+        },
         "title": "get_caption_stateArguments",
         "type": "object"
       },

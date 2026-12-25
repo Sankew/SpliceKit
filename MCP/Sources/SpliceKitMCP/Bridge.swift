@@ -210,6 +210,12 @@ extension Value {
             !self["failedIndex"].isNull || !self["failedRepetition"].isNull
     }
 
+    /// Whether a transcript, caption or URL import state is still changing.
+    var isJobRunning: Bool {
+        ["transcribing", "generating"].contains(self["status"].text) ||
+            ["queued", "resolving", "downloading", "normalizing", "importing", "inserting"].contains(self["state"].text)
+    }
+
     var isFiniteNumber: Bool {
         (intValue != nil || doubleValue != nil) && number.isFinite
     }
