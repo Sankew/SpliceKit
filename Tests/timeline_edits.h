@@ -263,6 +263,26 @@ static void checkTranscriptEdits(void) {
     [longStory.lastObject setFileURL:nil];
     CHECK(![longEdit matches] && ![[FixtureEdit capture].rows.lastObject[@"source"][@"linear"] boolValue]);
     puts("PASS analysis and revision check include item 501 and offline media");
+
+    // Clips can reach one file through a link and directly. Following the link
+    // once per pass must still notice it moving between passes.
+    NSURL *link = [timelineMedia URLByAppendingPathExtension:@"link"], *other = [timelineMedia URLByAppendingPathExtension:@"other"];
+    CHECK([@"another" writeToURL:other atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    CHECK([NSFileManager.defaultManager createSymbolicLinkAtURL:link withDestinationURL:timelineMedia error:nil]);
+    host = editFixture();
+    FixtureAnchoredClip *linked = host.clips.firstObject;
+    linked.fileURL = link; linked.originalMediaURL = timelineMedia;
+    FixtureEdit *linkedEdit = [FixtureEdit capture];
+    CHECK([linkedEdit.rows.firstObject[@"source"][@"path"] isEqual:timelineMedia.path] && [linkedEdit matches]);
+    linked.originalMediaURL = link;
+    CHECK([linkedEdit matches]);
+    CHECK([NSFileManager.defaultManager removeItemAtURL:link error:nil]);
+    CHECK([NSFileManager.defaultManager createSymbolicLinkAtURL:link withDestinationURL:other error:nil]);
+    CHECK(![linkedEdit matches]);
+    linked.originalMediaURL = timelineMedia;
+    CHECK([[[FixtureEdit capture] rows].firstObject[@"source"][@"unavailable"] boolValue]);
+    CHECK([NSFileManager.defaultManager removeItemAtURL:link error:nil] && [NSFileManager.defaultManager removeItemAtURL:other error:nil]);
+    puts("PASS each storyline pass follows media links afresh");
 }
 
 static void checkSceneEdits(void) {
