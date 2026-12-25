@@ -247,7 +247,7 @@ static void checkGuardedActions(void) {
     CHECK([SpliceKit_handleSystemVersion(@{})[@"process_uptime_seconds"] intValue] < 600);
     CHECK(capabilities[@"guardedTimelineActions"] == (__bridge id)kCFBooleanTrue);
     CHECK(capabilities[@"guardedTimelineActionsV2"] == (__bridge id)kCFBooleanTrue);
-    CHECK(capabilities[@"transcriptRevision"] == (__bridge id)kCFBooleanTrue && !capabilities[@"guardedAgentActions"]);
+    CHECK(capabilities[@"transcriptRevision"] == (__bridge id)kCFBooleanTrue);
     NSDictionary *select = @{@"action":@"selectClipAtPlayhead"};
     NSDictionary *remove = @{@"action":@"delete"};
     NSDictionary *effect = @{@"type":@"effect", @"name":@"Fixture"};

@@ -234,7 +234,7 @@ printf '%s\\n' "$HOME/private scratch"
         self.env["CLANG_ERROR"] = "Review the Xcode license"
         status, output = self.run_script(TOOLKIT, "flip")
         self.assertNotEqual(status, 0)
-        self.assertIn("license", output)
+        self.assertIn(self.env["CLANG_ERROR"], output)
         self.assertIn("Software Update", output)
         self.assertNotIn("--install", self.calls())
         self.assertFalse((self.root / "Plugins/EditorToolkit/build").exists())
