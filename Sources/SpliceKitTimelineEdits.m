@@ -192,15 +192,15 @@ static BOOL SKEditNormalSpeed(id item) {
 // Compare the resolved originals reported by all available accessors. A
 // relink can leave a stale representative alongside a new clip asset.
 // Resolving symlinks reads every folder on the path. Pieces of one source share
-// a URL, so resolved keeps each answer for a single pass over the storyline.
-static NSURL *SKEditMediaURL(id item, id media, NSMutableDictionary *resolved, BOOL *ambiguous) {
+// a URL, so resolved keeps each path for a single pass over the storyline.
+static NSString *SKEditMediaPath(id item, id media, NSMutableDictionary *resolved, BOOL *ambiguous) {
     id rep = SKEditObject(media, @"originalMediaRep");
     id paths = SKEditObject(rep, @"fileURLs");
     id references = SKEditObject(SKEditObject(item, @"clipRef"), @"assets");
     NSArray *urls = SKEditArray(paths), *assets = SKEditArray(references);
     *ambiguous = YES;
     if ((paths && !urls) || (references && !assets) || urls.count > 1 || assets.count > 1) return nil;
-    NSURL *original = nil;
+    NSString *original = nil;
     for (id candidate in @[SKEditObject(item, @"originalMediaURL") ?: NSNull.null,
                             SKEditObject(media, @"originalMediaURL") ?: NSNull.null,
                             SKEditObject(rep, @"originalMediaURL") ?: NSNull.null,
@@ -209,8 +209,8 @@ static NSURL *SKEditMediaURL(id item, id media, NSMutableDictionary *resolved, B
                             SKEditObject(assets.firstObject, @"originalMediaURL") ?: NSNull.null]) {
         if (candidate == NSNull.null) continue;
         if (![candidate isKindOfClass:NSURL.class] || ![candidate isFileURL]) return nil;
-        NSURL *target = resolved[candidate] ?: [candidate URLByResolvingSymlinksInPath];
-        if (!target.path.length || (original && ![original.path isEqual:target.path])) return nil;
+        NSString *target = resolved[candidate] ?: [candidate URLByResolvingSymlinksInPath].path;
+        if (!target.length || (original && ![original isEqual:target])) return nil;
         original = resolved[candidate] = target;
     }
     *ambiguous = NO;
@@ -253,12 +253,12 @@ static NSDictionary *SKEditSource(id item, id media, CMTime duration, NSMutableD
     if ([item respondsToSelector:@selector(anchoredLane)])
         source[@"lane"] = @(((NSInteger (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane)));
     BOOL ambiguous = NO;
-    NSURL *url = SKEditMediaURL(item, media, resolved, &ambiguous);
+    NSString *path = SKEditMediaPath(item, media, resolved, &ambiguous);
     if (ambiguous) source[@"unavailable"] = @YES;
-    if (url.path.length) {
-        source[@"path"] = url.path;
-        NSArray *stamp = stamps[url.path] ?: SKEditFileStamp(url);
-        if (stamp) source[@"file"] = stamps[url.path] = stamp;
+    if (path.length) {
+        source[@"path"] = path;
+        NSArray *stamp = stamps[path] ?: SKEditFileStamp([NSURL fileURLWithPath:path]);
+        if (stamp) source[@"file"] = stamps[path] = stamp;
         else source[@"unavailable"] = @YES;
     }
     CMTimeRange clipped = SKEditRange(item, @"clippedRange");
