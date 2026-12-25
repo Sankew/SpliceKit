@@ -28,11 +28,17 @@ id SpliceKit_getActiveTimelineModule(void) { return timeline; }
 void SpliceKit_executeOnMainThread(dispatch_block_t block) { block(); }
 void SpliceKit_log(NSString *format, ...) {}
 NSDictionary *SpliceKit_sequenceIdentity(id sequence) { return sequence ? @{@"cacheKey": [sequence displayName]} : nil; }
-NSDictionary *SpliceKit_loadSequenceState(id sequence) { return savedStates[[sequence displayName]]; }
+static NSUInteger stateReads, stateRevision;
+static BOOL failStateReads;
+NSDictionary *SpliceKit_loadSequenceState(id sequence) { stateReads++; return failStateReads ? nil : savedStates[[sequence displayName]]; }
+NSString *SpliceKit_sequenceStateRevision(id sequence) {
+    return savedStates[[sequence displayName]] ? [NSString stringWithFormat:@"%@.%lu", [sequence displayName], stateRevision] : nil;
+}
 BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **error) {
     NSMutableDictionary *saved = [state mutableCopy];
     saved[@"sequenceIdentity"] = SpliceKit_sequenceIdentity(sequence);
     savedStates[[sequence displayName]] = saved;
+    stateRevision++;
     return YES;
 }
 static NSString *savedText(NSString *project) { return [savedStates[project][@"captionTranscript"][@"words"] firstObject][@"text"]; }
@@ -110,6 +116,41 @@ static int checkWordOwnership(void) {
     return 0;
 }
 
+// Repair is attempted repeatedly, and reading a long project's state is slow.
+static int checkRepairReads(void) {
+    TestStoryItem *a = [TestStoryItem new], *b = [TestStoryItem new];
+    a.displayName = @"A"; b.displayName = @"B";
+    timeline = [TestTimeline new];
+    timeline.sequence = a;
+    savedStates = [NSMutableDictionary dictionary];
+    SpliceKitCaptionPanel *panel = [SpliceKitCaptionPanel new];
+    NSUInteger (^reads)(void) = ^{
+        stateReads = 0;
+        for (int i = 0; i < 7; i++) [panel repairPersistedCaptionsOnCurrentSequenceIfNeeded];
+        return stateReads;
+    };
+    SpliceKit_saveSequenceState(a, @{@"transcript": @{}}, nil);
+    failStateReads = YES;
+    CHECK(reads() == 7);
+    failStateReads = NO;
+    CHECK(reads() == 1 && reads() == 0);
+    SpliceKit_saveSequenceState(b, @{@"transcript": @{}}, nil);
+    timeline.sequence = b;
+    CHECK(reads() == 1);
+
+    // Captions saved later must still be found, and tried until they are restored.
+    SpliceKitCaptionStyle *style = [SpliceKitCaptionStyle new];
+    SpliceKit_saveSequenceState(b, @{@"captions": @{@"generatedStyle": [style toDictionary],
+        @"generatedRuntimeEntries": @[@{@"text": @"Hello"}]}}, nil);
+    CHECK(reads() == 7);
+    panel.lastHeadlessRestoredSequenceKey = @"B";
+    CHECK(reads() == 0);
+    timeline.sequence = a;
+    CHECK(reads() == 1);
+    puts("PASS caption repair reads saved state only when it may need it");
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         CHECK(SpliceKitCaption_mayRestoreText(nil, @"Hello there"));
@@ -118,6 +159,7 @@ int main(void) {
         CHECK(!SpliceKitCaption_mayRestoreText(@"Tell US", @"Tell us"));
         CHECK(!SpliceKitCaption_mayRestoreText(@"Hello their", @"Hello there"));
         puts("PASS caption repair leaves wording the user changed");
+        if (checkRepairReads()) return 1;
 
         TestStoryItem *sequence = [TestStoryItem new], *spine = [TestStoryItem new], *clip = [TestStoryItem new];
         TestStoryItem *ownTitle = [TestStoryItem new];

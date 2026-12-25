@@ -123,6 +123,10 @@ static void checkSequenceState(void) {
     CHECK(!SpliceKit_loadSequenceState(two) && [NSFileManager.defaultManager fileExistsAtPath:onePath]);
     CHECK(SpliceKit_saveSequenceState(one, @{@"captions": @{@"n": @2}}, nil));
     CHECK([SpliceKit_loadSequenceState(one)[@"captions"][@"n"] isEqual:@2] && !SpliceKit_loadSequenceState(two));
+    NSString *revision = SpliceKit_sequenceStateRevision(one);
+    CHECK(revision && [revision isEqual:SpliceKit_sequenceStateRevision(one)]);
+    CHECK(SpliceKit_saveSequenceState(one, @{@"captions": @{@"n": @2}}, nil));
+    CHECK(![revision isEqual:SpliceKit_sequenceStateRevision(one)] && !SpliceKit_sequenceStateRevision(nil));
     one.displayName = @"Renamed";
     CHECK([SpliceKit_loadSequenceState(one)[@"captions"][@"n"] isEqual:@2]);
     [NSFileManager.defaultManager removeItemAtPath:onePath error:nil];
