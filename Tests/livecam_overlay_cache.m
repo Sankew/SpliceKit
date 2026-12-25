@@ -1,6 +1,7 @@
 // The recording clock draws a new full-canvas image every second. The renderer
 // must reuse it within that second and let go of the earlier ones.
 #import "../Sources/SpliceKitLiveCam.m"
+void SpliceKit_log(NSString *format, ...) {}
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "%s:%d failed: %s\n", __FILE__, __LINE__, #c); return 1; } } while (0)
 
 int main(void) {
