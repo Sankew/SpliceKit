@@ -1609,8 +1609,10 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
         return;
     }
 
-    // Clear previous search highlighting
+    // Clear previous search highlighting. Without one edit around the whole
+    // pass, the text view processes every hit separately.
     self.suppressTextViewCallbacks = YES;
+    [storage beginEditing];
     [storage removeAttribute:NSBackgroundColorAttributeName range:fullRange];
 
     NSString *query = self.currentSearchQuery;
@@ -1659,6 +1661,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
         }
     }
 
+    [storage endEditing];
     self.suppressTextViewCallbacks = NO;
 
     if (self.searchResultRanges.count > 0) {
@@ -1677,6 +1680,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
     // Highlight current result more prominently
     NSTextStorage *storage = self.textView.textStorage;
     self.suppressTextViewCallbacks = YES;
+    [storage beginEditing];
 
     // Reset all to standard highlight color
     for (NSValue *rv in self.searchResultRanges) {
@@ -1695,6 +1699,7 @@ static NSArray *SKDecodeNativeWords(id transcript, BOOL *complete) {
                         range:range];
     }
 
+    [storage endEditing];
     self.suppressTextViewCallbacks = NO;
 
     // Scroll to visible
