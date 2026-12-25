@@ -345,7 +345,35 @@ static void checkSceneEdits(void) {
     puts("PASS source, trim, threshold zero, excluded scenes, nonzero origin and guarded offsets");
 }
 
+// The lookup must agree with a plain scan, including where clips overlap
+// and where they are out of order.
+static void checkClipLookup(void) {
+    for (NSArray *lefts in @[@[@0, @2, @4, @6], @[@0, @1.5, @4, @4.5], @[@0, @4, @2, @6], @[@0, @0, @0, @9]]) {
+        FixtureTimeline *host = editFixture();
+        NSMutableArray *story = [NSMutableArray array];
+        for (NSNumber *left in lefts) [story addObject:piece(left.doubleValue, 2, 0)];
+        host.clips = story;
+        FixtureEdit *lookup = [FixtureEdit capture];
+        for (int tick = -4; tick < 100; tick++) {
+            for (NSNumber *nudge in @[@(-5e-8), @0, @5e-8]) {
+                double time = tick / 8.0 + nudge.doubleValue;
+                NSDictionary *expected = nil;
+                NSUInteger matches = 0;
+                for (NSDictionary *row in lookup.rows)
+                    if (time >= [row[@"start"] doubleValue] - 1e-7 && time < [row[@"end"] doubleValue] - 1e-7) {
+                        expected = row;
+                        matches++;
+                    }
+                CHECK([lookup rowAt:time] == (matches == 1 ? expected : nil));
+            }
+        }
+        CHECK(![lookup rowAt:NAN] && ![lookup rowAt:INFINITY]);
+    }
+    puts("PASS clip lookup matches a full scan");
+}
+
 static void checkTimedEdits(void) {
+    checkClipLookup();
     checkTranscriptEdits();
     checkSceneEdits();
     FixtureTimeline *host = editFixture();
