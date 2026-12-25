@@ -213,7 +213,10 @@ uninstall-audio-bus-probe:
 # ---------------------------------------------------------------------------
 MCP_OUTPUT = $(BUILD_DIR)/mcp
 MCP_BINARY = $(MCP_OUTPUT)/splicekit-mcp
-MCP_BUILD = swift build --package-path MCP --product splicekit-mcp --configuration release --arch arm64 --arch x86_64 --only-use-versions-from-resolved-file
+# Set HELPER_ARCHS=arm64 for a faster local build. Releases need both.
+HELPER_ARCHS ?= arm64 x86_64
+MCP_ARCHS_FILE = $(BUILD_DIR)/mcp-archs
+MCP_BUILD = swift build --package-path MCP --product splicekit-mcp --configuration release $(addprefix --arch ,$(HELPER_ARCHS)) --only-use-versions-from-resolved-file
 MCP_CATALOG = MCP/Sources/SpliceKitMCP/Catalog.json
 
 .PHONY: mcp-server
@@ -223,7 +226,11 @@ mcp-server: $(MCP_BINARY) $(MCP_OUTPUT)/Catalog.json
 $(MCP_OUTPUT): | $(BUILD_DIR)
 	@mkdir -p "$@"
 
-$(MCP_BINARY): MCP/Package.swift MCP/Package.resolved $(wildcard MCP/Sources/SpliceKitMCP/*.swift) $(MCP_CATALOG) MCP/Sources/SpliceKitMCP Scripts/Makefile | $(MCP_OUTPUT)
+# Rebuild when the requested architectures change, so a release never reuses a single-slice server.
+$(MCP_ARCHS_FILE): FORCE | $(BUILD_DIR)
+	@echo "$(HELPER_ARCHS)" | cmp -s - "$@" || echo "$(HELPER_ARCHS)" > "$@"
+
+$(MCP_BINARY): $(MCP_ARCHS_FILE) MCP/Package.swift MCP/Package.resolved $(wildcard MCP/Sources/SpliceKitMCP/*.swift) $(MCP_CATALOG) MCP/Sources/SpliceKitMCP Scripts/Makefile | $(MCP_OUTPUT)
 	$(MCP_BUILD)
 	@cp "$$($(MCP_BUILD) --show-bin-path)/splicekit-mcp" "$@"
 
