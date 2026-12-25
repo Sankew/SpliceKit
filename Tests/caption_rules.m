@@ -104,8 +104,16 @@ static int checkWordOwnership(void) {
     CHECK([panel generateCaptions][@"error"] && panel.status == SpliceKitCaptionStatusError);
     CHECK([panel.lastGenerateResult[@"status"] isEqual:@"error"]);
 
+    // A client waiting on the next job must not read this failure as its result.
+    CHECK([[panel getState][@"status"] isEqual:@"error"] && [panel getState][@"error"]);
+    __block NSDictionary *during = nil;
+    [panel generateExclusively:^NSDictionary *{ during = [panel getState]; return @{@"status": @"ok"}; }];
+    CHECK([during[@"status"] isEqual:@"generating"] && !during[@"error"]);
     panel.status = SpliceKitCaptionStatusTranscribing;
+    CHECK([[panel getState][@"status"] isEqual:@"transcribing"] && ![panel getState][@"error"]);
     CHECK([panel generateExclusively:^NSDictionary *{ return @{@"status": @"ok"}; }][@"error"]);
+    [panel transcriptionFinishedWithWords:@[word] sequence:nil key:nil];
+    CHECK([[panel getState][@"status"] isEqual:@"ready"] && ![panel getState][@"error"]);
     puts("PASS caption words stay with the project they came from");
     return 0;
 }

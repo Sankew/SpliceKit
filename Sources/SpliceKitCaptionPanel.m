@@ -1934,6 +1934,7 @@ static NSString *SpliceKitCaption_sequenceKey(id sequence) {
 
     // Until the status changes, an open project doesn't load its own words over these.
     [self regroupSegments];
+    self.errorMessage = nil;
     self.status = SpliceKitCaptionStatusReady;
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -6023,12 +6024,16 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
         case SpliceKitCaptionStatusGenerating: state[@"status"] = @"generating"; break;
         case SpliceKitCaptionStatusError: state[@"status"] = @"error"; break;
     }
+    // Generation has checks to do before it changes the status.
+    if (self.isGenerating) state[@"status"] = @"generating";
 
     state[@"wordCount"] = @(self.mutableWords.count);
     state[@"segmentCount"] = @(self.mutableSegments.count);
     state[@"style"] = [self.style toDictionary];
 
-    if (self.errorMessage) state[@"error"] = self.errorMessage;
+    // An earlier job's error is not the running job's result.
+    BOOL running = self.isGenerating || self.status == SpliceKitCaptionStatusTranscribing;
+    if (self.errorMessage && !running) state[@"error"] = self.errorMessage;
     if (self.lastGenerateResult) state[@"lastGenerateResult"] = self.lastGenerateResult;
 
     // Segments
