@@ -16,17 +16,34 @@
 
 // Check private getter ABIs before asking for a struct or treating a return
 // value as a retained object. An unknown host representation is unavailable.
+// An implemented getter carries its own type. Building a signature also searches
+// every protocol, so keep that for objects which forward the call.
+static const char *SKEditGetterType(id obj, SEL sel) {
+    Method method = class_getInstanceMethod(object_getClass(obj), sel);
+    if (method) return method_getNumberOfArguments(method) == 2 ? method_getTypeEncoding(method) : NULL;
+    NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+    return sig.numberOfArguments == 2 ? sig.methodReturnType : NULL;
+}
+
+static BOOL SKEditGetterHasSize(id obj, SEL sel, NSUInteger size) {
+    const char *type = SKEditGetterType(obj, sel);
+    NSUInteger found = 0;
+    if (!type || type[0] != '{') return NO;
+    NSGetSizeAndAlignment(type, &found, NULL);
+    return found == size;
+}
+
 id SKEditObject(id obj, NSString *key) {
     SEL sel = NSSelectorFromString(key);
     if (![obj respondsToSelector:sel]) return nil;
-    NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
-    if (!sig || sig.numberOfArguments != 2 || sig.methodReturnType[0] != '@') return nil;
+    const char *type = SKEditGetterType(obj, sel);
+    if (!type || type[0] != '@') return nil;
     return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
 CMTime SKEditTime(id obj, NSString *key) {
     SEL sel = NSSelectorFromString(key);
-    if (![obj respondsToSelector:sel] || [obj methodSignatureForSelector:sel].methodReturnLength != sizeof(CMTime))
+    if (![obj respondsToSelector:sel] || !SKEditGetterHasSize(obj, sel, sizeof(CMTime)))
         return kCMTimeInvalid;
     CMTime t = ((CMTime (*)(id, SEL))SK_EDIT_STRET)(obj, sel);
     return CMTIME_IS_NUMERIC(t) && t.timescale > 0 && !t.epoch ? t : kCMTimeInvalid;
@@ -34,7 +51,7 @@ CMTime SKEditTime(id obj, NSString *key) {
 
 CMTimeRange SKEditRange(id obj, NSString *key) {
     SEL sel = NSSelectorFromString(key);
-    if (![obj respondsToSelector:sel] || [obj methodSignatureForSelector:sel].methodReturnLength != sizeof(CMTimeRange))
+    if (![obj respondsToSelector:sel] || !SKEditGetterHasSize(obj, sel, sizeof(CMTimeRange)))
         return kCMTimeRangeInvalid;
     return ((CMTimeRange (*)(id, SEL))SK_EDIT_STRET)(obj, sel);
 }
@@ -159,14 +176,14 @@ static BOOL SKEditNoChildren(id object, NSString *key, BOOL required) {
 static BOOL SKEditNormalSpeed(id item) {
     SEL sel = NSSelectorFromString(@"hasArtisticRetime");
     if (![item respondsToSelector:sel]) return NO;
-    NSMethodSignature *sig = [item methodSignatureForSelector:sel];
-    if (!sig || !strchr("Bc", sig.methodReturnType[0])) return NO;
+    const char *type = SKEditGetterType(item, sel);
+    if (!type || !strchr("Bc", type[0])) return NO;
     if (((BOOL (*)(id, SEL))objc_msgSend)(item, sel)) return NO;
     for (NSString *flag in @[@"isReversed", @"hasVariableSpeed", @"isRetimed"]) {
         SEL test = NSSelectorFromString(flag);
         if (![item respondsToSelector:test]) continue;
-        NSMethodSignature *type = [item methodSignatureForSelector:test];
-        if (!type || !strchr("Bc", type.methodReturnType[0]) ||
+        const char *type = SKEditGetterType(item, test);
+        if (!type || !strchr("Bc", type[0]) ||
             ((BOOL (*)(id, SEL))objc_msgSend)(item, test)) return NO;
     }
     return YES;
@@ -174,14 +191,16 @@ static BOOL SKEditNormalSpeed(id item) {
 
 // Compare the resolved originals reported by all available accessors. A
 // relink can leave a stale representative alongside a new clip asset.
-static NSURL *SKEditMediaURL(id item, id media, BOOL *ambiguous) {
+// Resolving symlinks reads every folder on the path. Pieces of one source share
+// a URL, so resolved keeps each path for a single pass over the storyline.
+static NSString *SKEditMediaPath(id item, id media, NSMutableDictionary *resolved, BOOL *ambiguous) {
     id rep = SKEditObject(media, @"originalMediaRep");
     id paths = SKEditObject(rep, @"fileURLs");
     id references = SKEditObject(SKEditObject(item, @"clipRef"), @"assets");
     NSArray *urls = SKEditArray(paths), *assets = SKEditArray(references);
     *ambiguous = YES;
     if ((paths && !urls) || (references && !assets) || urls.count > 1 || assets.count > 1) return nil;
-    NSURL *original = nil;
+    NSString *original = nil;
     for (id candidate in @[SKEditObject(item, @"originalMediaURL") ?: NSNull.null,
                             SKEditObject(media, @"originalMediaURL") ?: NSNull.null,
                             SKEditObject(rep, @"originalMediaURL") ?: NSNull.null,
@@ -190,9 +209,9 @@ static NSURL *SKEditMediaURL(id item, id media, BOOL *ambiguous) {
                             SKEditObject(assets.firstObject, @"originalMediaURL") ?: NSNull.null]) {
         if (candidate == NSNull.null) continue;
         if (![candidate isKindOfClass:NSURL.class] || ![candidate isFileURL]) return nil;
-        NSURL *resolved = [candidate URLByResolvingSymlinksInPath];
-        if (!resolved.path.length || (original && ![original.path isEqual:resolved.path])) return nil;
-        original = resolved;
+        NSString *target = resolved[candidate] ?: [candidate URLByResolvingSymlinksInPath].path;
+        if (!target.length || (original && ![original isEqual:target])) return nil;
+        original = resolved[candidate] = target;
     }
     *ambiguous = NO;
     return original;
@@ -228,18 +247,18 @@ static NSArray *SKEditLibraryIdentity(id library) {
     return @[url.path, @(st.st_dev), @(st.st_ino)];
 }
 
-static NSDictionary *SKEditSource(id item, id media, CMTime duration, NSMutableDictionary *stamps) {
+static NSDictionary *SKEditSource(id item, id media, CMTime duration, NSMutableDictionary *resolved, NSMutableDictionary *stamps) {
     NSString *cls = NSStringFromClass([item class]);
     NSMutableDictionary *source = [@{@"class":cls} mutableCopy];
     if ([item respondsToSelector:@selector(anchoredLane)])
         source[@"lane"] = @(((NSInteger (*)(id, SEL))objc_msgSend)(item, @selector(anchoredLane)));
     BOOL ambiguous = NO;
-    NSURL *url = SKEditMediaURL(item, media, &ambiguous);
+    NSString *path = SKEditMediaPath(item, media, resolved, &ambiguous);
     if (ambiguous) source[@"unavailable"] = @YES;
-    if (url.path.length) {
-        source[@"path"] = url.path;
-        NSArray *stamp = stamps[url.path] ?: SKEditFileStamp(url);
-        if (stamp) source[@"file"] = stamps[url.path] = stamp;
+    if (path.length) {
+        source[@"path"] = path;
+        NSArray *stamp = stamps[path] ?: SKEditFileStamp([NSURL fileURLWithPath:path]);
+        if (stamp) source[@"file"] = stamps[path] = stamp;
         else source[@"unavailable"] = @YES;
     }
     CMTimeRange clipped = SKEditRange(item, @"clippedRange");
@@ -360,7 +379,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     SEL rangeSel = NSSelectorFromString(@"effectiveRangeOfObject:");
     if (![items isKindOfClass:NSArray.class] || ![_primary respondsToSelector:rangeSel]) return nil;
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:items.count];
-    NSMutableDictionary *stamps = [NSMutableDictionary dictionary];
+    NSMutableDictionary *resolved = [NSMutableDictionary dictionary], *stamps = [NSMutableDictionary dictionary];
     for (id item in [items copy]) {
         CMTimeRange range = ((CMTimeRange (*)(id, SEL, id))SK_EDIT_STRET)(_primary, rangeSel, item);
         if (!SKEditNumericRange(range)) return nil;
@@ -370,7 +389,7 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
         [rows addObject:@{@"item":item, @"media":media ?: NSNull.null,
             @"range":[NSValue valueWithCMTimeRange:range],
             @"start":@(CMTimeGetSeconds(range.start)), @"end":@(CMTimeGetSeconds(end)),
-            @"source":SKEditSource(item, media, range.duration, stamps)}];
+            @"source":SKEditSource(item, media, range.duration, resolved, stamps)}];
     }
     return [self active] ? [rows copy] : nil;
 }

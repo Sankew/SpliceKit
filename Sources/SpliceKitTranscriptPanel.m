@@ -155,7 +155,7 @@ static SpliceKitTranscriptWord *SpliceKitTranscript_wordFromDictionary(NSDiction
     return word;
 }
 
-// Keep the resolved original, like SKEditMediaURL. Subsequent edits compare
+// Keep the resolved original, like SKEditMediaPath. Subsequent edits compare
 // this captured identity directly, even if the link is later retargeted.
 static NSURL *SKTranscriptOriginalURL(NSURL *url) {
     return url.isFileURL ? url.URLByResolvingSymlinksInPath : url;
