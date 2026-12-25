@@ -662,6 +662,33 @@ static void checkUnknownWordEdits(void) {
 }
 @end
 
+// Every edit to a text view's storage lays it out again. A search over a long
+// transcript must not make one for each hit.
+static void checkTranscriptSearch(void) {
+    fixturePanel = [FixtureTranscriptPanel new];
+    NSTextView *view = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 200, 200)];
+    fixturePanel.textView = (id)view;
+    view.string = [@"" stringByPaddingToLength:300 withString:@"ab " startingAtIndex:0];
+    __block NSUInteger passes = 0;
+    id observer = [NSNotificationCenter.defaultCenter addObserverForName:NSTextStorageDidProcessEditingNotification
+        object:view.textStorage queue:nil usingBlock:^(NSNotification *note) { passes++; }];
+    fixturePanel.currentSearchQuery = @"AB";
+    [fixturePanel performSearchHighlighting];
+    CHECK(fixturePanel.searchResultRanges.count == 100 && fixturePanel.currentSearchIndex == 0 && passes == 2);
+    NSColor *(^color)(NSUInteger) = ^(NSUInteger at) {
+        return [view.textStorage attribute:NSBackgroundColorAttributeName atIndex:at effectiveRange:NULL];
+    };
+    NSColor *current = color(0), *other = color(3);
+    CHECK(current && other && ![current isEqual:other] && !color(2) && [color(297) isEqual:other]);
+    [fixturePanel nextResultClicked:nil];
+    CHECK(passes == 3 && [color(0) isEqual:other] && [color(3) isEqual:current]);
+    fixturePanel.currentSearchQuery = @"missing";
+    [fixturePanel performSearchHighlighting];
+    CHECK(passes == 4 && !fixturePanel.searchResultRanges.count && !color(0) && !color(3));
+    [NSNotificationCenter.defaultCenter removeObserver:observer];
+    puts("PASS transcript search edits the text once per pass");
+}
+
 static void checkTranscriptBatchPreflight(void) {
     NSURL *other = [timelineMedia URLByAppendingPathExtension:@"second"];
     CHECK([@"second" writeToURL:other atomically:YES encoding:NSUTF8StringEncoding error:nil]);
@@ -721,6 +748,7 @@ static void checkTranscriptPauses(void) {
     checkLinkedCoverage();
     checkConnectedUnknownCoverage();
     checkTranscriptBatchPreflight();
+    checkTranscriptSearch();
     checkUnknownWordEdits();
     checkNativeCoverage();
     checkSharedPathCoverage();
