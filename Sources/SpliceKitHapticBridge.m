@@ -173,59 +173,46 @@ static void SK_haptic_swizzledPerform(id self, SEL _cmd,
     }
 }
 
-// Locate every loaded ObjC class that conforms to NSHapticFeedbackPerformer
-// and swizzle its instance method. In practice +defaultPerformer returns one
-// concrete class on Force Touch hardware; iterating the runtime makes us
-// resilient to AppKit reorganizing the implementation across macOS versions.
+static BOOL SK_haptic_swizzleClass(Class cls) {
+    SEL targetSel = @selector(performFeedbackPattern:performanceTime:);
+    if (![cls instancesRespondToSelector:targetSel]) return NO;
+
+    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)cls];
+    __block BOOL alreadySwizzled = NO;
+    dispatch_sync(sStateQueue, ^{
+        alreadySwizzled = (sOriginalImps[key] != nil);
+    });
+    if (alreadySwizzled) return NO;
+
+    IMP origImp = SpliceKit_swizzleMethod(cls, targetSel, (IMP)SK_haptic_swizzledPerform);
+    if (!origImp) {
+        SpliceKit_log(@"[HapticBridge] swizzle failed on %@", NSStringFromClass(cls));
+        return NO;
+    }
+    dispatch_sync(sStateQueue, ^{
+        sOriginalImps[key] = [NSValue valueWithPointer:(const void *)origImp];
+    });
+    SpliceKit_log(@"[HapticBridge] swizzled %@ -performFeedbackPattern:performanceTime:",
+                  NSStringFromClass(cls));
+    return YES;
+}
+
+// Swizzle every NSHapticFeedbackPerformer in the image that provides the
+// feedback manager. In practice +defaultPerformer returns one concrete class
+// on Force Touch hardware; asking the runtime makes us resilient to AppKit
+// renaming its implementation across macOS versions.
 static NSUInteger SK_haptic_swizzleAllPerformerClasses(void) {
     Protocol *performerProtocol = objc_getProtocol("NSHapticFeedbackPerformer");
-    if (!performerProtocol) {
+    Dl_info image;
+    if (!performerProtocol || !dladdr((__bridge const void *)NSHapticFeedbackManager.class, &image)) {
         SpliceKit_log(@"[HapticBridge] NSHapticFeedbackPerformer protocol not found; AppKit not loaded?");
         return 0;
     }
 
-    SEL targetSel = @selector(performFeedbackPattern:performanceTime:);
-    unsigned int count = 0;
-    Class *classList = objc_copyClassList(&count);
-    if (!classList) return 0;
-
-    NSUInteger swizzled = 0;
-    for (unsigned int i = 0; i < count; i++) {
-        Class cls = classList[i];
-        // class_conformsToProtocol only checks the immediate class, not the
-        // chain. Walk up so subclasses of an internal performer are still hit.
-        Class probe = cls;
-        BOOL conforms = NO;
-        while (probe) {
-            if (class_conformsToProtocol(probe, performerProtocol)) {
-                conforms = YES;
-                break;
-            }
-            probe = class_getSuperclass(probe);
-        }
-        if (!conforms) continue;
-        if (![cls instancesRespondToSelector:targetSel]) continue;
-
-        NSValue *key = [NSValue valueWithPointer:(__bridge const void *)cls];
-        __block BOOL alreadySwizzled = NO;
-        dispatch_sync(sStateQueue, ^{
-            alreadySwizzled = (sOriginalImps[key] != nil);
-        });
-        if (alreadySwizzled) continue;
-
-        IMP origImp = SpliceKit_swizzleMethod(cls, targetSel, (IMP)SK_haptic_swizzledPerform);
-        if (!origImp) {
-            SpliceKit_log(@"[HapticBridge] swizzle failed on %@", NSStringFromClass(cls));
-            continue;
-        }
-        dispatch_sync(sStateQueue, ^{
-            sOriginalImps[key] = [NSValue valueWithPointer:(const void *)origImp];
-        });
-        swizzled++;
-        SpliceKit_log(@"[HapticBridge] swizzled %@ -performFeedbackPattern:performanceTime:",
-                      NSStringFromClass(cls));
-    }
-    free(classList);
+    __block NSUInteger swizzled = 0;
+    objc_enumerateClasses(image.dli_fbase, NULL, performerProtocol, Nil, ^(Class cls, BOOL *stop) {
+        if (SK_haptic_swizzleClass(cls)) swizzled++;
+    });
     return swizzled;
 }
 
@@ -247,6 +234,7 @@ void SpliceKit_installHapticBridge(void) {
             id performer = ((id (*)(id, SEL))objc_msgSend)((id)managerCls, @selector(defaultPerformer));
             if (performer) {
                 n = SK_haptic_swizzleAllPerformerClasses();
+                if (n == 0 && SK_haptic_swizzleClass(object_getClass(performer))) n = 1;
             }
         }
     }

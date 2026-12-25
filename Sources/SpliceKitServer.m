@@ -10619,26 +10619,6 @@ void SpliceKit_setEffectDragAsAdjustmentClipEnabled(BOOL enabled) {
     }
 }
 
-static Class SpliceKit_findLoadedClassNamed(const char *wantedName) {
-    if (!wantedName) return Nil;
-
-    unsigned int classCount = 0;
-    Class *classes = objc_copyClassList(&classCount);
-    if (!classes) return Nil;
-
-    Class foundClass = Nil;
-    for (unsigned int i = 0; i < classCount; i++) {
-        const char *className = class_getName(classes[i]);
-        if (className && strcmp(className, wantedName) == 0) {
-            foundClass = classes[i];
-            break;
-        }
-    }
-
-    free(classes);
-    return foundClass;
-}
-
 static NSArray *SpliceKit_effectDragSelectedItems(id timelineModule) {
     if (!timelineModule) return nil;
 
@@ -10992,8 +10972,8 @@ void SpliceKit_installEffectDragSwizzlesNow(void) {
                 }
             }
 
-            if (!tlmClass) tlmClass = SpliceKit_findLoadedClassNamed("FFAnchoredTimelineModule");
-            if (!tlkClass) tlkClass = SpliceKit_findLoadedClassNamed("TLKTimelineView");
+            if (!tlmClass) tlmClass = objc_getClass("FFAnchoredTimelineModule");
+            if (!tlkClass) tlkClass = objc_getClass("TLKTimelineView");
 
             if (!tlmClass || !tlkClass) {
                 if (sEffectDragInstallAttempts == 0) {
@@ -11560,7 +11540,6 @@ void SpliceKit_installEffectFavoritesSwizzle(void) {
 
         // Also swizzle masterSubitems to inject "Favorites" category in sidebar
         Class folderClass = objc_getClass("FFBKEffectLibraryFolder");
-        if (!folderClass) folderClass = SpliceKit_findLoadedClassNamed("FFBKEffectLibraryFolder");
         if (folderClass) {
             // Create a runtime subclass for the Favorites folder
             Class favFolderClass = objc_allocateClassPair(folderClass, "SpliceKitFavoritesFolder", 0);
