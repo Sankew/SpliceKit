@@ -1430,7 +1430,8 @@ static void checkBusEffects(void) {
 
     // The first poll finds the clip that carries both effects. Later polls must
     // leave alone what the user switches in Final Cut Pro.
-    CHECK(!SpliceKit_handleMixerGetState(@{})[@"error"]);
+    NSArray *listed = SpliceKit_handleMixerGetState(@{})[@"faders"][0][@"busEffects"];
+    CHECK([[listed valueForKey:@"effectID"] isEqual:(@[@"first", @"second"])]);
     first.enabled = YES;
     second.enabled = NO;
     for (int poll = 0; poll < 2; poll++) CHECK(!SpliceKit_handleMixerGetState(@{})[@"error"]);
