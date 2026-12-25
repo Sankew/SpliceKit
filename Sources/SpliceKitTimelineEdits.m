@@ -297,6 +297,9 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
 @implementation SpliceKitEditSession {
     NSMutableArray<NSDictionary *> *_verifiedChanges;
     NSDictionary *_pendingChange;
+    // The clips in _indexedRows, in time order, for rowAt:.
+    NSArray<NSDictionary *> *_indexedRows;
+    NSData *_spans;
 }
 
 // A void call can throw or return before a change is observable. Keep it
@@ -396,8 +399,42 @@ double SKEditRippleTime(double time, NSArray<NSDictionary *> *removed) {
     return _origin + n * step;
 }
 
+typedef struct { double start, end; NSUInteger row; } SKEditSpan;
+
+// Transcript edits look up every word. Index the clips once per set of rows.
+// nil means they are not in time order, and only a full scan is certain.
+- (NSData *)spansByTime {
+    if (_indexedRows == _rows) return _spans;
+    NSMutableData *spans = [NSMutableData dataWithCapacity:_rows.count * sizeof(SKEditSpan)];
+    SKEditSpan last = {-INFINITY, -INFINITY, 0};
+    for (NSUInteger i = 0; i < _rows.count && spans; ++i) {
+        NSDictionary *row = _rows[i];
+        if ([row[@"source"][@"class"] containsString:@"Transition"]) continue;
+        SKEditSpan span = {[row[@"start"] doubleValue], [row[@"end"] doubleValue], i};
+        if (span.start >= last.start && span.end >= last.end) [spans appendBytes:&span length:sizeof(span)];
+        else spans = nil;
+        last = span;
+    }
+    _indexedRows = _rows;
+    return _spans = spans;
+}
+
 - (NSDictionary *)rowAt:(double)time {
     if (!isfinite(time)) return nil;
+    NSData *index = [self spansByTime];
+    if (index) {
+        const SKEditSpan *spans = index.bytes;
+        NSUInteger low = 0, high = index.length / sizeof(SKEditSpan);
+        while (low < high) {
+            NSUInteger middle = (low + high) / 2;
+            if (time < spans[middle].start - SKEditEpsilon) high = middle;
+            else low = middle + 1;
+        }
+        // Ends are in order too, so any other match is the one just before.
+        if (!low || time >= spans[low - 1].end - SKEditEpsilon) return nil;
+        if (low > 1 && time < spans[low - 2].end - SKEditEpsilon) return nil;
+        return _rows[spans[low - 1].row];
+    }
     NSDictionary *found = nil;
     for (NSDictionary *row in _rows) {
         if (time < [row[@"start"] doubleValue] - SKEditEpsilon || time >= [row[@"end"] doubleValue] - SKEditEpsilon ||
