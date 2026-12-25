@@ -29,7 +29,8 @@ void SpliceKit_executeOnMainThread(dispatch_block_t block) { block(); }
 void SpliceKit_log(NSString *format, ...) {}
 NSDictionary *SpliceKit_sequenceIdentity(id sequence) { return sequence ? @{@"cacheKey": [sequence displayName]} : nil; }
 static NSUInteger stateReads, stateRevision;
-NSDictionary *SpliceKit_loadSequenceState(id sequence) { stateReads++; return savedStates[[sequence displayName]]; }
+static BOOL failStateReads;
+NSDictionary *SpliceKit_loadSequenceState(id sequence) { stateReads++; return failStateReads ? nil : savedStates[[sequence displayName]]; }
 NSString *SpliceKit_sequenceStateRevision(id sequence) {
     return savedStates[[sequence displayName]] ? [NSString stringWithFormat:@"%@.%lu", [sequence displayName], stateRevision] : nil;
 }
@@ -129,6 +130,9 @@ static int checkRepairReads(void) {
         return stateReads;
     };
     SpliceKit_saveSequenceState(a, @{@"transcript": @{}}, nil);
+    failStateReads = YES;
+    CHECK(reads() == 7);
+    failStateReads = NO;
     CHECK(reads() == 1 && reads() == 0);
     SpliceKit_saveSequenceState(b, @{@"transcript": @{}}, nil);
     timeline.sequence = b;
