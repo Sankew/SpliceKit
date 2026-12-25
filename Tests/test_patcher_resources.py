@@ -71,14 +71,14 @@ class PatcherResourceTests(unittest.TestCase):
             )
             swift.chmod(0o755)
 
-            def bundle(signing_allowed, configuration="Debug", action="build"):
+            def bundle(signing_allowed, configuration="Debug", action="build", helper_archs=""):
                 subprocess.run(
                     ["bash", "-c", bundle_phase],
                     env={**os.environ, "PATH": temp + os.pathsep + os.environ["PATH"],
                          "PROJECT_DIR": str(project), "ACTION": action,
                          "BUILT_PRODUCTS_DIR": str(products), "PRODUCT_NAME": "SpliceKit",
                          "CONFIGURATION": configuration, "CODE_SIGNING_ALLOWED": signing_allowed,
-                         "EXPANDED_CODE_SIGN_IDENTITY": "-"},
+                         "EXPANDED_CODE_SIGN_IDENTITY": "-", "HELPER_ARCHS": helper_archs},
                     check=True, capture_output=True, text=True,
                 )
 
@@ -159,6 +159,60 @@ class PatcherResourceTests(unittest.TestCase):
                                      (ROOT / "Scripts/developer-tools.sh").read_bytes())
                     if signing == "YES":
                         self.assert_hardened(binaries + ([stale_helper] if include_helper else []))
+
+            thin = Path(temp) / "thin"
+            subprocess.run(["lipo", executable, "-thin", "arm64", "-output", thin], check=True)
+            shutil.copy2(thin, checkout / "Tools/whisper-transcriber/.build/release/whisper-transcriber")
+            bundle("NO", "Release", "build", "arm64")
+            for action, archs in (("build", ""), ("install", "arm64")):
+                with self.subTest(action=action, archs=archs), self.assertRaises(subprocess.CalledProcessError):
+                    bundle("NO", "Release", action, archs)
+
+    def test_helpers_are_universal_unless_a_local_build_opts_out(self):
+        project_file = ROOT / "Patcher/SpliceKit.xcodeproj/project.pbxproj"
+        plist = subprocess.check_output(["plutil", "-convert", "xml1", "-o", "-", project_file])
+        phases = [phase["shellScript"] for phase in plistlib.loads(plist)["objects"].values()
+                  if phase.get("isa") == "PBXShellScriptBuildPhase"]
+        build_phase = next(script for script in phases if "mcp-server" in script)
+        with tempfile.TemporaryDirectory(prefix="SpliceKit archs ") as temp:
+            # Stop at the first copy: only the architectures requested before it matter.
+            for name in ("make", "swift"):
+                stub = Path(temp) / name
+                stub.write_text(f'#!/bin/bash\nprintf "%s\\n" "{name} $*" >> "$LOG"\n')
+                stub.chmod(0o755)
+            both, arm = "--arch arm64 --arch x86_64", "--arch arm64"
+            for setting, action, flags in (("", "build", both), ("arm64", "build", arm), ("arm64", "install", both)):
+                with self.subTest(setting=setting, action=action):
+                    log = Path(temp) / "log"
+                    log.write_text("")
+                    subprocess.run(["bash", "-c", build_phase], capture_output=True, env={
+                        **os.environ, "PATH": temp + os.pathsep + os.environ["PATH"], "LOG": str(log),
+                        "PROJECT_DIR": temp, "BUILT_PRODUCTS_DIR": temp, "CONFIGURATION": "Release",
+                        "MARKETING_VERSION": "1", "ACTION": action, "HELPER_ARCHS": setting})
+                    make, *packages = log.read_text().splitlines()
+                    self.assertIn(f"HELPER_ARCHS={flags.replace('--arch ', '')} ", make)
+                    self.assertEqual(len(packages), 2)
+                    for package in packages:
+                        self.assertIn(f"--configuration release {flags} --only-use", package)
+
+    def test_switching_helper_architectures_never_reuses_the_other_server(self):
+        with tempfile.TemporaryDirectory(prefix="SpliceKit archs ") as temp:
+            for name in ("Scripts", "MCP"):
+                (Path(temp) / name).symlink_to(ROOT / name, target_is_directory=True)
+            # Stands in for SwiftPM: the "binary" records the slices it was asked for.
+            swift = Path(temp) / "swift"
+            swift.write_text('#!/bin/bash\nif [[ "${!#}" == --show-bin-path ]]; then echo "$PWD/products"; exit; fi\n'
+                             'mkdir -p products; echo run >> runs; grep -oE "(arm64|x86_64)" <<< "$*" | xargs > products/splicekit-mcp\n')
+            swift.chmod(0o755)
+            environment = {**os.environ, "PATH": temp + os.pathsep + os.environ["PATH"]}
+            environment.pop("HELPER_ARCHS", None)
+            for setting in ("arm64", "", "arm64", "arm64 x86_64"):
+                with self.subTest(setting=setting):
+                    subprocess.run(["make", "-f", "Scripts/Makefile", f"HELPER_ARCHS={setting}", "mcp-server"],
+                                   cwd=temp, env=environment, check=True, capture_output=True)
+                    self.assertEqual((Path(temp) / "build/mcp/splicekit-mcp").read_text().strip(),
+                                     setting or "arm64 x86_64")
+            self.assertEqual((Path(temp) / "runs").read_text().count("run"), 2)
 
     def assert_hardened(self, binaries):
         for binary in binaries:

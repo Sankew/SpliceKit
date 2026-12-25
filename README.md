@@ -393,6 +393,8 @@ xcodebuild -project Patcher/SpliceKit.xcodeproj -scheme SpliceKit -configuration
 
 The app is written to `build/xcode/Build/Products/Release/SpliceKit.app`.
 
+For a build you will only run on your own Apple silicon Mac, add `HELPER_ARCHS=arm64` before `build`. This skips the Intel copies of the MCP server and both transcription helpers. Leave it out of anything you share. Archives ignore it and always contain both.
+
 The first build resolves the Swift packages and downloads Lua 5.4.9. It verifies the Lua archive’s SHA-256 and links Lua into the universal SpliceKit dylib. Subsequent builds reuse the copy under `build/`. To build offline, cache the resolved Swift packages and supply a local Lua archive with the Xcode build setting `LUA_URL=file:///absolute/path/to/lua-5.4.9.tar.gz`.
 
 Build the **SpliceKit** scheme in Xcode. Both Debug and Release build without Python. Release builds the MCP server and both transcription helpers for Apple silicon and Intel. Xcode invokes `Scripts/Makefile` for the bridge and companion executables.
