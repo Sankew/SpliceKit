@@ -1021,6 +1021,7 @@ static void checkGain(void) {
         CHECK(reject.boolValue ? !keyed.points.count : [keyed.channelState isEqual:before]);
     }
     checkMixerGain();
+    checkBusEffects();
     checkMixerSessions();
     checkPanelGain();
 }

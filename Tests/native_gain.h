@@ -1364,6 +1364,70 @@ static void checkMixerGain(void) {
     puts("PASS one batch undo, rollback on failed save or late refusal and explicit incomplete recovery");
 }
 
+@interface FixtureBusEffect : NSObject
+@property (copy) NSString *effectID;
+@property (nonatomic) BOOL enabled;
+@property NSUInteger writes;
+@end
+@implementation FixtureBusEffect
+- (NSString *)displayName { return self.effectID; }
+- (void)setEnabled:(BOOL)enabled { _enabled = enabled; self.writes++; }
+@end
+@interface FixtureBusStack : NSObject
+@property (strong) NSMutableArray *effects;
+@property NSUInteger begins, ends;
+@end
+@implementation FixtureBusStack
+- (BOOL)operationRemoveEffectAtIndex:(NSUInteger)index error:(id *)error { [self.effects removeObjectAtIndex:index]; return YES; }
+- (void)actionBegin:(NSString *)name animationHint:(id)hint deferUpdates:(BOOL)defer { self.begins++; }
+- (BOOL)actionEnd:(NSString *)name save:(BOOL)save error:(id *)error { self.ends++; return YES; }
+@end
+@interface FixtureBusCollection : GainClip
+@property (strong) FixtureBusStack *localAudioEffects;
+@end
+@implementation FixtureBusCollection
+- (BOOL)hasAudio { return YES; }
+@end
+
+// The panel numbers the effects it added. Final Cut Pro's own effects shift the stack underneath.
+static void checkBusEffects(void) {
+    FixtureBusCollection *clip = [FixtureBusCollection new];
+    clip.audioRoleIdentifier = @"Music";
+    clip.localAudioEffects = [FixtureBusStack new];
+    clip.localAudioEffects.effects = [NSMutableArray array];
+    for (NSString *identifier in @[@"user", @"first", @"second"]) {
+        FixtureBusEffect *effect = [FixtureBusEffect new];
+        effect.effectID = identifier;
+        [clip.localAudioEffects.effects addObject:effect];
+    }
+    FixtureBusStack *stack = clip.localAudioEffects;
+    FixtureBusEffect *user = stack.effects[0], *first = stack.effects[1], *second = stack.effects[2];
+    for (FixtureBusEffect *effect in stack.effects) { effect.enabled = YES; effect.writes = 0; }
+    GainTimeline *project = gainProject(@[clip]);
+    [sMixerManagedBusEffects removeAllObjects];
+    NSString *role = SpliceKit_handleMixerGetState(@{})[@"faders"][0][@"role"];
+    NSString *scope = SpliceKit_mixerManagedBusScopeKey(project.sequence, project.primaryObject);
+    // An effect added in another project must not shift this project's numbering.
+    SpliceKit_mixerNewManagedBusEntry(role, @"another project", @{@"effectID":@"user"});
+    for (NSString *identifier in @[@"first", @"second"])
+        SpliceKit_mixerNewManagedBusEntry(role, scope, @{@"effectID":identifier});
+
+    NSDictionary *off = @{@"role":role, @"effectIndex":@0, @"enabled":@NO};
+    CHECK([SpliceKit_handleMixerSetBusEffectEnabled(off)[@"ok"] boolValue]);
+    CHECK(user.enabled && !first.enabled && second.enabled && first.writes == 1);
+    CHECK(stack.begins == 1 && stack.ends == 1);
+    // Repeating the same state must not add another undo step.
+    CHECK([SpliceKit_handleMixerSetBusEffectEnabled(off)[@"ok"] boolValue]);
+    CHECK(first.writes == 1 && stack.begins == 1 && stack.ends == 1);
+
+    CHECK([SpliceKit_handleMixerRemoveBusEffect(@{@"role":role, @"effectIndex":@1})[@"ok"] boolValue]);
+    CHECK([stack.effects isEqual:(@[user, first])]);
+    CHECK([SpliceKit_handleMixerRemoveBusEffect(@{@"role":role, @"effectIndex":@0})[@"ok"] boolValue]);
+    CHECK([stack.effects isEqual:@[user]]);
+    [sMixerManagedBusEffects removeAllObjects];
+    puts("PASS bus effect numbers reach the listed effect, leave others alone and never repeat an edit");
+}
+
 static void checkMixerSessions(void) {
     GainClip *clip = gainClip(@"Music.A");
     GainClip *audio = gainClip(@"Music.A");
