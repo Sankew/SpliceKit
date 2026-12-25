@@ -110,4 +110,7 @@ void SpliceKit_visitAppClasses(BOOL (^matches)(const char *name), void (^visit)(
         }
         free(names);
     }
+    objc_enumerateClasses(OBJC_DYNAMIC_CLASSES, NULL, NULL, Nil, ^(Class cls, BOOL *stop) {
+        if (matches(class_getName(cls))) visit(cls);
+    });
 }

@@ -85,7 +85,7 @@ BOOL SpliceKit_saveSequenceState(id sequence, NSDictionary *state, NSError **err
 // Only call from the main thread during startup.
 BOOL SpliceKit_safeInstall(const char *featureName, void (^block)(void));
 
-// Visit classes by name in every loaded image outside macOS. objc_copyClassList
+// Visit classes by name, except those built into macOS. objc_copyClassList
 // first realizes all 88,000 classes in the process, which costs time, 11 MB and
 // a slower cache flush for every later method_setImplementation.
 void SpliceKit_visitAppClasses(BOOL (^matches)(const char *name), void (^visit)(Class cls));

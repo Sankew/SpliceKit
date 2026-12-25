@@ -136,11 +136,13 @@ __attribute__((objc_runtime_name("_TtC9SpliceKit7Fixture"))) @interface TestSwif
 @implementation TestSwiftName @end
 
 static void checkClassVisit(void) {
+    Class added = objc_allocateClassPair(NSObject.class, "TestSequenceAddedLater", 0);
+    objc_registerClassPair(added);
     NSMutableArray *found = [NSMutableArray array];
     SpliceKit_visitAppClasses(^BOOL(const char *name) {
         return strstr(name, "TestSequence") || strstr(name, "SpliceKit.Fixture") || !strcmp(name, "NSObject");
     }, ^(Class cls) { [found addObject:cls]; });
-    CHECK(found.count == 2 && [found containsObject:TestSequence.class] && [found containsObject:TestSwiftName.class]);
+    CHECK(found.count == 3 && [found containsObject:added] && [found containsObject:TestSequence.class] && [found containsObject:TestSwiftName.class]);
     puts("PASS app classes found by name without listing the process");
 }
 
