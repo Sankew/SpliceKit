@@ -671,7 +671,7 @@ static void SpliceKit_installDragSpy(void) {
         Method m = class_getInstanceMethod(cls, @selector(draggingEntered:));
         if (m) {
             sOrigTLKTimelineViewDraggingEntered = method_getImplementation(m);
-            method_setImplementation(m, (IMP)SpliceKit_swizzled_TLKTimelineView_draggingEntered);
+            SpliceKit_setImplementation(cls, m, (IMP)SpliceKit_swizzled_TLKTimelineView_draggingEntered);
             SpliceKit_log(@"[DragSpy] Installed TLKTimelineView draggingEntered: swizzle");
         }
     }
@@ -681,7 +681,7 @@ static void SpliceKit_installDragSpy(void) {
         Method m = class_getInstanceMethod(cls, @selector(draggingEntered:));
         if (m) {
             sOrigLKTileViewDraggingEntered = method_getImplementation(m);
-            method_setImplementation(m, (IMP)SpliceKit_swizzled_LKTileView_draggingEntered);
+            SpliceKit_setImplementation(cls, m, (IMP)SpliceKit_swizzled_LKTileView_draggingEntered);
             SpliceKit_log(@"[DragSpy] Installed LKTileView draggingEntered: swizzle");
         }
     }

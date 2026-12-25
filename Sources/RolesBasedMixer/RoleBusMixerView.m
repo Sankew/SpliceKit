@@ -2057,7 +2057,7 @@ static void rbx_terminate(id app, SEL c, id sender) {
 static void rbx_hookTerminate(void) {
     static BOOL done; if (done || !NSApp) return; done = YES;
     Method m = class_getInstanceMethod([NSApp class], @selector(terminate:)); if (!m) return;
-    gXTerm = method_setImplementation(m, (IMP)rbx_terminate);
+    gXTerm = SpliceKit_setImplementation([NSApp class], m, (IMP)rbx_terminate);
 }
 // (v633-v640, replaced by v641: see rbx_ensureShown) The Role Mixer and the role mixes go together. Opening the mixer (Command-8, toolbar, menu) shows the
 // mixes first when they are hidden (= Show Role Mixes); hiding the mixes (button, menu, undo of Show, switching to a project whose
@@ -2737,25 +2737,25 @@ static void rbx_hookSolo(id self, SEL c, id objs) {
         if (changed) { gSoloOrig(self, c, S.count ? [NSSet setWithSet:S] : nil); return; } } } @catch (id e) { rb_log(@"solo hook exception %@", e); }
     gSoloOrig(self, c, objs); }
 static void rbx_installSolo(void) { Class q = objc_getClass("FFAnchoredSequence"); Method m = q ? class_getInstanceMethod(q, SEL_("setSoloedObjects:")) : NULL; if (!m || gSoloOrig) return;
-    gSoloOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbx_hookSolo); rb_log(@"solo: mix clips solo their role's clips"); }
+    gSoloOrig = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbx_hookSolo); rb_log(@"solo: mix clips solo their role's clips"); }
 static void rbx_install(Class meta) {
     rbx_installSolo();
     Class mc = (gRBXFlags & 8) ? nil : objc_getClass("FFEventLibraryModule");
     if (mc) {
-        Method m = class_getInstanceMethod(mc, SEL_("viewDidLoad")); if (m) { gXVDL = method_getImplementation(m); method_setImplementation(m, (IMP)rbx_hookVDL); }
-        m = class_getInstanceMethod(mc, SEL_("_syncSidebarButtonsToVisibleState")); if (m) { gXSync = method_getImplementation(m); method_setImplementation(m, (IMP)rbx_hookSync); }
-        for (int i = 0; i < 6; i++) { m = class_getInstanceMethod(mc, NSSelectorFromString(kRBXActSel[i])); if (m) { gXAct[i] = method_getImplementation(m); method_setImplementation(m, gXActHooks[i]); } else rb_log(@"mixer: %@ not found", kRBXActSel[i]); }
+        Method m = class_getInstanceMethod(mc, SEL_("viewDidLoad")); if (m) { gXVDL = method_getImplementation(m); SpliceKit_setImplementation(mc, m, (IMP)rbx_hookVDL); }
+        m = class_getInstanceMethod(mc, SEL_("_syncSidebarButtonsToVisibleState")); if (m) { gXSync = method_getImplementation(m); SpliceKit_setImplementation(mc, m, (IMP)rbx_hookSync); }
+        for (int i = 0; i < 6; i++) { m = class_getInstanceMethod(mc, NSSelectorFromString(kRBXActSel[i])); if (m) { gXAct[i] = method_getImplementation(m); SpliceKit_setImplementation(mc, m, gXActHooks[i]); } else rb_log(@"mixer: %@ not found", kRBXActSel[i]); }
     } else rb_log(@"mixer: module hooks skipped/not found");
     { Class k = objc_getClass("PECaplessContainerModule");
       for (int i = 6; i < 9 && k; i++) { SEL sl = NSSelectorFromString(kRBXLDSel[i]); IMP inh = class_getMethodImplementation(class_getSuperclass(k), sl); const char *enc = "@16@0:8";
         IMP prev = class_replaceMethod(k, sl, gXLDHooks[i], enc); gXLD[i] = prev ?: inh; rb_log(@"layout filter on PECaplessContainerModule %@ (own prev=%d)", kRBXLDSel[i], prev != NULL); } }
     for (int i = 0; i < 6; i++) {      // own methods only (an inherited Method would be hooked twice)
         Class k = objc_getClass(i < 3 ? "LKContainerModule" : "LKViewModule"); if (!k) continue; unsigned n = 0; Method *ml = class_copyMethodList(k, &n); SEL sl = NSSelectorFromString(kRBXLDSel[i]);
-        for (unsigned j = 0; j < n; j++) if (method_getName(ml[j]) == sl && !gXLD[i]) { gXLD[i] = method_getImplementation(ml[j]); method_setImplementation(ml[j], gXLDHooks[i]); rb_log(@"layout filter on %s %@", class_getName(k), kRBXLDSel[i]); }
+        for (unsigned j = 0; j < n; j++) if (method_getName(ml[j]) == sl && !gXLD[i]) { gXLD[i] = method_getImplementation(ml[j]); SpliceKit_setImplementation(k, ml[j], gXLDHooks[i]); rb_log(@"layout filter on %s %@", class_getName(k), kRBXLDSel[i]); }
         free(ml);
     }
     Class ac = (gRBXFlags & 64) ? nil : objc_getClass("PEAppController");
-    for (int i = 0; i < 4 && ac; i++) { Method m = class_getInstanceMethod(ac, NSSelectorFromString(kRBXWsSel[i])); if (m) { gXWs[i] = method_getImplementation(m); method_setImplementation(m, gXWsHooks[i]); } else rb_log(@"mixer: %@ not found", kRBXWsSel[i]); }
+    for (int i = 0; i < 4 && ac; i++) { Method m = class_getInstanceMethod(ac, NSSelectorFromString(kRBXWsSel[i])); if (m) { gXWs[i] = method_getImplementation(m); SpliceKit_setImplementation(ac, m, gXWsHooks[i]); } else rb_log(@"mixer: %@ not found", kRBXWsSel[i]); }
 #ifdef ROLEBUS_TEST_ACCESSORS
 #define M(sel, fn, enc) class_replaceMethod(meta, SEL_(sel), (IMP)fn, enc)
     M("rb_x_setHost:", x_setHost, "@@:@"); M("rb_x_show", x_show, "@@:"); M("rb_x_hide", x_hide, "@@:"); M("rb_x_toggle", x_toggle, "@@:"); M("rb_x_status", x_status, "@@:");

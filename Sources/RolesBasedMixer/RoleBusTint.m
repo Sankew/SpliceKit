@@ -118,10 +118,10 @@ static void rbtint_install(void) {
 #endif
     Class mc = object_getClass(objc_getClass("FFAudioEffectEditorWindowController")); if (!mc) return;
     Method a = class_getInstanceMethod(mc, SEL_("showWindowControllerForEffect:context:")), b = class_getInstanceMethod(mc, SEL_("showWindowControllerForEffectDelegate:context:preferGeneric:"));
-    if (a && !gO_showWC1) { gO_showWC1 = method_getImplementation(a); method_setImplementation(a, (IMP)rbw_show1); }
-    if (b && !gO_showWC2) { gO_showWC2 = method_getImplementation(b); method_setImplementation(b, (IMP)rbw_show2); }
-    { Method mu = class_getInstanceMethod(objc_getClass("FFAudioEffectEditorWindow"), SEL_("undoHandler")); if (mu && !gO_winUndoHandler) { gO_winUndoHandler = method_getImplementation(mu); method_setImplementation(mu, (IMP)rbw_undoHandler); } }
-    { Method mp = class_getInstanceMethod(objc_getClass("FFAudioEffectEditorAudioUnitDelegate"), SEL_("setPresetFromRepresentedObject:tag:")); if (mp && !gO_setPreset) { gO_setPreset = method_getImplementation(mp); method_setImplementation(mp, (IMP)rbw_setPreset); } }
+    if (a && !gO_showWC1) { gO_showWC1 = method_getImplementation(a); SpliceKit_setImplementation(mc, a, (IMP)rbw_show1); }
+    if (b && !gO_showWC2) { gO_showWC2 = method_getImplementation(b); SpliceKit_setImplementation(mc, b, (IMP)rbw_show2); }
+    { Method mu = class_getInstanceMethod(objc_getClass("FFAudioEffectEditorWindow"), SEL_("undoHandler")); if (mu && !gO_winUndoHandler) { gO_winUndoHandler = method_getImplementation(mu); SpliceKit_setImplementation(objc_getClass("FFAudioEffectEditorWindow"), mu, (IMP)rbw_undoHandler); } }
+    { Method mp = class_getInstanceMethod(objc_getClass("FFAudioEffectEditorAudioUnitDelegate"), SEL_("setPresetFromRepresentedObject:tag:")); if (mp && !gO_setPreset) { gO_setPreset = method_getImplementation(mp); SpliceKit_setImplementation(objc_getClass("FFAudioEffectEditorAudioUnitDelegate"), mp, (IMP)rbw_setPreset); } }
     static BOOL obs; if (!obs) { obs = YES;
         void (^chk)(NSNotification *) = ^(NSNotification *n) { if (!gEnabled) return; NSWindow *w = n.object; if (![w isKindOfClass:[NSWindow class]] || ![NSStringFromClass([w class]) hasPrefix:@"FFAudioEffectEditorWindow"]) return;
             NSView *tb = [[w standardWindowButton:NSWindowCloseButton] superview]; NSView *host = tb.superview ?: tb; for (NSView *v in host.subviews) if ([v.identifier isEqual:@"rbtint"]) { rbw_unfocusButton(w); return; }   // tinted = bus effect window

@@ -3088,7 +3088,7 @@ static id SpliceKit_toolbar_itemForItemIdentifier(id self, SEL _cmd, NSToolbar *
             Method m = class_getInstanceMethod([delegate class], sel);
             if (m) {
                 sOriginalToolbarItemForIdentifier = method_getImplementation(m);
-                method_setImplementation(m, (IMP)SpliceKit_toolbar_itemForItemIdentifier);
+                SpliceKit_setImplementation([delegate class], m, (IMP)SpliceKit_toolbar_itemForItemIdentifier);
                 SpliceKit_log(@"Swizzled toolbar delegate %@ for custom item", NSStringFromClass([delegate class]));
             }
         }
@@ -3633,7 +3633,7 @@ static void SpliceKit_fixShutdownHang(void) {
         SEL sel = NSSelectorFromString(@"copyDataFromSource:toTarget:");
         Method m = class_getInstanceMethod(migrator, sel);
         if (m) {
-            method_setImplementation(m, (IMP)noopMethodWith2Args);
+            SpliceKit_setImplementation(migrator, m, (IMP)noopMethodWith2Args);
             SpliceKit_log(@"Swizzled PCUserDefaultsMigrator.copyDataFromSource: (fixes shutdown hang)");
         }
     }
@@ -3647,7 +3647,7 @@ static BOOL SpliceKit_replaceInstanceMethod(Class cls,
     Method method = class_getInstanceMethod(cls, sel);
     if (!method) return NO;
 
-    method_setImplementation(method, imp);
+    SpliceKit_setImplementation(cls, method, imp);
     SpliceKit_log(@"  [%s] Swizzled %s -%@", phase, class_getName(cls), NSStringFromSelector(sel));
     if (trackingKey.length > 0) {
         SpliceKit_trackSwizzle(trackingKey, YES);
@@ -3663,7 +3663,7 @@ static BOOL SpliceKit_replaceClassMethod(Class cls,
     Method method = class_getClassMethod(cls, sel);
     if (!method) return NO;
 
-    method_setImplementation(method, imp);
+    SpliceKit_setImplementation(object_getClass(cls), method, imp);
     SpliceKit_log(@"  [%s] Swizzled %s +%@", phase, class_getName(cls), NSStringFromSelector(sel));
     if (trackingKey.length > 0) {
         SpliceKit_trackSwizzle(trackingKey, YES);
@@ -3740,7 +3740,7 @@ static void SpliceKit_swizzleCloudContentClass(Class cls, const char *phase) {
         SEL updateSel = NSSelectorFromString(@"updateCatalogAndRegistry");
         Method updateMethod = class_getInstanceMethod(cls, updateSel);
         if (updateMethod) {
-            method_setImplementation(updateMethod, (IMP)noopMethod);
+            SpliceKit_setImplementation(cls, updateMethod, (IMP)noopMethod);
             SpliceKit_log(@"  [%s] Swizzled %s -updateCatalogAndRegistry", phase, name);
             SpliceKit_trackSwizzle(@"CloudContentCatalog.updateCatalogAndRegistry", YES);
         } else {
@@ -3831,7 +3831,7 @@ static void SpliceKit_neutralizeMVFXRemoteContextClass(Class cls, const char *ph
     for (size_t i = 0; i < sizeof(hooks) / sizeof(hooks[0]); i++) {
         Method m = class_getInstanceMethod(cls, hooks[i].sel);
         if (!m || method_getImplementation(m) == hooks[i].imp) continue;
-        method_setImplementation(m, hooks[i].imp);
+        SpliceKit_setImplementation(cls, m, hooks[i].imp);
         SpliceKit_log(@"  [%s] Swizzled %s -%@ -> empty context", phase, class_getName(cls),
                       NSStringFromSelector(hooks[i].sel));
         SpliceKit_trackSwizzle(@"MVFXRemoteContext.remoteContext", YES);
@@ -3966,7 +3966,7 @@ static void SpliceKit_preventCloudKitTrap(void) {
     dlopen("/System/Library/Frameworks/CloudKit.framework/CloudKit", RTLD_LAZY);
     Method method = class_getInstanceMethod(objc_getClass("CKEntitlements"), NSSelectorFromString(@"cloudServices"));
     BOOL usable = method && method_getTypeEncoding(method)[0] == '@';
-    if (usable) sOriginalCloudServices = method_setImplementation(method, (IMP)SpliceKit_cloudServices);
+    if (usable) sOriginalCloudServices = SpliceKit_setImplementation(objc_getClass("CKEntitlements"), method, (IMP)SpliceKit_cloudServices);
     SpliceKit_trackSwizzle(@"CKEntitlements.cloudServices", usable);
     SpliceKit_log(@"CloudKit entitlement trap %@", usable ? @"guarded" : @"NOT guarded: CKEntitlements.cloudServices not found");
 }
@@ -3983,7 +3983,7 @@ static void SpliceKit_disableCloudContent(void) {
     if (ccFlag) {
         Method m = class_getClassMethod(ccFlag, @selector(isEnabled));
         if (m) {
-            method_setImplementation(m, (IMP)returnNO);
+            SpliceKit_setImplementation(object_getClass(ccFlag), m, (IMP)returnNO);
             SpliceKit_log(@"  Swizzled +[CloudContentFeatureFlag isEnabled] -> NO");
             SpliceKit_trackSwizzle(@"CloudContentFeatureFlag.isEnabled", YES);
         } else {
@@ -4000,7 +4000,7 @@ static void SpliceKit_disableCloudContent(void) {
     if (ipClass) {
         Method m = class_getClassMethod(ipClass, @selector(isAvailable));
         if (m) {
-            method_setImplementation(m, (IMP)returnNO);
+            SpliceKit_setImplementation(object_getClass(ipClass), m, (IMP)returnNO);
             SpliceKit_log(@"  Swizzled +[FFImagePlayground isAvailable] -> NO");
         }
     }
@@ -4016,7 +4016,7 @@ static void SpliceKit_disableCloudContent(void) {
         SEL sel = NSSelectorFromString(@"setupAndPresentFirstLaunchIfNeededWithCompletionHandler:");
         Method m = class_getInstanceMethod(ccHelper, sel);
         if (m) {
-            method_setImplementation(m, (IMP)noopMethodWithArg);
+            SpliceKit_setImplementation(ccHelper, m, (IMP)noopMethodWithArg);
             SpliceKit_log(@"  Handled CCFirstLaunchHelper (CloudKit entitlements fix)");
             SpliceKit_trackSwizzle(@"CloudContentFirstLaunchHelper.setupAndPresent(completion:)", YES);
         } else {
@@ -4307,7 +4307,7 @@ static void SpliceKit_handleSubscriptionValidation(void) {
     if (flexo) {
         Method m = class_getClassMethod(flexo, @selector(isSPVEnabled));
         if (m) {
-            method_setImplementation(m, (IMP)returnNO_silent);
+            SpliceKit_setImplementation(object_getClass(flexo), m, (IMP)returnNO_silent);
             SpliceKit_log(@"  Configured offline subscription validation");
         }
     }
@@ -4316,7 +4316,7 @@ static void SpliceKit_handleSubscriptionValidation(void) {
     if (pcFeature) {
         Method m = class_getClassMethod(pcFeature, @selector(isSPVEnabled));
         if (m)
-            method_setImplementation(m, (IMP)returnNO_silent);
+            SpliceKit_setImplementation(object_getClass(pcFeature), m, (IMP)returnNO_silent);
     }
 
     // Each enhanced copy shares the original editor's defaults domain.

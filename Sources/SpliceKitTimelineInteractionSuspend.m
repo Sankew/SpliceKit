@@ -373,7 +373,7 @@ void SpliceKit_setTLKOptimizedReloadEnabled(BOOL enabled) {
         SEL sel = @selector(optimizedReload);
         Method m = class_getClassMethod(cls, sel);
         if (!m) return;
-        sOrigOptimizedReload = method_setImplementation(m, (IMP)SpliceKit_swizzled_optimizedReload);
+        sOrigOptimizedReload = SpliceKit_setImplementation(object_getClass(cls), m, (IMP)SpliceKit_swizzled_optimizedReload);
         SpliceKit_log(@"[TLInteractionSuspend] Swizzled +[TLKUserDefaults optimizedReload]");
     }
 }
@@ -399,7 +399,7 @@ void SpliceKit_installTimelineInteractionSuspend(void) {
         SEL magnifySel = @selector(magnifyWithEvent:);
         Method m = class_getInstanceMethod(handlerCls, magnifySel);
         if (m) {
-            sOrigMagnifyWithEvent = method_setImplementation(m, (IMP)SpliceKit_swizzled_magnifyWithEvent);
+            sOrigMagnifyWithEvent = SpliceKit_setImplementation(handlerCls, m, (IMP)SpliceKit_swizzled_magnifyWithEvent);
             SpliceKit_log(@"[TLInteractionSuspend] Swizzled -[TLKTimelineHandler magnifyWithEvent:]");
         } else {
             SpliceKit_log(@"[TLInteractionSuspend] magnifyWithEvent: not found on TLKTimelineHandler");
@@ -424,7 +424,7 @@ void SpliceKit_removeTimelineInteractionSuspend(void) {
     Class handlerCls = objc_getClass("TLKTimelineHandler");
     if (handlerCls && sOrigMagnifyWithEvent) {
         Method m = class_getInstanceMethod(handlerCls, @selector(magnifyWithEvent:));
-        if (m) method_setImplementation(m, sOrigMagnifyWithEvent);
+        if (m) SpliceKit_setImplementation(handlerCls, m, sOrigMagnifyWithEvent);
         sOrigMagnifyWithEvent = NULL;
     }
 

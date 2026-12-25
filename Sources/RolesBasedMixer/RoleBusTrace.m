@@ -68,7 +68,7 @@ static int rbt_wrap(Class cls, BOOL (^want)(NSString *n)) {
             if (gTrOn && !pthread_getspecific(gTrKey)) { pthread_setspecific(gTrKey, (void *)1); uintptr_t a[6] = { a1, a2, a3, a4, a5, a6 };
                 @try { rbt_log(self, s, encc, a, __builtin_return_address(0)); } @catch (id e) {} pthread_setspecific(gTrKey, NULL); }
             return ((uintptr_t(*)(id, SEL, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t))orig)(self, s, a1, a2, a3, a4, a5, a6); };
-        method_setImplementation(m, imp_implementationWithBlock(blk)); added++; [names addObject:n];
+        SpliceKit_setImplementation(cls, m, imp_implementationWithBlock(blk)); added++; [names addObject:n];
     }
     free(ms); gTrWrapped += added; [gTrReport addObject:[NSString stringWithFormat:@"%@ (%d): %@", cn, added, [names componentsJoinedByString:@" "]]]; return added;
 }

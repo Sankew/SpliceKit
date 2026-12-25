@@ -36,7 +36,7 @@ static CGRect ov_aapp(id self, SEL c, id frag, CGRect r) { CGRect o = gOvAAppOri
 static CGRect ov_aprim(id self, SEL c, id frag, CGRect r) { CGRect o = gOvAPrimOrig(self, c, frag, r); ov_add(@"A_applyPrim"); ov_log(@"A applyPrim %@ %@ -> %@", ov_frag(frag), NSStringFromRect(r), NSStringFromRect(o)); return o; }
 static BOOL gOvInstalled;
 static void ov_install(void) { if (gOvInstalled) return; Class m = objc_getClass("TLKLayoutManager"), o = objc_getClass("TLKLayoutOperation"); if (!m) return;
-#define OVH(cls, sel, store, fn) { Method mm = class_getInstanceMethod(cls, SEL_(sel)); if (mm) { store = (void *)method_getImplementation(mm); method_setImplementation(mm, (IMP)fn); } else rb_log(@"ov: missing %s", sel); }
+#define OVH(cls, sel, store, fn) { Method mm = class_getInstanceMethod(cls, SEL_(sel)); if (mm) { store = (void *)method_getImplementation(mm); SpliceKit_setImplementation(cls, mm, (IMP)fn); } else rb_log(@"ov: missing %s", sel); }
     OVH(m, "_requestFrameForItemComponentFragment:proposedFrame:", gOvReqOrig, ov_req)
     OVH(o, "_applyConstraintsForItemComponentFragment:proposedFrame:", gOvAppOrig, ov_app)
     OVH(m, "_layoutAnchoredItemComponents:inExpandedLane:layoutContext:usedRegion:", gOvExpOrig, ov_exp)
@@ -89,9 +89,9 @@ static CGRect ov_a2(id self, SEL c, id frag, CGRect r) { id prev = gOvCur; gOvCu
 static CGRect ov_con(id self, SEL c, CGRect r, id ctx) { if (gOvOn && !gRBNBusy && gOvCur && ov_dropThis(gOvCur, self)) { gOvSkipped++; return r; } return gOvCOrig(self, c, r, ctx); }
 static BOOL gOvHookA;
 static void ov_installA(void) { if (gOvHookA) return; Class q = objc_getClass("TLKItemComponentInfo"); if (!q) return; Method m1 = class_getInstanceMethod(q, SEL_("addLayoutConstraint:")), m2 = class_getInstanceMethod(q, SEL_("addLayoutConstraints:"));
-    if (m1) { gOvAddOrig = (void *)method_getImplementation(m1); method_setImplementation(m1, (IMP)ov_add1); } if (m2) { gOvAddsOrig = (void *)method_getImplementation(m2); method_setImplementation(m2, (IMP)ov_adds); }
-    Method m3 = class_getInstanceMethod(objc_getClass("TLKLayoutAnchorsOperation"), SEL_("_applyConstraintsForItemComponentFragment:proposedFrame:")); if (m3) { gOvA2Orig = (void *)method_getImplementation(m3); method_setImplementation(m3, (IMP)ov_a2); }
-    Method m4 = class_getInstanceMethod(objc_getClass("TLKLayoutConstraint"), SEL_("constrainRect:inLayoutContext:")); if (m4) { gOvCOrig = (void *)method_getImplementation(m4); method_setImplementation(m4, (IMP)ov_con); } gOvHookA = YES; }
+    if (m1) { gOvAddOrig = (void *)method_getImplementation(m1); SpliceKit_setImplementation(q, m1, (IMP)ov_add1); } if (m2) { gOvAddsOrig = (void *)method_getImplementation(m2); SpliceKit_setImplementation(q, m2, (IMP)ov_adds); }
+    Method m3 = class_getInstanceMethod(objc_getClass("TLKLayoutAnchorsOperation"), SEL_("_applyConstraintsForItemComponentFragment:proposedFrame:")); if (m3) { gOvA2Orig = (void *)method_getImplementation(m3); SpliceKit_setImplementation(objc_getClass("TLKLayoutAnchorsOperation"), m3, (IMP)ov_a2); }
+    Method m4 = class_getInstanceMethod(objc_getClass("TLKLayoutConstraint"), SEL_("constrainRect:inLayoutContext:")); if (m4) { gOvCOrig = (void *)method_getImplementation(m4); SpliceKit_setImplementation(objc_getClass("TLKLayoutConstraint"), m4, (IMP)ov_con); } gOvHookA = YES; }
 static NSString *ov_pOn2(id s, SEL c, BOOL on) { return rbmn_main(^NSString *{ ov_installA(); gOvOn = on;  NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); return [NSString stringWithFormat:@"ov on=%d hooked=%d addCalls=%d dropped=%d skipped=%d", on, gOvHookA, gOvAddCalls, gOvDropped, gOvSkipped]; }); }
 // rb_ov_hit:name:idx:fx:fy: -> hit test (itemAtPoint:, partArrayAtPoint:) at fraction fx,fy of the idx-th item layer with that display name
 static NSString *ov_pHit(id s, SEL c, NSString *name, int idx, double fx, double fy) { return rbmn_main(^NSString *{ NSView *tv = rbl2_tv(); NSMutableArray *ls = [NSMutableArray array]; if (tv.layer) rbst_collect(tv.layer, 0, ls); int k = 0;
@@ -111,7 +111,7 @@ static CGRect ov_blane(id self, SEL c, id lf) { CGRect o = gOvBLaneOrig(self, c,
         CGRect f = ((ovGetR)objc_msgSend)(fr, SEL_("frame")); CGRect n = f; n.origin.y = o.origin.y; n.size.height = o.size.height; if (fabs(n.origin.y - f.origin.y) < 0.5 && fabs(n.size.height - f.size.height) < 0.5) continue;
         ((ovSetR)objc_msgSend)(fr, SEL_("setFrame:"), n); CGRect lfr = ((ovGetR)objc_msgSend)(fr, SEL_("layerFrame")); CGRect nl = lfr; nl.origin.y = o.origin.y; nl.size.height = o.size.height; ((ovSetR)objc_msgSend)(fr, SEL_("setLayerFrame:"), nl); gOvGrown++;
         gOvGrowLog = [NSString stringWithFormat:@"frame %@ -> %@ layerFrame %@ -> %@ lane %@", NSStringFromRect(f), NSStringFromRect(n), NSStringFromRect(lfr), NSStringFromRect(nl), NSStringFromRect(o)]; } } @catch (id e) {} return o; }
-static BOOL gOvHookB; static void ov_installB(void) { if (gOvHookB) return; Method m = class_getInstanceMethod(objc_getClass("TLKLayoutAnchorsOperation"), SEL_("_calculatedFrameForLaneFragment:")); if (m) { gOvBLaneOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)ov_blane); } gOvHookB = YES; }
+static BOOL gOvHookB; static void ov_installB(void) { if (gOvHookB) return; Method m = class_getInstanceMethod(objc_getClass("TLKLayoutAnchorsOperation"), SEL_("_calculatedFrameForLaneFragment:")); if (m) { gOvBLaneOrig = (void *)method_getImplementation(m); SpliceKit_setImplementation(objc_getClass("TLKLayoutAnchorsOperation"), m, (IMP)ov_blane); } gOvHookB = YES; }
 static NSString *ov_pOn3(id s, SEL c, BOOL on) { return rbmn_main(^NSString *{ ov_installA(); ov_installB(); gOvOn = on;  NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); return [NSString stringWithFormat:@"ov on=%d skipped=%d grown=%d %@", on, gOvSkipped, gOvGrown, gOvGrowLog ?: @""]; }); }
 // ---- perf probes: main-loop turn counter (proxy for frame rate), reload/zoom timing ----
 static int gOvTurns; static CFRunLoopObserverRef gOvObs; static double gOvT0;
@@ -228,8 +228,8 @@ static CGRect ovc_apply(id self, SEL c, id frag, CGRect r) {
 static BOOL gOvCInst;
 static void rbov_installC(void) { if (gOvCInst) return; Class a = objc_getClass("TLKLayoutAnchorsOperation"), k = objc_getClass("TLKLayoutConstraint"); if (!a || !k) return;
     Method m1 = class_getInstanceMethod(a, SEL_("_applyConstraintsForItemComponentFragment:proposedFrame:")), m2 = class_getInstanceMethod(k, SEL_("constrainRect:inLayoutContext:")); if (!m1 || !m2) return;
-    gOvCApplyOrig = (ovRectFn)method_getImplementation(m1); method_setImplementation(m1, (IMP)ovc_apply);
-    gOvCConOrig = (void *)method_getImplementation(m2); method_setImplementation(m2, (IMP)ovc_con); gOvCInst = YES; rb_log(@"layout: role-mix-on-top hook installed"); }
+    gOvCApplyOrig = (ovRectFn)method_getImplementation(m1); SpliceKit_setImplementation(a, m1, (IMP)ovc_apply);
+    gOvCConOrig = (void *)method_getImplementation(m2); SpliceKit_setImplementation(k, m2, (IMP)ovc_con); gOvCInst = YES; rb_log(@"layout: role-mix-on-top hook installed"); }
 #ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *ovc_stat(id s, SEL c) { return [NSString stringWithFormat:@"installed=%d dropped=%d shifted=%d connected=%d top=%@ h=%@", gOvCInst, gOvCDropped, gOvCShifted, gOvCConn, ovc_topKeys(), gOvCH]; }
 static void ov_registerTestAccessors(Class m) {

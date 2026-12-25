@@ -47,8 +47,8 @@ static BOOL gMnLog; static int gMnN; static id (*gMnOrigBox)(id, SEL, id); stati
 static id rbmn_box(id self, SEL c, id lane) { id r = gMnOrigBox(self, c, lane); if (gMnLog && gMnN++ < 60) { id nm = msg0(lane, "name") ?: msg0(msg0(lane, "itemLaneInfo"), "name"); { double (*dd)(id,SEL) = (void *)objc_msgSend; rb_log(@"mn box lane=%@ h=%.1f min=%.1f max=%.1f total=%.1f top=%.1f/%.1f bot=%.1f/%.1f disp=%lu", nm, dd(r, SEL_("height")), dd(r, SEL_("minHeight")), dd(r, SEL_("maxHeight")), dd(r, SEL_("totalHeight")), dd(r, SEL_("topMargin")), dd(r, SEL_("topPadding")), dd(r, SEL_("bottomMargin")), dd(r, SEL_("bottomPadding")), (unsigned long)((NSUInteger(*)(id,SEL))objc_msgSend)(r, SEL_("displayType"))); } } return r; }
 static double rbmn_h(id self, SEL c, id comp, double h) { double r = gMnOrigH(self, c, comp, h); if (gMnLog && gMnN++ < 60) rb_log(@"mn heightForItemComponent: comp=%@ [%@] proposed=%.1f -> %.1f", str(msg0(msg0(comp, "item"), "displayName")), [comp class], h, r); return r; }
 static void rbmn_setLog(id s, SEL c, BOOL on) { gMnLog = on; gMnN = 0; Class q = objc_getClass("PETimelineLayoutMetrics"); if (!q) return;
-    if (!gMnOrigBox) { Method m = class_getInstanceMethod(q, SEL_("boxMetricsForLane:")); if (m) { gMnOrigBox = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_box); }
-        Method h = class_getInstanceMethod(q, SEL_("heightForItemComponent:proposedHeight:")); if (h) { gMnOrigH = (void *)method_getImplementation(h); method_setImplementation(h, (IMP)rbmn_h); } } }
+    if (!gMnOrigBox) { Method m = class_getInstanceMethod(q, SEL_("boxMetricsForLane:")); if (m) { gMnOrigBox = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbmn_box); }
+        Method h = class_getInstanceMethod(q, SEL_("heightForItemComponent:proposedHeight:")); if (h) { gMnOrigH = (void *)method_getImplementation(h); SpliceKit_setImplementation(q, h, (IMP)rbmn_h); } } }
 #endif
 static void rbmn_installHeight(void); static void rbmn_installTabSync(void); static void rbmn_installAppearance(void); static void rbmn_installAnch(void); static void rbmn_installSecComp(void); static void rbmn_installSel(void); static int gMnSecCalls, gMnSecDropped;
 #ifdef ROLEBUS_TEST_ACCESSORS
@@ -94,7 +94,7 @@ static id rbmn_anchored(id self, SEL c, id view, id item) {
     return r;
 }
 static void rbmn_installAnch(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("timelineView:anchoredItemsForItem:")) : NULL; if (!m || gMnAnchOrig) return;
-    gMnAnchOrig = (id(*)(id,SEL,id,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_anchored); rb_log(@"minimize: anchored-items view filter installed"); }
+    gMnAnchOrig = (id(*)(id,SEL,id,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbmn_anchored); rb_log(@"minimize: anchored-items view filter installed"); }
 static NSString *rbui_pDbg(id s, SEL c, BOOL on) { gMnDbg = on; return @"ok"; }
 static NSString *rbui_pFilterStat(id s, SEL c) { return [NSString stringWithFormat:@"anchored calls=%d filtered=%d hook=%d", gAnchCalls, gAnchFiltered, gMnAnchOrig != NULL]; }
 // v383: a subrole mix whose role's subrole lanes are collapsed is shown minimal (FCP's hairline, no waveform): collapse only HIDES, the clip stays in the model
@@ -134,9 +134,9 @@ static id rbmn_secComps(id self, SEL c, id view, id item) { id r = gMnSecOrig(se
         id o = nil; for (id x in r) if (rbmn_hideComp(x)) { if (!o) o = isSet ? [NSMutableSet setWithSet:r] : [NSMutableArray arrayWithArray:r]; [o removeObject:x]; gMnSecDropped++; } if (o) return o; } @catch (id e) {}
     return r; }
 static void rbmn_installSecComp(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("timelineView:itemComponentsForItem:")) : NULL;
-    if (!m || gMnSecOrig || [[NSUserDefaults standardUserDefaults] boolForKey:@"RBNoSecHide"]) return; gMnSecOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_secComps); rb_log(@"minimize: hidden storyline audio left out of itemComponentsForItem"); }
+    if (!m || gMnSecOrig || [[NSUserDefaults standardUserDefaults] boolForKey:@"RBNoSecHide"]) return; gMnSecOrig = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbmn_secComps); rb_log(@"minimize: hidden storyline audio left out of itemComponentsForItem"); }
 static void rbmn_installHeight(void) { Class q = objc_getClass("PETimelineLayoutMetrics"); Method m = q ? class_getInstanceMethod(q, SEL_("heightForItemComponent:proposedHeight:")) : NULL; if (!m || gMnHOrig) return;
-    gMnHOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_hMix); rb_log(@"minimize: height hook installed (hidden storyline audio only; mixes follow FCP)"); }
+    gMnHOrig = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbmn_hMix); rb_log(@"minimize: height hook installed (hidden storyline audio only; mixes follow FCP)"); }
 
 // v302's appearance hook (a minimized mix clip drawn as if it were not minimized): Standard style passes straight through (2026-11-29: Focus / Minimize on mix clips is FCP's own);
 // 2026-11-30: back for the Single Window style only, for role mixes + Master Mix.
@@ -153,7 +153,7 @@ static id rbmn_appearance(id self, SEL c, id item) {
     return a;
 }
 static void rbmn_installAppearance(void) { Class q = objc_getClass("FFTimelineItemAppearanceTable"); Method m = q ? class_getInstanceMethod(q, SEL_("appearanceForStorylineItem:")) : NULL; if (!m || gMnAppOrig) return;
-    gMnAppOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_appearance); rb_log(@"minimize: appearance hook installed (Single Window style only)"); }
+    gMnAppOrig = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbmn_appearance); rb_log(@"minimize: appearance hook installed (Single Window style only)"); }
 
 static BOOL rbl2_organized(void);
 // 2026-11-29: FCP's organizedMode is NO not only with the lanes off but also when every used role is expanded; the toggle then turned the audio lanes OFF on Show.
@@ -179,8 +179,8 @@ static void rbmn_syncSoon(void) { dispatch_async(dispatch_get_main_queue(), ^{ @
 static void rbmn_modeVC(id self, SEL c, id vc) { gMnModeVCOrig(self, c, vc); @try { rbmn_syncButton(); } @catch (id x) {} rbmn_syncSoon(); }
 static void rbmn_mode(id self, SEL c, NSInteger m) { gMnModeOrig(self, c, m); rbmn_syncSoon(); }
 static void rbmn_installTabSync(void) { if (gMnModeVCOrig || gMnModeOrig) return; Class q = objc_getClass("FFDataListModule"); if (!q) return;
-    Method a = class_getInstanceMethod(q, SEL_("setCurModeViewController:")); if (a && !gMnModeVCOrig) { gMnModeVCOrig = (void *)method_getImplementation(a); method_setImplementation(a, (IMP)rbmn_modeVC); }
-    Method b = class_getInstanceMethod(q, SEL_("setCurMode:")); if (b && !gMnModeOrig) { gMnModeOrig = (void *)method_getImplementation(b); method_setImplementation(b, (IMP)rbmn_mode); }
+    Method a = class_getInstanceMethod(q, SEL_("setCurModeViewController:")); if (a && !gMnModeVCOrig) { gMnModeVCOrig = (void *)method_getImplementation(a); SpliceKit_setImplementation(q, a, (IMP)rbmn_modeVC); }
+    Method b = class_getInstanceMethod(q, SEL_("setCurMode:")); if (b && !gMnModeOrig) { gMnModeOrig = (void *)method_getImplementation(b); SpliceKit_setImplementation(q, b, (IMP)rbmn_mode); }
     rb_log(@"bar: tab-switch sync installed (vc=%d mode=%d)", gMnModeVCOrig != NULL, gMnModeOrig != NULL); }
 
 static void rbsf_install(void); static void rbsf_installP(void); static void rbsf_installGet(void);
@@ -213,7 +213,7 @@ static void rbmn_setSel(id self, SEL c, id items) {
     gMnSelOrig(self, c, items);
 }
 static void rbmn_installSel(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("setSelectedItems:")) : NULL; if (!m || gMnSelOrig) return;
-    gMnSelOrig = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbmn_setSel); rb_log(@"select: Roles-index selection hook installed"); }
+    gMnSelOrig = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbmn_setSel); rb_log(@"select: Roles-index selection hook installed"); }
 #ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *rbmn_rows(id s, SEL c) { return rbmn_main(^NSString *{ NSView *ov = rbr_outline(); if (![ov isKindOfClass:[NSOutlineView class]]) return @"no outline"; NSOutlineView *o = (NSOutlineView *)ov; NSMutableString *r = [NSMutableString string];
     for (NSInteger i = 0; i < o.numberOfRows; i++) { id it = [o itemAtRow:i]; id lane = msg0(it, "representedObject") ?: it; [r appendFormat:@"%ld: %@ (%@)\\n", (long)i, str(msg0(lane, "name")) ?: [lane description], [lane class]]; } return r; }); }

@@ -52,7 +52,7 @@ static BOOL rbui_save(NSString *key) {
 // v487: reload accounting (probes rb_u_reloadStat / rb_u_reloadReset): our own reloads, every TLKTimelineView reloadData (FCP's too) and the time they take
 static int gRlOurs, gRlAll; static double gRlMs, gRlOursMs; static void (*gRlOrig)(id, SEL);
 static void rbui_rlHook(id self, SEL c) { double t0 = CACurrentMediaTime(); gRlOrig(self, c); gRlAll++; gRlMs += (CACurrentMediaTime() - t0) * 1000; }
-static void rbui_rlInstall(void) { if (gRlOrig) return; Class q = objc_getClass("TLKTimelineView"); Method m = q ? class_getInstanceMethod(q, SEL_("reloadData")) : NULL; if (!m) return; gRlOrig = (void(*)(id,SEL))method_getImplementation(m); method_setImplementation(m, (IMP)rbui_rlHook); }
+static void rbui_rlInstall(void) { if (gRlOrig) return; Class q = objc_getClass("TLKTimelineView"); Method m = q ? class_getInstanceMethod(q, SEL_("reloadData")) : NULL; if (!m) return; gRlOrig = (void(*)(id,SEL))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbui_rlHook); }
 static void rbui_reloadTimeline(void) { rbui_rlInstall(); NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) { double t0 = CACurrentMediaTime(); ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); gRlOurs++; gRlOursMs += (CACurrentMediaTime() - t0) * 1000; } }
 // are the role mixes shown in the open project (cached per generation / 0.5 s: the view filter asks per anchored-items request)
 static BOOL rbui_mixesOn(void) {
@@ -239,7 +239,7 @@ static void rbui_hookPend(id self, SEL c, BOOL anim) {
     if (gUIDeferPend) { gUIDeferPend = NO; anim = NO; rb_log(@"filter: held Show/Hide changes painted with the focus redraw"); }
     else if (gUINoAnim && anim) anim = NO;
     gUIOrigPend(self, c, anim); gg_recSoon(); }
-static void rbui_installPend(void) { static BOOL done; if (done) return; Class q = objc_getClass("TLKTimelineView"); Method m = q ? class_getInstanceMethod(q, SEL_("reloadPendingChangesWithAnimation:")) : NULL; if (!m) return; done = YES; gUIOrigPend = (void(*)(id,SEL,BOOL))method_getImplementation(m); method_setImplementation(m, (IMP)rbui_hookPend); }
+static void rbui_installPend(void) { static BOOL done; if (done) return; Class q = objc_getClass("TLKTimelineView"); Method m = q ? class_getInstanceMethod(q, SEL_("reloadPendingChangesWithAnimation:")) : NULL; if (!m) return; done = YES; gUIOrigPend = (void(*)(id,SEL,BOOL))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbui_hookPend); }
 // v530: on Show the new mix clips fade in over the same ~0.3 s as FCP's slide of the existing clips, so the clips do not visibly pass through solid mixes (Brian's idea, 2026-11-21). Switch: rb_u_fade:
 static BOOL gUIFadeMixes = NO, gUIFadeSubOnly = YES;      /* Brian 2026-11-21: no fade wins; rb_u_fade:YES brings it back */ static double gUIFadeDur = 0.3;
 static BOOL rbui_fadeMixLayers(void) {
@@ -322,8 +322,8 @@ static void rbui_hookIns(id self, SEL c, id objs, id type) {
     gUIOrigIns(self, c, objs, type);
 }
 static void rbui_installIns(void) { static BOOL done; if (done) return; Class q = objc_getClass("TLKTimelineView"); Method m = q ? class_getInstanceMethod(q, SEL_("queueInsertedObjectsForReload:ofType:")) : NULL; if (!m) { rb_log(@"filter: insert hook NOT installed (no method)"); return; }
-    done = YES; gUIOrigIns = (void(*)(id,SEL,id,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbui_hookIns); rb_log(@"filter: insert-queue hook installed"); }
-static void rbui_installLog(void) { rbui_installIns(); rbui_installPend(); static BOOL done; if (done) return; Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("_reloadTimelineViewWithChangeLog:")) : NULL; if (!m) return; done = YES; gUIOrigLog = (void(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbui_hookLog); rb_log(@"filter: change-log hook installed"); }
+    done = YES; gUIOrigIns = (void(*)(id,SEL,id,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbui_hookIns); rb_log(@"filter: insert-queue hook installed"); }
+static void rbui_installLog(void) { rbui_installIns(); rbui_installPend(); static BOOL done; if (done) return; Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("_reloadTimelineViewWithChangeLog:")) : NULL; if (!m) return; done = YES; gUIOrigLog = (void(*)(id,SEL,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbui_hookLog); rb_log(@"filter: change-log hook installed"); }
 static NSString *rbui_pStory(id s, SEL c) { return RBM_ON_MAIN(({ NSString *r = @"ok"; @try { ((void(*)(id,SEL,id))objc_msgSend)(activeTimeline(), SEL_("_storyPresentationChanged:"), [NSNotification notificationWithName:@"RBFake" object:nil]); } @catch (id e) { r = [NSString stringWithFormat:@"EXC %@", e]; } r; })); }
 static void (*gUIOrigArr)(id, SEL, BOOL, id), (*gUIOrigShc)(id, SEL, BOOL, id);
 static void rbui_laneBurst(void) { gSMExpandedAt = 0; int g = ++gUIDebounce; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(gUIDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (g == gUIDebounce) { gSMExpandedAt = 0; rbui_applyFilter(@"lane change"); } }); }
@@ -331,7 +331,7 @@ static void rbui_hookArr(id self, SEL c, BOOL v, id lane) { gUIOrigArr(self, c, 
 static void rbui_hookShc(id self, SEL c, BOOL v, id lane) { gUIOrigShc(self, c, v, lane); if (gEnabled) rbui_laneBurst(); }
 static void rbui_installLaneHooks(void) { static BOOL done; if (done) return; Class q = objc_getClass("FFOrganizedLaneManager"); if (!q) return;
     Method a = class_getInstanceMethod(q, SEL_("setArrangedState:forOrganizedLane:")), b = class_getInstanceMethod(q, SEL_("setShowsComponents:forOrganizedLane:")); if (!a || !b) return; done = YES;
-    gUIOrigArr = (void(*)(id,SEL,BOOL,id))method_getImplementation(a); method_setImplementation(a, (IMP)rbui_hookArr); gUIOrigShc = (void(*)(id,SEL,BOOL,id))method_getImplementation(b); method_setImplementation(b, (IMP)rbui_hookShc); rb_log(@"filter: lane-state hooks installed"); }
+    gUIOrigArr = (void(*)(id,SEL,BOOL,id))method_getImplementation(a); SpliceKit_setImplementation(q, a, (IMP)rbui_hookArr); gUIOrigShc = (void(*)(id,SEL,BOOL,id))method_getImplementation(b); SpliceKit_setImplementation(q, b, (IMP)rbui_hookShc); rb_log(@"filter: lane-state hooks installed"); }
 // an anchored item that is audio only: it has roles and every one of them is an audio role
 static BOOL rbui_audioOnly(id x) {
     @try { NSUInteger n = 0; for (id rr in [msg0(x, "roles") copy]) { n++; if (!isAudioRole(rr)) return NO; } return n > 0; } @catch (id e) { return NO; }

@@ -27,7 +27,7 @@ static void gg_node(id self, SEL c, id node) {
     if (!ok) { if (gGGSkip++ < 20) rb_log(@"graph: node %@ has no row in its table, dependencies skipped (FCP would abort here)", str(msg0(msg0(node, "representedObject"), "displayName"))); return; }
     gGGOrigNode(self, c, node); }
 static void gg_install(void) { static BOOL done; if (done) return; Class q = objc_getClass("TLKReloadLayoutGraphOperation"); Method a = q ? class_getInstanceMethod(q, SEL_("_reloadDependenciesForLayoutGraphNodes:")) : NULL, n = q ? class_getInstanceMethod(q, SEL_("reloadDependenciesForNode:")) : NULL; if (!a || !n) return; done = YES;
-    gGGOrigAll = (void(*)(id,SEL,id))method_getImplementation(a); method_setImplementation(a, (IMP)gg_all); gGGOrigNode = (void(*)(id,SEL,id))method_getImplementation(n); method_setImplementation(n, (IMP)gg_node); rb_log(@"graph: row-order guard installed"); }
+    gGGOrigAll = (void(*)(id,SEL,id))method_getImplementation(a); SpliceKit_setImplementation(q, a, (IMP)gg_all); gGGOrigNode = (void(*)(id,SEL,id))method_getImplementation(n); SpliceKit_setImplementation(q, n, (IMP)gg_node); rb_log(@"graph: row-order guard installed"); }
 #ifdef ROLEBUS_TEST_ACCESSORS
 static NSString *gg_pLanes(id s, SEL c) { return rbmn_main(^NSString *{ id db = msg0(rbl2_tv(), "layoutDatabase"); NSMutableString *o = [NSMutableString stringWithFormat:@"checks=%d resorted=%d skipped=%d\n", gGGChecks, gGGResort, gGGSkip];
     NSArray *ls = [[msg0(db, "itemLaneInfoRecords") allObjects] sortedArrayUsingComparator:^(id a, id b) { return [@(((long(*)(id,SEL))objc_msgSend)(b, SEL_("laneIndex"))) compare:@(((long(*)(id,SEL))objc_msgSend)(a, SEL_("laneIndex")))]; }];
