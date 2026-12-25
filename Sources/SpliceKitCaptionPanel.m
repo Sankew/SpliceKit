@@ -5894,7 +5894,7 @@ NSString *SpliceKit_pasteFromTemporaryProject(NSString *tempName, id userSequenc
     // lower-third position without requiring the user to open the panel.
     if (runtimeEntries.count == 0 || !styleDict) {
         SpliceKit_log(@"[Captions] Persisted caption repair skipped: runtime entries or style missing");
-        self.revisionWithoutCaptions = revision;
+        if (state) self.revisionWithoutCaptions = revision;
         return;
     }
 
