@@ -62,7 +62,7 @@ if args[1] == "command" {
 """)
         cls.binary = root / "verification"
         subprocess.run([
-            "xcrun", "swiftc", "-module-cache-path", str(root / "modules"),
+            "xcrun", "swiftc", "-module-cache-path", str(ROOT / "build/ModuleCache"),
             str(ROOT / "Patcher/SpliceKit/Models/ShellHelpers.swift"), str(main), "-o", str(cls.binary),
         ], check=True)
 

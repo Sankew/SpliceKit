@@ -65,7 +65,7 @@ class PatcherSetupTests(unittest.TestCase):
         directory = Path(temp.name)
         cls.probe = directory / "probe"
         subprocess.run(["xcrun", "swiftc", "-swift-version", "6", "-parse-as-library",
-                        "-module-cache-path", directory / "modules",
+                        "-module-cache-path", ROOT / "build/ModuleCache",
                         "-import-objc-header", MODELS / "Patcher-Bridging-Header.h",
                         MODELS / "PatcherSetup.swift", MODELS / "ShellHelpers.swift",
                         MODELS / "PatchInstallation.swift", MODELS / "PatchRecovery.swift", MODELS / "PatchContents.swift",
