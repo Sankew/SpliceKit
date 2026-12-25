@@ -1385,6 +1385,11 @@ static void checkMixerGain(void) {
 @interface FixtureBusCollection : GainClip
 @property (strong) FixtureBusStack *localAudioEffects;
 @end
+static id openedBusEffect;
+@interface FFAudioEffectEditorWindowController : NSObject @end
+@implementation FFAudioEffectEditorWindowController
++ (void)showWindowControllerForEffect:(id)effect context:(id)context { openedBusEffect = effect; }
+@end
 @implementation FixtureBusCollection
 - (BOOL)hasAudio { return YES; }
 @end
@@ -1419,13 +1424,24 @@ static void checkBusEffects(void) {
     // Repeating the same state must not add another undo step.
     CHECK([SpliceKit_handleMixerSetBusEffectEnabled(off)[@"ok"] boolValue]);
     CHECK(first.writes == 1 && stack.begins == 1 && stack.ends == 1);
+    selectionManager = [PESelectionManager new];
+    CHECK([SpliceKit_handleMixerOpenBusEffect(@{@"role":role, @"effectIndex":@0})[@"ok"] boolValue] && openedBusEffect == first);
+    selectionManager = nil;
+
+    // The first poll finds the clip that carries both effects. Later polls must
+    // leave alone what the user switches in Final Cut Pro.
+    CHECK(!SpliceKit_handleMixerGetState(@{})[@"error"]);
+    first.enabled = YES;
+    second.enabled = NO;
+    for (int poll = 0; poll < 2; poll++) CHECK(!SpliceKit_handleMixerGetState(@{})[@"error"]);
+    CHECK(first.enabled && !second.enabled && first.writes == 2 && second.writes == 1 && stack.begins == 1);
 
     CHECK([SpliceKit_handleMixerRemoveBusEffect(@{@"role":role, @"effectIndex":@1})[@"ok"] boolValue]);
     CHECK([stack.effects isEqual:(@[user, first])]);
     CHECK([SpliceKit_handleMixerRemoveBusEffect(@{@"role":role, @"effectIndex":@0})[@"ok"] boolValue]);
     CHECK([stack.effects isEqual:@[user]]);
     [sMixerManagedBusEffects removeAllObjects];
-    puts("PASS bus effect numbers reach the listed effect, leave others alone and never repeat an edit");
+    puts("PASS bus effect numbers reach the listed effect, leave others alone and polling never edits");
 }
 
 static void checkMixerSessions(void) {

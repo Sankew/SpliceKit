@@ -13,9 +13,11 @@
     return [effectID isEqual:self.defaultVideoTransitionEffectID] ? @"Fixture Transition" : @"Fixture";
 }
 @end
+static id selectionManager;
 @interface PESelectionManager : NSObject @end
 @implementation PESelectionManager
-+ (id)defaultSelectionManager { return nil; }
++ (id)defaultSelectionManager { return selectionManager; }
+- (id)timelineContext { return self; }
 @end
 static BOOL displaceEffect, refuseEffect, ignoreSecondSelection;
 @interface FFAddEffectCommand : NSObject

@@ -1,4 +1,4 @@
-// Run the LiveCam mask feedback loop from the shipping renderer, without a camera.
+// Run the shipping LiveCam renderer and recording settings without a camera.
 #import "../Sources/SpliceKitLiveCam.m"
 #include <stdio.h>
 #define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #condition); exit(1); } } while (0)
@@ -9,6 +9,30 @@ void SpliceKit_log(NSString *format, ...) {}
 - (CIImage *)refinedMaskFor:(CIImage *)rawMask guide:(CIImage *)guide background:(CIImage *)background
                      params:(SpliceKitLiveCamMaskParams *)params extent:(CGRect)extent;
 @end
+
+@interface SpliceKitLiveCamPanel (Tests)
+- (NSDictionary *)audioWriterSettingsForCurrentSession;
+- (void)setAudioOutput:(id)output;
+@end
+
+@interface FixtureAudioOutput : NSObject
+@property (copy) NSDictionary *settings;
+@end
+@implementation FixtureAudioOutput
+- (NSDictionary *)recommendedAudioSettingsForAssetWriterWithOutputFileType:(AVFileType)type { return self.settings; }
+@end
+
+// A mono microphone recorded as 48 kHz stereo crackled.
+static void checkRecordingFormat(void) {
+    SpliceKitLiveCamPanel *panel = [SpliceKitLiveCamPanel alloc];
+    FixtureAudioOutput *output = [FixtureAudioOutput new];
+    output.settings = @{AVSampleRateKey:@44100, AVNumberOfChannelsKey:@1};
+    [panel setAudioOutput:output];
+    CHECK([[panel audioWriterSettingsForCurrentSession] isEqual:output.settings]);
+    output.settings = nil;
+    CHECK([[panel audioWriterSettingsForCurrentSession][AVNumberOfChannelsKey] isEqual:@1]);
+    puts("PASS recordings keep the microphone's own format");
+}
 
 static void checkMaskHistory(void) {
     SpliceKitLiveCamRenderer *renderer = [SpliceKitLiveCamRenderer new];
@@ -55,7 +79,7 @@ static void checkMaskHistory(void) {
 
 int main(void) {
     @autoreleasepool {
-        NSThread *thread = [[NSThread alloc] initWithBlock:^{ checkMaskHistory(); exit(0); }];
+        NSThread *thread = [[NSThread alloc] initWithBlock:^{ checkRecordingFormat(); checkMaskHistory(); exit(0); }];
         thread.stackSize = 544 * 1024; // the size of a capture queue's stack
         [thread start];
         sleep(60);
