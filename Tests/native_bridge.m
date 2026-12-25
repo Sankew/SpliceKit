@@ -1143,7 +1143,7 @@ static void checkCallSafety(void) {
     sClientQueue = sClientQueue ?: dispatch_queue_create("fixture.clients", DISPATCH_QUEUE_SERIAL);
     SpliceKit_broadcastEvent(@{@"type": @"fixture", @"value": @(NAN)});
     SpliceKit_broadcastEvent(@{@"type": @"fixture", @"value": [NSObject new]});
-    sConnectedClients = nil;
+    dispatch_sync(sClientQueue, ^{ sConnectedClients = nil; }); // the events above still read the list there
     sClientQueue = nil;
     puts("PASS events with unrepresentable values do not throw");
 
