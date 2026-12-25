@@ -3402,12 +3402,6 @@ static void SpliceKit_appDidLaunch(void) {
         SpliceKit_installDualTimelineCrossWindowDrag();
     });
 
-    // Count total loaded classes
-    unsigned int classCount = 0;
-    Class *allClasses = objc_copyClassList(&classCount);
-    free(allClasses);
-    SpliceKit_log(@"Total ObjC classes in process: %u", classCount);
-
     // Install Splices menu in the menu bar
     SpliceKit_installMenu();
 
@@ -3788,7 +3782,7 @@ static void SpliceKit_swizzleKnownCloudContentClasses(const char *phase) {
 }
 
 // Brute-force CloudContent neutralizer: first targets the known Swift/ObjC
-// classes by exact runtime name, then enumerates registered classes to catch
+// classes by exact runtime name, then searches the app's own images to catch
 // Apple renames between FCP editions and point releases.
 // FCP 13 MotionVFX remote content: MVFXRemoteContext resolves its service
 // endpoints through HostURLCache -> CloudContentCatalog.remoteAppConfig(environment:),
@@ -3921,25 +3915,12 @@ static void SpliceKit_swizzleCloudContentClasses(const char *phase) {
     SpliceKit_swizzleKnownCloudContentClasses(phase);
     SpliceKit_neutralizeMVFXRemoteContext(phase);
 
-    int numClasses = objc_getClassList(NULL, 0);
-    if (numClasses <= 0) return;
-
-    Class *classes = (Class *)malloc(sizeof(Class) * numClasses);
-    if (!classes) return;
-    objc_getClassList(classes, numClasses);
-
-    for (int i = 0; i < numClasses; i++) {
-        const char *name = class_getName(classes[i]);
-        if (!name) continue;
-        if (strstr(name, "CCFirstLaunchHelper") ||
-            strstr(name, "CloudContentFirstLaunchHelper") ||
-            strstr(name, "CloudContentCatalog") ||
-            strstr(name, "CloudContentFeatureFlag")) {
-            SpliceKit_swizzleCloudContentClass(classes[i], phase);
-        }
-    }
-
-    free(classes);
+    SpliceKit_visitAppClasses(^BOOL(const char *name) {
+        return strstr(name, "CCFirstLaunchHelper") ||
+               strstr(name, "CloudContentFirstLaunchHelper") ||
+               strstr(name, "CloudContentCatalog") ||
+               strstr(name, "CloudContentFeatureFlag");
+    }, ^(Class cls) { SpliceKit_swizzleCloudContentClass(cls, phase); });
 }
 
 // CloudContent/ImagePlayground crashes at launch because:

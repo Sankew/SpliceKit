@@ -96,3 +96,23 @@ BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) {
           NSStringFromClass(cls), NSStringFromSelector(selector));
     return YES;
 }
+
+void SpliceKit_visitAppClasses(BOOL (^matches)(const char *name), void (^visit)(Class cls)) {
+    unsigned int images = 0;
+    const char **paths = objc_copyImageNames(&images);
+    for (unsigned int i = 0; i < images; i++) {
+        const char *image = paths[i];
+        if (!image || !strncmp(image, "/System/", 8) || !strncmp(image, "/usr/lib/", 9)) continue;
+        unsigned int count = 0;
+        const char **names = objc_copyClassNamesForImage(image, &count);
+        for (unsigned int j = 0; j < count; j++) {
+            Class cls = matches(names[j]) ? objc_getClass(names[j]) : Nil;
+            if (cls) visit(cls);
+        }
+        free(names);
+    }
+    free(paths);
+    objc_enumerateClasses(OBJC_DYNAMIC_CLASSES, NULL, NULL, Nil, ^(Class cls, BOOL *stop) {
+        if (matches(class_getName(cls))) visit(cls);
+    });
+}

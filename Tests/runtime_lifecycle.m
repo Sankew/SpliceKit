@@ -130,11 +130,28 @@ static void checkSequenceState(void) {
     puts("PASS saved state follows the project, not its name");
 }
 
+// The runtime reports a Swift class by its module and name. The visitor must
+// find it again from that, and must not look inside macOS.
+__attribute__((objc_runtime_name("_TtC9SpliceKit7Fixture"))) @interface TestSwiftName : NSObject @end
+@implementation TestSwiftName @end
+
+static void checkClassVisit(void) {
+    Class added = objc_allocateClassPair(NSObject.class, "TestSequenceAddedLater", 0);
+    objc_registerClassPair(added);
+    NSMutableArray *found = [NSMutableArray array];
+    SpliceKit_visitAppClasses(^BOOL(const char *name) {
+        return strstr(name, "TestSequence") || strstr(name, "SpliceKit.Fixture") || !strcmp(name, "NSObject");
+    }, ^(Class cls) { [found addObject:cls]; });
+    CHECK(found.count == 3 && [found containsObject:added] && [found containsObject:TestSequence.class] && [found containsObject:TestSwiftName.class]);
+    puts("PASS app classes found by name without listing the process");
+}
+
 int main(void) {
     @autoreleasepool {
         checkReplacements();
         checkDispatch();
         checkEditGuard();
         checkSequenceState();
+        checkClassVisit();
     }
 }
