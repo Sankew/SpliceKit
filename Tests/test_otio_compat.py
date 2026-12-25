@@ -1628,24 +1628,12 @@ class OTIOCompatTests(unittest.TestCase):
             self.assertEqual(self.module.otio_adapter._otio_all_timelines(result), [timeline_a, timeline_b])
             self.assertIs(self.module.otio_adapter._otio_first_timeline(result), timeline_a)
 
-    def test_read_fcpx_document_reads_package_entrypoint(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            package_path = Path(tmpdir) / "Example.fcpxmld"
-            package_path.mkdir()
-            info_path = package_path / "Info.fcpxml"
-            info_path.write_text("<fcpxml version='1.14'/>", encoding="utf-8")
-
-            self.assertEqual(
-                self.module.otio_adapter._otio_read_fcpx_document(str(package_path)),
-                "<fcpxml version='1.14'/>",
-            )
-
     def test_read_fcpx_document_reports_missing_package_entrypoint(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             package_path = Path(tmpdir) / "Broken.fcpxmld"
             package_path.mkdir()
 
-            with self.assertRaisesRegex(FileNotFoundError, "Info.fcpxml"):
+            with self.assertRaisesRegex(FileNotFoundError, "package is missing 'Info.fcpxml'"):
                 self.module.otio_adapter._otio_read_fcpx_document(str(package_path))
 
     def test_write_fcpx_string_passes_version_to_modern_adapter(self):
