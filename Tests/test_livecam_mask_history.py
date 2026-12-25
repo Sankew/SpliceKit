@@ -37,6 +37,21 @@ class LiveCamMaskHistoryTests(unittest.TestCase):
         self.assertIn("kCVPixelBufferWidthKey", source)
         self.assertIn("kCVPixelBufferHeightKey", source)
 
+    @unittest.skipUnless(platform.system() == "Darwin", "LiveCam requires macOS")
+    def test_clock_overlays_do_not_accumulate(self):
+        frameworks = ("AppKit", "AVFoundation", "CoreImage", "CoreMedia", "Metal", "MetalKit",
+                      "QuartzCore", "ScreenCaptureKit", "Vision")
+        with tempfile.TemporaryDirectory(prefix="splicekit-livecam-test-") as temp_dir:
+            executable = Path(temp_dir) / "livecam-overlay-cache"
+            command = ["clang", "-fobjc-arc", "-fmodules", "-w", "-mmacosx-version-min=14.0",
+                       "-Wl,-dead_strip", "-undefined", "dynamic_lookup"]
+            for framework in frameworks:
+                command += ["-framework", framework]
+            command += [str(ROOT / "Tests" / "livecam_overlay_cache.m"), "-o", str(executable)]
+            for step in (command, [str(executable)]):
+                result = subprocess.run(step, capture_output=True, text=True, timeout=120)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(platform.system() == "Darwin", "Core Image soak test requires macOS")
     def test_mask_feedback_soak_has_stable_depth_and_memory(self):
         with tempfile.TemporaryDirectory(prefix="splicekit-livecam-test-") as temp_dir:

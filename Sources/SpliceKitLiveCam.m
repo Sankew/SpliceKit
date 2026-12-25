@@ -1200,6 +1200,7 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 @property (nonatomic, assign) CGColorSpaceRef colorSpace;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, CIKernel *> *kernels;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, CIImage *> *overlayCache;
+@property (nonatomic, strong) NSMutableArray<NSString *> *overlayKeys;
 @property (nonatomic, strong) NSMutableArray<CIImage *> *trailFrames;
 @property (nonatomic, strong) CIImage *previousMaskForBlend;
 @property (nonatomic, assign) CVPixelBufferPoolRef maskHistoryPool;
@@ -1246,6 +1247,7 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 
     _kernels = [NSMutableDictionary dictionary];
     _overlayCache = [NSMutableDictionary dictionary];
+    _overlayKeys = [NSMutableArray array];
     _trailFrames = [NSMutableArray array];
     [self compileMetalKernelsIfPossible];
     return self;
@@ -1353,7 +1355,14 @@ typedef NS_ENUM(NSInteger, SpliceKitLiveCamSegmentationQuality) {
 
     CIImage *ciImage = [[CIImage alloc] initWithCGImage:cgImage];
     if (ciImage) {
+        // The clock gives a new full-canvas image every second. Keep only what
+        // consecutive frames can share.
+        if (self.overlayKeys.count >= 4) {
+            [self.overlayCache removeObjectForKey:self.overlayKeys.firstObject];
+            [self.overlayKeys removeObjectAtIndex:0];
+        }
         self.overlayCache[cacheKey] = ciImage;
+        [self.overlayKeys addObject:cacheKey];
     }
     return ciImage;
 }
