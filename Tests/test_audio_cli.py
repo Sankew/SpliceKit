@@ -22,7 +22,7 @@ class AudioCLITests(unittest.TestCase):
         cls.folder = Path(directory.name)
         for name in ("silence-detector", "beat-detector", "structure-analyzer"):
             subprocess.run(["xcrun", "swiftc", ROOT / "Tools" / f"{name}.swift",
-                            "-module-cache-path", cls.folder / "modules", "-o", cls.folder / name],
+                            "-module-cache-path", ROOT / "build/ModuleCache", "-o", cls.folder / name],
                            check=True, timeout=120)
 
         cls.silent = cls.folder / "Été silence.wav"
@@ -52,7 +52,7 @@ class AudioCLITests(unittest.TestCase):
 
     def test_silent_first_track_cannot_hide_a_second_track(self):
         path = self.folder / "two-tracks.mov"
-        subprocess.run(["xcrun", "swift", "-module-cache-path", self.folder / "modules",
+        subprocess.run(["xcrun", "swift", "-module-cache-path", ROOT / "build/ModuleCache",
                         ROOT / "Tests/fixtures/two_audio_tracks.swift", self.silent, self.music, path],
                        check=True, timeout=120)
         result = self.invoke("silence-detector", path, "--threshold", "-35", "--padding", "0")

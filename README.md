@@ -401,7 +401,7 @@ Release builds omit any local `build/insert_dylib` helper, including on incremen
 
 From the checkout root, run `make -f Scripts/Makefile test-native` for the native bridge and standalone mixer client tests. On Apple silicon this also runs the [Roles Based Mixer tests](Sources/RolesBasedMixer/#test-the-mixer-locally). Run just that suite with `bash Sources/RolesBasedMixer/tests/run.sh`.
 
-Run the Swift MCP tests with `swift test --package-path MCP` and the optional development suite with `python3 -m unittest discover -s Tests`. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` with Lua 5.4 to check the example against a mock bridge.
+Run the Swift MCP tests with `swift test --package-path MCP` and the optional development suite with `python3 Scripts/test-python.py`, which runs `python3 -m unittest discover -s Tests` split across processes. Add part of a file name to run only those tests. For optional timeline conversion coverage, follow the [FCPXML fixture setup](Tests/fixtures/upstream_otio_fcpxml/README.md). Run `lua Tests/audio_ducking.lua` with Lua 5.4 to check the example against a mock bridge.
 
 The programs in `Tests/live/` require a running Final Cut Pro and can change projects and settings. Use a disposable setup. The AI suite requests action plans from the standard engine. A single query using `--engine agentic` or `--engine gemma` requires `--execute` because those engines can perform edits.
 
