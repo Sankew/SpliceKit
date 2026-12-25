@@ -195,10 +195,24 @@ class PatcherResourceTests(unittest.TestCase):
                     for package in packages:
                         self.assertIn(f"--configuration release {flags} --only-use", package)
 
-        for archs, flags in (("arm64 x86_64", both), ("arm64", arm)):
-            recipe = subprocess.check_output(["make", "-f", "Scripts/Makefile", "-Bn", f"HELPER_ARCHS={archs}",
-                                              "mcp-server"], cwd=ROOT, text=True)
-            self.assertIn(f"--configuration release {flags} --only-use", recipe)
+    def test_switching_helper_architectures_never_reuses_the_other_server(self):
+        with tempfile.TemporaryDirectory(prefix="SpliceKit archs ") as temp:
+            for name in ("Scripts", "MCP"):
+                (Path(temp) / name).symlink_to(ROOT / name, target_is_directory=True)
+            # Stands in for SwiftPM: the "binary" records the slices it was asked for.
+            swift = Path(temp) / "swift"
+            swift.write_text('#!/bin/bash\nif [[ "${!#}" == --show-bin-path ]]; then echo "$PWD/products"; exit; fi\n'
+                             'mkdir -p products; echo run >> runs; grep -oE "(arm64|x86_64)" <<< "$*" | xargs > products/splicekit-mcp\n')
+            swift.chmod(0o755)
+            environment = {**os.environ, "PATH": temp + os.pathsep + os.environ["PATH"]}
+            environment.pop("HELPER_ARCHS", None)
+            for setting in ("arm64", "", "arm64", "arm64 x86_64"):
+                with self.subTest(setting=setting):
+                    subprocess.run(["make", "-f", "Scripts/Makefile", f"HELPER_ARCHS={setting}", "mcp-server"],
+                                   cwd=temp, env=environment, check=True, capture_output=True)
+                    self.assertEqual((Path(temp) / "build/mcp/splicekit-mcp").read_text().strip(),
+                                     setting or "arm64 x86_64")
+            self.assertEqual((Path(temp) / "runs").read_text().count("run"), 2)
 
     def assert_hardened(self, binaries):
         for binary in binaries:
