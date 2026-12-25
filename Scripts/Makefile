@@ -10,6 +10,9 @@ else
 CC = clang
 ARCHS = -arch arm64 -arch x86_64
 MACOSX_DEPLOYMENT_TARGET = 14.0
+# Native tests build only the slice that runs. TEST_RUNNER="arch -x86_64" picks the Intel one.
+TEST_ARCH := $(if $(findstring x86_64,$(TEST_RUNNER)),x86_64,$(shell uname -m))
+TEST_ARCHS = -arch $(TEST_ARCH)
 MIN_VERSION = -mmacosx-version-min=$(MACOSX_DEPLOYMENT_TARGET)
 FRAMEWORKS = -framework Foundation -framework AppKit -framework AVFoundation -framework AudioToolbox -framework CoreMedia -framework CoreMIDI -framework Speech -framework CoreServices -framework CoreImage -framework Metal -framework MetalKit -framework QuartzCore -framework Vision -framework ScreenCaptureKit
 MODULE_CACHE_DIR = $(BUILD_DIR)/ModuleCache
@@ -67,7 +70,7 @@ SILENCE_DETECTOR = $(BUILD_DIR)/silence-detector
 STRUCTURE_ANALYZER = $(BUILD_DIR)/structure-analyzer
 BEAT_DETECTOR = $(BUILD_DIR)/beat-detector
 MIXER_APP = $(BUILD_DIR)/SpliceKitMixer
-MIXER_BRIDGE_TEST = $(BUILD_DIR)/test-mixer-bridge
+MIXER_BRIDGE_TEST = $(BUILD_DIR)/test-mixer-bridge-$(TEST_ARCH)
 SWIFT_TOOLS = $(SILENCE_DETECTOR) $(STRUCTURE_ANALYZER) $(BEAT_DETECTOR) $(MIXER_APP)
 AUDIO_BUS_PROBE_DIR = Tools/audio-bus-probe-au
 AUDIO_BUS_PROBE_COMPONENT = $(BUILD_DIR)/SpliceKitAudioBusProbe.component
@@ -131,33 +134,33 @@ test-mixer-bridge: $(MIXER_BRIDGE_TEST)
 	$(TEST_RUNNER) "$(MIXER_BRIDGE_TEST)"
 
 test-task-output: | $(BUILD_DIR)
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
+	$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
 		Tests/task_output.m -o "$(BUILD_DIR)/test-task-output"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-task-output"
 
 test-silence: | $(BUILD_DIR)
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
+	$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation \
 		Tests/silence_helper.m -o "$(BUILD_DIR)/test-silence"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-silence"
 
 test-lua: $(LUA_LIB)
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit -framework CoreServices \
+	$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit -framework CoreServices \
 		-undefined dynamic_lookup -I $(LUA_DIR) Tests/lua_lifecycle.m $(LUA_LIB) -o "$(BUILD_DIR)/test-lua"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-lua"
 
 # Include the handlers without the dylib's launch constructor or UI modules.
 test-bridge: | $(BUILD_DIR)
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
+	$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
 		Tests/native_bridge.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-bridge"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-bridge"
 
 test-captions: | $(BUILD_DIR)
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
+	$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) $(FRAMEWORKS) -Wl,-dead_strip -undefined dynamic_lookup \
 		Tests/caption_rules.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-captions"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-captions"
 
 test-runtime: | $(BUILD_DIR)
-	$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit \
+	$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework AppKit \
 		Tests/runtime_lifecycle.m Sources/SpliceKitSwizzle.m -o "$(BUILD_DIR)/test-runtime"
 	$(TEST_RUNNER) "$(BUILD_DIR)/test-runtime"
 
@@ -165,8 +168,8 @@ test-runtime: | $(BUILD_DIR)
 # Set TEST_RUNNER="arch -x86_64" to run the Intel slice under Rosetta.
 test-plugins: | $(BUILD_DIR)
 	@set -eu; tmp=$$(mktemp -d "$(BUILD_DIR)/plugins.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
-		$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation -dynamiclib Tests/plugin_probe.m -o "$$tmp/probe.dylib"; \
-		$(CC) $(ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation Tests/plugin_loader.m -o "$$tmp/loader"; \
+		$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation -dynamiclib Tests/plugin_probe.m -o "$$tmp/probe.dylib"; \
+		$(CC) $(TEST_ARCHS) $(MIN_VERSION) $(OBJC_FLAGS) -framework Foundation Tests/plugin_loader.m -o "$$tmp/loader"; \
 		$(TEST_RUNNER) "$$tmp/loader" "$$PWD/$$tmp"
 
 .PHONY: FORCE
@@ -258,6 +261,7 @@ $(BEAT_DETECTOR): Tools/beat-detector.swift
 $(MIXER_APP): $(wildcard Tools/mixer-app/*.swift)
 $(MIXER_BRIDGE_TEST): Tools/mixer-app/SpliceKitBridge.swift Tools/mixer-app/MixerModel.swift Tests/mixer_bridge.swift
 $(MIXER_APP) $(MIXER_BRIDGE_TEST): SWIFT_FLAGS = -parse-as-library
+$(MIXER_BRIDGE_TEST): ARCHS = $(TEST_ARCHS)
 
 $(SWIFT_TOOLS) $(MIXER_BRIDGE_TEST): Scripts/Makefile | $(BUILD_DIR)
 	@set -eu; tmp=$$(mktemp -d "$@.XXXXXX"); trap 'rm -rf "$$tmp"' EXIT; \
