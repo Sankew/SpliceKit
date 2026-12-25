@@ -4,6 +4,9 @@ Versions up to 4.2.0 are from the [FCP Cafe fork](https://github.com/latenitefil
 
 ## [Unreleased]
 
+- `captions.open` with a style no longer replaces the project’s saved caption grouping with another project’s.
+- Song and beat assembly find a project by its own name before a longer one in another library, and no longer build in an older project whose name only contains the new one’s.
+
 ## [4.2.1] — 2026-12-24
 
 The first release of this fork. Tested on Final Cut Pro Creator Studio 13.0.1 on Apple silicon.

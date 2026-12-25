@@ -117,8 +117,19 @@ completionHandler:(void (^)(NSRunningApplication *, NSError *))completion {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wincomplete-implementation"
 #pragma clang diagnostic ignored "-Wprotocol"
-@implementation SpliceKitCaptionPanel @end
-@implementation SpliceKitCaptionStyle @end
+// Showing the panel loads the open project's saved grouping. Setting a style saves the
+// grouping that the panel holds at that moment.
+static NSString *savedGrouping, *heldGrouping;
+static id savedStyle;
+@implementation SpliceKitCaptionPanel
++ (instancetype)sharedPanel { static id panel; return panel = panel ?: [self new]; }
+- (void)showPanel { heldGrouping = savedGrouping; }
+- (void)setStyle:(SpliceKitCaptionStyle *)style { savedStyle = style; savedGrouping = heldGrouping; }
+- (void)transcribeTimeline {}
+@end
+@implementation SpliceKitCaptionStyle
++ (instancetype)presetWithID:(NSString *)presetID { return [self new]; }
+@end
 static dispatch_block_t fixtureInference;
 static NSData *fixtureModelOutput;
 @implementation SpliceKitCommandPalette
@@ -1065,6 +1076,7 @@ static void checkRegistries(void) {
 @property (copy) NSSet *_deepLoadedSequences;
 @end
 @implementation FixtureProjectLibrary @end
+
 static _Atomic int instancePings, classPings;
 @interface FixtureSelectors : NSObject @end
 @implementation FixtureSelectors
@@ -1156,6 +1168,43 @@ static void checkCallSafety(void) {
     CHECK(projects.count == 1 && [projects[0][@"name"] isEqual:@"Cut"] && [projects[0][@"event"] isEqual:@"Interviews"]);
     CHECK([SpliceKit_sequenceForProject(projects[0]) isEqual:@"sequence"]);
     puts("PASS projects Final Cut has not loaded yet can be found");
+
+    // "Cut 2" is in the first library, "Cut" in the second.
+    FixtureProjectRecord *second = [FixtureProjectRecord new];
+    second.displayName = @"Cut 2"; second.sequence = @"sequence 2";
+    FixtureProjectLibrary *first = [FixtureProjectLibrary new];
+    first.allSequenceRecords = @[second];
+    Method openLibraries = class_getClassMethod(objc_getClass("FFLibraryDocument"), NSSelectorFromString(@"copyActiveLibraries"));
+    IMP usual = method_setImplementation(openLibraries, imp_implementationWithBlock(^id(id self) { return @[first, library]; }));
+    CHECK([SpliceKit_findSequenceNamedInActiveLibraries(@"Cut") isEqual:@"sequence"]);
+    CHECK([SpliceKit_findSequenceNamedInActiveLibraries(@"cut") isEqual:@"sequence"]);
+    CHECK([SpliceKit_findSequenceNamedInActiveLibraries(@"ut 2") isEqual:@"sequence 2"]);
+    CHECK(!SpliceKit_findSequenceNamedInActiveLibraries(@"Old"));
+    puts("PASS a project's own name beats a longer one in another library");
+
+    // Final Cut lists a new project a moment after making it.
+    Class documents = objc_allocateClassPair(NSObject.class, "FFProjectDocument", 0);
+    class_addMethod(object_getClass(documents), NSSelectorFromString(@"actionNewProject:name:sequence:actionName:error:"),
+                    imp_implementationWithBlock(^id(id self, id item, NSString *name, id sequence, NSString *action, NSError **failure) {
+        FixtureProjectRecord *made = [FixtureProjectRecord new];
+        made.displayName = name; made.sequence = @"new sequence";
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 5), dispatch_get_main_queue(), ^{
+            library.allSequenceRecords = @[cut, binned, made];
+        });
+        return made;
+    }), "@@:@@@@^@");
+    objc_registerClassPair(documents);
+    second.displayName = @"Song Cut 2";
+    CHECK([SpliceKit_createNativeProjectSequence(@"Song Cut", event)[@"sequence"] isEqual:@"new sequence"]);
+    objc_disposeClassPair(documents);
+    method_setImplementation(openLibraries, usual);
+    puts("PASS a new project is never confused with an older one with a longer name");
+
+    savedGrouping = @"sentence";
+    heldGrouping = @"another project's words";
+    CHECK([SpliceKit_handleCaptionsOpen(@{@"style": @"bold_pop"})[@"status"] isEqual:@"ok"]);
+    CHECK(savedStyle && [savedGrouping isEqual:@"sentence"]);
+    puts("PASS opening captions with a style keeps the project's saved grouping");
 
     NSDictionary *error = nil;
     CHECK(!SpliceKit_mediaFileFromParam(@"/nonexistent.wav", &error) && error[@"error"]);
