@@ -6,6 +6,8 @@ struct EditingWorkflows {
     /// Some clients allow a tool call 60 seconds, and the last check can itself take the
     /// bridge's 30 before giving up.
     static let longestWait = 25.0
+    /// The only requests that may repeat. Each reads a job's state and changes nothing.
+    static let waitable: Set = ["transcript.getState", "captions.getState", "urlImport.status"]
     var pollInterval = Duration.milliseconds(500)
 
     func call(_ name: String, _ a: Arguments) async throws -> String {
@@ -103,6 +105,7 @@ struct EditingWorkflows {
     /// Wait here for a transcription, caption or import job, so a client needs one call
     /// instead of a series of status checks. The bridge stays free between checks.
     private func settledResult(_ request: BridgeRequest, within seconds: Double) async throws -> Value {
+        guard Self.waitable.contains(request.method) else { return try await bridge.call(request) }
         guard (0...Self.longestWait).contains(seconds) else {
             throw ToolFailure("wait_seconds must be between 0 and \(Int(Self.longestWait)).")
         }
@@ -110,7 +113,6 @@ struct EditingWorkflows {
         var result = try await bridge.call(request)
         while result.isJobRunning, ContinuousClock.now < deadline {
             try await Task.sleep(for: min(pollInterval, deadline - ContinuousClock.now))
-            guard ContinuousClock.now < deadline else { break }
             result = try await bridge.call(request)
         }
         return result

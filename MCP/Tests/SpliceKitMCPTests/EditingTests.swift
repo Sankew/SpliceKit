@@ -2525,11 +2525,30 @@ private let bladeTarget: Value = ["status": "ok", "frameRate": 50, "sequenceHand
         let text = try await flow.call("get_caption_state", arguments("get_caption_state", ["wait_seconds": 0.3]))
         latest = try Value.string(text).decodedJSON()
     }
-    // A busy machine can oversleep and fit in one check, but none starts after the deadline.
-    #expect((1...2).contains(requests.count))
+    // A busy machine can oversleep, so there may be two checks or three.
+    #expect((2...3).contains(requests.count))
     #expect(latest == ["status": "transcribing", "wordCount": .int(requests.count)])
     #expect(ContinuousClock.now - started >= .milliseconds(300))
     #expect(ContinuousClock.now - started < .seconds(10))
+}
+
+@Test func onlyStatusReadsRepeatWhileWaiting() async throws {
+    // Arguments a tool doesn't declare still reach it, so an import must ignore the wait.
+    let running: Value = ["job_id": "job", "state": "queued"]
+    for wait: Value in [10, 99] {
+        let args = try arguments("import_url", ["url": "https://example.com/a.mp4", "wait_until_complete": false, "wait_seconds": wait])
+        let requests = try await recordedRequests(replies: (1...3).map { reply($0, running) }) { bridge in
+            _ = try await EditingWorkflows(bridge: bridge, pollInterval: .milliseconds(1)).call("import_url", args)
+        }
+        #expect(requests.map { $0["method"].text } == ["urlImport.start"])
+    }
+    // A wait shorter than the polling interval still looks again before it ends.
+    let short = try await recordedRequests(replies: [reply(1, ["status": "transcribing"]), reply(2, ["status": "ready"])]) { bridge in
+        let args = try arguments("get_caption_state", ["wait_seconds": 0.4])
+        let text = try await EditingWorkflows(bridge: bridge).call("get_caption_state", args)
+        #expect(text.contains("ready"))
+    }
+    #expect(short.count == 2)
 }
 
 @Test func acceptsClientsWithObjectCapabilities() throws {
