@@ -5342,13 +5342,13 @@ void SpliceKit_installPlaybackSpeedSwizzle(void) {
 
     Method ffMethod = class_getInstanceMethod(cls, @selector(fastForward:));
     if (ffMethod) {
-        sOrigFastForward = method_setImplementation(ffMethod, (IMP)SpliceKit_swizzled_fastForward);
+        sOrigFastForward = SpliceKit_setImplementation(cls, ffMethod, (IMP)SpliceKit_swizzled_fastForward);
         SpliceKit_log(@"[Speed] Swizzled fastForward: on FFPlayerModule");
     }
 
     Method rwMethod = class_getInstanceMethod(cls, @selector(rewind:));
     if (rwMethod) {
-        sOrigRewind = method_setImplementation(rwMethod, (IMP)SpliceKit_swizzled_rewind);
+        sOrigRewind = SpliceKit_setImplementation(cls, rwMethod, (IMP)SpliceKit_swizzled_rewind);
         SpliceKit_log(@"[Speed] Swizzled rewind: on FFPlayerModule");
     }
 }
@@ -9675,7 +9675,7 @@ void SpliceKit_installViewerPinchZoom(void) {
         // FFPlayerView directly implements magnifyWithEvent: — swizzle it
         Method m = class_getInstanceMethod(playerView, magnifySel);
         if (m) {
-            sOrigMagnifyWithEvent = method_setImplementation(m, (IMP)SpliceKit_FFPlayerView_magnifyWithEvent);
+            sOrigMagnifyWithEvent = SpliceKit_setImplementation(playerView, m, (IMP)SpliceKit_FFPlayerView_magnifyWithEvent);
             SpliceKit_log(@"[ViewerZoom] Swizzled magnifyWithEvent: on FFPlayerView — pinch-to-zoom enabled");
         } else {
             SpliceKit_log(@"[ViewerZoom] Failed to install magnifyWithEvent: on FFPlayerView");
@@ -9686,7 +9686,7 @@ void SpliceKit_installViewerPinchZoom(void) {
     SEL scrollSel = @selector(scrollWheel:);
     Method scrollMethod = class_getInstanceMethod(playerView, scrollSel);
     if (scrollMethod) {
-        sOrigScrollWheel = method_setImplementation(scrollMethod, (IMP)SpliceKit_FFPlayerView_scrollWheel);
+        sOrigScrollWheel = SpliceKit_setImplementation(playerView, scrollMethod, (IMP)SpliceKit_FFPlayerView_scrollWheel);
         SpliceKit_log(@"[ViewerZoom] Swizzled scrollWheel: on FFPlayerView — two-finger pan enabled");
     }
 
@@ -9704,13 +9704,13 @@ void SpliceKit_removeViewerPinchZoom(void) {
     Method m = class_getInstanceMethod(playerView, magnifySel);
     if (m) {
         if (sOrigMagnifyWithEvent) {
-            method_setImplementation(m, sOrigMagnifyWithEvent);
+            SpliceKit_setImplementation(playerView, m, sOrigMagnifyWithEvent);
             sOrigMagnifyWithEvent = NULL;
         } else {
             Class nsResponder = [NSResponder class];
             Method superMethod = class_getInstanceMethod(nsResponder, magnifySel);
             if (superMethod) {
-                method_setImplementation(m, method_getImplementation(superMethod));
+                SpliceKit_setImplementation(playerView, m, method_getImplementation(superMethod));
             }
         }
     }
@@ -9720,7 +9720,7 @@ void SpliceKit_removeViewerPinchZoom(void) {
         SEL scrollSel = @selector(scrollWheel:);
         Method sm = class_getInstanceMethod(playerView, scrollSel);
         if (sm) {
-            method_setImplementation(sm, sOrigScrollWheel);
+            SpliceKit_setImplementation(playerView, sm, sOrigScrollWheel);
         }
         sOrigScrollWheel = NULL;
     }
@@ -10455,14 +10455,14 @@ void SpliceKit_installTransitionFreezeExtendSwizzle(void) {
     SEL alertSel = NSSelectorFromString(@"displayTransitionAvailableMediaAlertDialog:");
     Method alertMethod = class_getInstanceMethod(seqClass, alertSel);
     if (alertMethod) {
-        sOrigDisplayTransitionAlert = method_setImplementation(alertMethod,
+        sOrigDisplayTransitionAlert = SpliceKit_setImplementation(seqClass, alertMethod,
             (IMP)SpliceKit_swizzled_displayTransitionAlert);
         SpliceKit_log(@"[FreezeExtend] Swizzled -[FFAnchoredSequence displayTransitionAvailableMediaAlertDialog:]");
     }
 
     Method runModalMethod = class_getInstanceMethod([NSAlert class], @selector(runModal));
     if (runModalMethod) {
-        sOrigNSAlertRunModal = method_setImplementation(runModalMethod,
+        sOrigNSAlertRunModal = SpliceKit_setImplementation([NSAlert class], runModalMethod,
             (IMP)SpliceKit_swizzled_NSAlert_runModal);
         SpliceKit_log(@"[FreezeExtend] Swizzled -[NSAlert runModal]");
     }
@@ -10488,7 +10488,7 @@ void SpliceKit_installTransitionFreezeExtendSwizzle(void) {
                 sOrigTrimEdit)(self, trimSel, startEdits, endEdits, edgeType, delta,
                     trimCommand, trimFlags, temporalResMode, animHint, error);
         });
-        method_setImplementation(trimMethod, newImp);
+        SpliceKit_setImplementation(seqClass, trimMethod, newImp);
         SpliceKit_log(@"[FreezeExtend] Swizzled operationTrimEdit for logging");
     }
 
@@ -10505,7 +10505,7 @@ void SpliceKit_installTransitionFreezeExtendSwizzle(void) {
                 start, dur, NSStringFromClass([self class]), self);
             ((void (*)(id, SEL, SpliceKit_CMTimeRange))sOrigSetCR)(self, setCRSel, range);
         });
-        method_setImplementation(setCRMethod, newImp);
+        SpliceKit_setImplementation(objc_getClass("FFAnchoredObject"), setCRMethod, newImp);
         SpliceKit_log(@"[FreezeExtend] Swizzled setClippedRange: for logging");
     }
 }
@@ -11006,8 +11006,7 @@ void SpliceKit_installEffectDragSwizzlesNow(void) {
             SEL valSel = NSSelectorFromString(@"_validateEffectsDrop:onItem:atIndex:");
             Method valMethod = class_getInstanceMethod(tlmClass, valSel);
             if (!sOrigValidateEffectsDrop && valMethod) {
-                sOrigValidateEffectsDrop = method_setImplementation(
-                    valMethod, (IMP)SpliceKit_swizzled_validateEffectsDrop);
+                sOrigValidateEffectsDrop = SpliceKit_setImplementation(tlmClass, valMethod, (IMP)SpliceKit_swizzled_validateEffectsDrop);
                 SpliceKit_log(@"[EffectDrag] Swizzled -[%@ _validateEffectsDrop:onItem:atIndex:]",
                               NSStringFromClass(tlmClass));
             }
@@ -11015,8 +11014,7 @@ void SpliceKit_installEffectDragSwizzlesNow(void) {
             SEL perfSel = @selector(performDragOperation:);
             Method perfMethod = class_getInstanceMethod(tlkClass, perfSel);
             if (!sOrigTLKPerformDragOp && perfMethod) {
-                sOrigTLKPerformDragOp = method_setImplementation(
-                    perfMethod, (IMP)SpliceKit_swizzled_TLKPerformDragOp);
+                sOrigTLKPerformDragOp = SpliceKit_setImplementation(tlkClass, perfMethod, (IMP)SpliceKit_swizzled_TLKPerformDragOp);
                 SpliceKit_log(@"[EffectDrag] Swizzled -[%@ performDragOperation:]",
                               NSStringFromClass(tlkClass));
             }
@@ -11025,8 +11023,7 @@ void SpliceKit_installEffectDragSwizzlesNow(void) {
             SEL keyWindowActiveModuleSel = NSSelectorFromString(@"keyWindowActiveModule");
             Method keyWindowActiveModuleMethod = class_getInstanceMethod(appClass, keyWindowActiveModuleSel);
             if (!sOrigKeyWindowActiveModule && keyWindowActiveModuleMethod) {
-                sOrigKeyWindowActiveModule = method_setImplementation(
-                    keyWindowActiveModuleMethod, (IMP)SpliceKit_swizzled_keyWindowActiveModule);
+                sOrigKeyWindowActiveModule = SpliceKit_setImplementation(appClass, keyWindowActiveModuleMethod, (IMP)SpliceKit_swizzled_keyWindowActiveModule);
                 SpliceKit_log(@"[EffectDrag] Swizzled -[NSApplication keyWindowActiveModule]");
             }
 
@@ -11330,7 +11327,7 @@ void SpliceKit_installFCPXMLPasteSwizzle(void) {
     SEL pasteAnchoredSel = NSSelectorFromString(@"pasteAnchored:");
     Method pasteAnchoredMethod = class_getInstanceMethod(tlClass, pasteAnchoredSel);
     if (pasteAnchoredMethod) {
-        sOrigPasteAnchored = method_setImplementation(pasteAnchoredMethod,
+        sOrigPasteAnchored = SpliceKit_setImplementation(tlClass, pasteAnchoredMethod,
             (IMP)SpliceKit_swizzled_pasteAnchored);
         SpliceKit_log(@"[FCPXMLPaste] Swizzled -[FFAnchoredTimelineModule pasteAnchored:]");
     }
@@ -11339,7 +11336,7 @@ void SpliceKit_installFCPXMLPasteSwizzle(void) {
     SEL pasteSel = NSSelectorFromString(@"paste:");
     Method pasteMethod = class_getInstanceMethod(tlClass, pasteSel);
     if (pasteMethod) {
-        sOrigPaste = method_setImplementation(pasteMethod,
+        sOrigPaste = SpliceKit_setImplementation(tlClass, pasteMethod,
             (IMP)SpliceKit_swizzled_paste);
         SpliceKit_log(@"[FCPXMLPaste] Swizzled -[FFAnchoredTimelineModule paste:]");
     }
@@ -11479,8 +11476,7 @@ void SpliceKit_installEffectFavoritesSwizzle(void) {
             return;
         }
 
-        sOrigEffectLibraryItemViewMenu = method_setImplementation(
-            menuMethod, (IMP)SpliceKit_swizzled_effectLibraryItemViewMenu);
+        sOrigEffectLibraryItemViewMenu = SpliceKit_setImplementation(cls, menuMethod, (IMP)SpliceKit_swizzled_effectLibraryItemViewMenu);
         sEffectFavoritesSwizzleInstalled = YES;
         SpliceKit_log(@"[Favorites] Swizzled -[%s menu] for favorites context menu", class_getName(cls));
 
@@ -11496,7 +11492,7 @@ void SpliceKit_installEffectFavoritesSwizzle(void) {
             Method favMethod = class_getInstanceMethod(cls, favSel);
             if (!favMethod) continue;
             IMP origFav = method_getImplementation(favMethod);
-            method_setImplementation(favMethod,
+            SpliceKit_setImplementation(cls, favMethod,
                 imp_implementationWithBlock(^(id self_, id sender) {
                     // Call original
                     ((void (*)(id, SEL, id))origFav)(self_, favSel, sender);
@@ -11642,7 +11638,7 @@ void SpliceKit_installEffectFavoritesSwizzle(void) {
             Method masterMethod = class_getInstanceMethod(folderClass, masterSel);
             if (masterMethod) {
                 static IMP sOrigMasterSubitems = NULL;
-                sOrigMasterSubitems = method_setImplementation(masterMethod,
+                sOrigMasterSubitems = SpliceKit_setImplementation(folderClass, masterMethod,
                     imp_implementationWithBlock(^id(id self_) {
                         NSMutableArray *result = [((id (*)(id, SEL))sOrigMasterSubitems)(self_, masterSel) mutableCopy];
 
@@ -11884,7 +11880,7 @@ void SpliceKit_installVideoOnlyKeepsAudioDisabled(void) {
     for (int i = 0; i < 4; i++) {
         Method m = class_getInstanceMethod(cls, swizzles[i].sel);
         if (m && !*swizzles[i].origPtr) {
-            *swizzles[i].origPtr = method_setImplementation(m, swizzles[i].newImp);
+            *swizzles[i].origPtr = SpliceKit_setImplementation(cls, m, swizzles[i].newImp);
             SpliceKit_log(@"[VideoOnlyKeepsAudio] Swizzled -[FFEditActionMgr %@]",
                           NSStringFromSelector(swizzles[i].sel));
         }
@@ -11974,7 +11970,7 @@ void SpliceKit_installSuppressAutoImport(void) {
     for (int i = 0; i < 2; i++) {
         Method m = class_getInstanceMethod(metaCls, swizzles[i].sel);
         if (m && !*swizzles[i].origPtr) {
-            *swizzles[i].origPtr = method_setImplementation(m, swizzles[i].newImp);
+            *swizzles[i].origPtr = SpliceKit_setImplementation(metaCls, m, swizzles[i].newImp);
             SpliceKit_log(@"[SuppressAutoImport] Swizzled +[PEImportOrganizerContainerModule %@]",
                           NSStringFromSelector(swizzles[i].sel));
             anySwizzled = YES;
@@ -12083,7 +12079,7 @@ void SpliceKit_installDefaultSpatialConformType(void) {
         return;
     }
 
-    sOrigCreateChannelsInFolder = method_setImplementation(m, (IMP)SpliceKit_swizzled_createChannelsInFolder);
+    sOrigCreateChannelsInFolder = SpliceKit_setImplementation(cls, m, (IMP)SpliceKit_swizzled_createChannelsInFolder);
     sDefaultConformInstalled = YES;
     SpliceKit_log(@"[DefaultConform] Swizzled -[FFHeConformEffect createChannelsInFolder:] (current: %@)",
                   SpliceKit_getDefaultSpatialConformType());

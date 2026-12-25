@@ -3155,7 +3155,7 @@ BOOL SpliceKit_installRolesBasedMixer(NSMenu *menu) {
     gStore = [NSMutableDictionary dictionary]; gStartRec = [NSMutableDictionary dictionary];
     gSilenceIDs = [NSMutableSet set];
     Method mr = class_getInstanceMethod(objc_getClass("FFLibrary"), SEL_("referencesExistForMediaIdentifier:excludingThisLibraryItem:"));
-    if (mr) { gOrigRefsExist = (BOOL(*)(id,SEL,id,id))method_getImplementation(mr); method_setImplementation(mr, (IMP)rb_refsExist); rb_log(@"media hook installed (%s)", method_getTypeEncoding(mr)); }
+    if (mr) { gOrigRefsExist = (BOOL(*)(id,SEL,id,id))method_getImplementation(mr); SpliceKit_setImplementation(objc_getClass("FFLibrary"), mr, (IMP)rb_refsExist); rb_log(@"media hook installed (%s)", method_getTypeEncoding(mr)); }
     else rb_log(@"media hook NOT installed: the trash alert can appear on Hide");
     Class meta = object_getClass(c);
 #ifdef ROLEBUS_TEST_ACCESSORS
@@ -3198,19 +3198,19 @@ BOOL SpliceKit_installRolesBasedMixer(NSMenu *menu) {
     rbd_registerTestAccessors(meta); ov_registerTestAccessors(meta); gg_registerTestAccessors(meta); rbh_registerTestAccessors(meta); rbst_registerTestAccessors(meta); rbsw_registerTestAccessors(meta);
 #endif
     gOrigAdjust = (void *(*)(id, SEL, id))method_getImplementation(ma);
-    method_setImplementation(ma, (IMP)rb_adjust);
+    SpliceKit_setImplementation(c, ma, (IMP)rb_adjust);
     Method mw = class_getInstanceMethod(c, SEL_("newStreamForRenderWithOptions:"));
-    if (mw) { gOrigRender = (void *(*)(id, SEL, id))method_getImplementation(mw); method_setImplementation(mw, (IMP)rb_render); }
+    if (mw) { gOrigRender = (void *(*)(id, SEL, id))method_getImplementation(mw); SpliceKit_setImplementation(c, mw, (IMP)rb_render); }
     Method mpw = class_getInstanceMethod(objc_getClass("FFAudioWaveformGenerator"), SEL_("peaksDataForSkimmable:synchronously:hiRes:isFullyValid:"));
-    if (mpw && !gOrigPkWhole) { gOrigPkWhole = (id(*)(id,SEL,id,BOOL,BOOL,BOOL *))method_getImplementation(mpw); method_setImplementation(mpw, (IMP)rb_pkWhole); }
+    if (mpw && !gOrigPkWhole) { gOrigPkWhole = (id(*)(id,SEL,id,BOOL,BOOL,BOOL *))method_getImplementation(mpw); SpliceKit_setImplementation(objc_getClass("FFAudioWaveformGenerator"), mpw, (IMP)rb_pkWhole); }
 #ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(meta, SEL_("rb_setWave:"), (IMP)c_setWave, "v@:B");
     class_replaceMethod(meta, SEL_("rb_refreshWave"), (IMP)c_refreshWave, "v@:");
 #endif
     Method mm = class_getInstanceMethod(objc_getClass("FFAnchoredCollection"), SEL_("audioMD5:"));
-    if (mm) { gOrigMD5 = (RBMD5(*)(id,SEL,int))method_getImplementation(mm); method_setImplementation(mm, (IMP)rb_audioMD5); }
+    if (mm) { gOrigMD5 = (RBMD5(*)(id,SEL,int))method_getImplementation(mm); SpliceKit_setImplementation(objc_getClass("FFAnchoredCollection"), mm, (IMP)rb_audioMD5); }
     gOrigNew = (void *(*)(id, SEL, void *, id))method_getImplementation(mn);
-    method_setImplementation(mn, (IMP)rb_newStream);
+    SpliceKit_setImplementation(c, mn, (IMP)rb_newStream);
     rb_buildMenu(menu);
     mc_connect();
     installWaveObserver();

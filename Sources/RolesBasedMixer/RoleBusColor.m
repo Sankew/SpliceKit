@@ -85,7 +85,7 @@ static void rbc_colorize(id self, SEL c, id req) {
     if (gGreyOn && gEnabled) @try { id sk = msg0(self, "skimmable");
         if (sk && isMasterClip(sk) && rbc_greyScheme()) { ((void(*)(id,SEL,id))objc_msgSend)(req, SEL_("setAudioWaveformColorScheme:"), gGreyScheme); gGreyCell++; } } @catch (id e) {}
 }
-static void rbc_installCell(void) { Class q = objc_getClass("FFFilmstripCell"); Method m = q ? class_getInstanceMethod(q, SEL_("_colorizeImageRequest:")) : NULL; if (!m || gOrigColorize) return; gOrigColorize = (void(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_colorize); }
+static void rbc_installCell(void) { Class q = objc_getClass("FFFilmstripCell"); Method m = q ? class_getInstanceMethod(q, SEL_("_colorizeImageRequest:")) : NULL; if (!m || gOrigColorize) return; gOrigColorize = (void(*)(id,SEL,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbc_colorize); }
 // v343: the volume line / keyframes / fade handles are drawn by FFCurveEditorLayer (and subclasses) from their own roleColorScheme -> the same grey scheme for the Master Mix only
 static id (*gOrigCurveScheme)(id, SEL); static int gGreyCurve;
 static id rbc_curveScheme(id self, SEL c) {
@@ -93,7 +93,7 @@ static id rbc_curveScheme(id self, SEL c) {
     if (gGreyOn && gEnabled) @try { CALayer *l = (CALayer *)self; for (int i = 0; l && i < 14; i++, l = l.superlayer) if ([NSStringFromClass(l.class) isEqual:@"PETimelineItemLayer"]) { id it = msg0(l, "item") ?: msg0(l, "representedObject"); if (it && isMasterClip(it) && rbc_greyScheme()) { gGreyCurve++; return gGreyScheme; } break; } } @catch (id e) {}
     return r;
 }
-static void rbc_installCurve(void) { Class q = objc_getClass("FFCurveEditorLayer"); Method m = q ? class_getInstanceMethod(q, SEL_("roleColorScheme")) : NULL; if (!m || gOrigCurveScheme) return; gOrigCurveScheme = (id(*)(id,SEL))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_curveScheme); }
+static void rbc_installCurve(void) { Class q = objc_getClass("FFCurveEditorLayer"); Method m = q ? class_getInstanceMethod(q, SEL_("roleColorScheme")) : NULL; if (!m || gOrigCurveScheme) return; gOrigCurveScheme = (id(*)(id,SEL))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbc_curveScheme); }
 static void rbc_shapes(CALayer *l, int d, NSMutableString *o) { NSString *cn = NSStringFromClass(l.class); NSString *c = rbc_layerColors(l); if (c.length && d > 0) [o appendFormat:@"%*s%@ %@%@\n", d, "", cn, NSStringFromRect(l.frame), c]; for (CALayer *z in [l.sublayers copy]) rbc_shapes(z, d + 1, o); }
 static void rbc_findCurve(CALayer *l, BOOL inM, NSMutableString *o) { if ([NSStringFromClass(l.class) isEqual:@"PETimelineItemLayer"]) { id it = msg0(l, "item") ?: msg0(l, "representedObject"); inM = it && isMasterClip(it); }
     if (inM && [l isKindOfClass:objc_getClass("FFCurveEditorLayer")] && l.frame.size.width > 1000) { [o appendFormat:@"== %@ %@\n", NSStringFromClass(l.class), NSStringFromRect(l.frame)]; rbc_shapes(l, 1, o); return; } for (CALayer *z in [l.sublayers copy]) rbc_findCurve(z, inM, o); }
@@ -148,8 +148,8 @@ static void (*gOrigSetTint)(id, SEL, id); static BOOL gTintLog;
 static void rbc_setTint(id self, SEL c, id col) { if (gTintLog) { NSArray *st = [NSThread callStackSymbols]; NSMutableString *f = [NSMutableString string]; for (NSUInteger i = 1; i < MIN(st.count, 8); i++) { NSString *l = st[i]; NSRange r = [l rangeOfString:@"0x"]; [f appendFormat:@" | %@", r.location != NSNotFound && l.length > r.location + 19 ? [l substringFromIndex:r.location + 19] : l]; } rb_log(@"tintLog: setRoleTint %@%@", rbc_rgb(col), f); }
     if (gGreyOn && gEnabled) @try { NSView *v = (NSView *)self; for (int i = 0; v && i < 6 && ![v respondsToSelector:SEL_("_updateLaneColor")]; i++) v = v.superview; if ([v respondsToSelector:SEL_("_updateLaneColor")]) { id nd = msg0(v, "objectValue"); id lane = msg0(nd, "representedObject"); NSString *u = lane ? str(msg0(lane, "uid")) : nil; id lib = msg0(activeSequence(), "library"); if (u && lib && [rbc_masterOnlyUIDs(lib) containsObject:u] && rbc_greyScheme()) col = msg0(gGreyScheme, "roleOnOffCheckboxColor") ?: col; } } @catch (id e) {}
     gOrigSetTint(self, c, col); }
-static void rbc_installTint(void) { if (gOrigSetTint) return; Class q = objc_getClass("FFRoleColorEnableButton"); Method m = q ? class_getInstanceMethod(q, SEL_("setRoleTint:")) : NULL; if (m) { gOrigSetTint = (void(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_setTint); } }
-static NSString *rbc_tintLog(id s, SEL c, BOOL on) { gTintLog = on; if (on && !gOrigSetTint) { Class q = objc_getClass("FFRoleColorEnableButton"); Method m = q ? class_getInstanceMethod(q, SEL_("setRoleTint:")) : NULL; if (m) { gOrigSetTint = (void(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_setTint); } } return @"ok"; }
+static void rbc_installTint(void) { if (gOrigSetTint) return; Class q = objc_getClass("FFRoleColorEnableButton"); Method m = q ? class_getInstanceMethod(q, SEL_("setRoleTint:")) : NULL; if (m) { gOrigSetTint = (void(*)(id,SEL,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbc_setTint); } }
+static NSString *rbc_tintLog(id s, SEL c, BOOL on) { gTintLog = on; if (on && !gOrigSetTint) { Class q = objc_getClass("FFRoleColorEnableButton"); Method m = q ? class_getInstanceMethod(q, SEL_("setRoleTint:")) : NULL; if (m) { gOrigSetTint = (void(*)(id,SEL,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbc_setTint); } } return @"ok"; }
 static NSImage *rbc_recolor(NSImage *im, NSColor *col) { if (!im) return nil; NSImage *o = [im copy]; [o lockFocus]; [col set]; NSRectFillUsingOperation(NSMakeRect(0, 0, o.size.width, o.size.height), NSCompositingOperationSourceAtop); [o unlockFocus]; o.template = NO; return o; }
 static BOOL rbc_cellIsMaster(NSView *cell) { id nd = msg0(cell, "objectValue"); id lane = msg0(nd, "representedObject"); NSString *u = lane ? str(msg0(lane, "uid")) : nil; id lib = msg0(activeSequence(), "library"); return u && lib && [rbc_masterOnlyUIDs(lib) containsObject:u]; }
 static void (*gOrigUpdLane)(id, SEL);
@@ -158,7 +158,7 @@ static void rbc_updLane(id self, SEL c) { gOrigUpdLane(self, c);
             for (NSString *k in @[@"arrangeButton", @"focusButton", @"hideButton"]) { NSButton *b = msg0(self, k.UTF8String); if (![b isKindOfClass:[NSButton class]]) continue;
                 if (b.alternateImage && objc_getAssociatedObject(b, &kGreyPainted) != b.alternateImage) { NSImage *na = rbc_recolor(b.alternateImage, g); b.alternateImage = na; objc_setAssociatedObject(b, &kGreyPainted, na, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
                 if (b.state == NSControlStateValueOn && b.image && objc_getAssociatedObject(b, &kGreyPainted2) != b.image) { NSImage *ni = rbc_recolor(b.image, g); b.image = ni; objc_setAssociatedObject(b, &kGreyPainted2, ni, OBJC_ASSOCIATION_RETAIN_NONATOMIC); } } } } @catch (id e) {} }
-static void rbc_installUpd(void) { Class q = objc_getClass("FFDataListLanesOutlineCellView"); Method m = q ? class_getInstanceMethod(q, SEL_("_updateLaneColor")) : NULL; if (m && !gOrigUpdLane) { gOrigUpdLane = (void(*)(id,SEL))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_updLane); } }
+static void rbc_installUpd(void) { Class q = objc_getClass("FFDataListLanesOutlineCellView"); Method m = q ? class_getInstanceMethod(q, SEL_("_updateLaneColor")) : NULL; if (m && !gOrigUpdLane) { gOrigUpdLane = (void(*)(id,SEL))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbc_updLane); } }
 static id (*gOrigNodeScheme)(id, SEL);
 static id rbc_nodeScheme(id self, SEL c) {
     id r = gOrigNodeScheme(self, c);
@@ -172,13 +172,13 @@ static id rbc_laneObjScheme(id self, SEL c) {
     return r;
 }
 static void rbc_installRole(void) {
-    { Class nc = objc_getClass("FFDataListLaneNode"); Method m5 = nc ? class_getInstanceMethod(nc, SEL_("nodeColorScheme")) : NULL; if (m5 && !gOrigNodeScheme) { gOrigNodeScheme = (id(*)(id,SEL))method_getImplementation(m5); method_setImplementation(m5, (IMP)rbc_nodeScheme); } }
-    { Class lm2 = objc_getClass("FFOrganizedLaneManager"); Method m4 = lm2 ? class_getInstanceMethod(lm2, SEL_("colorScheme:")) : NULL; if (m4 && !gOrigLaneMgr2) { gOrigLaneMgr2 = (id(*)(id,SEL,id))method_getImplementation(m4); method_setImplementation(m4, (IMP)rbc_laneMgr2); } }
-    { Class ol = objc_getClass("FFOrganizedLane"); Method m3 = ol ? class_getInstanceMethod(ol, SEL_("colorScheme")) : NULL; if (m3 && !gOrigLaneObjScheme) { gOrigLaneObjScheme = (id(*)(id,SEL))method_getImplementation(m3); method_setImplementation(m3, (IMP)rbc_laneObjScheme); } }
+    { Class nc = objc_getClass("FFDataListLaneNode"); Method m5 = nc ? class_getInstanceMethod(nc, SEL_("nodeColorScheme")) : NULL; if (m5 && !gOrigNodeScheme) { gOrigNodeScheme = (id(*)(id,SEL))method_getImplementation(m5); SpliceKit_setImplementation(nc, m5, (IMP)rbc_nodeScheme); } }
+    { Class lm2 = objc_getClass("FFOrganizedLaneManager"); Method m4 = lm2 ? class_getInstanceMethod(lm2, SEL_("colorScheme:")) : NULL; if (m4 && !gOrigLaneMgr2) { gOrigLaneMgr2 = (id(*)(id,SEL,id))method_getImplementation(m4); SpliceKit_setImplementation(lm2, m4, (IMP)rbc_laneMgr2); } }
+    { Class ol = objc_getClass("FFOrganizedLane"); Method m3 = ol ? class_getInstanceMethod(ol, SEL_("colorScheme")) : NULL; if (m3 && !gOrigLaneObjScheme) { gOrigLaneObjScheme = (id(*)(id,SEL))method_getImplementation(m3); SpliceKit_setImplementation(ol, m3, (IMP)rbc_laneObjScheme); } }
     Class fc = objc_getClass("FFColorForRole"); Method m = fc ? class_getClassMethod(fc, SEL_("colorSchemeForRoleUID:inLibrary:")) : NULL;
-    if (m && !gOrigRoleScheme) { gOrigRoleScheme = (id(*)(id,SEL,id,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_roleScheme); }
+    if (m && !gOrigRoleScheme) { gOrigRoleScheme = (id(*)(id,SEL,id,id))method_getImplementation(m); SpliceKit_setImplementation(object_getClass(fc), m, (IMP)rbc_roleScheme); }
     Class lm = objc_getClass("FFOrganizedLaneManager"); Method m2 = lm ? class_getInstanceMethod(lm, SEL_("colorSchemeForOrganizedLane:")) : NULL;
-    if (m2 && !gOrigLaneScheme) { gOrigLaneScheme = (id(*)(id,SEL,id))method_getImplementation(m2); method_setImplementation(m2, (IMP)rbc_laneScheme); }
+    if (m2 && !gOrigLaneScheme) { gOrigLaneScheme = (id(*)(id,SEL,id))method_getImplementation(m2); SpliceKit_setImplementation(lm, m2, (IMP)rbc_laneScheme); }
 }
 static void rbc_refreshRoleColors(void) { gRBGen++; @try { id lib = msg0(activeSequence(), "library"); Class fc = objc_getClass("FFColorForRole"); if (lib && fc) ((void(*)(id,SEL,id))objc_msgSend)((id)fc, SEL_("clearRoleUIDColorIndexCacheForLibrary:"), lib); NSView *ov = rbr_outline(); if ([ov respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(ov, SEL_("reloadData")); NSView *tv = rbl2_tv(); if ([tv respondsToSelector:SEL_("reloadData")]) ((void(*)(id,SEL))objc_msgSend)(tv, SEL_("reloadData")); } @catch (id e) {} }
 static NSString *rbc_reloadAll(id s, SEL c) { return RBM_ON_MAIN(({ rbc_refreshRoleColors(); @"reloaded"; })); }
@@ -212,9 +212,9 @@ static void rbc_setLog(id s, SEL c, BOOL on) { gColorLog = on; gColorLogN = 0; }
 static void rbc_installHook(void) {
     Class q = objc_getClass("PETimelineItemLayer"); if (!q) return;
     Method m = class_getInstanceMethod(q, SEL_("_backgroundFillLayerColor:"));
-    if (m && !gOrigFill) { gOrigFill = (id(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbc_fillColor); rb_log(@"color: fill hook installed"); }
+    if (m && !gOrigFill) { gOrigFill = (id(*)(id,SEL,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbc_fillColor); rb_log(@"color: fill hook installed"); }
     Method ms = class_getInstanceMethod(q, SEL_("colorScheme"));
-    if (ms && !gOrigScheme) { gOrigScheme = (id(*)(id,SEL))method_getImplementation(ms); method_setImplementation(ms, (IMP)rbc_scheme); }
+    if (ms && !gOrigScheme) { gOrigScheme = (id(*)(id,SEL))method_getImplementation(ms); SpliceKit_setImplementation(q, ms, (IMP)rbc_scheme); }
 }
 static BOOL rbc_installAll(void) {
     rbc_installHook(); rbc_installCell(); rbc_installCurve(); rbc_installRole(); rbc_installTint(); rbc_installUpd();

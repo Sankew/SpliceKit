@@ -162,8 +162,7 @@ void SpliceKit_installSidebarCoalesceLiveScroll(void) {
     SEL userVisibleSel = @selector(userVisibleEffectIDs);
     Method userVisibleMethod = class_getClassMethod(effectCls, userVisibleSel);
     if (userVisibleMethod) {
-        sOrigUserVisibleEffectIDs = method_setImplementation(
-            userVisibleMethod, (IMP)SpliceKit_swizzled_userVisibleEffectIDs);
+        sOrigUserVisibleEffectIDs = SpliceKit_setImplementation(object_getClass(effectCls), userVisibleMethod, (IMP)SpliceKit_swizzled_userVisibleEffectIDs);
         SpliceKit_log(@"[EffectsSidebarCache] Swizzled +[FFEffect userVisibleEffectIDs]");
     } else {
         SpliceKit_log(@"[EffectsSidebarCache] +userVisibleEffectIDs not found");
@@ -190,7 +189,7 @@ void SpliceKit_removeSidebarCoalesceLiveScroll(void) {
     Class effectCls = objc_getClass("FFEffect");
     if (effectCls && sOrigUserVisibleEffectIDs) {
         Method m = class_getClassMethod(effectCls, @selector(userVisibleEffectIDs));
-        if (m) method_setImplementation(m, sOrigUserVisibleEffectIDs);
+        if (m) SpliceKit_setImplementation(object_getClass(effectCls), m, sOrigUserVisibleEffectIDs);
     }
     Class folderCls = objc_getClass("FFBKEffectLibraryFolder");
     if (folderCls) {

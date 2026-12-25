@@ -1411,7 +1411,7 @@ static NSString *SpliceKitLogPanel_eventDescription(NSEvent *event) {
         Method method = class_getInstanceMethod([NSApplication class], @selector(sendAction:to:from:));
         if (!method) return;
         sSKLogPanelOriginalSendAction = (BOOL (*)(id, SEL, SEL, id, id))method_getImplementation(method);
-        method_setImplementation(method, (IMP)SKLogPanel_sendAction);
+        SpliceKit_setImplementation([NSApplication class], method, (IMP)SKLogPanel_sendAction);
     });
 }
 

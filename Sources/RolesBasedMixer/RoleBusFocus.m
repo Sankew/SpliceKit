@@ -447,18 +447,18 @@ static void rbsf_set(id self, SEL c, id items) {
     if (gSelFreeze == 0 && gSelAllow == 0 && !gOwnEdit && change) gSelKeepGen++;
     gSelOrig2(self, c, items);
 }
-static void rbsf_install(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("setSelectedItems:")) : NULL; if (!m || gSelOrig2) return; gSelOrig2 = (void(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbsf_set); }
+static void rbsf_install(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("setSelectedItems:")) : NULL; if (!m || gSelOrig2) return; gSelOrig2 = (void(*)(id,SEL,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbsf_set); }
 static NSString *rbsf_setLog(id s, SEL c, BOOL on) { gSelLog = on; gSelSeen = gSelBlocked = 0; return @"ok"; }
 static NSString *rbsf_stat(id s, SEL c) { return [NSString stringWithFormat:@"seen=%d blocked=%d freeze=%d", gSelSeen, gSelBlocked, gSelFreeze]; }
 
 // virtual selection: the commands that read `selectedItems` (delete:, nudgeUp:) see our clips while the REAL selection (and everything drawn) stays untouched
 static NSArray *gFakeSel; static id (*gSelGetOrig)(id, SEL);
 static id rbsf_get(id self, SEL c) { NSArray *f = gFakeSel; if (f && [NSThread isMainThread]) return f; return gSelGetOrig(self, c); }
-static void rbsf_installGet(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("selectedItems")) : NULL; if (!m || gSelGetOrig) return; gSelGetOrig = (id(*)(id,SEL))method_getImplementation(m); method_setImplementation(m, (IMP)rbsf_get); }
+static void rbsf_installGet(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("selectedItems")) : NULL; if (!m || gSelGetOrig) return; gSelGetOrig = (id(*)(id,SEL))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbsf_get); }
 
 static void (*gSelOrigP)(id, SEL, id);
 static void rbsf_setP(id self, SEL c, id items) { gSelSeen++; if (gSelLog) { NSArray *st = [NSThread callStackSymbols]; NSMutableString *f = [NSMutableString string]; for (NSUInteger i = 1; i < MIN(st.count, 7); i++) { NSString *l = st[i]; NSRange r = [l rangeOfString:@"0x"]; [f appendFormat:@" | %@", r.location != NSNotFound && l.length > r.location + 19 ? [l substringFromIndex:r.location + 19] : l]; } rb_log(@"selLog: PRIVATE _setSelectedItems [%@]%@", rbsf_names(items), f); } gSelOrigP(self, c, items); }
-static void rbsf_installP(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("_setSelectedItems:")) : NULL; if (!m || gSelOrigP) return; gSelOrigP = (void(*)(id,SEL,id))method_getImplementation(m); method_setImplementation(m, (IMP)rbsf_setP); }
+static void rbsf_installP(void) { Class q = objc_getClass("FFAnchoredTimelineModule"); Method m = q ? class_getInstanceMethod(q, SEL_("_setSelectedItems:")) : NULL; if (!m || gSelOrigP) return; gSelOrigP = (void(*)(id,SEL,id))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbsf_setP); }
 
 // v554: option-click on Show Role Mixes: role mixes hidden by their tiles (Master Mix stays), every Dialogue subrole mix shown, clips shown, NO focus (clips normal height).
 // The Dialogue subrole lanes are expanded first through FCP's own row button, so the subrole mixes are visible.

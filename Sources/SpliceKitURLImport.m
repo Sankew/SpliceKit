@@ -2601,13 +2601,11 @@ static BOOL SpliceKitURLImport_installProviderShim(void) {
         }
 
         if (!sSpliceKitURLImportOriginalProviderFigExtensionsIMP) {
-            sSpliceKitURLImportOriginalProviderFigExtensionsIMP = method_setImplementation(
-                extensionsMethod,
+            sSpliceKitURLImportOriginalProviderFigExtensionsIMP = SpliceKit_setImplementation(object_getClass(providerFigClass), extensionsMethod,
                 (IMP)SpliceKitURLImportProviderFigExtensions);
         }
         if (!sSpliceKitURLImportOriginalProviderFigUTIsIMP) {
-            sSpliceKitURLImportOriginalProviderFigUTIsIMP = method_setImplementation(
-                utisMethod,
+            sSpliceKitURLImportOriginalProviderFigUTIsIMP = SpliceKit_setImplementation(object_getClass(providerFigClass), utisMethod,
                 (IMP)SpliceKitURLImportProviderFigUTIs);
         }
 
@@ -3391,8 +3389,7 @@ void SpliceKitURLImport_installVP9ImportHook(void) {
     }
 
     sSpliceKitURLImportOriginalNewClipFromURLManageFileType =
-        (id (*)(id, SEL, id, int))method_setImplementation(
-            method,
+        (id (*)(id, SEL, id, int))SpliceKit_setImplementation(projectClass, method,
             (IMP)SpliceKitURLImport_swizzled_newClipFromURL_manageFileType);
 
     Class fileImporterClass = objc_getClass("FFFileImporter");
@@ -3400,8 +3397,7 @@ void SpliceKitURLImport_installVP9ImportHook(void) {
     Method importToEventMethod = fileImporterClass ? class_getInstanceMethod(fileImporterClass, importToEventSelector) : NULL;
     if (importToEventMethod) {
         sSpliceKitURLImportOriginalFFFileImporterImportToEvent =
-            (id (*)(id, SEL, id, int, BOOL, BOOL, id *))method_setImplementation(
-                importToEventMethod,
+            (id (*)(id, SEL, id, int, BOOL, BOOL, id *))SpliceKit_setImplementation(fileImporterClass, importToEventMethod,
                 (IMP)SpliceKitURLImport_swizzled_FFFileImporter_importToEvent);
     } else {
         SpliceKit_log(@"[VP9Import] FFFileImporter.importToEvent:... not available");
@@ -3411,8 +3407,7 @@ void SpliceKitURLImport_installVP9ImportHook(void) {
     Method validateURLsMethod = fileImporterClass ? class_getInstanceMethod(fileImporterClass, validateURLsSelector) : NULL;
     if (validateURLsMethod) {
         sSpliceKitURLImportOriginalFFFileImporterValidateURLs =
-            (BOOL (*)(id, SEL, id, id, id, BOOL, id, BOOL, id *, id))method_setImplementation(
-                validateURLsMethod,
+            (BOOL (*)(id, SEL, id, id, id, BOOL, id, BOOL, id *, id))SpliceKit_setImplementation(fileImporterClass, validateURLsMethod,
                 (IMP)SpliceKitURLImport_swizzled_FFFileImporter_validateURLs);
     } else {
         SpliceKit_log(@"[VP9Import] FFFileImporter.validateURLs:... not available");
@@ -3422,8 +3417,7 @@ void SpliceKitURLImport_installVP9ImportHook(void) {
     Method scanURLMethod = fileImporterClass ? class_getInstanceMethod(fileImporterClass, scanURLSelector) : NULL;
     if (scanURLMethod) {
         sSpliceKitURLImportOriginalFFFileImporterScanURLForFiles =
-            (void (*)(id, SEL, id, id, id, id, id, id, void *))method_setImplementation(
-                scanURLMethod,
+            (void (*)(id, SEL, id, id, id, id, id, id, void *))SpliceKit_setImplementation(fileImporterClass, scanURLMethod,
                 (IMP)SpliceKitURLImport_swizzled_FFFileImporter_scanURLForFiles);
     } else {
         SpliceKit_log(@"[VP9Import] FFFileImporter.scanURLForFiles:... not available");
@@ -3439,8 +3433,7 @@ void SpliceKitURLImport_installVP9ImportHook(void) {
     Method importFileURLsMethod = fileImporterClass ? class_getClassMethod(fileImporterClass, importFileURLsSelector) : NULL;
     if (importFileURLsMethod) {
         sSpliceKitURLImportOriginalFFFileImporterImportFileURLs =
-            (id (*)(id, SEL, id, id, id, int, BOOL, BOOL, id, id, id))method_setImplementation(
-                importFileURLsMethod,
+            (id (*)(id, SEL, id, id, id, int, BOOL, BOOL, id, id, id))SpliceKit_setImplementation(object_getClass(fileImporterClass), importFileURLsMethod,
                 (IMP)SpliceKitURLImport_swizzled_FFFileImporter_importFileURLs);
     } else {
         SpliceKit_log(@"[VP9Import] FFFileImporter.importFileURLs:... not available");
@@ -3452,8 +3445,7 @@ void SpliceKitURLImport_installVP9ImportHook(void) {
         : NULL;
     if (draggingEnteredMethod) {
         sSpliceKitURLImportOriginalTLKTimelineViewDraggingEntered =
-            (NSDragOperation (*)(id, SEL, id))method_setImplementation(
-                draggingEnteredMethod,
+            (NSDragOperation (*)(id, SEL, id))SpliceKit_setImplementation(timelineViewClass, draggingEnteredMethod,
                 (IMP)SpliceKitURLImport_swizzled_TLKTimelineView_draggingEntered);
     } else {
         SpliceKit_log(@"[VP9Import] TLKTimelineView.draggingEntered: not available");
@@ -3464,8 +3456,7 @@ void SpliceKitURLImport_installVP9ImportHook(void) {
         : NULL;
     if (performDragOperationMethod) {
         sSpliceKitURLImportOriginalTLKTimelineViewPerformDragOperation =
-            (char (*)(id, SEL, id))method_setImplementation(
-                performDragOperationMethod,
+            (char (*)(id, SEL, id))SpliceKit_setImplementation(timelineViewClass, performDragOperationMethod,
                 (IMP)SpliceKitURLImport_swizzled_TLKTimelineView_performDragOperation);
     } else {
         SpliceKit_log(@"[VP9Import] TLKTimelineView.performDragOperation: not available");

@@ -227,7 +227,7 @@ static BOOL rbl_hookUIRes(id self, SEL c, id container, id excluded, NSError **e
     return gRBLOrigUIRes(self, c, container, ex, err);
 }
 static void rbl_installUIRes(void) { static BOOL done; if (done) return; Class q = objc_getClass("FFAnchoredSequence"); Method m = q ? class_getInstanceMethod(q, SEL_("operationResolveLaneConflictsAfterUIChangeInContainer:excludedItems:error:")) : NULL; if (!m) return; done = YES;
-    rb_log(@"order: UI lane-conflict hook types %s", method_getTypeEncoding(m)); gRBLOrigUIRes = (BOOL(*)(id,SEL,id,id,NSError **))method_getImplementation(m); method_setImplementation(m, (IMP)rbl_hookUIRes); }
+    rb_log(@"order: UI lane-conflict hook types %s", method_getTypeEncoding(m)); gRBLOrigUIRes = (BOOL(*)(id,SEL,id,id,NSError **))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbl_hookUIRes); }
 // v504 diagnostic: who changes a mix clip's lane outside our own edits (call stack logged, max 12)
 static void (*gRBLOrigSetLane)(id, SEL, long);
 static void rbl_hookSetLane(id self, SEL c, long lane) {
@@ -237,7 +237,7 @@ static void rbl_hookSetLane(id self, SEL c, long lane) {
         rb_log(@"lanewatch: %@ %ld -> %ld%@", str(msg0(self, "displayName")), before, lane, o); } }
 }
 static void rbl_installSetLane(void) { static BOOL done; if (done) return; Class q = objc_getClass("FFAnchoredObject"); Method m = q ? class_getInstanceMethod(q, SEL_("setAnchoredLane:")) : NULL; if (!m) return; done = YES;
-    rb_log(@"lanewatch types %s", method_getTypeEncoding(m)); gRBLOrigSetLane = (void(*)(id,SEL,long))method_getImplementation(m); method_setImplementation(m, (IMP)rbl_hookSetLane); }
+    rb_log(@"lanewatch types %s", method_getTypeEncoding(m)); gRBLOrigSetLane = (void(*)(id,SEL,long))method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbl_hookSetLane); }
 static NSString *rbl_dbg(id s, SEL c) { return RBM_ON_MAIN(({ id root = rbm_root(); NSMutableString *o = [NSMutableString stringWithFormat:@"org=%d\n", rbl2_organized()];
     for (NSDictionary *d in rbg_allAnchored(root)) { id m = d[@"item"]; if (!isSubMixClip(m)) continue; NSString *k = busKeyOfClip(m), *mu = mainUUIDOfClip(m);
         [o appendFormat:@"%@ lane=%ld key=%@ main=%@ exp=%d tileHidden=%d hidden=%d\n", str(msg0(m, "displayName")), rbg_lane(m), k, mu, rbsm_expanded(mu), k ? rbui_subHidden(k) : -1, rbl_hiddenSub(m)]; }

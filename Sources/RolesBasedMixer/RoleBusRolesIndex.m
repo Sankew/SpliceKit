@@ -609,10 +609,10 @@ static NSString *r_dump(id s, SEL c, int row) {
 #endif /* ROLEBUS_TEST_ACCESSORS */
 static void rbr_install(Class meta) {
     Class cc = objc_getClass("FFDataListLanesOutlineCellView"), vc = objc_getClass("FFDataListLanesOutlineViewController");
-    if (cc && !(gRBXFlags & 128)) { Method m = class_getInstanceMethod(cc, SEL_("setObjectValue:")); if (m) { gRRSetOV = method_getImplementation(m); method_setImplementation(m, (IMP)rbr_hookSetOV); } else rb_log(@"roles: setObjectValue: not found"); }
+    if (cc && !(gRBXFlags & 128)) { Method m = class_getInstanceMethod(cc, SEL_("setObjectValue:")); if (m) { gRRSetOV = method_getImplementation(m); SpliceKit_setImplementation(cc, m, (IMP)rbr_hookSetOV); } else rb_log(@"roles: setObjectValue: not found"); }
     if (vc && !(gRBXFlags & 128)) {
-        Method m = class_getInstanceMethod(vc, SEL_("outlineView:viewForTableColumn:item:")); if (m) { gRRViewFor = method_getImplementation(m); method_setImplementation(m, (IMP)rbr_hookViewFor); }
-        m = class_getInstanceMethod(vc, SEL_("timelineIndexOutlineViewDidReloadData:")); if (m) { gRRReload = method_getImplementation(m); method_setImplementation(m, (IMP)rbr_hookReload); }
+        Method m = class_getInstanceMethod(vc, SEL_("outlineView:viewForTableColumn:item:")); if (m) { gRRViewFor = method_getImplementation(m); SpliceKit_setImplementation(vc, m, (IMP)rbr_hookViewFor); }
+        m = class_getInstanceMethod(vc, SEL_("timelineIndexOutlineViewDidReloadData:")); if (m) { gRRReload = method_getImplementation(m); SpliceKit_setImplementation(vc, m, (IMP)rbr_hookReload); }
     }
 #ifdef ROLEBUS_TEST_ACCESSORS
 #define M(sel, fn, enc) class_replaceMethod(meta, SEL_(sel), (IMP)fn, enc)

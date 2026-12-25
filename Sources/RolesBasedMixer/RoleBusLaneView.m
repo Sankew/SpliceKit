@@ -710,7 +710,7 @@ static NSString *l_probe(id s, SEL c, NSString *what) {
 static void rbl2_install(Class meta) {
     Class c = NSClassFromString(@"PETimelineLayoutMetrics");
     Method m = c ? class_getInstanceMethod(c, SEL_("boxMetricsForLane:")) : NULL;
-    if (m) { gLOrigBM = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbl2_boxMetrics); }
+    if (m) { gLOrigBM = (void *)method_getImplementation(m); SpliceKit_setImplementation(c, m, (IMP)rbl2_boxMetrics); }
     else rb_log(@"lane: boxMetricsForLane: not found");
     gLApplied = [NSMutableSet set];
 #ifdef ROLEBUS_TEST_ACCESSORS

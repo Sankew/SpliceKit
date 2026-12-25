@@ -760,8 +760,7 @@ void SpliceKit_installTimelinePlayheadOverlay(void) {
         SpliceKit_log(@"[PlayheadOverlay] _setPlayheadTime_NoKVO:animate: not found — overlay will not track playback");
         return;
     }
-    sOrigSetPlayheadTimeNoKVO = method_setImplementation(
-        m, (IMP)SpliceKit_swizzled_setPlayheadTimeNoKVO);
+    sOrigSetPlayheadTimeNoKVO = SpliceKit_setImplementation(tlvCls, m, (IMP)SpliceKit_swizzled_setPlayheadTimeNoKVO);
     SpliceKit_log(@"[PlayheadOverlay] Swizzled -[TLKTimelineView _setPlayheadTime_NoKVO:animate:]");
 
     PO_registerObservers();
@@ -787,7 +786,7 @@ void SpliceKit_removeTimelinePlayheadOverlay(void) {
     Class tlvCls = objc_getClass("TLKTimelineView");
     if (tlvCls && sOrigSetPlayheadTimeNoKVO) {
         Method m = class_getInstanceMethod(tlvCls, @selector(_setPlayheadTime_NoKVO:animate:));
-        if (m) method_setImplementation(m, sOrigSetPlayheadTimeNoKVO);
+        if (m) SpliceKit_setImplementation(tlvCls, m, sOrigSetPlayheadTimeNoKVO);
         sOrigSetPlayheadTimeNoKVO = NULL;
     }
 

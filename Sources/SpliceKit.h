@@ -92,6 +92,20 @@ BOOL SpliceKit_safeInstall(const char *featureName, void (^block)(void));
 IMP SpliceKit_swizzleMethod(Class cls, SEL selector, IMP newImpl);
 BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector);
 
+// Use this instead of method_setImplementation, which is not told which class
+// changed. The runtime then flushes the method cache of every realized class in
+// the process, over a millisecond per hook with Final Cut Pro's 88,000 classes.
+// Naming the class limits the flush to the method's owner and its subclasses.
+// The same method is replaced, including when cls only inherits it. For a class
+// method, pass the metaclass.
+static inline IMP SpliceKit_setImplementation(Class cls, Method method, IMP imp) {
+    if (!cls || !method || !imp) return method_setImplementation(method, imp);
+    SEL selector = method_getName(method);
+    if (class_getInstanceMethod(cls, selector) != method) return method_setImplementation(method, imp);
+    for (Class up; (up = class_getSuperclass(cls)) && class_getInstanceMethod(up, selector) == method;) cls = up;
+    return class_replaceMethod(cls, selector, imp, method_getTypeEncoding(method));
+}
+
 #pragma mark - Object Handle System
 
 // The handle system lets JSON-RPC clients hold references to live ObjC objects

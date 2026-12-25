@@ -115,7 +115,7 @@ static BOOL SpliceKitMKV_installUTTypeConformanceHook(void) {
         return NO;
     }
     sSpliceKitMKVOriginalUTTypeConformsToIMP =
-        method_setImplementation(m, (IMP)SpliceKitMKVUTTypeConformsToOverride);
+        SpliceKit_setImplementation(utTypeClass, m, (IMP)SpliceKitMKVUTTypeConformsToOverride);
     SpliceKit_log(@"[MKVHost] installed -[UTType conformsToType:] swizzle");
     return sSpliceKitMKVOriginalUTTypeConformsToIMP != NULL;
 }
@@ -301,7 +301,7 @@ static BOOL SpliceKitMKV_installNodeDataValidityHook(void) {
         return NO;
     }
     sSpliceKitMKVOriginalIsValidIMP =
-        method_setImplementation(m, (IMP)SpliceKitMKVNodeDataIsValidOverride);
+        SpliceKit_setImplementation(nodeDataClass, m, (IMP)SpliceKitMKVNodeDataIsValidOverride);
     SpliceKit_log(@"[MKVHost] installed -[FFImportFileSystemNodeData isValid] swizzle");
     return sSpliceKitMKVOriginalIsValidIMP != NULL;
 }
@@ -317,7 +317,7 @@ static BOOL SpliceKitMKV_installAVURLAssetMIMEHook(void) {
         Method m = class_getInstanceMethod(cls, @selector(initWithURL:options:));
         if (m) {
             sSpliceKitMKVOriginalAVURLAssetInitIMP =
-                method_setImplementation(m, (IMP)SpliceKitMKVAVURLAssetInitOverride);
+                SpliceKit_setImplementation(cls, m, (IMP)SpliceKitMKVAVURLAssetInitOverride);
             SpliceKit_log(@"[MKVHost] installed -[AVURLAsset initWithURL:options:] swizzle");
         }
     }
@@ -326,7 +326,7 @@ static BOOL SpliceKitMKV_installAVURLAssetMIMEHook(void) {
         Method m = class_getClassMethod(cls, @selector(URLAssetWithURL:options:));
         if (m) {
             sSpliceKitMKVOriginalAVURLAssetClassMethodIMP =
-                method_setImplementation(m, (IMP)SpliceKitMKVAVURLAssetClassMethodOverride);
+                SpliceKit_setImplementation(object_getClass(cls), m, (IMP)SpliceKitMKVAVURLAssetClassMethodOverride);
             SpliceKit_log(@"[MKVHost] installed +[AVURLAsset URLAssetWithURL:options:] swizzle");
         }
     }

@@ -58,7 +58,7 @@ static BOOL rbg_installDupeHooks(void) {      // v283: idempotent; retried from 
         { d, "isMediaUsage:ofClip:sameAsMediaUsage:ofClip:", (IMP)rbg_dupeSame, (void **)&gOrigDupeSame }, { d, "isMediaUsageOne:ofClipOne:dupeOfMediaUsageTwo:ofClipTwo:", (IMP)rbg_dupeOf, (void **)&gOrigDupeOf },
         { fm, "objectHasDupes:", (IMP)rbg_has, (void **)&gOrigHas }, { fm, "dupesForObject:", (IMP)rbg_dfo, (void **)&gOrigDFO }, { fm, "dupesOfObject:", (IMP)rbg_doo, (void **)&gOrigDOO },
         { d, "addClip:", (IMP)rbg_addClip, (void **)&gOrigDupeAdd } };
-    int n = 0; for (int i = 0; i < 6; i++) { if (gDupeDone[i]) { n++; continue; } Method m = t[i].c ? class_getInstanceMethod(t[i].c, SEL_(t[i].sel)) : NULL; if (!m) continue; *t[i].orig = (void *)method_getImplementation(m); method_setImplementation(m, t[i].imp); gDupeDone[i] = YES; n++; }
+    int n = 0; for (int i = 0; i < 6; i++) { if (gDupeDone[i]) { n++; continue; } Method m = t[i].c ? class_getInstanceMethod(t[i].c, SEL_(t[i].sel)) : NULL; if (!m) continue; *t[i].orig = (void *)method_getImplementation(m); SpliceKit_setImplementation(t[i].c, m, t[i].imp); gDupeDone[i] = YES; n++; }
     return n == 6;
 }
 static void rbg_installHandlerGuards(void); static void rbrg_install(void); static BOOL rbc_installAll(void);
@@ -361,12 +361,12 @@ static void rbg_installDeleteGuard(void) {
     class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_o_logAnchor:"), (IMP)rbg_setLogAnchor, "v@:B");
 #endif
     { Class q = objc_getClass("FFAnchoredSequence"); Method m = class_getInstanceMethod(q, SEL_("actionAnchorItem:withAnchorInLocalTime:atTime:inContainer:inContainerAnchorLane:error:"));
-      if (m) { gOrigAnc1 = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbg_anc1); } }
+      if (m) { gOrigAnc1 = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbg_anc1); } }
     Class q = objc_getClass("FFAnchoredSequence");
     Method a = class_getInstanceMethod(q, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:error:"));
     Method b = class_getInstanceMethod(q, SEL_("actionRemoveEdits:replaceWithGap:removeOperation:rootItem:playhead:error:"));
-    if (a) { gOrigRem1 = (void *)method_getImplementation(a); method_setImplementation(a, (IMP)rbg_rem1); }
-    if (b) { gOrigRem2 = (void *)method_getImplementation(b); method_setImplementation(b, (IMP)rbg_rem2); }
+    if (a) { gOrigRem1 = (void *)method_getImplementation(a); SpliceKit_setImplementation(q, a, (IMP)rbg_rem1); }
+    if (b) { gOrigRem2 = (void *)method_getImplementation(b); SpliceKit_setImplementation(q, b, (IMP)rbg_rem2); }
     rb_log(@"guard: delete hooks %d %d", a != NULL, b != NULL);
 }
 
@@ -580,7 +580,7 @@ static void rbg_hook(const char *sel, IMP imp, IMP *orig) {
     Method m = class_getInstanceMethod(objc_getClass("FFAnchoredSequence"), SEL_(sel));
     if (!m) { rb_log(@"guard: no method %s", sel); return; }
     if (*orig) return;      // already hooked by this build
-    *orig = method_getImplementation(m); method_setImplementation(m, imp);
+    *orig = method_getImplementation(m); SpliceKit_setImplementation(objc_getClass("FFAnchoredSequence"), m, imp);
 }
 // 2026-11-30: FCP's Clip Roles title. A role mix carries the plugin's own "<Role> Mix" subrole: FCP would write "Mix, Dialogue Mix"; it gets the main role ("Mix, Dialogue"). Master Mix: no "Master Mix, Master Mix-1".
 // (runs on FCP's title queue; the dictionary {role type: names} is FCP's per-item cache, so a copy is changed)
@@ -603,7 +603,7 @@ static NSString *rbg_titles(id s, SEL c) { return RBM_ON_MAIN(({ NSMutableString
 static void rbg_installTitle(void) {
     Class k = objc_getClass("FFProTimelineItemTitleBuilder"); if (!k) return;
     Method a = class_getInstanceMethod(k, SEL_("namesOfItemRoles")), b = class_getInstanceMethod(k, SEL_("buildTitle")); if (!a || !b || gO_titleRoles) return;
-    gO_titleRoles = method_getImplementation(a); method_setImplementation(a, (IMP)rbg_titleRoles); gO_buildTitle = method_getImplementation(b); method_setImplementation(b, (IMP)rbg_buildTitle);
+    gO_titleRoles = method_getImplementation(a); SpliceKit_setImplementation(k, a, (IMP)rbg_titleRoles); gO_buildTitle = method_getImplementation(b); SpliceKit_setImplementation(k, b, (IMP)rbg_buildTitle);
 #ifdef ROLEBUS_TEST_ACCESSORS
     class_replaceMethod(object_getClass(objc_getClass("FFAnchoredSequenceAudioSource")), SEL_("rb_g_titles"), (IMP)rbg_titles, "@@:");
 #endif
@@ -636,7 +636,7 @@ static void rbg_installEditGuards(void) {
     rbg_hook("actionAnchorItem:withAnchorInLocalTime:toItem:atItemTime:inContainer:inContainerAnchorLane:error:", (IMP)rbg_anc2, &gO_anc2);
     rbg_hook("actionJoinThroughEdits:onEdges:onLeft:error:", (IMP)rbg_join, &gO_join);
     rbg_hook("actionAddRole:toItems:error:", (IMP)rbg_addRole, &gO_addRole);
-    { Method m = class_getClassMethod(objc_getClass("FFAnchoredObjectOperations"), SEL_("actionSetRole:forObjects:withOptions:operationBefore:operationAfter:error:")); if (!m) rb_log(@"guard: no actionSetRole"); else if (!gO_setRole) { gO_setRole = method_getImplementation(m); method_setImplementation(m, (IMP)rbg_setRole); } }
+    { Method m = class_getClassMethod(objc_getClass("FFAnchoredObjectOperations"), SEL_("actionSetRole:forObjects:withOptions:operationBefore:operationAfter:error:")); if (!m) rb_log(@"guard: no actionSetRole"); else if (!gO_setRole) { gO_setRole = method_getImplementation(m); SpliceKit_setImplementation(object_getClass(objc_getClass("FFAnchoredObjectOperations")), m, (IMP)rbg_setRole); } }
     rb_log(@"guard: edit guards installed");
 }
 // ---- probe: every item with parent, lane, global start and duration ----
@@ -727,7 +727,7 @@ static void rbg_installDragGuards(void) {
         { "_operationMoveItems:doSnapping:toContainer:atIndex:atTime:error:", (IMP)rbg_opMove2, &gO_opMove2 },
         { "_operationAnchorItems:inContainer:byAnchoringItem:atTime:inLane:error:", (IMP)rbg_opAnchor, &gO_opAnchor } };
     for (int i = 0; i < 3; i++) { Method m = class_getInstanceMethod(q, SEL_(t[i].s)); if (!m) { rb_log(@"guard: no module method %s", t[i].s); continue; }
-        if (*t[i].o) continue; *t[i].o = method_getImplementation(m); method_setImplementation(m, t[i].i); }
+        if (*t[i].o) continue; *t[i].o = method_getImplementation(m); SpliceKit_setImplementation(q, m, t[i].i); }
     rb_log(@"guard: drag guards installed");
 }
 
@@ -753,7 +753,7 @@ static NSMutableSet *gGestGuarded;
 static void rbg_gHook(Class q, const char *sel, id blk) {
     if (!gGestGuarded) gGestGuarded = [NSMutableSet set]; NSString *k = [NSString stringWithFormat:@"%s", sel];
     Method m = class_getInstanceMethod(q, SEL_(sel)); if (!m) { rb_log(@"guard: no gesture method %s", sel); return; } if ([gGestGuarded containsObject:k]) return;
-    [gGestGuarded addObject:k]; method_setImplementation(m, imp_implementationWithBlock(blk));
+    [gGestGuarded addObject:k]; SpliceKit_setImplementation(q, m, imp_implementationWithBlock(blk));
 }
 static IMP rbg_origOf(Class q, const char *sel) { Method m = class_getInstanceMethod(q, SEL_(sel)); return m ? method_getImplementation(m) : NULL; }
 #define RBG_G(selstr, BLOCKTYPE, ...) do { Class q_ = objc_getClass("FFAnchoredTimelineModule"); const char *s_ = selstr; if (class_getInstanceMethod(q_, SEL_(s_)) && ![gGestGuarded containsObject:@(selstr)]) { IMP o_ = rbg_origOf(q_, s_); SEL c_ = SEL_(s_); (void)c_; rbg_gHook(q_, s_, __VA_ARGS__); } } while (0)
@@ -799,16 +799,16 @@ static void rbg_installRangeGuards(void) {
     Class q = objc_getClass("FFAnchoredSequence");
     Method m;
     if ((m = class_getInstanceMethod(q, SEL_("actionRemoveEditsForRanges:replaceWithGap:removeOperation:rootItem:error:"))) && !gO_rr1) { gO_rr1 = method_getImplementation(m);
-      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id r, BOOL gap, int op, id root, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete"); if (rbg_emptyish(f)) return YES; }
+      SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^BOOL(id me, id r, BOOL gap, int op, id root, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete"); if (rbg_emptyish(f)) return YES; }
         return ((BOOL(*)(id,SEL,id,BOOL,int,id,NSError **))gO_rr1)(me, SEL_("actionRemoveEditsForRanges:replaceWithGap:removeOperation:rootItem:error:"), f, gap, op, root, e); })); }
     if ((m = class_getInstanceMethod(q, SEL_("actionRemoveEditsForRanges:replaceWithGap:removeOperation:rootItem:playhead:error:"))) && !gO_rr2) { gO_rr2 = method_getImplementation(m);
-      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id r, BOOL gap, int op, id root, void *ph, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete"); if (rbg_emptyish(f)) return YES; }
+      SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^BOOL(id me, id r, BOOL gap, int op, id root, void *ph, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete"); if (rbg_emptyish(f)) return YES; }
         return ((BOOL(*)(id,SEL,id,BOOL,int,id,void*,NSError **))gO_rr2)(me, SEL_("actionRemoveEditsForRanges:replaceWithGap:removeOperation:rootItem:playhead:error:"), f, gap, op, root, ph, e); })); }
     if ((m = class_getInstanceMethod(q, SEL_("operationRemoveEditsForRanges:rootItem:editMode:preserveTime:overwritePrep:preservePartialAudio:error:"))) && !gO_orr1) { gO_orr1 = method_getImplementation(m);
-      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id r, id root, int mode, BOOL a1, BOOL a2, BOOL a3, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete (op)"); if (rbg_emptyish(f)) return YES; }
+      SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^BOOL(id me, id r, id root, int mode, BOOL a1, BOOL a2, BOOL a3, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete (op)"); if (rbg_emptyish(f)) return YES; }
         return ((BOOL(*)(id,SEL,id,id,int,BOOL,BOOL,BOOL,NSError **))gO_orr1)(me, SEL_("operationRemoveEditsForRanges:rootItem:editMode:preserveTime:overwritePrep:preservePartialAudio:error:"), f, root, mode, a1, a2, a3, e); })); }
     if ((m = class_getInstanceMethod(q, SEL_("operationRemoveEditsForRanges:rootItem:editMode:preserveTime:overwritePrep:preservePartialAudio:playhead:error:"))) && !gO_orr2) { gO_orr2 = method_getImplementation(m);
-      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id r, id root, int mode, BOOL a1, BOOL a2, BOOL a3, void *ph, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete (op)"); if (rbg_emptyish(f)) return YES; }
+      SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^BOOL(id me, id r, id root, int mode, BOOL a1, BOOL a2, BOOL a3, void *ph, NSError **e) { BOOL a = NO; id f = rbg_filterRanges(r, &a); if (a) { rbg_refuse("range delete (op)"); if (rbg_emptyish(f)) return YES; }
         return ((BOOL(*)(id,SEL,id,id,int,BOOL,BOOL,BOOL,void*,NSError **))gO_orr2)(me, SEL_("operationRemoveEditsForRanges:rootItem:editMode:preserveTime:overwritePrep:preservePartialAudio:playhead:error:"), f, root, mode, a1, a2, a3, ph, e); })); }
     rb_log(@"guard: range guards installed %d%d%d%d", gO_rr1 != 0, gO_rr2 != 0, gO_orr1 != 0, gO_orr2 != 0);
 }
@@ -849,20 +849,20 @@ static void rbg_installHandlerGuards(void) {
     if (!gHandGuarded) gHandGuarded = [NSMutableSet set];
     for (NSString *cn in @[@"TLKDragEdgesHandler", @"TLKSlipSlideHandler"]) { Class q = objc_getClass(cn.UTF8String); if (!q) continue;
         { const char *sel = "enterRollover:"; NSString *k = [cn stringByAppendingString:@"|enterRollover:"]; if (rbg_ownsMethod(q, sel) && ![gHandGuarded containsObject:k]) { [gHandGuarded addObject:k]; Method m = class_getInstanceMethod(q, SEL_(sel)); IMP o = method_getImplementation(m);
-          method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id ctx) { BOOL r = ((BOOL(*)(id,SEL,id))o)(me, SEL_("enterRollover:"), ctx); if (r && gEnabled && !gOwnEdit && rbg_handlerMix(me)) { gUpfront++; return NO; } return r; })); } }
+          SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^BOOL(id me, id ctx) { BOOL r = ((BOOL(*)(id,SEL,id))o)(me, SEL_("enterRollover:"), ctx); if (r && gEnabled && !gOwnEdit && rbg_handlerMix(me)) { gUpfront++; return NO; } return r; })); } }
         { const char *sel = "startTracking:"; NSString *k = [cn stringByAppendingString:@"|startTracking:"]; if (rbg_ownsMethod(q, sel) && ![gHandGuarded containsObject:k]) { [gHandGuarded addObject:k]; Method m = class_getInstanceMethod(q, SEL_(sel)); IMP o = method_getImplementation(m);
-          method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id ctx) { if (gEnabled && !gOwnEdit && rbg_handlerMix(me)) { gUpfront++; rb_log(@"guard: blocked up front: %s startTracking on mix", class_getName(object_getClass(me))); return NO; } return ((BOOL(*)(id,SEL,id))o)(me, SEL_("startTracking:"), ctx); })); } }
+          SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^BOOL(id me, id ctx) { if (gEnabled && !gOwnEdit && rbg_handlerMix(me)) { gUpfront++; rb_log(@"guard: blocked up front: %s startTracking on mix", class_getName(object_getClass(me))); return NO; } return ((BOOL(*)(id,SEL,id))o)(me, SEL_("startTracking:"), ctx); })); } }
         { const char *sel = "cursorAtPoint:dispatcher:"; NSString *k = [cn stringByAppendingString:@"|cursorAtPoint:dispatcher:"]; if (rbg_ownsMethod(q, sel) && ![gHandGuarded containsObject:k]) { [gHandGuarded addObject:k]; Method m = class_getInstanceMethod(q, SEL_(sel)); IMP o = method_getImplementation(m);
-          method_setImplementation(m, imp_implementationWithBlock(^id(id me, CGPoint pt, id d) { if (gEnabled && !gOwnEdit && rbg_handlerMix(me)) return [NSCursor arrowCursor]; return ((id(*)(id,SEL,CGPoint,id))o)(me, SEL_("cursorAtPoint:dispatcher:"), pt, d); })); } }
+          SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^id(id me, CGPoint pt, id d) { if (gEnabled && !gOwnEdit && rbg_handlerMix(me)) return [NSCursor arrowCursor]; return ((id(*)(id,SEL,CGPoint,id))o)(me, SEL_("cursorAtPoint:dispatcher:"), pt, d); })); } }
     }
     // model backstop: refuse a trim whose edits are ALL mix clips (live preview path of the mouse trim / slip)
     Class sq = objc_getClass("FFAnchoredSequence");
     { const char *sel = "operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:temporalResolutionMode:animationHint:error:"; Method m = class_getInstanceMethod(sq, SEL_(sel)); NSString *k = @"seq|op84"; if (m && ![gHandGuarded containsObject:k]) { [gHandGuarded addObject:k]; IMP o = method_getImplementation(m);
-      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id st, id en, int edge, CMTime d, int cmd, int mode, id hint, NSError **e) { if (rbg_allMix(st, en)) { gUpfront++; rb_log(@"guard: blocked trim operation on mix clip(s)"); return YES; } return ((BOOL(*)(id,SEL,id,id,int,CMTime,int,int,id,NSError **))o)(me, SEL_("operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:temporalResolutionMode:animationHint:error:"), st, en, edge, d, cmd, mode, hint, e); })); } }
+      SpliceKit_setImplementation(sq, m, imp_implementationWithBlock(^BOOL(id me, id st, id en, int edge, CMTime d, int cmd, int mode, id hint, NSError **e) { if (rbg_allMix(st, en)) { gUpfront++; rb_log(@"guard: blocked trim operation on mix clip(s)"); return YES; } return ((BOOL(*)(id,SEL,id,id,int,CMTime,int,int,id,NSError **))o)(me, SEL_("operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:temporalResolutionMode:animationHint:error:"), st, en, edge, d, cmd, mode, hint, e); })); } }
     { const char *sel = "operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:"; Method m = class_getInstanceMethod(sq, SEL_(sel)); NSString *k = @"seq|op88"; if (m && ![gHandGuarded containsObject:k]) { [gHandGuarded addObject:k]; IMP o = method_getImplementation(m);
-      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id st, id en, int edge, CMTime d, int cmd, int fl, int mode, id hint, NSError **e) { if (rbg_allMix(st, en)) { gUpfront++; rb_log(@"guard: blocked trim operation on mix clip(s)"); return YES; } return ((BOOL(*)(id,SEL,id,id,int,CMTime,int,int,int,id,NSError **))o)(me, SEL_("operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:"), st, en, edge, d, cmd, fl, mode, hint, e); })); } }
+      SpliceKit_setImplementation(sq, m, imp_implementationWithBlock(^BOOL(id me, id st, id en, int edge, CMTime d, int cmd, int fl, int mode, id hint, NSError **e) { if (rbg_allMix(st, en)) { gUpfront++; rb_log(@"guard: blocked trim operation on mix clip(s)"); return YES; } return ((BOOL(*)(id,SEL,id,id,int,CMTime,int,int,int,id,NSError **))o)(me, SEL_("operationTrimEdit:endEdits:edgeType:byDelta:trimCommand:trimFlags:temporalResolutionMode:animationHint:error:"), st, en, edge, d, cmd, fl, mode, hint, e); })); } }
     { const char *sel = "_operationTrimEdit:endEdits:edgeType:byDelta:temporalResolutionMode:trimCommand:trimFlags:error:"; Method m = class_getInstanceMethod(sq, SEL_(sel)); NSString *k = @"seq|op80"; if (m && ![gHandGuarded containsObject:k]) { [gHandGuarded addObject:k]; IMP o = method_getImplementation(m);
-      method_setImplementation(m, imp_implementationWithBlock(^BOOL(id me, id st, id en, int edge, CMTime d, int mode, int cmd, int fl, NSError **e) { if (rbg_allMix(st, en)) { gUpfront++; rb_log(@"guard: blocked trim operation on mix clip(s)"); return YES; } return ((BOOL(*)(id,SEL,id,id,int,CMTime,int,int,int,NSError **))o)(me, SEL_("_operationTrimEdit:endEdits:edgeType:byDelta:temporalResolutionMode:trimCommand:trimFlags:error:"), st, en, edge, d, mode, cmd, fl, e); })); } }
+      SpliceKit_setImplementation(sq, m, imp_implementationWithBlock(^BOOL(id me, id st, id en, int edge, CMTime d, int mode, int cmd, int fl, NSError **e) { if (rbg_allMix(st, en)) { gUpfront++; rb_log(@"guard: blocked trim operation on mix clip(s)"); return YES; } return ((BOOL(*)(id,SEL,id,id,int,CMTime,int,int,int,NSError **))o)(me, SEL_("_operationTrimEdit:endEdits:edgeType:byDelta:temporalResolutionMode:trimCommand:trimFlags:error:"), st, en, edge, d, mode, cmd, fl, e); })); } }
     rb_log(@"guard: handler + trim-operation guards installed");
 }
 // test: set the handler's dragged item to the named mix and ask the guarded entry points (original never reached for a mix)
@@ -902,7 +902,7 @@ static void rbg_setStackProbe(id s, SEL c, BOOL on) { gStackProbe = on; }
 static void rbg_installStackProbe(Class meta) {
     class_replaceMethod(meta, SEL_("rb_g_stackProbe:"), (IMP)rbg_setStackProbe, "v@:B");
     Method m = class_getInstanceMethod(objc_getClass("FFAnchoredSequence"), SEL_("_actionEndEditing:markSequenceModified:originalObject:updateModDate:error:"));
-    if (m && !gO_endEd) { gO_endEd = method_getImplementation(m); method_setImplementation(m, (IMP)rbg_endEd); }
+    if (m && !gO_endEd) { gO_endEd = method_getImplementation(m); SpliceKit_setImplementation(objc_getClass("FFAnchoredSequence"), m, (IMP)rbg_endEd); }
 }
 
 // ---- module-level commands that read the selection themselves (Trim to Playhead, Extend Edit, Lift, Detach, Retime...) ----
@@ -937,16 +937,16 @@ static void rbg_installSelectionGuards(void) {
         if (!m || [gSelGuarded containsObject:nm] || !strstr(method_getTypeEncoding(m), "v24@0:8@16")) continue;
         [gSelGuarded addObject:nm];
         IMP orig = method_getImplementation(m); const char *what = strdup(nm.UTF8String);
-        method_setImplementation(m, imp_implementationWithBlock(^(id me, id sender) { if (!rbg_prepareSelection(me, what)) return; ((void(*)(id,SEL,id))orig)(me, sel, sender); }));
+        SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^(id me, id sender) { if (!rbg_prepareSelection(me, what)) return; ((void(*)(id,SEL,id))orig)(me, sel, sender); }));
     }
     { SEL sel = SEL_("actionTrimEdgeAtPlayhead:"); Method m = class_getInstanceMethod(q, sel);
       if (m && ![gSelGuarded containsObject:@"actionTrimEdgeAtPlayhead:"]) { [gSelGuarded addObject:@"actionTrimEdgeAtPlayhead:"]; IMP orig = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id me, int edge) { if (!rbg_prepareSelection(me, "trim at playhead")) return; ((void(*)(id,SEL,int))orig)(me, sel, edge); })); } }
+        SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^(id me, int edge) { if (!rbg_prepareSelection(me, "trim at playhead")) return; ((void(*)(id,SEL,int))orig)(me, sel, edge); })); } }
     { SEL sel = SEL_("actionExtendEditToPlayhead"); Method m = class_getInstanceMethod(q, sel);
       if (m && ![gSelGuarded containsObject:@"actionExtendEditToPlayhead"]) { [gSelGuarded addObject:@"actionExtendEditToPlayhead"]; IMP orig = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id me) { if (!rbg_prepareSelection(me, "extend edit")) return; ((void(*)(id,SEL))orig)(me, sel); })); } }
+        SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^(id me) { if (!rbg_prepareSelection(me, "extend edit")) return; ((void(*)(id,SEL))orig)(me, sel); })); } }
     { SEL sel = SEL_("applyRetimeSetRate:"); Method m = class_getInstanceMethod(q, sel);
       if (m && ![gSelGuarded containsObject:@"applyRetimeSetRate:"]) { [gSelGuarded addObject:@"applyRetimeSetRate:"]; IMP orig = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id me, double r) { if (!rbg_prepareSelection(me, "retime")) return; ((void(*)(id,SEL,double))orig)(me, sel, r); })); } }
+        SpliceKit_setImplementation(q, m, imp_implementationWithBlock(^(id me, double r) { if (!rbg_prepareSelection(me, "retime")) return; ((void(*)(id,SEL,double))orig)(me, sel, r); })); } }
     rb_log(@"guard: selection guards on %lu commands", (unsigned long)gSelGuarded.count);
 }

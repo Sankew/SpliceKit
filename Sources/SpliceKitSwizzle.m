@@ -88,7 +88,7 @@ BOOL SpliceKit_unswizzleMethod(Class cls, SEL selector) {
             NSLog(@"[SpliceKit] Unswizzle SKIP: no matching implementation for %@", key);
             return NO;
         }
-        method_setImplementation(method, [installed[0] pointerValue]);
+        SpliceKit_setImplementation(cls, method, [installed[0] pointerValue]);
         [sOriginalImplementations removeObjectForKey:key];
     }
 

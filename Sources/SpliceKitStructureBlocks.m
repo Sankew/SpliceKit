@@ -908,6 +908,6 @@ void SpliceKit_installStructureBlockContextMenu(void) {
     }
 
     sOrigMenuForEvent = method_getImplementation(m);
-    method_setImplementation(m, (IMP)SB_swizzled_menuForEvent);
+    SpliceKit_setImplementation(cls, m, (IMP)SB_swizzled_menuForEvent);
     SpliceKit_log(@"[Structure] Installed TLKTimelineView menuForEvent: swizzle for section colors");
 }

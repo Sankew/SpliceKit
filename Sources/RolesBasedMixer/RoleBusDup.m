@@ -374,6 +374,6 @@ static void rbdup_install(Class meta) {
     Method m = c ? class_getClassMethod(c, SEL_("prepareMove:to:options:copy:isSnapshot:moveLibrary:error:")) : NULL;
     if (!m) { rb_log(@"dup: prepareMove hook NOT installed"); return; }
     gRBDupOrig = (id(*)(id,SEL,id,id,id,BOOL,BOOL,BOOL,id*))method_getImplementation(m);
-    method_setImplementation(m, (IMP)rbdup_prepareMove);
+    SpliceKit_setImplementation(object_getClass(c), m, (IMP)rbdup_prepareMove);
     rb_log(@"dup: prepareMove hook installed (duplicated projects keep their busses)");
 }

@@ -41,7 +41,7 @@ static void rbrg_install(void) {
     Class lib = objc_getClass("FFLibrary"); const char *as = "actionAddNewMainRoles:addNewSubRoles:reassignRoles:renameExistingRoles:changeColorOfExistingRoles:removeExistingRoles:";
     Method m = lib ? class_getInstanceMethod(lib, SEL_(as)) : NULL;
     if (m && !gO_roleAction) { gO_roleAction = method_getImplementation(m);
-        method_setImplementation(m, imp_implementationWithBlock(^(id me, id add, id addSub, id reassign, id rename, id color, id remove) {
+        SpliceKit_setImplementation(lib, m, imp_implementationWithBlock(^(id me, id add, id addSub, id reassign, id rename, id color, id remove) {
             if (gEnabled && !gOwnEdit) {
                 NSSet *mu = rbrg_masterUIDs(me); BOOL hit = NO;
                 if (mu.count || YES) {
@@ -55,15 +55,15 @@ static void rbrg_install(void) {
     Class ed = objc_getClass("FFRoleEditorController");
     if (ed) {
         Method a = class_getInstanceMethod(ed, SEL_("_canDeleteRole:")); if (a && !gO_canDel) { gO_canDel = method_getImplementation(a);
-            method_setImplementation(a, imp_implementationWithBlock(^BOOL(id me, id r) { if (gEnabled && rbrg_isMasterRole(r)) return NO; return ((BOOL(*)(id,SEL,id))gO_canDel)(me, SEL_("_canDeleteRole:"), r); })); }
+            SpliceKit_setImplementation(ed, a, imp_implementationWithBlock(^BOOL(id me, id r) { if (gEnabled && rbrg_isMasterRole(r)) return NO; return ((BOOL(*)(id,SEL,id))gO_canDel)(me, SEL_("_canDeleteRole:"), r); })); }
         Method b = class_getInstanceMethod(ed, SEL_("_removeMainRole:")); if (b && !gO_rmMain) { gO_rmMain = method_getImplementation(b);
-            method_setImplementation(b, imp_implementationWithBlock(^(id me, id r) { if (gEnabled && rbrg_isMasterRole(r)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id))gO_rmMain)(me, SEL_("_removeMainRole:"), r); })); }
+            SpliceKit_setImplementation(ed, b, imp_implementationWithBlock(^(id me, id r) { if (gEnabled && rbrg_isMasterRole(r)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id))gO_rmMain)(me, SEL_("_removeMainRole:"), r); })); }
         Method c = class_getInstanceMethod(ed, SEL_("_removeSubRole:fromMainRole:")); if (c && !gO_rmSub) { gO_rmSub = method_getImplementation(c);
-            method_setImplementation(c, imp_implementationWithBlock(^(id me, id r, id mr) { if (gEnabled && (rbrg_isMasterRole(r) || rbrg_isMasterRole(mr))) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id,id))gO_rmSub)(me, SEL_("_removeSubRole:fromMainRole:"), r, mr); })); }
+            SpliceKit_setImplementation(ed, c, imp_implementationWithBlock(^(id me, id r, id mr) { if (gEnabled && (rbrg_isMasterRole(r) || rbrg_isMasterRole(mr))) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id,id))gO_rmSub)(me, SEL_("_removeSubRole:fromMainRole:"), r, mr); })); }
         Method d = class_getInstanceMethod(ed, SEL_("_beginEditingOfNameForRole:")); if (d && !gO_beginEdit) { gO_beginEdit = method_getImplementation(d);
-            method_setImplementation(d, imp_implementationWithBlock(^(id me, id r) { if (gEnabled && rbrg_isMasterRole(r)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id))gO_beginEdit)(me, SEL_("_beginEditingOfNameForRole:"), r); })); }
+            SpliceKit_setImplementation(ed, d, imp_implementationWithBlock(^(id me, id r) { if (gEnabled && rbrg_isMasterRole(r)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id))gO_beginEdit)(me, SEL_("_beginEditingOfNameForRole:"), r); })); }
         Method e = class_getInstanceMethod(ed, SEL_("_renameRole:parentRole:toName:")); if (e && !gO_renameRole) { gO_renameRole = method_getImplementation(e);
-            method_setImplementation(e, imp_implementationWithBlock(^(id me, id r, id p, id n) { if (!rbrg_canRename(r, p)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id,id,id))gO_renameRole)(me, SEL_("_renameRole:parentRole:toName:"), r, p, n); })); }
+            SpliceKit_setImplementation(ed, e, imp_implementationWithBlock(^(id me, id r, id p, id n) { if (!rbrg_canRename(r, p)) { gRGBlocked++; NSBeep(); return; } ((void(*)(id,SEL,id,id,id))gO_renameRole)(me, SEL_("_renameRole:parentRole:toName:"), r, p, n); })); }
     }
     rbrg_installEditorButtons();
     rb_log(@"guard: Master Mix role guards installed (library action %d, editor %d)", m != NULL, ed != nil);
@@ -221,15 +221,15 @@ static IMP gO_viewFor, gO_mouseOver, gO_hoverChanged, gO_didAddRow;
 static void rbrg_installEditorButtons(void) {
     Class ed = objc_getClass("FFRoleEditorController"); if (!ed) return;
     Method m1 = class_getInstanceMethod(ed, SEL_("outlineView:viewForTableColumn:item:")); if (m1 && !gO_viewFor) { gO_viewFor = method_getImplementation(m1);
-        method_setImplementation(m1, imp_implementationWithBlock(^id(id me, id ov, id col, id item) { id v = ((id(*)(id,SEL,id,id,id))gO_viewFor)(me, SEL_("outlineView:viewForTableColumn:item:"), ov, col, item);
+        SpliceKit_setImplementation(ed, m1, imp_implementationWithBlock(^id(id me, id ov, id col, id item) { id v = ((id(*)(id,SEL,id,id,id))gO_viewFor)(me, SEL_("outlineView:viewForTableColumn:item:"), ov, col, item);
             if ([v isKindOfClass:[NSView class]]) rbrg_applyButtonGuard((NSView *)v, item);
             return v; })); }
     Method m2 = class_getInstanceMethod(ed, SEL_("mouseOverRole:forOutlineView:")); if (m2 && !gO_mouseOver) { gO_mouseOver = method_getImplementation(m2);
-        method_setImplementation(m2, imp_implementationWithBlock(^(id me, id role, id ov) { ((void(*)(id,SEL,id,id))gO_mouseOver)(me, SEL_("mouseOverRole:forOutlineView:"), role, ov); rbrg_hideButtonsIn(ov); })); }
+        SpliceKit_setImplementation(ed, m2, imp_implementationWithBlock(^(id me, id role, id ov) { ((void(*)(id,SEL,id,id))gO_mouseOver)(me, SEL_("mouseOverRole:forOutlineView:"), role, ov); rbrg_hideButtonsIn(ov); })); }
     Method m3 = class_getInstanceMethod(ed, SEL_("_hoverRoleHasChangedForOutlineView:")); if (m3 && !gO_hoverChanged) { gO_hoverChanged = method_getImplementation(m3);
-        method_setImplementation(m3, imp_implementationWithBlock(^(id me, id ov) { ((void(*)(id,SEL,id))gO_hoverChanged)(me, SEL_("_hoverRoleHasChangedForOutlineView:"), ov); rbrg_hideButtonsIn(ov); })); }
+        SpliceKit_setImplementation(ed, m3, imp_implementationWithBlock(^(id me, id ov) { ((void(*)(id,SEL,id))gO_hoverChanged)(me, SEL_("_hoverRoleHasChangedForOutlineView:"), ov); rbrg_hideButtonsIn(ov); })); }
     Method m4 = class_getInstanceMethod(ed, SEL_("outlineView:didAddRowView:forRow:")); if (m4 && !gO_didAddRow) { gO_didAddRow = method_getImplementation(m4);
-        method_setImplementation(m4, imp_implementationWithBlock(^(id me, id ov, id rv, long row) { ((void(*)(id,SEL,id,id,long))gO_didAddRow)(me, SEL_("outlineView:didAddRowView:forRow:"), ov, rv, row); rbrg_hideButtonsIn(ov); })); }
+        SpliceKit_setImplementation(ed, m4, imp_implementationWithBlock(^(id me, id ov, id rv, long row) { ((void(*)(id,SEL,id,id,long))gO_didAddRow)(me, SEL_("outlineView:didAddRowView:forRow:"), ov, rv, row); rbrg_hideButtonsIn(ov); })); }
     rb_log(@"guard: role editor hover-button guards installed %d%d%d%d", m1 != 0, m2 != 0, m3 != 0, m4 != 0);
 }
 static NSString *rbrg_editorProbe(id s, SEL c) {   // after opening Edit Roles: report the remove-button state of every master row (and others)

@@ -97,7 +97,7 @@ static long rbo_findEmpty(id self, SEL c, id item, id cont, BOOL below, BOOL clo
 }
 static void rbo_installLane(void) {
     Class q = objc_getClass("FFAnchoredSequence"); Method m = class_getInstanceMethod(q, SEL_("findEmptyLaneForItem:inContainer:belowSpine:closestToSpine:excludedItems:"));
-    if (m) { gO_findEmpty = (void *)method_getImplementation(m); method_setImplementation(m, (IMP)rbo_findEmpty); }
+    if (m) { gO_findEmpty = (void *)method_getImplementation(m); SpliceKit_setImplementation(q, m, (IMP)rbo_findEmpty); }
     rb_log(@"order: findEmptyLane hook %d", m != NULL);
 }
 static void rbo_setClamp(id s, SEL c, BOOL b) { gClampLane = b; }

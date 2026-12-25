@@ -21,6 +21,8 @@ void SpliceKit_log(NSString *format, ...) {}
 @end
 @interface TestChild : TestParent @end
 @implementation TestChild @end
+@interface TestSibling : TestParent @end
+@implementation TestSibling @end
 static NSInteger replacement(id self, SEL cmd) { return 3; }
 static NSInteger laterReplacement(id self, SEL cmd) { return 4; }
 
@@ -43,6 +45,32 @@ static void checkReplacements(void) {
     CHECK(SpliceKit_unswizzleMethod(cls, selector));
     CHECK([TestChild new].value == 1);
     puts("PASS isolated method replacements and rollback");
+}
+
+static void checkSetImplementation(void) {
+    SEL selector = @selector(value);
+    Method inherited = class_getInstanceMethod(TestChild.class, @selector(description));
+    Method method = class_getInstanceMethod(TestParent.class, selector);
+    IMP original = method_getImplementation(method);
+    CHECK([TestParent new].value == 1);   // fill the cache which must be flushed
+
+    // The owner's own Method changes, whether it is named directly, reached
+    // through a subclass or paired with a class that does not have it.
+    for (Class cls in @[TestParent.class, TestSibling.class, NSString.class]) {
+        CHECK(SpliceKit_setImplementation(cls, method, (IMP)replacement) == original);
+        CHECK([TestParent new].value == 3 && [TestSibling new].value == 3);
+        CHECK(class_getInstanceMethod(TestSibling.class, selector) == method);
+        CHECK(SpliceKit_setImplementation(cls, method, original) == (IMP)replacement);
+        CHECK([TestParent new].value == 1 && [TestSibling new].value == 1);
+    }
+    Class meta = object_getClass(TestSibling.class);
+    method = class_getClassMethod(TestSibling.class, selector);
+    original = SpliceKit_setImplementation(meta, method, (IMP)replacement);
+    CHECK(TestParent.value == 3 && TestSibling.value == 3 && [TestSibling new].value == 1);
+    SpliceKit_setImplementation(meta, method, original);
+    CHECK(TestParent.value == 2 && TestSibling.value == 2);
+    CHECK(class_getInstanceMethod(TestChild.class, @selector(description)) == inherited);
+    puts("PASS hooks replace the owning class's method");
 }
 
 static void checkDispatch(void) {
@@ -133,6 +161,7 @@ static void checkSequenceState(void) {
 int main(void) {
     @autoreleasepool {
         checkReplacements();
+        checkSetImplementation();
         checkDispatch();
         checkEditGuard();
         checkSequenceState();
