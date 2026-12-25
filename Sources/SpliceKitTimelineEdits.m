@@ -16,17 +16,34 @@
 
 // Check private getter ABIs before asking for a struct or treating a return
 // value as a retained object. An unknown host representation is unavailable.
+// An implemented getter carries its own type. Building a signature also searches
+// every protocol, so keep that for objects which forward the call.
+static const char *SKEditGetterType(id obj, SEL sel) {
+    Method method = class_getInstanceMethod(object_getClass(obj), sel);
+    if (method) return method_getNumberOfArguments(method) == 2 ? method_getTypeEncoding(method) : NULL;
+    NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
+    return sig.numberOfArguments == 2 ? sig.methodReturnType : NULL;
+}
+
+static BOOL SKEditGetterHasSize(id obj, SEL sel, NSUInteger size) {
+    const char *type = SKEditGetterType(obj, sel);
+    NSUInteger found = 0;
+    if (!type || type[0] != '{') return NO;
+    NSGetSizeAndAlignment(type, &found, NULL);
+    return found == size;
+}
+
 id SKEditObject(id obj, NSString *key) {
     SEL sel = NSSelectorFromString(key);
     if (![obj respondsToSelector:sel]) return nil;
-    NSMethodSignature *sig = [obj methodSignatureForSelector:sel];
-    if (!sig || sig.numberOfArguments != 2 || sig.methodReturnType[0] != '@') return nil;
+    const char *type = SKEditGetterType(obj, sel);
+    if (!type || type[0] != '@') return nil;
     return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
 CMTime SKEditTime(id obj, NSString *key) {
     SEL sel = NSSelectorFromString(key);
-    if (![obj respondsToSelector:sel] || [obj methodSignatureForSelector:sel].methodReturnLength != sizeof(CMTime))
+    if (![obj respondsToSelector:sel] || !SKEditGetterHasSize(obj, sel, sizeof(CMTime)))
         return kCMTimeInvalid;
     CMTime t = ((CMTime (*)(id, SEL))SK_EDIT_STRET)(obj, sel);
     return CMTIME_IS_NUMERIC(t) && t.timescale > 0 && !t.epoch ? t : kCMTimeInvalid;
@@ -34,7 +51,7 @@ CMTime SKEditTime(id obj, NSString *key) {
 
 CMTimeRange SKEditRange(id obj, NSString *key) {
     SEL sel = NSSelectorFromString(key);
-    if (![obj respondsToSelector:sel] || [obj methodSignatureForSelector:sel].methodReturnLength != sizeof(CMTimeRange))
+    if (![obj respondsToSelector:sel] || !SKEditGetterHasSize(obj, sel, sizeof(CMTimeRange)))
         return kCMTimeRangeInvalid;
     return ((CMTimeRange (*)(id, SEL))SK_EDIT_STRET)(obj, sel);
 }
@@ -159,14 +176,14 @@ static BOOL SKEditNoChildren(id object, NSString *key, BOOL required) {
 static BOOL SKEditNormalSpeed(id item) {
     SEL sel = NSSelectorFromString(@"hasArtisticRetime");
     if (![item respondsToSelector:sel]) return NO;
-    NSMethodSignature *sig = [item methodSignatureForSelector:sel];
-    if (!sig || !strchr("Bc", sig.methodReturnType[0])) return NO;
+    const char *type = SKEditGetterType(item, sel);
+    if (!type || !strchr("Bc", type[0])) return NO;
     if (((BOOL (*)(id, SEL))objc_msgSend)(item, sel)) return NO;
     for (NSString *flag in @[@"isReversed", @"hasVariableSpeed", @"isRetimed"]) {
         SEL test = NSSelectorFromString(flag);
         if (![item respondsToSelector:test]) continue;
-        NSMethodSignature *type = [item methodSignatureForSelector:test];
-        if (!type || !strchr("Bc", type.methodReturnType[0]) ||
+        const char *type = SKEditGetterType(item, test);
+        if (!type || !strchr("Bc", type[0]) ||
             ((BOOL (*)(id, SEL))objc_msgSend)(item, test)) return NO;
     }
     return YES;
